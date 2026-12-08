@@ -1,0 +1,7 @@
+[package]
+name = "bramble-gui"
+version = "1.0.0"
+edition = "2024"
+description = "The pieces a full-screen Bramble app needs: raw terminal input, a file reader, a TrueType rasteriser and PNG/JPEG/BMP/GIF decoders"
+
+[dependencies]

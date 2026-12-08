@@ -1,0 +1,19 @@
+[all]
+arm_64bit=1
+kernel_address=0x80000
+enable_uart=1
+disable_overscan=1
+initramfs bramble-firmware.cpio 0x20000000
+
+[pi3]
+kernel=bramble-pi3.img
+
+[pi4]
+kernel=bramble-pi4.img
+
+[pi5]
+kernel=bramble-pi5.img
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+os_check=0
+pciex4_reset=0

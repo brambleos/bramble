@@ -1,0 +1,5 @@
+name = "calculator"
+title = "Calculator"
+version = "1.0.0"
+permissions = ["window"]
+icon = "icon.png"

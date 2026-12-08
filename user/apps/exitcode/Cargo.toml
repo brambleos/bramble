@@ -1,0 +1,7 @@
+[package]
+name = "exitcode"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rt = { path = "../../rt" }

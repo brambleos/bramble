@@ -1,0 +1,204 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::font::{Face, blend, rgb};
+use crate::screen::Screen;
+
+pub fn alpha(c: u32, a: u32) -> u32 {
+    let a = ((c >> 24) * a.min(255) + 127) / 255;
+    (c & 0x00FF_FFFF) | a << 24
+}
+
+pub const FONTS: &str = "/System/Library/Fonts/";
+
+pub struct Fonts {
+    pub regular: Face,
+    pub bold: Face,
+    pub mono: Face,
+}
+
+fn load(name: &str) -> Option<Face> {
+    let data = crate::fs::read_file(&alloc::format!("{FONTS}{name}"), 8 << 20).ok()?;
+    let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    Face::new(data)
+}
+
+impl Fonts {
+    pub fn system() -> Option<Fonts> {
+        Some(Fonts { regular: load("UI-Regular.ttf")?, bold: load("UI-Bold.ttf")?, mono: load("Mono-Regular.ttf")? })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub window: u32,
+    pub panel: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub line: u32,
+    pub accent: u32,
+    pub accent_text: u32,
+    pub button: u32,
+    pub button_hi: u32,
+}
+
+pub const LIGHT: Theme = Theme {
+    window: rgb(246, 246, 246),
+    panel: rgb(255, 255, 255),
+    text: rgb(30, 30, 30),
+    dim: rgb(120, 120, 124),
+    line: rgb(218, 218, 220),
+    accent: rgb(10, 122, 255),
+    accent_text: rgb(255, 255, 255),
+    button: rgb(255, 255, 255),
+    button_hi: rgb(232, 232, 236),
+};
+
+pub const DARK: Theme = Theme {
+    window: rgb(40, 40, 42),
+    panel: rgb(30, 30, 32),
+    text: rgb(236, 236, 238),
+    dim: rgb(152, 152, 158),
+    line: rgb(70, 70, 74),
+    accent: rgb(10, 132, 255),
+    accent_text: rgb(255, 255, 255),
+    button: rgb(80, 80, 84),
+    button_hi: rgb(100, 100, 104),
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    pub fn inset(&self, d: i32) -> Rect {
+        Rect::new(self.x + d, self.y + d, (self.w - 2 * d).max(0), (self.h - 2 * d).max(0))
+    }
+
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+
+fn coverage(fx: f32, fy: f32, w: f32, h: f32, r: f32) -> f32 {
+    let dx = (r - fx).max(fx - (w - r));
+    let dy = (r - fy).max(fy - (h - r));
+    if dx <= 0.0 || dy <= 0.0 {
+        return 1.0;
+    }
+    let d = sqrt(dx * dx + dy * dy);
+    (r - d + 0.5).clamp(0.0, 1.0)
+}
+
+pub fn sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = if x > 1.0 { x / 2.0 } else { 1.0 };
+    for _ in 0..12 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+pub fn rounded(s: &mut Screen, r: Rect, radius: f32, color: u32) {
+    let radius = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0).max(0.0);
+    let ri = radius as i32 + 1;
+    for y in 0..r.h {
+        let edge_y = y < ri || y >= r.h - ri;
+        if !edge_y {
+            s.fill(r.x, r.y + y, r.w, 1, color);
+            continue;
+        }
+        for x in 0..r.w {
+            let c = coverage(x as f32 + 0.5, y as f32 + 0.5, r.w as f32, r.h as f32, radius);
+            if c > 0.0 {
+                s.blend_at(r.x + x, r.y + y, alpha(color, (c * 255.0) as u32));
+            }
+        }
+    }
+}
+
+pub fn circle(s: &mut Screen, cx: f32, cy: f32, radius: f32, color: u32) {
+    let (x0, x1) = ((cx - radius - 1.0) as i32, (cx + radius + 1.0) as i32);
+    let (y0, y1) = ((cy - radius - 1.0) as i32, (cy + radius + 1.0) as i32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let c = (radius - sqrt(dx * dx + dy * dy) + 0.5).clamp(0.0, 1.0);
+            if c > 0.0 {
+                s.blend_at(x, y, alpha(color, (c * 255.0) as u32));
+            }
+        }
+    }
+}
+
+pub fn line(s: &mut Screen, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32) {
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len = sqrt(dx * dx + dy * dy).max(0.001);
+    let steps = (len * 2.0) as i32 + 1;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        circle(s, x0 + dx * t, y0 + dy * t, width / 2.0, color);
+    }
+}
+
+pub fn text_width(face: &Face, size: f32, text: &str) -> i32 {
+    face.measure(size, text)
+}
+
+pub fn text(s: &mut Screen, face: &mut Face, x: i32, y: i32, size: f32, text: &str, color: u32) -> i32 {
+    let (ascent, _) = face.metrics(size);
+    s.text(face, x, y + ascent, size, text, color)
+}
+
+pub fn text_centered(s: &mut Screen, face: &mut Face, r: Rect, size: f32, label: &str, color: u32) {
+    let (ascent, descent) = face.metrics(size);
+    let w = face.measure(size, label);
+    let h = ascent + descent.abs();
+    s.text(face, r.x + (r.w - w) / 2, r.y + (r.h - h) / 2 + ascent, size, label, color);
+}
+
+pub fn shade(color: u32, amount: i32) -> u32 {
+    let f = |c: u32| ((c as i32 + amount).clamp(0, 255)) as u32;
+    0xFF00_0000 | f(color >> 16 & 0xFF) << 16 | f(color >> 8 & 0xFF) << 8 | f(color & 0xFF)
+}
+
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    blend(a, alpha(b, t))
+}
+
+pub fn button(s: &mut Screen, fonts: &mut Fonts, r: Rect, label: &str, size: f32, fill: u32, text_color: u32, radius: f32) {
+    rounded(s, r, radius, fill);
+    text_centered(s, &mut fonts.regular, r, size, label, text_color);
+}
+
+pub fn wrap(face: &Face, size: f32, text: &str, width: i32) -> Vec<alloc::string::String> {
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut line = alloc::string::String::new();
+        for word in para.split(' ') {
+            let candidate = if line.is_empty() { alloc::string::String::from(word) } else { alloc::format!("{line} {word}") };
+            if face.measure(size, &candidate) > width && !line.is_empty() {
+                lines.push(core::mem::take(&mut line));
+                line = alloc::string::String::from(word);
+            } else {
+                line = candidate;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}

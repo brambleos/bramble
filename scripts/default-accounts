@@ -1,0 +1,2 @@
+# Used when there is no accounts file, and by every QEMU build: root, password root
+root:$6$rounds=5000$brambledefault00$GPwzU59LaNSAvPPgz1/sWwmkS6vlKTNeEc.1of7fT9WTkydstP6HFDAhfYmwE2aMsWjacKWNhPPbgWNJl3JY71:0:0:root:/root:/bin/sh

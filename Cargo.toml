@@ -1,0 +1,29 @@
+[package]
+name = "bramble"
+version = "0.3.0"
+edition = "2024"
+
+[features]
+default = ["pi3"]
+pi3 = []
+pi4 = []
+pi5 = []
+virt = []
+qemu = []
+qemu-exit = ["qemu"]
+wifi-sim = []
+
+[[bin]]
+name = "bramble"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = true

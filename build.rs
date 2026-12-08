@@ -1,0 +1,36 @@
+use std::{env, fs, path::Path};
+
+fn main() {
+    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let base = if env::var_os("CARGO_FEATURE_VIRT").is_some() { "0x40280000" } else { "0x80000" };
+    println!("cargo:rustc-link-arg=--defsym=__kernel_base={base}");
+    println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+    println!("cargo:rerun-if-changed=link.ld");
+    println!("cargo:rerun-if-changed=src/boot.s");
+
+    println!("cargo:rerun-if-changed=accounts");
+    println!("cargo:rerun-if-changed=scripts/default-accounts");
+    let own = Path::new(&dir).join("accounts");
+    let source = if env::var_os("CARGO_FEATURE_QEMU").is_none() && own.exists() { "accounts" } else { "scripts/default-accounts" };
+    let text = fs::read_to_string(Path::new(&dir).join(source)).unwrap_or_default();
+    let default = fs::read_to_string(Path::new(&dir).join("scripts/default-accounts")).unwrap_or_default();
+    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with('#')) {
+        let fields: Vec<&str> = line.trim().split(':').collect();
+        let valid = fields.len() == 7
+            && !fields[0].is_empty()
+            && fields[1].starts_with("$6$")
+            && fields[2].parse::<u32>().is_ok()
+            && fields[3].parse::<u32>().is_ok();
+        if !valid {
+            panic!("{source} line {}: expected name:$6$hash:uid:gid:comment:home:shell", n + 1);
+        }
+    }
+    let epoch = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    println!("cargo:rustc-env=BRAMBLE_BUILD_EPOCH={epoch}");
+    let out = env::var("OUT_DIR").unwrap();
+    fs::write(Path::new(&out).join("accounts"), text).unwrap();
+    fs::write(Path::new(&out).join("default-accounts"), default).unwrap();
+}

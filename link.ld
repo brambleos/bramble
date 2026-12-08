@@ -1,0 +1,59 @@
+ENTRY(_start)
+
+SECTIONS
+{
+    . = __kernel_base;
+    __kernel_start = .;
+
+    .text : {
+        KEEP(*(.text.boot))
+        *(.text .text.*)
+    }
+
+    . = ALIGN(4096);
+    __text_end = .;
+
+    .rodata : ALIGN(4096) {
+        *(.rodata .rodata.*)
+    }
+
+    . = ALIGN(4096);
+    __rodata_end = .;
+
+    .data : ALIGN(4096) {
+        *(.data .data.*)
+    }
+
+    .bss (NOLOAD) : ALIGN(16) {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(16);
+        __bss_end = .;
+    }
+
+    . = ALIGN(. + 0x10000, 0x20000);
+    __stack_guard = . - 0x10000;
+
+    .stack (NOLOAD) : {
+        __stack_bottom = .;
+        . += 0x10000;
+        __stack_top = .;
+        . += 0x4000;
+        __emergency_stack_top = .;
+        . = ALIGN(16);
+        __core_stacks = .;
+        . += 0x30000;
+    }
+
+    __kernel_end = .;
+
+    ASSERT(__kernel_end - (__kernel_start & ~0x1FFFFF) <= 0x800000, "kernel does not fit in its 8 MiB")
+    ASSERT((__stack_bottom & 0x1FFFF) == 0, "stack must be 128 KiB aligned for overflow detection")
+
+    /DISCARD/ : {
+        *(.comment)
+        *(.note .note.*)
+        *(.eh_frame .eh_frame_hdr)
+    }
+}

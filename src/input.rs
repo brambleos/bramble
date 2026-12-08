@@ -1,0 +1,368 @@
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use crate::sync::SpinLock;
+use crate::{console, timer};
+
+const QUEUE_LEN: usize = 256;
+static REPEAT_DELAY_US: AtomicU64 = AtomicU64::new(500_000);
+static REPEAT_RATE_US: AtomicU64 = AtomicU64::new(33_000);
+static MODS: AtomicU8 = AtomicU8::new(0);
+pub const SHIFT: u8 = MOD_SHIFT;
+pub const CTRL: u8 = MOD_CTRL;
+pub const GUI: u8 = MOD_GUI;
+pub const ALT: u8 = MOD_ALT;
+pub const KEY_UP: u8 = 0x80;
+pub const KEY_DOWN: u8 = 0x81;
+pub const KEY_RIGHT: u8 = 0x82;
+pub const KEY_LEFT: u8 = 0x83;
+pub const KEY_NEXT_TAB: u8 = 0x84;
+pub const KEY_PREV_TAB: u8 = 0x85;
+pub const KEY_SHIFT_DELETE: u8 = 0x86;
+pub const KEY_ALT_DELETE: u8 = 0x87;
+
+const MOD_CTRL: u8 = 0x01 | 0x10;
+const MOD_SHIFT: u8 = 0x02 | 0x20;
+const MOD_ALT: u8 = 0x04 | 0x40;
+const MOD_GUI: u8 = 0x08 | 0x80;
+const EVENTS: usize = 64;
+
+static DESKTOP: AtomicBool = AtomicBool::new(false);
+static BRITISH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_british(on: bool) {
+    BRITISH.store(on, Ordering::Relaxed);
+}
+
+fn layout_text(usage: u8, shift: bool, alt: bool) -> Option<&'static str> {
+    let british = BRITISH.load(Ordering::Relaxed);
+    Some(match (usage, shift, alt, british) {
+        (0x20, false, true, true) => "#",
+        (0x20, true, false, true) => "£",
+        (0x20, false, true, false) => "£",
+        (0x1F, false, true, true) => "€",
+        (0x32, false, false, true) => "\\",
+        (0x32, true, false, true) => "|",
+        (0x64, false, false, true) => "§",
+        (0x64, true, false, true) => "±",
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Mouse {
+    pub buttons: u8,
+    pub dx: i32,
+    pub dy: i32,
+    pub wheel: i32,
+}
+
+struct Events {
+    mouse: [Mouse; EVENTS],
+    mouse_len: usize,
+    shortcuts: [u8; EVENTS],
+    shortcut_len: usize,
+}
+
+static EVENTS_QUEUE: SpinLock<Events> =
+    SpinLock::new(Events { mouse: [Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 }; EVENTS], mouse_len: 0, shortcuts: [0; EVENTS], shortcut_len: 0 });
+
+pub fn desktop_active() -> bool {
+    DESKTOP.load(Ordering::Relaxed)
+}
+
+pub fn set_desktop(on: bool) {
+    DESKTOP.store(on, Ordering::Relaxed);
+}
+
+pub fn take_mouse(out: &mut alloc::vec::Vec<Mouse>) {
+    let mut e = EVENTS_QUEUE.lock();
+    out.extend_from_slice(&e.mouse[..e.mouse_len]);
+    e.mouse_len = 0;
+}
+
+pub fn take_shortcuts(out: &mut alloc::vec::Vec<u8>) {
+    let mut e = EVENTS_QUEUE.lock();
+    out.extend_from_slice(&e.shortcuts[..e.shortcut_len]);
+    e.shortcut_len = 0;
+}
+
+pub fn set_repeat(delay_us: u64, rate_us: u64) {
+    REPEAT_DELAY_US.store(delay_us.clamp(100_000, 2_000_000), Ordering::Relaxed);
+    REPEAT_RATE_US.store(rate_us.clamp(10_000, 500_000), Ordering::Relaxed);
+}
+
+pub fn set_modifiers(mods: u8) {
+    MODS.store(mods, Ordering::Relaxed);
+}
+
+pub fn modifiers() -> u8 {
+    MODS.load(Ordering::Relaxed)
+}
+
+fn shortcut(usage: u8, mods: u8) -> Option<u8> {
+    let shift = mods & MOD_SHIFT != 0;
+    let gui = mods & MOD_GUI != 0;
+    let ctrl_shift = mods & MOD_CTRL != 0 && shift;
+    if mods & MOD_CTRL != 0 && !gui && usage == 0x2B {
+        return Some(if shift { KEY_PREV_TAB } else { KEY_NEXT_TAB });
+    }
+    if !gui && !ctrl_shift {
+        return None;
+    }
+    let c = match usage {
+        0x04..=0x38 => PLAIN[(usage - 0x04) as usize],
+        0x57 => b'=',
+        0x56 => b'-',
+        0x52 if gui => KEY_UP,
+        0x51 if gui => KEY_DOWN,
+        0x4F if gui => KEY_RIGHT,
+        0x50 if gui => KEY_LEFT,
+        _ => return None,
+    };
+    Some(match c {
+        b'[' if gui && shift => b'{',
+        b']' if gui && shift => b'}',
+        0x7F if gui && shift => KEY_SHIFT_DELETE,
+        0x7F if gui && mods & MOD_ALT != 0 => KEY_ALT_DELETE,
+        _ if gui && shift && c.is_ascii_lowercase() => c.to_ascii_uppercase(),
+        _ => c,
+    })
+}
+
+const KEY_CAPS_LOCK: u8 = 0x39;
+const KEY_NUM_LOCK: u8 = 0x53;
+
+const PLAIN: &[u8; 53] = b"abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\x7f\t -=[]\\#;'`,./";
+const SHIFTED: &[u8; 53] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\x7f\t _+{}|~:\"~<>?";
+const KEYPAD: &[u8; 16] = b"/*-+\r1234567890.";
+
+struct State {
+    queue: [u8; QUEUE_LEN],
+    head: usize,
+    tail: usize,
+    caps: bool,
+    num: bool,
+    repeat: Option<(u8, u8)>,
+    repeat_at: u64,
+}
+
+static STATE: SpinLock<State> = SpinLock::new(State {
+    queue: [0; QUEUE_LEN],
+    head: 0,
+    tail: 0,
+    caps: false,
+    num: true,
+    repeat: None,
+    repeat_at: 0,
+});
+
+impl State {
+    fn push(&mut self, bytes: &[u8]) {
+        let free = (self.tail + QUEUE_LEN - self.head - 1) % QUEUE_LEN;
+        if bytes.len() > free {
+            return;
+        }
+        for &b in bytes {
+            self.queue[self.head] = b;
+            self.head = (self.head + 1) % QUEUE_LEN;
+        }
+    }
+
+    fn emit(&mut self, usage: u8, mods: u8) {
+        let mut out = [0u8; 8];
+        let n = translate(usage, mods, self.caps, self.num, &mut out);
+        if n > 0 {
+            self.push(&out[..n]);
+        }
+    }
+}
+
+fn sequence(out: &mut [u8; 8], s: &[u8]) -> usize {
+    out[..s.len()].copy_from_slice(s);
+    s.len()
+}
+
+fn modified(out: &mut [u8; 8], s: &[u8], m: u8) -> usize {
+    let last = s[s.len() - 1];
+    let body: &[u8] = if last == b'~' { &s[2..s.len() - 1] } else { b"1" };
+    let end = 2 + body.len() + 3;
+    if end > out.len() {
+        return sequence(out, s);
+    }
+    out[0] = 0x1B;
+    out[1] = b'[';
+    out[2..2 + body.len()].copy_from_slice(body);
+    out[end - 3] = b';';
+    out[end - 2] = b'0' + m;
+    out[end - 1] = last;
+    end
+}
+
+fn translate(usage: u8, mods: u8, caps: bool, num: bool, out: &mut [u8; 8]) -> usize {
+    let shift = mods & MOD_SHIFT != 0;
+    let ctrl = mods & MOD_CTRL != 0;
+    let alt = mods & MOD_ALT != 0;
+    let mut byte = match usage {
+        0x04..=0x38 => {
+            let i = (usage - 0x04) as usize;
+            let letter = usage <= 0x1D;
+            if shift ^ (caps && letter) { SHIFTED[i] } else { PLAIN[i] }
+        }
+        0x64 => {
+            if shift {
+                b'|'
+            } else {
+                b'\\'
+            }
+        }
+        0x54..=0x58 => KEYPAD[(usage - 0x54) as usize],
+        0x59..=0x63 if num => KEYPAD[(usage - 0x54) as usize],
+        _ => {
+            let s: &[u8] = match usage {
+                0x3A => b"\x1bOP",
+                0x3B => b"\x1bOQ",
+                0x3C => b"\x1bOR",
+                0x3D => b"\x1bOS",
+                0x3E => b"\x1b[15~",
+                0x3F => b"\x1b[17~",
+                0x40 => b"\x1b[18~",
+                0x41 => b"\x1b[19~",
+                0x42 => b"\x1b[20~",
+                0x43 => b"\x1b[21~",
+                0x44 => b"\x1b[23~",
+                0x45 => b"\x1b[24~",
+                0x49 | 0x62 => b"\x1b[2~",
+                0x4A | 0x5F => b"\x1b[H",
+                0x4B | 0x61 => b"\x1b[5~",
+                0x4C | 0x63 => b"\x1b[3~",
+                0x4D | 0x59 => b"\x1b[F",
+                0x4E | 0x5B => b"\x1b[6~",
+                0x4F | 0x5E => b"\x1b[C",
+                0x50 | 0x5C => b"\x1b[D",
+                0x51 | 0x5A => b"\x1b[B",
+                0x52 | 0x60 => b"\x1b[A",
+                _ => b"",
+            };
+            let m = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+            if m > 1 && s.len() >= 3 {
+                return modified(out, s, m);
+            }
+            return sequence(out, s);
+        }
+    };
+    if usage == 0x2B && shift && !ctrl && !alt {
+        return sequence(out, b"\x1b[Z");
+    }
+    if !ctrl && let Some(s) = layout_text(usage, shift, alt) {
+        return sequence(out, s.as_bytes());
+    }
+    if alt && !ctrl && byte.is_ascii_graphic() {
+        out[0] = 0x1B;
+        out[1] = byte;
+        return 2;
+    }
+    if ctrl {
+        byte = match byte {
+            b'a'..=b'z' | b'A'..=b'Z' => byte & 0x1F,
+            b'[' | b'{' => 0x1B,
+            b'\\' | b'|' => 0x1C,
+            b']' | b'}' => 0x1D,
+            b' ' | b'2' | b'@' => 0x00,
+            _ => byte,
+        };
+    }
+    out[0] = byte;
+    1
+}
+
+pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
+    let mut s = STATE.lock();
+    if !pressed {
+        if s.repeat.is_some_and(|(u, _)| u == usage) {
+            s.repeat = None;
+        }
+        return;
+    }
+    match usage {
+        KEY_CAPS_LOCK => s.caps = !s.caps,
+        KEY_NUM_LOCK => s.num = !s.num,
+        _ => {
+            if DESKTOP.load(Ordering::Relaxed)
+                && let Some(c) = shortcut(usage, mods)
+            {
+                drop(s);
+                let mut e = EVENTS_QUEUE.lock();
+                if e.shortcut_len < EVENTS {
+                    let n = e.shortcut_len;
+                    e.shortcuts[n] = c;
+                    e.shortcut_len += 1;
+                }
+                return;
+            }
+            s.emit(usage, mods);
+            s.repeat = Some((usage, mods));
+            s.repeat_at = now + timer::us_to_ticks(REPEAT_DELAY_US.load(Ordering::Relaxed));
+        }
+    }
+}
+
+pub fn release_all() {
+    STATE.lock().repeat = None;
+}
+
+pub fn tick(now: u64) {
+    let mut s = STATE.lock();
+    if let Some((usage, mods)) = s.repeat
+        && now >= s.repeat_at
+    {
+        s.emit(usage, mods);
+        let rate = timer::us_to_ticks(REPEAT_RATE_US.load(Ordering::Relaxed));
+        s.repeat_at = if now - s.repeat_at > rate { now + rate } else { s.repeat_at + rate };
+    }
+}
+
+pub fn next_deadline() -> Option<u64> {
+    let s = STATE.lock();
+    s.repeat.map(|_| s.repeat_at)
+}
+
+pub fn leds() -> u8 {
+    let s = STATE.lock();
+    s.num as u8 | (s.caps as u8) << 1
+}
+
+pub fn has_input() -> bool {
+    let s = STATE.lock();
+    s.head != s.tail
+}
+
+pub fn read_byte() -> Option<u8> {
+    let mut s = STATE.lock();
+    if s.head == s.tail {
+        return None;
+    }
+    let b = s.queue[s.tail];
+    s.tail = (s.tail + 1) % QUEUE_LEN;
+    Some(b)
+}
+
+pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
+    if DESKTOP.load(Ordering::Relaxed) {
+        let mut e = EVENTS_QUEUE.lock();
+        let n = e.mouse_len;
+        if n > 0 && e.mouse[n - 1].buttons == buttons {
+            let last = &mut e.mouse[n - 1];
+            last.dx += dx;
+            last.dy += dy;
+            last.wheel += wheel;
+        } else if n < EVENTS {
+            e.mouse[n] = Mouse { buttons, dx, dy, wheel };
+            e.mouse_len += 1;
+        }
+        return;
+    }
+    console::move_pointer(dx, dy, buttons);
+    #[cfg(feature = "qemu-exit")]
+    crate::println!("mouse {dx} {dy} buttons {buttons} wheel {wheel}");
+    let _ = wheel;
+}

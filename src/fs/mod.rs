@@ -1,0 +1,116 @@
+
+pub mod bfs;
+mod check;
+pub mod exfat;
+pub mod fat;
+pub mod part;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub use crate::ramfs::Error;
+
+pub type Ino = u64;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Posix {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub ino: u64,
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+    pub rdev: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Meta {
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: u64,
+    pub read_only: bool,
+    pub posix: Option<Posix>,
+}
+
+pub trait FileSystem: Send {
+    fn kind(&self) -> &'static str;
+    fn label(&self) -> String;
+    fn root(&self) -> Ino;
+    fn read_only(&self) -> bool;
+    fn meta(&mut self, ino: Ino) -> Result<Meta, Error>;
+    fn list(&mut self, dir: Ino) -> Result<Vec<(String, Ino)>, Error>;
+    fn lookup(&mut self, dir: Ino, name: &str) -> Result<Ino, Error>;
+    fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize, Error>;
+    fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize, Error>;
+    fn truncate(&mut self, ino: Ino, size: u64) -> Result<(), Error>;
+    fn create(&mut self, dir: Ino, name: &str, is_dir: bool) -> Result<Ino, Error>;
+    fn remove(&mut self, dir: Ino, name: &str) -> Result<(), Error>;
+    fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error>;
+    fn set_mtime(&mut self, ino: Ino, secs: u64) -> Result<(), Error>;
+    fn usage(&mut self) -> Result<(u64, u64), Error>;
+    fn sync(&mut self) -> Result<(), Error>;
+    fn background(&mut self, _budget_us: u64) -> bool {
+        false
+    }
+    fn first_aid(&mut self) -> Result<String, String> {
+        Err(String::from("this kind of volume cannot be checked"))
+    }
+    fn checked(&self) -> Option<String> {
+        None
+    }
+    fn health(&self) -> Option<String> {
+        None
+    }
+    fn create_node(&mut self, dir: Ino, name: &str, mode: u32, _uid: u32, _gid: u32) -> Result<Ino, Error> {
+        match mode & S_IFMT {
+            S_IFDIR => self.create(dir, name, true),
+            S_IFREG | 0 => self.create(dir, name, false),
+            _ => Err(Error::Unsupported),
+        }
+    }
+    fn set_mode(&mut self, _ino: Ino, _mode: u32) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn set_owner(&mut self, _ino: Ino, _uid: u32, _gid: u32) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn symlink(&mut self, _dir: Ino, _name: &str, _target: &str, _uid: u32, _gid: u32) -> Result<Ino, Error> {
+        Err(Error::Unsupported)
+    }
+    fn readlink(&mut self, _ino: Ino) -> Result<String, Error> {
+        Err(Error::Unsupported)
+    }
+    fn link(&mut self, _ino: Ino, _dir: Ino, _name: &str) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn reserve(&mut self, _dir: Ino, _name: &str, _bytes: u64) -> Result<Ino, Error> {
+        Err(Error::Unsupported)
+    }
+    fn extents(&mut self, _ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
+        Err(Error::Unsupported)
+    }
+}
+
+pub fn mount_any(dev: crate::block::Handle, start: u64, blocks: u64, read_only: bool) -> Result<Box<dyn FileSystem>, Error> {
+    let mut b = vec![0u8; dev.info.block_size.max(512)];
+    if blocks == 0 || b.len() != dev.info.block_size {
+        return Err(Error::Unsupported);
+    }
+    dev.read(start, &mut b).map_err(fat::io)?;
+    if exfat::probe(&b) {
+        exfat::mount(dev, start, blocks, read_only)
+    } else if fat::probe(&b) {
+        fat::mount(dev, start, blocks, read_only)
+    } else {
+        Err(Error::Unsupported)
+    }
+}

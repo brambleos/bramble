@@ -1,0 +1,5 @@
+[toolchain]
+channel = "stable"
+targets = ["aarch64-unknown-none"]
+components = ["llvm-tools", "rust-src"]
+profile = "minimal"

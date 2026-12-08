@@ -1,0 +1,4 @@
+# NAME SUMMARY; the version comes from the app's Bramble.toml
+bterm Terminal app with tabs, scrollback and a status line
+bedit Text editor with undo, search, safe saving and read-only protection
+bview Picture viewer for PNG, JPEG, GIF and BMP with zoom and --check

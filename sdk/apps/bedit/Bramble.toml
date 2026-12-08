@@ -1,0 +1,3 @@
+name = "bedit"
+version = "1.0.0"
+permissions = ["home", "drives"]

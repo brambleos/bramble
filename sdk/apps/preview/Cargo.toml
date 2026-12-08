@@ -1,0 +1,11 @@
+[package]
+name = "preview"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bramble-gui = { path = "../../crates/bramble-gui" }
+hayro = "0.10"
+
+[profile.release]
+opt-level = 2

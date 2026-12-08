@@ -1,0 +1,7 @@
+name = "textedit"
+title = "TextEdit"
+version = "1.0.0"
+permissions = ["home", "window"]
+opens = ["txt", "text", "md", "log", "csv", "json", "toml", "yaml", "yml", "ini", "conf", "cfg", "rs", "c", "h", "py", "sh", "js", "css", "html", "xml"]
+single = true
+icon = "icon.png"

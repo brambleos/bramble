@@ -1,0 +1,71 @@
+pub mod clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static FAKE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn now() -> u64 {
+        match FAKE.load(Ordering::Relaxed) {
+            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            t => t,
+        }
+    }
+}
+
+pub mod ramfs {
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Error {
+        NotFound,
+        NotDirectory,
+        IsDirectory,
+        Exists,
+        NotEmpty,
+        NoSpace,
+        InvalidName,
+        Busy,
+        Permission,
+        ReadOnly,
+        CrossDevice,
+        Io,
+        Gone,
+        TooBig,
+        Unsupported,
+    }
+
+    impl Error {
+        pub fn text(self) -> &'static str {
+            match self {
+                Error::NotFound => "not found",
+                Error::NotDirectory => "not a directory",
+                Error::IsDirectory => "is a directory",
+                Error::Exists => "exists",
+                Error::NotEmpty => "not empty",
+                Error::NoSpace => "no space",
+                Error::InvalidName => "invalid name",
+                Error::Busy => "busy",
+                Error::Permission => "permission",
+                Error::ReadOnly => "read-only",
+                Error::CrossDevice => "cross device",
+                Error::Io => "I/O error",
+                Error::Gone => "gone",
+                Error::TooBig => "too big",
+                Error::Unsupported => "unsupported",
+            }
+        }
+    }
+}
+
+pub mod timer {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    pub fn now() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    pub fn ticks_to_us(t: u64) -> u64 {
+        t / 1000
+    }
+}

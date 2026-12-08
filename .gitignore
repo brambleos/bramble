@@ -1,0 +1,11 @@
+/target
+/build
+/accounts
+/wifi.conf
+/tools/fs-host/target
+target/
+*.app
+.bramble/
+build-bramble/
+.DS_Store
+__pycache__/

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(cmakedemo C)
+add_library(words STATIC words.c)
+add_executable(cmakedemo main.c)
+target_link_libraries(cmakedemo words)

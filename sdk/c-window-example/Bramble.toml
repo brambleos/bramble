@@ -1,0 +1,4 @@
+name = "cwindow"
+title = "C Window"
+version = "1.0.0"
+permissions = ["window"]
