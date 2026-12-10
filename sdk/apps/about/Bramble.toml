@@ -1,0 +1,8 @@
+name = "about"
+title = "About This Bramble"
+version = "1.0.0"
+permissions = ["window"]
+icon = "icon.png"
+instances = "one"
+launchpad = "no"
+removable = false

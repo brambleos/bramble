@@ -1,0 +1,244 @@
+--- a/meson.build
++++ b/meson.build
+@@ -803,7 +803,7 @@
+ if system_has_kms_drm
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+-    required : with_dri2 or with_dri or with_gbm,
++    required : with_dri or with_gbm,
+     allow_fallback: allow_fallback_for_libdrm,
+     default_options : {
+       'auto_features' : 'disabled',
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -54,7 +54,7 @@
+   vulkan_wsi_deps += dep_wayland_client
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_WAYLAND_KHR'
+ endif
+-if system_has_kms_drm and not with_platform_android
++if system_has_kms_drm and not with_platform_android and dep_libdrm.found()
+   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -38,7 +38,7 @@
+   files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
+ endif
+ 
+-if system_has_kms_drm and not with_platform_android
++if system_has_kms_drm and not with_platform_android and dep_libdrm.found()
+   files_vulkan_wsi += files('wsi_common_display.c')
+ endif
+ 
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -32,11 +32,37 @@
+ #include "wsi_common_private.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
++#include "vulkan/vulkan_bramble.h"
+ 
+ struct wsi_headless {
+    struct wsi_interface base;
+ };
+ 
++struct wsi_bramble_surface {
++   VkIcdSurfaceHeadless base;
++   struct bramble_vk_window *window;
++};
++
++static struct bramble_vk_window *
++wsi_bramble_window(VkIcdSurfaceBase *surface)
++{
++   return ((struct wsi_bramble_surface *)surface)->window;
++}
++
++static long
++wsi_bramble_present(long id, const void *pixels, long width, long height, long stride)
++{
++   register long x0 __asm__("x0") = id;
++   register long x1 __asm__("x1") = (long)pixels;
++   register long x2 __asm__("x2") = width;
++   register long x3 __asm__("x3") = height;
++   register long x4 __asm__("x4") = stride;
++   register long x5 __asm__("x5") = 0;
++   register long x8 __asm__("x8") = 1026;
++   __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
++   return x0;
++}
++
+ static VkResult
+ wsi_headless_surface_get_support(VkIcdSurfaceBase *surface,
+                                  struct wsi_device *wsi_device,
+@@ -69,6 +95,15 @@
+    caps->surfaceCapabilities.maxImageCount = 0;
+ 
+    caps->surfaceCapabilities.currentExtent = (VkExtent2D) { -1, -1 };
++
++   struct bramble_vk_window *window = wsi_bramble_window(surface);
++   if (window) {
++      caps->surfaceCapabilities.minImageCount = 2;
++      caps->surfaceCapabilities.currentExtent = (VkExtent2D) {
++         MAX2(window->width, 1),
++         MAX2(window->height, 1),
++      };
++   }
+    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
+    caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
+       wsi_device->maxImageDimension2D,
+@@ -213,12 +248,21 @@
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
+-   if (wsi_device->force_bgra8_unorm_first) {
++   if (wsi_bramble_window(icd_surface)) {
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
+          out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
+          out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+       }
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
++         out_fmt->format = VK_FORMAT_B8G8R8A8_SRGB;
++         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   } else if (wsi_device->force_bgra8_unorm_first) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
++         out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
++         out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
+          out_fmt->format = VK_FORMAT_R8G8B8A8_UNORM;
+          out_fmt->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+       }
+@@ -261,12 +305,21 @@
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
+-   if (wsi_device->force_bgra8_unorm_first) {
++   if (wsi_bramble_window(icd_surface)) {
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
+          out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
+          out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+       }
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
++         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
++         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   } else if (wsi_device->force_bgra8_unorm_first) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
++         out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
++         out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
+          out_fmt->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
+          out_fmt->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+       }
+@@ -357,6 +410,7 @@
+ 
+ struct wsi_headless_swapchain {
+    struct wsi_swapchain base;
++   struct bramble_vk_window *window;
+    struct wsi_headless_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
+@@ -442,6 +496,17 @@
+ 
+    chain->images[image_index].busy_on_host = false;
+ 
++   struct wsi_image *image = &chain->images[image_index].base;
++   const VkExtent3D extent = chain->base.image_info.create.extent;
++   if (chain->window && chain->window->id > 0 && image->cpu_map) {
++      if (wsi_bramble_present(chain->window->id, image->cpu_map, extent.width, extent.height,
++                              image->row_pitches[0] / 4) < 0)
++         return VK_ERROR_SURFACE_LOST_KHR;
++      if ((uint32_t)MAX2(chain->window->width, 1) != extent.width ||
++          (uint32_t)MAX2(chain->window->height, 1) != extent.height)
++         return VK_SUBOPTIMAL_KHR;
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -556,6 +621,7 @@
+    chain->base.wait_for_present2 = wsi_headless_swapchain_wait_for_present;
+    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
+    chain->base.image_count = num_images;
++   chain->window = wsi_bramble_window(icd_surface);
+ 
+    uint32_t image = 0;
+    for (; image < chain->base.image_count; image++) {
+@@ -634,15 +700,20 @@
+     VkSurfaceKHR*                               pSurface)
+ {
+    VK_FROM_HANDLE(vk_instance, instance, _instance);
+-   VkIcdSurfaceHeadless *surface;
++   struct wsi_bramble_surface *surface;
+ 
+    surface = vk_alloc2(&instance->alloc, pAllocator, sizeof *surface, 8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (surface == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   surface->base.platform = VK_ICD_WSI_PLATFORM_HEADLESS;
++   surface->base.base.platform = VK_ICD_WSI_PLATFORM_HEADLESS;
++   surface->window = NULL;
++   vk_foreach_struct_const(stype, ext, pCreateInfo->pNext) {
++      if (stype == VK_STRUCTURE_TYPE_BRAMBLE_SURFACE_CREATE_INFO)
++         surface->window = ((const VkBrambleSurfaceCreateInfo *)ext)->window;
++   }
+ 
+-   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base.base);
+    return VK_SUCCESS;
+ }
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -64,13 +64,7 @@
+ #include "vk_android.h"
+ #endif
+ 
+-#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+-    defined(VK_USE_PLATFORM_WIN32_KHR) || \
+-    defined(VK_USE_PLATFORM_XCB_KHR) || \
+-    defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_METAL_EXT)
+ #define LVP_USE_WSI_PLATFORM
+-#endif
+ 
+ #if LLVM_VERSION_MAJOR >= 10
+ #define LVP_API_VERSION VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION)
+--- a/src/gallium/frontends/lavapipe/lvp_formats.c
++++ b/src/gallium/frontends/lavapipe/lvp_formats.c
+@@ -29,6 +29,7 @@
+ #include "vk_android.h"
+ #include "vk_util.h"
+ #include "vk_enum_defines.h"
++#include "drm-uapi/drm_fourcc.h"
+ 
+ static bool lvp_is_filter_minmax_format_supported(VkFormat format)
+ {
+--- a/src/gallium/targets/lavapipe/meson.build
++++ b/src/gallium/targets/lavapipe/meson.build
+@@ -16,7 +16,8 @@
+   override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
+   dependencies : [driver_llvmpipe, idep_mesautil],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],
+-  install : true,
++  build_by_default : false,
++  install : false,
+ )
+ 
+ icd_file_name = libname_prefix + 'vulkan_lvp.' + libname_suffix
+@@ -38,10 +39,10 @@
+   input : [vk_icd_gen, vk_api_xml],
+   output : 'lvp_icd.' + vulkan_manifest_suffix,
+   command : icd_command,
+-  build_by_default : true,
++  build_by_default : false,
+   install_dir : with_vulkan_icd_dir,
+   install_tag : 'runtime',
+-  install : true,
++  install : false,
+ )
+ 
+ _dev_icdname = 'lvp_devenv_icd.@0@.json'.format(host_machine.cpu())

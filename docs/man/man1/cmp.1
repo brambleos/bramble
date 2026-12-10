@@ -1,0 +1,24 @@
+.Dd December 9, 2026
+.Dt CMP 1
+.Os
+.Sh NAME
+.Nm cmp
+.Nd compare two files byte by byte
+.Sh SYNOPSIS
+.Nm
+.Ar file1 file2
+.Sh DESCRIPTION
+.Nm
+prints the byte and line number of the first difference between
+.Ar file1
+and
+.Ar file2 ,
+or that one is shorter, and nothing when they are the same.
+Either file may be
+.Sq -
+for the standard input.
+.Sh EXIT STATUS
+0 if the files are the same, 1 if they differ or cannot be read.
+.Sh SEE ALSO
+.Xr comm 1 ,
+.Xr md5sum 1

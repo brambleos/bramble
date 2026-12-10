@@ -1,0 +1,5 @@
+name = "gears"
+title = "Gears"
+version = "1.0.0"
+permissions = ["window"]
+group = "Utilities"

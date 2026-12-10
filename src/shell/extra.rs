@@ -19,7 +19,7 @@ pub fn cal(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 
     let Some(o) = opts("cal", a, "", "") else { return 1 };
     let (year, month) = match o.ops.as_slice() {
         [] => {
-            let c = clock::civil(clock::now());
+            let c = clock::civil(crate::tz::local(clock::now()));
             (c.year, c.month)
         }
         [m, y] => match (m.parse::<u32>(), y.parse::<i64>()) {
@@ -516,14 +516,12 @@ fn kind_of(data: &[u8]) -> &'static str {
     if data.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
         return "Zip archive data";
     }
-    if data.iter().all(|&b| matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E)) {
+    let plain = |b: u8| matches!(b, 0x07..=0x0D | 0x1B | 0x20..=0x7E);
+    if data.iter().all(|&b| plain(b)) {
         return "ASCII text";
     }
-    let valid = core::str::from_utf8(data).is_ok();
-    let high = data.iter().any(|&b| b > 0x7F);
-    let clean = data.iter().all(|&b| matches!(b, 0x09 | 0x0A | 0x0D) || b > 0x7F);
-    if valid && high && clean {
-        return "UTF-8 Unicode text";
+    if core::str::from_utf8(data).is_ok() && data.iter().all(|&b| plain(b) || b > 0x7F) {
+        return "Unicode text, UTF-8 text";
     }
     "data"
 }

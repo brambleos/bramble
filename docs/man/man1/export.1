@@ -1,0 +1,36 @@
+.Dd December 9, 2026
+.Dt EXPORT 1
+.Os
+.Sh NAME
+.Nm export
+.Nd set environment variables
+.Sh SYNOPSIS
+.Nm
+.Op Fl p
+.Nm
+.Ar name Ns Oo = Ns Ar value Oc ...
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+Each
+.Ar name Ns = Ns Ar value
+sets a variable; a bare
+.Ar name
+creates it empty if it is not set.
+Every shell variable is passed to the commands and apps the shell starts, so
+.Ql export NAME=value
+and plain
+.Ql NAME=value
+do the same.
+With no arguments, or with
+.Fl p ,
+.Nm
+prints the variables as
+.Ql export NAME="value"
+lines.
+.Sh EXIT STATUS
+0, or 1 if a name is not a valid identifier.
+.Sh SEE ALSO
+.Xr env 1 ,
+.Xr sh 1 ,
+.Xr unset 1

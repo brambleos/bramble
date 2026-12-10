@@ -1,0 +1,38 @@
+.Dd December 9, 2026
+.Dt READLINK 1
+.Os
+.Sh NAME
+.Nm readlink
+.Nd print where a symbolic link points
+.Sh SYNOPSIS
+.Nm
+.Op Fl f | e | m
+.Op Fl nqsv
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the target of each symbolic link
+.Ar file .
+.Bl -tag -width Ds
+.It Fl f
+Print the absolute path with every link followed; the last part need not
+exist.
+.It Fl e
+The same, but every part must exist.
+.It Fl m
+The same, but no part need exist.
+.It Fl n
+Do not print a newline after a single result.
+.It Fl v
+Report errors.
+.It Fl q , Fl s
+Do not report errors, the default.
+.El
+.Sh EXIT STATUS
+0, or 1 if any
+.Ar file
+is not a symbolic link or cannot be resolved.
+.Sh SEE ALSO
+.Xr ln 1 ,
+.Xr realpath 1 ,
+.Xr stat 1

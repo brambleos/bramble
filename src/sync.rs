@@ -4,6 +4,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cpu;
 
+static MMU_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn mmu_on() {
+    MMU_ON.store(true, Ordering::Release);
+}
+
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
@@ -19,6 +25,10 @@ impl<T> SpinLock<T> {
 
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let daif = cpu::irq_save();
+        if !MMU_ON.load(Ordering::Relaxed) {
+            self.locked.store(true, Ordering::Relaxed);
+            return SpinGuard { lock: self, daif };
+        }
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)

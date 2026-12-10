@@ -1,0 +1,68 @@
+.Dd December 9, 2026
+.Dt LOG 1
+.Os
+.Sh NAME
+.Nm log
+.Nd show or follow the system log
+.Sh SYNOPSIS
+.Nm
+.Cm show
+.Op Fl -last Ar time
+.Op Fl -process Ar name
+.Op Fl -predicate Ar 'process == "name"'
+.Op Fl -grep Ar text
+.Nm
+.Cm stream
+.Op Fl -process Ar name
+.Op Fl -predicate Ar 'process == "name"'
+.Op Fl -grep Ar text
+.Sh DESCRIPTION
+.Nm
+reads
+.Pa /var/log/system.log ,
+kept by
+.Xr launchd 8 .
+.Bl -tag -width Ds
+.It Cm show
+Print the log, the older turned-over logs first.
+.It Cm stream
+Print lines as they are written, until interrupted.
+.El
+.Pp
+The options pick lines:
+.Bl -tag -width Ds
+.It Fl -last Ar time
+lines from the last
+.Ar time ,
+a number with
+.Sq s ,
+.Sq m ,
+.Sq h
+or
+.Sq d .
+.It Fl -process Ar name
+lines from one job or program, by label or name.
+.It Fl -predicate Ar 'process == "name"'
+the same, as macOS writes it.
+.It Fl -grep Ar text
+lines containing
+.Ar text .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/log/system.log
+the log, with older logs in
+.Pa system.log.0
+to
+.Pa system.log.4 .
+.El
+.Sh EXIT STATUS
+0 on success, 1 when the log cannot be read, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ log show --last 10m
+.Dl $ log show --process com.bramble.sshd
+.Dl $ log stream --grep error
+.Sh SEE ALSO
+.Xr launchctl 1 ,
+.Xr logger 1 ,
+.Xr launchd 8

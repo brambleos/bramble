@@ -1,4 +1,52 @@
-# NAME SUMMARY; the version comes from the app's Bramble.toml
+# NAME SUMMARY; the version comes from the app's Bramble.toml, or for ports from prebuilt/NAME.version beside prebuilt/NAME.app on the repo host
 bterm Terminal app with tabs, scrollback and a status line
 bedit Text editor with undo, search, safe saving and read-only protection
 bview Picture viewer for PNG, JPEG, GIF and BMP with zoom and --check
+notes Notes kept as plain text files in ~/Notes, saved as you type
+archive Extract ZIP, tar, gz, cpio, 7z and other archives into their own folder, with the published tools
+nano GNU nano text editor for the Terminal, built with ncurses
+zip Pack files into a ZIP archive (Info-ZIP)
+unzip List, test and extract ZIP archives (Info-ZIP)
+tar GNU tar, for plain archives; tar -z does not work yet
+gzip Compress and decompress files, and what tar -z forks
+bsdtar Archive tool that also reads xar, 7zip, ISO and RAR (libarchive)
+bsdcpio cpio archive tool from libarchive
+bsdunzip ZIP extractor from libarchive, for untrusted archives
+zlib Library for builds: zlib compression (headers, libz.a and zlib.pc in /usr)
+libffi Library for builds: libffi foreign function calls (closures do not work on Bramble yet)
+expat Library for builds: Expat XML parser
+libpng Library for builds: libpng PNG reader and writer
+libjpeg-turbo Library for builds: libjpeg-turbo JPEG codec
+freetype Library for builds: FreeType font renderer, with PNG and zlib support
+fontconfig Library for builds: Fontconfig font matching, set up for /System/Library/Fonts
+harfbuzz Library for builds: HarfBuzz text shaping, with FreeType
+libwebp Library for builds: libwebp WebP codec with mux and demux
+libogg Library for builds: libogg Ogg container
+libvorbis Library for builds: libvorbis Vorbis audio codec, with vorbisenc and vorbisfile
+opus Library for builds: Opus audio codec
+flac Library for builds: libFLAC lossless audio codec, with Ogg FLAC
+mpg123 Library for builds: libmpg123 MPEG audio (MP3) decoder
+dav1d Library for builds: dav1d AV1 video decoder
+fribidi Library for builds: GNU FriBidi bidirectional text
+libass Library for builds: libass ASS/SSA subtitle renderer, with fontconfig and HarfBuzz
+libebml Library for builds: libebml EBML reader and writer (C++, for g++)
+libmatroska Library for builds: libmatroska Matroska reader and writer (C++, for g++)
+libxml2 Library for builds: libxml2 XML parser with XPath
+liblua Library for builds: Lua 5.4 library (liblua.a and lua.pc, not the lua command)
+libdvbpsi Library for builds: libdvbpsi MPEG-TS table decoder
+libsamplerate Library for builds: libsamplerate sample rate converter
+taglib Library for builds: TagLib audio tags (C++, with a C binding)
+ffmpeg Library for builds: FFmpeg libavcodec, libavformat, libavutil, libswscale and libswresample (LGPL, decoders and demuxers)
+pkgconf Tool for builds: pkgconf, also as pkg-config, reading /usr/lib/pkgconfig
+python3 Tool for builds: Python 3.15, static, with a trimmed standard library (no ssl, sqlite3 or ctypes)
+openssl Library for builds: OpenSSL 3.5 libssl and libcrypto, static, with openssl.pc
+erlang Erlang/OTP 28: erl, erlc and escript with crypto and ssl; no JIT, ssh, mnesia, wx or other GUI tools
+elixir Elixir with elixir, elixirc, iex and mix (needs erlang)
+postgresql-client PostgreSQL client: psql, pg_dump and libpq for builds
+postgresql PostgreSQL server: postgres, initdb and pg_ctl, with PL/pgSQL and Snowball linked in
+traceroute Trace the route packets take to a host, hop by hop (toybox; it needs root, so run it with sudo)
+netcat OpenBSD netcat (nc): connect to, listen on and scan TCP and UDP ports
+drill DNS lookup tool from ldns, with DNSSEC chasing and tracing
+iperf3 Measure network throughput between two machines (iperf3 -s on one, iperf3 -c on the other)
+curl Transfer data with URLs: http, https (OpenSSL, Mozilla CA certificates), ftp and more
+git Git version control: git, the helpers clone and push run, hook templates and man pages

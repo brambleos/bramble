@@ -1,6 +1,6 @@
 [package]
 name = "bramble"
-version = "0.3.0"
+version = "0.25.0"
 edition = "2024"
 
 [features]
@@ -12,6 +12,13 @@ virt = []
 qemu = []
 qemu-exit = ["qemu"]
 wifi-sim = []
+gpu-sim = ["qemu"]
+v3d-sim = ["qemu"]
+sim = ["qemu"]
+
+[dependencies]
+bramble-draw = { path = "sdk/crates/bramble-draw" }
+bramble-tz = { path = "sdk/crates/bramble-tz" }
 
 [[bin]]
 name = "bramble"

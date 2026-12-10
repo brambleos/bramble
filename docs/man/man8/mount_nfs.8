@@ -1,0 +1,53 @@
+.Dd December 9, 2026
+.Dt MOUNT_NFS 8
+.Os
+.Sh NAME
+.Nm mount_nfs
+.Nd mount an NFS export in /Volumes
+.Sh SYNOPSIS
+.Nm
+.Op Fl o Ar options
+.Ar server Ns \&:/ Ns Ar path
+.Op Pa /Volumes/ Ns Ar name
+.Sh DESCRIPTION
+.Nm
+mounts
+.Ar path
+from an NFS version 3 server in
+.Pa /Volumes ,
+under
+.Ar name
+or the last part of
+.Ar path .
+The address may also be written
+.Ql nfs:// Ns Ar server Ns / Ns Ar path .
+Requests carry the user and group ids of the user who mounts it, and only that
+user or root can unmount it.
+.Pp
+.Ar options
+is a comma-separated list of:
+.Bl -tag -width Ds
+.It Cm ro , rw
+Read-only, or read-write, the default.
+.It Cm resvport , noresvport
+Connect from a port below 1024, which some servers require.
+.It Cm rpcport Ns = Ns Ar n
+The port of the server's rpcbind, 111 by default.
+.It Cm mountport Ns = Ns Ar n
+The port of the server's mount service, instead of asking rpcbind.
+.El
+.Pp
+.Cm nfsvers , nodev , nosuid , soft , hard , tcp , intr
+and
+.Cm nolocks
+are accepted and change nothing.
+.Sh EXIT STATUS
+0 on success, 1 if the export could not be mounted, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ showmount -e nas.local
+.Dl $ mount_nfs -o resvport nas.local:/export/media
+.Sh SEE ALSO
+.Xr open 1 ,
+.Xr mount 8 ,
+.Xr showmount 8 ,
+.Xr umount 8

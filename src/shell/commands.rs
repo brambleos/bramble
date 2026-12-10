@@ -8,16 +8,17 @@ use core::fmt::Write as _;
 
 use super::net;
 use super::pattern::{self, Regex};
-use super::{Action, HOSTNAME, Poll, Tick, Want};
+use super::{Action, Poll, Tick, Utf8, Want};
 use crate::accounts::{self, Account};
 use crate::vfs::{self, Error, Kind, Node, ROOT, Vfs};
 use crate::{clock, console, dma, heap, mmu, print, println, sha512, timer, usb};
 
-const OUT_MAX: usize = 8 << 20;
+pub(super) const OUT_MAX: usize = 8 << 20;
 const CHUNK: usize = 512;
 const TERMINAL_MAX: usize = 1 << 20;
 const POLL_LINES: usize = 4096;
 
+#[derive(Clone, Copy)]
 pub struct Info {
     pub board: &'static str,
     pub ram_bytes: u64,
@@ -44,6 +45,13 @@ pub struct Ctx<'a> {
     pub interrupted: bool,
     pub overflow: bool,
     pub keep_interrupt: bool,
+}
+
+pub fn set_env(env: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match env.iter_mut().find(|(k, _)| k == name) {
+        Some(slot) => slot.1 = value.to_string(),
+        None => env.push((name.to_string(), value.to_string())),
+    }
 }
 
 macro_rules! out {
@@ -121,10 +129,7 @@ impl Ctx<'_> {
     }
 
     fn set_var(&mut self, name: &str, value: &str) {
-        match self.env.iter_mut().find(|(k, _)| k == name) {
-            Some(slot) => slot.1 = value.to_string(),
-            None => self.env.push((name.to_string(), value.to_string())),
-        }
+        set_env(self.env, name, value);
     }
 }
 
@@ -132,16 +137,21 @@ pub type Cmd = fn(&mut Ctx, &[String], Option<&[u8]>, &mut Out) -> i32;
 
 pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("[", "EXPRESSION ]", "same as test", bracket),
+    (":", "", "do nothing, successfully", true_),
     ("adduser", "NAME", "add a user (root only)", super::users::adduser),
+    ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
+    ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
     ("arch", "", "print the machine hardware name", super::more::arch),
     ("base64", "[-d] [-w COLS] [FILE]", "encode or decode base64", base64),
     ("basename", "NAME [SUFFIX]", "strip the directory and suffix from a name", basename),
     #[cfg(feature = "qemu")]
     ("blk", "sum NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED", "test block device reads and writes", super::lsblk::blk),
+    ("bluetooth", "status | on | off | scan | devices | connect ADDRESS | disconnect ADDRESS | forget ADDRESS", "show, find, pair and connect Bluetooth keyboards and mice", super::bluetooth::bluetooth),
     ("cal", "[MONTH YEAR]", "print a calendar of a month", super::extra::cal),
     ("cat", "[-n] [FILE]...", "print files; with no file, type text and end with Ctrl-D", cat),
     ("cd", "[DIR]", "change the working directory", cd),
     ("chmod", "[-R] MODE FILE...", "change file modes, e.g. 755 or u+x", chmod),
+    ("chsh", "[-s SHELL] [USER]", "show or change the login shell, one listed in /etc/shells", super::users::chsh),
     ("cksum", "[FILE]...", "print CRC checksums and byte counts", super::extra::cksum),
     ("clear", "", "clear the screen", clear),
     ("cmp", "FILE1 FILE2", "compare two files byte by byte", super::more::cmp),
@@ -175,13 +185,16 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("help", "[COMMAND]", "list the commands, or show how to use one", help),
     ("hexdump", "[-C] [FILE]...", "print files as a canonical hex plus ASCII dump", super::more::hexdump),
     ("history", "[-c] [N]", "list earlier commands", history),
-    ("host", "NAME", "look up the address of a host name", net::host),
-    ("hostname", "", "print the host name", hostname),
+    ("host", "[-t A|AAAA] NAME", "look up the IPv4 and IPv6 addresses of a host name", net::host),
+    ("hostname", "[NAME]", "print the host name, or set it as root", hostname),
+    ("desktop", "stats [reset]", "show the desktop's frame times, input delay and memory", desktop),
+    ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
     ("htop", "[-C] [-d TENTHS] [-u USER]", "interactive process viewer", super::top::htop),
     ("id", "[-u] [-g] [-n]", "print the user and group ids", id),
-    ("ifconfig", "[DEVICE]", "show network devices and addresses", net::ifconfig),
-    ("ip", "addr|link|route [show] [dev DEVICE]", "show addresses, links and routes", net::ip),
+    ("ifconfig", "[DEVICE [dhcp | ADDRESS[/PREFIX] [netmask MASK] [gateway IP] [dns IP,...]]]", "show network devices, or give one a fixed address or DHCP", net::ifconfig),
+    ("ip", "[-4|-6] addr|link|route [show] [dev DEVICE]", "show addresses, links and routes", net::ip),
     ("join", "[-t C] FILE1 FILE2", "join lines of two sorted files on a common field", super::extra::join),
+    ("keychain", "[list | forget smb://SERVER [USER]]", "list or forget the network passwords you saved", super::netfs::keychain),
     ("logout", "", "log out", exit),
     ("ln", "[-s] [-f] [-n] [-v] TARGET [LINK] | TARGET... DIR", "make links between files", super::extra::ln),
     ("ls", "[-aAdFhlrRStr1] [PATH]...", "list files", ls),
@@ -189,16 +202,24 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("lsusb", "", "list USB devices", lsusb),
     ("md5sum", "[FILE]...", "print MD5 checksums", super::more::md5sum),
     ("mkdir", "[-p] DIR...", "make directories", mkdir),
+    ("mkswap", "[-f] [-s SIZE] [-L LABEL] FILE|/dev/DEVICE", "prepare a file or partition as swap space (root only)", super::swapcmd::mkswap),
+    ("mount", "[-t smbfs|nfs] [-o OPTIONS] [SOURCE [/Volumes/NAME]]", "list mounted volumes, or connect to a network share", super::netfs::mount),
+    ("mount_nfs", "[-o ro,resvport,rpcport=N,mountport=N] SERVER:/PATH [/Volumes/NAME]", "mount an NFS export in /Volumes", super::netfs::mount_nfs),
+    ("mount_smbfs", "[-N] [-k] [-o ro,guest,vers=3.0] //[USER[:PASSWORD]@]SERVER[:PORT]/SHARE [/Volumes/NAME]", "mount an SMB share in /Volumes; -k saves the password in your keychain", super::netfs::mount_smbfs),
     ("mv", "SOURCE... DEST", "move or rename files", mv),
     ("nl", "[-b a] [FILE]...", "number the lines of files", super::more::nl),
     ("nproc", "", "print the number of processing units", super::more::nproc),
     ("numfmt", "--to=iec NUMBER...", "convert numbers to iec units", super::more::numfmt),
     ("od", "[-c] [FILE]...", "print files in octal and character forms", super::more::od),
+    ("open", "smb://[USER@]SERVER/SHARE | nfs://SERVER/PATH", "connect to a network share and print where it is mounted", super::netfs::open),
     ("passwd", "[USER]", "change your password, or another user's as root", super::users::passwd),
     ("paste", "[-d LIST] [-s] FILE...", "merge lines of files", super::more::paste),
-    ("ping", "[-c COUNT] [-s SIZE] HOST", "send ICMP echo requests to a host", net::ping),
+    ("pfctl", "[-denvz] [-a ANCHOR] [-F rules|states|info|all] [-f FILE] [-s rules|states|info|timeouts|memory|Anchors|all]", "control the packet filter: turn it on and off, load rules, show rules, states and counters", super::pfctl::pfctl),
+    ("ping", "[-4|-6] [-c COUNT] [-s SIZE] HOST", "send ICMP echo requests to a host", net::ping),
+    ("ping6", "[-c COUNT] [-s SIZE] HOST", "send ICMPv6 echo requests to a host", net::ping6),
     ("poweroff", "", "shut down", poweroff),
     ("printenv", "[NAME]...", "print environment variables", printenv),
+    ("play", "[-q] FILE.wav...", "play WAV sound files", super::sound::play),
     ("pkg", "update | list | installed | search TEXT | info NAME | install NAME... | remove NAME... | upgrade | verify | repo [URL [KEY]]", "install apps from the signed package repository", super::pkg::pkg),
     ("printf", "FORMAT [ARG]...", "print formatted text", printf),
     ("ps", "[-e|-A] [-f] [aux]", "list processes", super::top::ps),
@@ -212,11 +233,21 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("seq", "[-s SEP] [-w] [FIRST [STEP]] LAST", "print a sequence of numbers", seq),
     ("sha256sum", "[FILE]...", "print SHA-256 checksums", super::more::sha256sum),
     ("sha512sum", "[FILE]...", "print SHA-512 checksums", sha512sum),
+    ("showmount", "-e SERVER[:PORT]", "list the exports of an NFS server", super::netfs::showmount),
     ("shuf", "[-n N] [-e] [-i LO-HI] [FILE]", "shuffle lines of input", super::extra::shuf),
     ("sleep", "NUMBER[smhd]...", "wait for a time", sleep),
+    ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", super::softwareupdate::softwareupdate),
+    ("smbutil", "view [-N] [-g] //[USER@]SERVER[:PORT] | statshares -a | lookup NAME", "list the shares of an SMB server, or the shares in use", super::netfs::smbutil),
+    ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right]]", "show or change the sound output, volume and alert sound", super::sound::command),
+    ("socketfilterfw", "--getglobalstate | --setglobalstate on|off | --getblockall | --setblockall on|off | --getstealthmode | --setstealthmode on|off | --listapps | --add|--remove|--blockapp|--unblockapp|--getappblocked SERVICE", "show or change the firewall settings, as in System Settings", super::pfctl::socketfilterfw),
     ("sort", "[-bfnru] [-k FIELD] [-t SEP] [FILE]...", "sort lines", sort),
     ("stat", "FILE...", "show file details", stat),
-    ("sync", "", "write cached data (nothing to do yet)", true_),
+    ("sudo", "[-u USER] [-k] [-v] [-l] COMMAND [ARG]...", "run a command as root (or another user) with your own password", super::users::sudo),
+    ("swapctl", "[-l] [-s] [default [auto|off|SIZE]]", "list swap areas, or show or set the card's swap file", super::swapcmd::swapctl),
+    ("swapoff", "[-a] FILE|/dev/DEVICE...", "stop swapping to a file or device, bringing its pages back (root only)", super::swapcmd::swapoff),
+    ("swapon", "[-a] [-s] [-p PRIO] [FILE|/dev/DEVICE]...", "start swapping to a file or device, or list swap areas", super::swapcmd::swapon),
+    ("sync", "", "write all cached data to the disks", sync),
+    ("systemsetup", "-gettimezone | -settimezone TIMEZONE | -listtimezones", "show, set or list the time zone (setting and listing are root only)", super::systemsetup::systemsetup),
     ("tac", "[FILE]...", "print files last line first", tac),
     ("tail", "[-n N|+N] [-c N] [FILE]...", "print the last lines", tail),
     ("tee", "[-a] FILE...", "copy input to files and to the output", tee),
@@ -229,19 +260,22 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("true", "", "do nothing, successfully", true_),
     ("tty", "", "print the terminal name", tty),
     ("type", "NAME...", "tell what a command is", type_),
+    ("ulimit", "[-a] [-c [N|unlimited]] [-n] [-s]", "show or set resource limits, such as the size of core dumps", super::group::ulimit),
+    ("umount", "[-f] /Volumes/NAME | URL...", "disconnect a network share or eject a volume", super::netfs::umount),
     ("uname", "[-asnrvmi]", "print system information", uname),
     ("unexpand", "[-a] [-t N] [FILE]...", "convert spaces back to tabs", super::more::unexpand),
     ("uniq", "[-cdui] [FILE]", "drop repeated adjacent lines", uniq),
     ("unset", "NAME...", "remove environment variables", unset),
     ("uptime", "[-p]", "time since the system started", uptime),
     ("useradd", "NAME", "add a user (root only)", super::users::adduser),
+    ("usermod", "-aG admin NAME | -rG admin NAME", "let a user use sudo, or stop them (root only)", super::users::usermod),
     ("userdel", "NAME", "delete a user, keeping their home folder (root only)", super::users::deluser),
     ("users", "", "list the users", super::users::users),
     ("wc", "[-lwmc] [FILE]...", "count lines, words and bytes", wc),
     ("wget", "[-q] [-O FILE] URL", "download a file over http", net::wget),
     ("which", "NAME...", "show where a command is", which),
     ("whoami", "", "print the user name", whoami),
-    ("wifi", "status | scan | connect SSID [PASSWORD] | disconnect", "show, scan for and join Wi-Fi networks", super::wifi::wifi),
+    ("wifi", "status | scan | connect SSID [PASSWORD] | disconnect | known | forget SSID", "show, scan for, join and forget Wi-Fi networks", super::wifi::wifi),
     ("xxd", "[-l N] [-s N] [FILE]...", "make a hex dump of a file", super::more::xxd),
     ("yes", "[TEXT]", "print TEXT, or y, until stopped", yes),
 ];
@@ -297,12 +331,78 @@ fn restore(ctx: &mut Ctx, saved: Vec<(String, Option<String>)>) {
     }
 }
 
-fn dispatch(ctx: &mut Ctx, args: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
+pub(super) fn app_path(args: &[String]) -> Option<String> {
+    let n = args.iter().take_while(|a| assignment(a).is_some()).count();
+    let word = args.get(n)?;
+    let name = word.strip_prefix("/bin/").unwrap_or(word);
+    if COMMANDS.iter().any(|c| c.0 == name) {
+        return None;
+    }
+    super::app::find(word)
+}
+
+pub(super) fn with_assignments<R>(ctx: &mut Ctx, args: &[String], f: impl FnOnce(&mut Ctx, &[String]) -> R) -> R {
+    let n = args.iter().take_while(|a| assignment(a).is_some()).count();
+    let saved = apply(ctx, &args[..n]);
+    let r = f(ctx, &args[n..]);
+    restore(ctx, saved);
+    r
+}
+
+pub(super) fn open_redirect(ctx: &Ctx, path: &str, write: bool, append: bool) -> Result<super::files::Desc, Error> {
+    use super::files::{Desc, File};
+    let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", ctx.cwd.trim_end_matches('/'), path) };
+    if full == "/dev/tty" {
+        return Ok(Desc::Terminal);
+    }
+    if let Some(d) = super::dev::Device::by_path(&full) {
+        return Ok(Desc::Device(d));
+    }
+    if !write && super::procfs::is_proc(&full) {
+        return match super::procfs::open(&full) {
+            Some(o) if o.dir.is_some() => Err(Error::IsDirectory),
+            Some(o) => Ok(Desc::Proc(o)),
+            None => Err(Error::NotFound),
+        };
+    }
+    let (uid, gid) = ctx.ids();
+    vfs::with(|fs| {
+        if path.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let cwd = here(fs, ctx.cwd);
+        let id = match fs.resolve(cwd, path) {
+            Ok(id) => {
+                let n = node(fs, id)?;
+                if n.is_dir() {
+                    return Err(Error::IsDirectory);
+                }
+                if !n.allows(uid, gid, if write { 2 } else { 4 }) {
+                    return Err(Error::Permission);
+                }
+                if write && !append && n.len > 0 {
+                    fs.truncate(id, 0)?;
+                }
+                id
+            }
+            Err(Error::NotFound) if write => {
+                let (parent, name) = fs.split(cwd, path)?;
+                may_add(fs, parent, uid, gid)?;
+                fs.create(parent, name, false, uid, gid)?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Desc::file(File { id, offset: 0, append, writable: write }))
+    })
+    .unwrap_or(Err(Error::NotFound))
+}
+
+pub(super) fn dispatch(ctx: &mut Ctx, args: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
     let name = args[0].strip_prefix("/bin/").unwrap_or(&args[0]);
     let rest = &args[1..];
     let Some(&(_, usage, what, f)) = COMMANDS.iter().find(|c| c.0 == name) else {
         if let Some(path) = super::app::find(&args[0]) {
-            return super::app::run(ctx, &path, args, out);
+            return super::app::run(ctx, &path, args, input, out);
         }
         println!("sh: {}: command not found", args[0]);
         return 127;
@@ -498,6 +598,10 @@ pub fn read_program(ctx: &Ctx, path: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn read_with(ctx: &Ctx, path: &str, needs: &[u16]) -> Result<Vec<u8>, Error> {
+    let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", ctx.cwd.trim_end_matches('/'), path) };
+    if let Some(r) = super::files::proc_read(&full) {
+        return r;
+    }
     let (uid, gid) = ctx.ids();
     vfs::with(|fs| {
         let id = locate(fs, ctx.cwd, path)?;
@@ -538,16 +642,44 @@ pub fn write_file(ctx: &Ctx, path: &str, data: &[u8], append: bool) -> Result<()
             }
             Err(e) => return Err(e),
         };
-        fs.write(id, data, append)
+        fs.write(fs.raise(id, append)?, data, append)
     })
     .unwrap_or(Err(Error::NotFound))
 }
 
+fn erase_char(data: &mut Vec<u8>, start: usize) -> bool {
+    if data.len() <= start {
+        return false;
+    }
+    while data.len() > start && data.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
+    true
+}
+
+fn read_piped(ctx: &mut Ctx, desc: &alloc::rc::Rc<core::cell::RefCell<super::files::Desc>>) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        match super::files::take_input(desc, super::files::PIPE_SIZE) {
+            super::files::Got::Data(d) if !d.is_empty() && data.len() < OUT_MAX => data.extend_from_slice(&d),
+            super::files::Got::Data(_) | super::files::Got::End => return Some(data),
+            super::files::Got::Empty => {
+                if let Poll::Interrupt | Poll::Hangup = (ctx.tick)(Some(timer::now() + timer::us_to_ticks(10_000)), Want::Signal) {
+                    ctx.interrupt();
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 fn read_terminal(ctx: &mut Ctx) -> Option<Vec<u8>> {
+    if let Some(desc) = super::app::piped_stdin(ctx.pid) {
+        return read_piped(ctx, &desc);
+    }
     let mut data = Vec::new();
     let mut line_start = 0;
     let mut escape = 0u8;
     let mut last_cr = false;
+    let mut utf8 = Utf8::default();
     loop {
         let until = timer::now() + timer::us_to_ticks(1_000_000);
         let b = match (ctx.tick)(Some(until), Want::Byte) {
@@ -573,6 +705,7 @@ fn read_terminal(ctx: &mut Ctx) -> Option<Vec<u8>> {
             }
             _ => {}
         }
+        let decoded = utf8.push(b);
         match b {
             0x1B => escape = 1,
             0x04 if data.len() == line_start => return Some(data),
@@ -584,20 +717,28 @@ fn read_terminal(ctx: &mut Ctx) -> Option<Vec<u8>> {
                 line_start = data.len();
             }
             0x7F | 0x08 => {
-                if data.len() > line_start {
-                    data.pop();
+                if erase_char(&mut data, line_start) {
                     print!("\x08 \x08");
                 }
             }
             0x15 => {
-                while data.len() > line_start {
-                    data.pop();
+                while erase_char(&mut data, line_start) {
                     print!("\x08 \x08");
                 }
             }
             b'\t' | 0x20..=0x7E if data.len() < TERMINAL_MAX => {
                 data.push(b);
                 print!("{}", b as char);
+            }
+            0x80..=0xFF => {
+                if let Some(c) = decoded
+                    && data.len() + c.len_utf8() <= TERMINAL_MAX
+                {
+                    let mut tmp = [0u8; 4];
+                    let text = c.encode_utf8(&mut tmp);
+                    data.extend_from_slice(text.as_bytes());
+                    print!("{text}");
+                }
             }
             _ => {}
         }
@@ -840,12 +981,14 @@ fn test_unary(ctx: &Ctx, op: &str, arg: &str) -> Result<bool, String> {
         "-f" => Ok(probe(&|n| matches!(n.kind, Kind::File))),
         "-d" => Ok(probe(&|n| n.is_dir())),
         "-c" => Ok(probe(&|n| matches!(n.kind, Kind::Null))),
+        "-p" => Ok(probe(&|n| matches!(n.kind, Kind::Fifo))),
+        "-S" => Ok(probe(&|n| matches!(n.kind, Kind::Socket))),
         "-s" => Ok(probe(&|n| !n.is_dir() && n.size() > 0)),
         "-r" => Ok(probe(&|n| n.allows(uid, gid, 4))),
         "-w" => Ok(probe(&|n| n.allows(uid, gid, 2))),
         "-x" => Ok(probe(&|n| n.allows(uid, gid, 1))),
         "-L" | "-h" => Ok(vfs::with(|fs| locate_link(fs, ctx.cwd, arg).is_ok_and(|id| fs.is_link(id))).unwrap_or(false)),
-        "-S" | "-p" | "-b" => Ok(false),
+        "-b" => Ok(false),
         _ => Err(format!("{op}: unary operator expected")),
     }
 }
@@ -1935,6 +2078,16 @@ fn true_(_: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     0
 }
 
+fn sync(_: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
+    match vfs::sync() {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("sync: {}", e.text());
+            1
+        }
+    }
+}
+
 fn false_(_: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     1
 }
@@ -2043,11 +2196,24 @@ fn unset(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     0
 }
 
+fn program(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let link = format!("/bin/{name}");
+    if vfs::with(|fs| fs.resolve(ROOT, &link).is_ok()).unwrap_or(false) {
+        return Some(link);
+    }
+    super::app::find(name)
+}
+
 fn which(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let mut status = 0;
     for name in a {
         if names().any(|c| c == name.as_str()) {
             out!(ctx, out, "/bin/{name}\n");
+        } else if let Some(path) = program(name) {
+            out!(ctx, out, "{path}\n");
         } else {
             status = 1;
         }
@@ -2062,6 +2228,8 @@ fn type_(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
             out!(ctx, out, "{name} is a shell builtin\n");
         } else if names().any(|c| c == name.as_str()) {
             out!(ctx, out, "{name} is /bin/{name}\n");
+        } else if let Some(path) = program(name) {
+            out!(ctx, out, "{name} is {path}\n");
         } else {
             println!("sh: type: {name}: not found");
             status = 1;
@@ -2122,6 +2290,7 @@ struct Entry {
     name: String,
     dir: bool,
     null: bool,
+    kind: Kind,
     mode: u16,
     size: usize,
     uid: u32,
@@ -2141,6 +2310,7 @@ fn entry(fs: &Vfs, id: usize, name: &str) -> Option<Entry> {
         name: name.to_string(),
         dir: n.is_dir(),
         null: matches!(n.kind, Kind::Null),
+        kind: n.kind,
         mode: n.mode,
         size: n.size(),
         uid: n.uid,
@@ -2159,6 +2329,10 @@ fn mode_string(e: &Entry) -> String {
         'l'
     } else if e.null {
         'c'
+    } else if e.kind == Kind::Fifo {
+        'p'
+    } else if e.kind == Kind::Socket {
+        's'
     } else {
         '-'
     });
@@ -2224,7 +2398,7 @@ fn ls(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let all = o.has('a');
     let almost = o.has('A');
     let long = o.has('l');
-    let one = o.has('1') || (matches!(out, Out::Buffer(_)) && !o.has('C'));
+    let one = o.has('1') || ((matches!(out, Out::Buffer(_)) || super::app::stdout_piped(ctx.pid)) && !o.has('C'));
     let (uid, gid) = ctx.ids();
     let ops = if o.ops.is_empty() { vec![".".to_string()] } else { o.ops.clone() };
     let mut status = 0;
@@ -2842,7 +3016,8 @@ fn stat(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         } else {
             "regular file"
         };
-        let c = clock::civil(e.mtime);
+        let off = crate::tz::offset(e.mtime);
+        let c = clock::civil((e.mtime as i64 + off as i64).max(0) as u64);
         match &e.target {
             Some(t) => {
                 let _ = writeln!(text, "  File: {} -> {t}", e.name);
@@ -2865,8 +3040,14 @@ fn stat(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         );
         let _ = writeln!(
             text,
-            "Modify: {}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 +0000",
-            c.year, c.month, c.day, c.hour, c.minute, c.second
+            "Modify: {}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 {}",
+            c.year,
+            c.month,
+            c.day,
+            c.hour,
+            c.minute,
+            c.second,
+            crate::tz::numeric(off)
         );
     }
     ctx.emit(out, text.as_bytes());
@@ -3048,6 +3229,13 @@ fn find(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
 }
 
 pub(super) fn strftime(format: &str, t: u64) -> String {
+    strftime_in(format, t, &crate::tz::current())
+}
+
+fn strftime_in(format: &str, utc: u64, tz: &bramble_tz::Tz) -> String {
+    let info = tz.info(utc as i64);
+    let zone = info.abbr;
+    let t = (utc as i64 + info.offset as i64).max(0) as u64;
     let c = clock::civil(t);
     let mut s = String::new();
     let mut it = format.chars();
@@ -3068,7 +3256,7 @@ pub(super) fn strftime(format: &str, t: u64) -> String {
             Some('p') => write!(s, "{}", if c.hour < 12 { "AM" } else { "PM" }),
             Some('M') => write!(s, "{:02}", c.minute),
             Some('S') => write!(s, "{:02}", c.second),
-            Some('s') => write!(s, "{t}"),
+            Some('s') => write!(s, "{utc}"),
             Some('F') => write!(s, "{}-{:02}-{:02}", c.year, c.month, c.day),
             Some('T') => write!(s, "{:02}:{:02}:{:02}", c.hour, c.minute, c.second),
             Some('R') => write!(s, "{:02}:{:02}", c.hour, c.minute),
@@ -3080,9 +3268,9 @@ pub(super) fn strftime(format: &str, t: u64) -> String {
             Some('j') => write!(s, "{:03}", clock::day_of_year(t)),
             Some('u') => write!(s, "{}", (c.weekday + 3) % 7 + 1),
             Some('w') => write!(s, "{}", (c.weekday + 4) % 7),
-            Some('Z') => write!(s, "UTC"),
-            Some('z') => write!(s, "+0000"),
-            Some('c') => write!(s, "{}", clock::Long(t)),
+            Some('Z') => write!(s, "{zone}"),
+            Some('z') => write!(s, "{}", crate::tz::numeric(info.offset)),
+            Some('c') => write!(s, "{}", long_in(utc, tz)),
             Some('n') => writeln!(s),
             Some('t') => write!(s, "\t"),
             Some('%') => write!(s, "%"),
@@ -3093,8 +3281,15 @@ pub(super) fn strftime(format: &str, t: u64) -> String {
     s
 }
 
+fn long_in(utc: u64, tz: &bramble_tz::Tz) -> String {
+    let info = tz.info(utc as i64);
+    let c = clock::civil((utc as i64 + info.offset as i64).max(0) as u64);
+    format!("{} {} {:>2} {:02}:{:02}:{:02} {} {}", clock::DAYS[c.weekday], clock::MONTHS[(c.month - 1) as usize], c.day, c.hour, c.minute, c.second, info.abbr, c.year)
+}
+
 fn date(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let mut format = None;
+    let mut universal = false;
     let mut set = None;
     let mut show = None;
     let mut i = 0;
@@ -3102,7 +3297,7 @@ fn date(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         let w = a[i].as_str();
         i += 1;
         match w {
-            "-u" | "--utc" | "--universal" => {}
+            "-u" | "--utc" | "--universal" => universal = true,
             "-s" | "-d" => {
                 let Some(v) = a.get(i) else {
                     usage_error("date", &format!("option requires an argument -- '{}'", &w[1..]));
@@ -3124,13 +3319,27 @@ fn date(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
             }
         }
     }
+    let tz = match ctx.var("TZ") {
+        _ if universal => bramble_tz::Tz::utc(),
+        Some(v) => crate::tz::for_env(v),
+        None => crate::tz::current(),
+    };
     let mut t = clock::now();
     for (value, setting) in [(show, false), (set, true)] {
         let Some(value) = value else { continue };
-        let Some(parsed) = clock::parse(&value) else {
+        let Some(mut parsed) = clock::parse(&value) else {
             println!("date: invalid date '{value}'; use YYYY-MM-DD HH:MM[:SS] or @SECONDS");
             return 1;
         };
+        if !value.trim().starts_with('@') {
+            parsed = match tz.to_utc(parsed as i64) {
+                crate::tz::Local::One(u) | crate::tz::Local::Two(u, _) => u.max(0) as u64,
+                crate::tz::Local::Gap(_) => {
+                    println!("date: invalid date '{value}': the clocks skip that time");
+                    return 1;
+                }
+            };
+        }
         if setting {
             if ctx.user.uid != 0 {
                 println!("date: cannot set date: Operation not permitted");
@@ -3141,8 +3350,9 @@ fn date(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         t = parsed;
     }
     let text = match format {
-        Some(f) => strftime(&f, t),
-        None => format!("{}", clock::Long(t)),
+        Some(f) => strftime_in(&f, t, &tz),
+        None if universal => format!("{}", clock::Long(t)),
+        None => long_in(t, &tz),
     };
     out!(ctx, out, "{text}\n");
     0
@@ -3189,9 +3399,10 @@ fn uptime(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
 }
 
 fn uname(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    let host = crate::syscall::hostname();
     let fields = [
         ('s', "Bramble"),
-        ('n', HOSTNAME),
+        ('n', host.as_str()),
         ('r', env!("CARGO_PKG_VERSION")),
         ('v', "#1"),
         ('m', "aarch64"),
@@ -3226,10 +3437,18 @@ fn uname(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
 
 fn hostname(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     if let Some(name) = a.first().filter(|w| !w.starts_with('-')) {
-        println!("hostname: cannot set the host name to '{name}' yet; it is {HOSTNAME}");
-        return 1;
+        if ctx.user.uid != 0 {
+            println!("hostname: you must be root to change the host name");
+            return 1;
+        }
+        if name.is_empty() || name.len() > crate::syscall::NAME_MAX {
+            println!("hostname: name too long");
+            return 1;
+        }
+        super::admin::set_names(Some(name.as_bytes()), None);
+        return 0;
     }
-    out!(ctx, out, "{HOSTNAME}\n");
+    out!(ctx, out, "{}\n", crate::syscall::hostname());
     0
 }
 
@@ -3258,7 +3477,8 @@ fn id(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
 
 fn groups(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let g = group_name(ctx.user.gid);
-    out!(ctx, out, "{g}\n");
+    let extra = if ctx.user.uid != 0 && accounts::listed_sudoer(ctx.user.name) { " admin" } else { "" };
+    out!(ctx, out, "{g}{extra}\n");
     0
 }
 
@@ -3297,7 +3517,8 @@ fn free(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         show(files),
         show(free)
     );
-    let _ = writeln!(text, "{:<7}{:>12}{:>12}{:>12}", "Swap:", show(0), show(0), show(0));
+    let (swap_total, swap_free) = crate::swap::totals();
+    let _ = writeln!(text, "{:<7}{:>12}{:>12}{:>12}", "Swap:", show(swap_total), show(swap_total - swap_free), show(swap_free));
     ctx.emit(out, text.as_bytes());
     0
 }
@@ -3353,9 +3574,18 @@ fn help(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     0
 }
 
-fn exit(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
+fn exit(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     ctx.logout = true;
-    0
+    match a.first() {
+        None => ctx.status,
+        Some(n) => match n.parse::<i64>() {
+            Ok(v) => (v & 0xff) as i32,
+            Err(_) => {
+                println!("exit: {n}: numeric argument required");
+                2
+            }
+        },
+    }
 }
 
 fn needs_root(ctx: &Ctx, cmd: &str) -> bool {
@@ -3389,6 +3619,65 @@ fn lsusb(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     usb::list(&mut text);
     ctx.emit(out, text.as_bytes());
     0
+}
+
+fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["stats"] => {
+            let text = crate::winserver::stats::report(ctx.info.ram_bytes);
+            ctx.emit(out, text.as_bytes());
+            0
+        }
+        ["stats", "reset"] => {
+            crate::winserver::stats::reset();
+            ctx.emit(out, b"desktop: stats reset\n");
+            0
+        }
+        _ => {
+            ctx.emit(out, b"usage: desktop stats [reset]\n");
+            2
+        }
+    }
+}
+
+fn gpu(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    let mut text = String::new();
+    let ok = match args.first().map(String::as_str) {
+        None | Some("status") => crate::gpu::status(&mut text),
+        Some(cmd @ ("test" | "on" | "off")) => {
+            if ctx.user.uid != 0 {
+                ctx.emit(out, b"gpu: only root can change the display\n");
+                return 1;
+            }
+            match cmd {
+                "on" => match crate::gpu::start() {
+                    Ok(()) => {
+                        text.push_str("gpu: the desktop is composited by the display engine\n");
+                        true
+                    }
+                    Err(why) => {
+                        text.push_str(&format!("gpu: {why}\n"));
+                        false
+                    }
+                },
+                "off" => {
+                    crate::gpu::fail("switched off with gpu off");
+                    text.push_str("gpu: the desktop is composited on the CPU\n");
+                    true
+                }
+                _ => {
+                    let seconds = args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(5).clamp(1, 60);
+                    crate::gpu::test(&mut text, seconds)
+                }
+            }
+        }
+        Some(_) => {
+            ctx.emit(out, b"usage: gpu [on | off | test [SECONDS]]\n");
+            return 2;
+        }
+    };
+    ctx.emit(out, text.as_bytes());
+    if ok { 0 } else { 1 }
 }
 
 fn tty(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {

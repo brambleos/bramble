@@ -413,7 +413,8 @@ fn top_lines(ctx: &Ctx, s: &mut Sample, v: &TopView, rows: Option<usize>, cols: 
     }
     let mib = |b: u64| format!("{}.{}", b >> 20, ((b & 0xFFFFF) * 10) >> 20);
     out.push(format!("MiB Mem : {:>8} total, {:>8} free, {:>8} used, {:>8} buff/cache", mib(total), mib(free), mib(used), mib(files)));
-    out.push(format!("MiB Swap: {:>8} total, {:>8} free, {:>8} used. {:>8} avail Mem", "0.0", "0.0", "0.0", mib(free)));
+    let (swap_total, swap_free) = crate::swap::totals();
+    out.push(format!("MiB Swap: {:>8} total, {:>8} free, {:>8} used. {:>8} avail Mem", mib(swap_total), mib(swap_free), mib(swap_total - swap_free), mib(free)));
     out.push(String::new());
     out.push(format!("{:>7} {:<9}{:>3} {:>3} {:>7} {:>7} {:>6} S {:>5} {:>5} {:>9} COMMAND", "PID", "USER", "PR", "NI", "VIRT", "RES", "SHR", "%CPU", "%MEM", "TIME+"));
     v.sort.apply(&mut s.rows);

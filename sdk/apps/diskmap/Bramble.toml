@@ -1,0 +1,7 @@
+name = "diskmap"
+title = "Disk Map"
+version = "1.0.0"
+permissions = ["home", "drives", "window"]
+icon = "icon.png"
+instances = "one"
+group = "Utilities"

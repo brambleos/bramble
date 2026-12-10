@@ -1,0 +1,65 @@
+.Dd December 9, 2026
+.Dt EXPR 1
+.Os
+.Sh NAME
+.Nm expr
+.Nd compute integer expressions
+.Sh SYNOPSIS
+.Nm
+.Ar expression
+.Sh DESCRIPTION
+.Nm
+evaluates
+.Ar expression
+and prints the result.
+Each number, string and operator is a separate argument; quote
+.Sq * ,
+.Sq <
+and
+.Sq >
+so the shell leaves them alone.
+From lowest to highest precedence:
+.Bl -tag -width Ds
+.It Ar a Li \&| Ar b
+1 if either is neither 0 nor empty, otherwise 0.
+.It Ar a Li & Ar b
+1 if neither is 0 or empty, otherwise 0.
+.It Ar a Li = , != , < , <= , > , >= Ar b
+1 if the comparison holds, otherwise 0; numbers compare as numbers, anything
+else as text.
+.It Ar a Li + , - Ar b
+Sum and difference of 64-bit integers.
+.It Ar a Li * , / , % Ar b
+Product, quotient and remainder.
+.It Li length Ar string
+The number of characters in
+.Ar string .
+.It Li substr Ar string pos len
+.Ar len
+characters of
+.Ar string
+starting at
+.Ar pos ,
+counted from 1.
+.It Li index Ar string chars
+The position of the first character of
+.Ar string
+found in
+.Ar chars ,
+or 0.
+.It Li \&( Ar expression Li \&)
+Grouping.
+.El
+.Pp
+The
+.Sq \&:
+match operator is not supported.
+.Sh EXIT STATUS
+0 if the result is neither 0 nor empty, 1 if it is, and 2 for a syntax error
+or division by zero.
+.Sh EXAMPLES
+.Dl $ expr 6 \e* 7
+.Dl $ i=$(expr $i + 1)
+.Sh SEE ALSO
+.Xr factor 1 ,
+.Xr test 1

@@ -1,0 +1,83 @@
+.Dd December 9, 2026
+.Dt DATE 1
+.Os
+.Sh NAME
+.Nm date
+.Nd print or set the date and time
+.Sh SYNOPSIS
+.Nm
+.Op Fl u
+.Op Fl d Ar date
+.Op Fl s Ar date
+.Op Cm + Ns Ar format
+.Sh DESCRIPTION
+.Nm
+prints the date and time in the time zone chosen in System Settings, Date &
+Time, or with
+.Xr systemsetup 8 .
+Summer time changes follow the IANA time zone files in
+.Pa /usr/share/zoneinfo .
+A
+.Ar date
+is
+.Ql YYYY-MM-DD ,
+.Ql YYYY-MM-DD HH:MM
+or
+.Ql YYYY-MM-DD HH:MM:SS
+in local time, or
+.Ql @ Ns Ar seconds
+since 1970 in UTC.
+.Bl -tag -width Ds
+.It Fl u , Fl -utc
+Use UTC.
+.It Fl d Ar date , Fl -date Ns = Ns Ar date
+Show
+.Ar date
+instead of now.
+.It Fl s Ar date , Fl -set Ns = Ns Ar date
+Set the clock; root only.
+When Bramble is online it also sets the clock itself, see
+.Xr timesync 8 .
+.It Cm + Ns Ar format
+Print in
+.Ar format ,
+where these are replaced and everything else is copied:
+.Bl -column "\&%%" "seconds since 1970 in UTC" "\&%b, \&%h" -compact
+.It \&%Y Ta year Ta \&%a Ta short day name
+.It \&%y Ta year in the century Ta \&%A Ta day name
+.It \&%C Ta century Ta \&%b , \&%h Ta short month name
+.It \&%m Ta month, 01\(en12 Ta \&%B Ta month name
+.It \&%d Ta day, 01\(en31 Ta \&%j Ta day of the year
+.It \&%e Ta day, space-padded Ta \&%u Ta weekday, Monday is 1
+.It \&%H Ta hour, 00\(en23 Ta \&%w Ta weekday, Sunday is 0
+.It \&%I Ta hour, 01\(en12 Ta \&%Z Ta time zone name
+.It \&%p Ta AM or PM Ta \&%z Ta offset from UTC
+.It \&%M Ta minute Ta \&%c Ta the default output
+.It \&%S Ta second Ta \&%F Ta \&%Y-\&%m-\&%d
+.It \&%s Ta seconds since 1970 in UTC Ta \&%T Ta \&%H:\&%M:\&%S
+.It \&%R Ta \&%H:\&%M Ta \&%D Ta \&%m/\&%d/\&%y
+.It \&%n Ta newline Ta \&%t Ta tab
+.It \&%% Ta a percent sign Ta Ta
+.El
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev TZ
+Use this time zone instead: a name such as
+.Ql America/New_York ,
+.Ql UTC ,
+or a POSIX rule such as
+.Ql EST5EDT,M3.2.0,M11.1.0 .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ date +%F
+.Dl $ TZ=Asia/Tokyo date
+.Dl # date -s \(dq2026-12-07 10:00\(dq
+.Dl $ date -u -d @0
+.Sh SEE ALSO
+.Xr cal 1 ,
+.Xr uptime 1 ,
+.Xr systemsetup 8 ,
+.Xr timesync 8

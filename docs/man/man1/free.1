@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt FREE 1
+.Os
+.Sh NAME
+.Nm free
+.Nd show memory use
+.Sh SYNOPSIS
+.Nm
+.Op Fl b | k | m | g | h
+.Sh DESCRIPTION
+.Nm
+prints the total, used and free memory, in kilobytes.
+Files kept in memory, such as
+.Pa /tmp ,
+are shown as shared and buff/cache.
+Bramble has no swap.
+.Bl -tag -width Ds
+.It Fl b , Fl k , Fl m , Fl g
+Print bytes, kilobytes, megabytes or gigabytes.
+.It Fl h
+Print sizes in K, M and G.
+.El
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr top 1

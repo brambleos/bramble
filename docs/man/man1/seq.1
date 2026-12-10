@@ -1,0 +1,37 @@
+.Dd December 9, 2026
+.Dt SEQ 1
+.Os
+.Sh NAME
+.Nm seq
+.Nd print a sequence of numbers
+.Sh SYNOPSIS
+.Nm
+.Op Fl w
+.Op Fl s Ar sep
+.Op Ar first Op Ar step
+.Ar last
+.Sh DESCRIPTION
+.Nm
+prints the whole numbers from
+.Ar first
+(default 1) to
+.Ar last ,
+counting by
+.Ar step
+(default 1, and it may be negative), one per line.
+.Bl -tag -width Ds
+.It Fl s Ar sep
+Separate the numbers with
+.Ar sep
+instead of a newline.
+.It Fl w
+Pad with zeros to equal width.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ seq -w 8 10
+.Dl $ seq -s, 10 -2 0
+.Sh SEE ALSO
+.Xr shuf 1 ,
+.Xr yes 1

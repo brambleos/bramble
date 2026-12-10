@@ -1,10 +1,10 @@
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::{Owned, SpinLock};
 
@@ -120,6 +120,60 @@ impl Handle {
         }
         self.dev.take().ok_or(Error::Busy)?.flush()
     }
+}
+
+pub const RAM_BASE: u32 = 0x746d_0000;
+const RAM_BLOCK: usize = 4096;
+
+static RAM_NEXT: AtomicU32 = AtomicU32::new(RAM_BASE);
+
+struct Ram {
+    blocks: u64,
+    data: BTreeMap<u64, Box<[u8]>>,
+}
+
+impl Device for Ram {
+    fn block_size(&self) -> usize {
+        RAM_BLOCK
+    }
+
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
+        for (i, chunk) in buf.chunks_mut(RAM_BLOCK).enumerate() {
+            match self.data.get(&(lba + i as u64)) {
+                Some(b) => chunk.copy_from_slice(&b[..chunk.len()]),
+                None => chunk.fill(0),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error> {
+        for (i, chunk) in buf.chunks(RAM_BLOCK).enumerate() {
+            let at = lba + i as u64;
+            if chunk.iter().all(|&b| b == 0) {
+                self.data.remove(&at);
+            } else {
+                self.data.entry(at).or_insert_with(|| alloc::vec![0u8; RAM_BLOCK].into_boxed_slice())[..chunk.len()].copy_from_slice(chunk);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn ram(name: &str, bytes: u64) -> Handle {
+    let id = RAM_NEXT.fetch_add(1, Ordering::Relaxed);
+    let blocks = bytes / RAM_BLOCK as u64;
+    let dev: Box<dyn Device> = Box::new(Ram { blocks, data: BTreeMap::new() });
+    let info = Info { id, name: String::from(name), model: String::from("RAM"), removable: false, system: false, block_size: RAM_BLOCK, blocks, read_only: false };
+    Handle { info, dev: Arc::new(Owned::new(dev)), gone: Arc::new(AtomicBool::new(false)) }
 }
 
 pub fn add(name: &str, model: &str, removable: bool, dev: Box<dyn Device>) -> u32 {

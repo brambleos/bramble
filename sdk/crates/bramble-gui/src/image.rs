@@ -246,3 +246,234 @@ impl Shrink {
         Image { w: self.ow as u32, h: self.oh as u32, px: self.out }
     }
 }
+
+const ONE: u32 = 1 << 14;
+
+struct Axis {
+    first: Vec<u32>,
+    off: Vec<u32>,
+    wt: Vec<u16>,
+    taps: usize,
+}
+
+impl Axis {
+    fn new(src: u32, dst: u32) -> Option<Axis> {
+        let mut a = Axis { first: buffer(dst as usize, 0).ok()?, off: buffer(dst as usize + 1, 0).ok()?, wt: Vec::new(), taps: 1 };
+        let per = if src > dst { (src / dst + 2) as usize } else { 2 };
+        a.wt.try_reserve_exact(per * dst as usize).ok()?;
+        let (s, d) = (src as u64, dst as u64);
+        for i in 0..dst as usize {
+            let start = a.wt.len();
+            if src > dst {
+                let lo = i as u64 * s;
+                let hi = lo + s;
+                let (j0, j1) = (lo / d, hi.div_ceil(d));
+                let mut sum = 0;
+                let mut best = start;
+                for j in j0..j1 {
+                    let span = hi.min((j + 1) * d) - lo.max(j * d);
+                    let w = (span * ONE as u64 / s) as u16;
+                    if a.wt.len() > start && w > a.wt[best] {
+                        best = a.wt.len();
+                    }
+                    sum += w as u32;
+                    a.wt.push(w);
+                }
+                if let Some(w) = a.wt.get_mut(best) {
+                    *w += (ONE - sum.min(ONE)) as u16;
+                }
+                a.first[i] = j0 as u32;
+            } else if src == dst {
+                a.first[i] = i as u32;
+                a.wt.push(ONE as u16);
+            } else {
+                let num = (2 * i as i64 + 1) * s as i64 - d as i64;
+                let den = 2 * d as i64;
+                let (mut j, mut f) = if num <= 0 { (0, 0) } else { (num / den, ((num % den) * ONE as i64 / den) as u32) };
+                if j >= s as i64 - 1 {
+                    j = s as i64 - 1;
+                    f = 0;
+                }
+                a.first[i] = j as u32;
+                a.wt.push((ONE - f) as u16);
+                if f > 0 {
+                    a.wt.push(f as u16);
+                }
+            }
+            a.taps = a.taps.max(a.wt.len() - start);
+            a.off[i + 1] = a.wt.len() as u32;
+        }
+        Some(a)
+    }
+
+    fn taps(&self, i: usize) -> (usize, &[u16]) {
+        let (a, b) = (self.off[i] as usize, self.off[i + 1] as usize);
+        (self.first[i] as usize, self.wt.get(a..b).unwrap_or(&[]))
+    }
+}
+
+fn hpass(ax: &Axis, src: &[u32], out: &mut [u32]) {
+    for (i, o) in out.iter_mut().enumerate() {
+        let (f, wt) = ax.taps(i);
+        let (mut a, mut r, mut g, mut b) = (ONE / 2, ONE / 2, ONE / 2, ONE / 2);
+        for (&w, &p) in wt.iter().zip(src.get(f..).unwrap_or(&[])) {
+            let w = w as u32;
+            a += (p >> 24) * w;
+            r += (p >> 16 & 255) * w;
+            g += (p >> 8 & 255) * w;
+            b += (p & 255) * w;
+        }
+        *o = (a >> 14) << 24 | (r >> 14) << 16 | (g >> 14) << 8 | b >> 14;
+    }
+}
+
+fn blank(w: u32, h: u32) -> Image {
+    match buffer(w as usize * h as usize, 0) {
+        Ok(px) => Image { w, h, px },
+        Err(_) => Image { w: 0, h: 0, px: Vec::new() },
+    }
+}
+
+fn limit(w: u32, h: u32) -> (u32, u32) {
+    let w = w.clamp(1, MAX_SIDE);
+    let h = h.clamp(1, MAX_SIDE).min((MAX_PIXELS / w as u64) as u32);
+    (w, h)
+}
+
+pub trait Spread {
+    fn spread(&self, rows: usize, row_len: usize, out: &mut [u32], job: &(dyn Fn(usize, &mut [u32]) -> bool + Sync)) -> bool;
+}
+
+pub struct OneCore;
+
+impl Spread for OneCore {
+    fn spread(&self, _: usize, _: usize, out: &mut [u32], job: &(dyn Fn(usize, &mut [u32]) -> bool + Sync)) -> bool {
+        job(0, out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resample(img: &Image, cx: u32, cy: u32, cw: u32, ch: u32, w: u32, h: u32, on: &dyn Spread) -> Image {
+    let (w, h) = limit(w, h);
+    let (sw, sh) = (img.w as usize, img.h as usize);
+    if sw == 0 || sh == 0 || img.px.len() < sw * sh || cw == 0 || ch == 0 || cx as u64 + cw as u64 > img.w as u64 || cy as u64 + ch as u64 > img.h as u64 {
+        return blank(w, h);
+    }
+    let (Some(ax), Some(ay)) = (Axis::new(cw, w), Axis::new(ch, h)) else {
+        return blank(w, h);
+    };
+    let (wu, hu) = (w as usize, h as usize);
+    let Ok(mut out) = buffer(wu * hu, 0u32) else {
+        return blank(w, h);
+    };
+    let job = Rows { img, ax: &ax, ay: &ay, cx: cx as usize, cy: cy as usize, cw: cw as usize, same: cw == w, wu };
+    if !on.spread(hu, wu, &mut out, &|y0, band| job.run(y0, band)) {
+        return blank(w, h);
+    }
+    Image { w, h, px: out }
+}
+
+pub fn resize(img: &Image, w: u32, h: u32) -> Image {
+    resample(img, 0, 0, img.w, img.h, w, h, &OneCore)
+}
+
+pub fn resize_fill(img: &Image, w: u32, h: u32) -> Image {
+    resize_fill_on(img, w, h, &OneCore)
+}
+
+pub fn resize_fit(img: &Image, w: u32, h: u32) -> Image {
+    resize_fit_on(img, w, h, &OneCore)
+}
+
+pub fn resize_fill_on(img: &Image, w: u32, h: u32, on: &dyn Spread) -> Image {
+    let (w, h) = limit(w, h);
+    let (sw, sh, dw, dh) = (img.w as u64, img.h as u64, w as u64, h as u64);
+    if sw == 0 || sh == 0 {
+        return blank(w, h);
+    }
+    let (cw, ch) = if sw * dh > sh * dw {
+        (((sh * dw + dh / 2) / dh).clamp(1, sw), sh)
+    } else {
+        (sw, ((sw * dh + dw / 2) / dw).clamp(1, sh))
+    };
+    resample(img, ((sw - cw) / 2) as u32, ((sh - ch) / 2) as u32, cw as u32, ch as u32, w, h, on)
+}
+
+pub fn resize_fit_on(img: &Image, w: u32, h: u32, on: &dyn Spread) -> Image {
+    let (w, h) = limit(w, h);
+    let (sw, sh, dw, dh) = (img.w as u64, img.h as u64, w as u64, h as u64);
+    if sw == 0 || sh == 0 {
+        return blank(w, h);
+    }
+    if sw <= dw && sh <= dh {
+        return resample(img, 0, 0, img.w, img.h, img.w, img.h, on);
+    }
+    let (ow, oh) = if sw * dh > sh * dw {
+        (dw, ((sh * dw + sw / 2) / sw).clamp(1, dh))
+    } else {
+        (((sw * dh + sh / 2) / sh).clamp(1, dw), dh)
+    };
+    resample(img, 0, 0, img.w, img.h, ow as u32, oh as u32, on)
+}
+
+struct Rows<'a> {
+    img: &'a Image,
+    ax: &'a Axis,
+    ay: &'a Axis,
+    cx: usize,
+    cy: usize,
+    cw: usize,
+    same: bool,
+    wu: usize,
+}
+
+impl Rows<'_> {
+    fn run(&self, y0: usize, out: &mut [u32]) -> bool {
+        let (ay, wu, sw) = (self.ay, self.wu, self.img.w as usize);
+        let (Ok(mut ring), Ok(mut acc)) = (buffer(wu * ay.taps, 0u32), buffer(4 * wu, 0u32)) else {
+            return false;
+        };
+        let mut held = Vec::new();
+        if held.try_reserve_exact(ay.taps).is_err() {
+            return false;
+        }
+        held.resize(ay.taps, usize::MAX);
+        for (r, orow) in out.chunks_exact_mut(wu).enumerate() {
+            let (f, wt) = ay.taps(y0 + r);
+            for j in f..f + wt.len() {
+                let slot = j % ay.taps;
+                if held[slot] != j {
+                    let s = (self.cy + j) * sw + self.cx;
+                    let src = &self.img.px[s..s + self.cw];
+                    let dst = &mut ring[slot * wu..(slot + 1) * wu];
+                    if self.same {
+                        dst.copy_from_slice(src);
+                    } else {
+                        hpass(self.ax, src, dst);
+                    }
+                    held[slot] = j;
+                }
+            }
+            if wt.len() == 1 {
+                let slot = f % ay.taps;
+                orow.copy_from_slice(&ring[slot * wu..(slot + 1) * wu]);
+                continue;
+            }
+            acc.fill(ONE / 2);
+            for (t, &wv) in wt.iter().enumerate() {
+                let slot = (f + t) % ay.taps;
+                let wv = wv as u32;
+                for (a, &p) in acc.as_chunks_mut::<4>().0.iter_mut().zip(&ring[slot * wu..(slot + 1) * wu]) {
+                    a[0] += (p >> 24) * wv;
+                    a[1] += (p >> 16 & 255) * wv;
+                    a[2] += (p >> 8 & 255) * wv;
+                    a[3] += (p & 255) * wv;
+                }
+            }
+            for (o, a) in orow.iter_mut().zip(acc.as_chunks::<4>().0) {
+                *o = (a[0] >> 14) << 24 | (a[1] >> 14) << 16 | (a[2] >> 14) << 8 | a[3] >> 14;
+            }
+        }
+        true
+    }
+}

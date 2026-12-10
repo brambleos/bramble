@@ -1,0 +1,132 @@
+.Dd December 9, 2026
+.Dt LAUNCHCTL 1
+.Os
+.Sh NAME
+.Nm launchctl
+.Nd load, start, stop and inspect launchd jobs
+.Sh SYNOPSIS
+.Nm
+.Cm list
+.Op Ar label
+.Nm
+.Cm print
+.Ar domain-target | service-target
+.Nm
+.Cm print-disabled
+.Ar domain-target
+.Nm
+.Cm bootstrap
+.Ar domain-target
+.Ar path ...
+.Nm
+.Cm bootout
+.Ar domain-target
+.Op Ar path ...
+.Nm
+.Cm bootout
+.Ar service-target
+.Nm
+.Cm load
+.Op Fl wF
+.Ar path ...
+.Nm
+.Cm unload
+.Op Fl w
+.Ar path ...
+.Nm
+.Cm enable | disable
+.Ar service-target
+.Nm
+.Cm kickstart
+.Op Fl kp
+.Ar service-target
+.Nm
+.Cm start | stop
+.Ar label
+.Nm
+.Cm kill
+.Ar signal
+.Ar service-target
+.Sh DESCRIPTION
+.Nm
+asks
+.Xr launchd 8
+to change or describe its jobs.
+A
+.Ar domain-target
+is
+.Cm system ,
+.Cm gui/ Ns Ar uid
+or
+.Cm user/ Ns Ar uid ;
+a
+.Ar service-target
+is a domain and a job's label, as in
+.Cm system/com.bramble.sshd .
+.Bl -tag -width Ds
+.It Cm list Op Ar label
+List the jobs in your domain, root's being
+.Cm system ,
+with their process id, last exit status and label; or print one job.
+.It Cm print Ar target
+Describe a domain or a job: its state, program, arguments, runs and last
+exit.
+A user's domain also says whether the user is logged in and whether on the
+desktop; a job that opens windows shows
+.Dq waiting for a desktop login
+until then, and a job lists the jobs it depends on and that depend on it.
+.It Cm print-disabled Ar domain-target
+List the jobs switched on or off with
+.Cm enable
+and
+.Cm disable .
+.It Cm bootstrap Ar domain-target Ar path ...
+Load jobs from property lists, or from every list in a folder.
+A disabled job is not loaded.
+.It Cm bootout Ar target Op Ar path ...
+Stop jobs and unload them.
+.It Cm load Oo Fl wF Oc Ar path ...
+Load jobs into your domain.
+.Fl w
+also switches them on for good;
+.Fl F
+loads them even if they are disabled.
+.It Cm unload Oo Fl w Oc Ar path ...
+Stop and unload jobs;
+.Fl w
+also switches them off for good.
+.It Cm enable | disable Ar service-target
+Switch a job on or off for good, without loading or unloading it.
+.It Cm kickstart Oo Fl kp Oc Ar service-target
+Start a job now.
+.Fl k
+stops a running job first and starts it again;
+.Fl p
+prints its process id.
+A job that opens windows starts only while its user is on the desktop.
+.It Cm start | stop Ar label
+Start or stop a job in your domain.
+A stopped job with
+.Cm KeepAlive
+starts again.
+.It Cm kill Ar signal Ar service-target
+Send a signal, by name or number, to a running job.
+.El
+.Pp
+Changing the
+.Cm system
+domain needs root; a user may change only their own
+.Cm gui/ Ns Ar uid .
+.Sh EXIT STATUS
+0 on success, 64 for a usage error, 113 when no such job is loaded, 119 when
+a job to bootstrap is disabled, and 1 or another number on other failures.
+.Sh EXAMPLES
+.Dl $ launchctl list
+.Dl # launchctl print system/com.bramble.sshd
+.Dl # launchctl load -w /Library/LaunchDaemons/org.example.backup.plist
+.Dl $ launchctl kickstart -k gui/501/org.example.agent
+.Sh SEE ALSO
+.Xr log 1 ,
+.Xr plutil 1 ,
+.Xr launchd.plist 5 ,
+.Xr launchd 8

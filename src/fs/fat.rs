@@ -59,6 +59,14 @@ pub(super) struct Disk {
 }
 
 impl Disk {
+    pub(super) fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub(super) fn bs(&self) -> u64 {
+        self.bs
+    }
+
     pub(super) fn new(dev: block::Handle, start: u64, blocks: u64) -> Result<Self, Error> {
         let bs = dev.info.block_size as u64;
         if !(512..=4096).contains(&bs) || !bs.is_power_of_two() {
@@ -234,7 +242,7 @@ pub(super) fn unix_to_dos(t: u64) -> (u16, u16, u8) {
     (date, time, ((s % 2) * 100) as u8)
 }
 
-pub(super) fn probe(b: &[u8]) -> bool {
+pub fn probe(b: &[u8]) -> bool {
     if b.len() < 512 || !matches!(b[0], 0xEB | 0xE9) {
         return false;
     }
@@ -1917,6 +1925,76 @@ impl Fat {
         self.commit(0)
     }
 
+    fn replace_at(&mut self, dir: Ino, name: &str, from: &str) -> Result<(), Error> {
+        self.writable()?;
+        let key = self.dir_key(dir)?;
+        let i = self.find(key, from).ok_or(Error::NotFound)?;
+        let src = self.adopt(dir, key, i)?;
+        let j = self.find(key, name).ok_or(Error::NotFound)?;
+        let dst = self.adopt(dir, key, j)?;
+        if src == dst {
+            return Err(Error::InvalidName);
+        }
+        self.chain(src, true)?;
+        self.chain(dst, true)?;
+        let s = self.file(src)?;
+        let (sfirst, ssize, soff, sslots) = (s.first, s.size, s.off, s.slots);
+        let d = self.file(dst)?;
+        let (dfirst, doff) = (d.first, d.off);
+        let old = clusters(&d.chain.as_ref().ok_or(Error::Io)?.0, 0);
+        self.touch(sfirst);
+        self.touch(dfirst);
+        let se = self.entry(key, soff)?;
+        let mut e = self.entry(key, doff)?;
+        e[20..22].copy_from_slice(&se[20..22]);
+        e[22..26].copy_from_slice(&se[22..26]);
+        e[26..32].copy_from_slice(&se[26..32]);
+        self.mark()?;
+        let r = self.replace_meta(key, (soff, sslots), doff, &e, &old);
+        if r.is_err() {
+            self.fail();
+            return r;
+        }
+        let mtime = dos_to_unix(le16(&e, 24), le16(&e, 22));
+        self.forget(key, soff);
+        self.locs.remove(&(key, soff));
+        let chain = self.nodes.remove(&src).and_then(|n| n.chain);
+        if self.owner.get(&dfirst) == Some(&dst) {
+            self.owner.remove(&dfirst);
+        }
+        if sfirst != 0 {
+            self.owner.insert(sfirst, dst);
+        }
+        if let Some(dd) = self.dirs.get_mut(&key)
+            && let Some(en) = dd.ents.iter_mut().find(|x| x.off == doff)
+        {
+            en.first = sfirst;
+            en.size = ssize;
+            en.mtime = mtime;
+        }
+        let node = self.node_mut(dst)?;
+        node.first = sfirst;
+        node.size = ssize;
+        node.mtime = mtime;
+        node.chain = chain;
+        self.restart();
+        Ok(())
+    }
+
+    fn replace_meta(&mut self, key: u32, src: (u32, u32), doff: u32, e: &[u8; 32], old: &[u32]) -> Result<(), Error> {
+        self.erase(key, src.0, src.1)?;
+        self.commit(0)?;
+        self.disk.flush()?;
+        self.put(key, doff, e)?;
+        self.commit(0)?;
+        self.disk.flush()?;
+        if !old.is_empty() {
+            self.release(old, (key, doff))?;
+            self.commit(0)?;
+        }
+        Ok(())
+    }
+
     fn count_free(&mut self) -> Result<u32, Error> {
         let mut free = 0u32;
         if self.bits == Bits::F12 {
@@ -2102,6 +2180,11 @@ impl FileSystem for Fat {
 
     fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error> {
         let r = self.rename_at(dir, name, to_dir, to_name);
+        self.done(r)
+    }
+
+    fn replace(&mut self, dir: Ino, name: &str, from: &str) -> Result<(), Error> {
+        let r = self.replace_at(dir, name, from);
         self.done(r)
     }
 

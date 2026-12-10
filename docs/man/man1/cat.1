@@ -1,0 +1,41 @@
+.Dd December 9, 2026
+.Dt CAT 1
+.Os
+.Sh NAME
+.Nm cat
+.Nd print files
+.Sh SYNOPSIS
+.Nm
+.Op Fl nu
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+writes each
+.Ar file
+to the standard output, one after another.
+With no
+.Ar file ,
+or for a
+.Ar file
+named
+.Sq - ,
+it copies the standard input: a pipe, or text typed at the terminal until
+Ctrl-D on a line of its own.
+.Bl -tag -width Ds
+.It Fl n
+Number every line, counting across all the files.
+.It Fl u
+Accepted and ignored; output is never buffered.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Make a file from typed text:
+.Pp
+.Dl $ cat > notes.txt
+.Sh SEE ALSO
+.Xr head 1 ,
+.Xr less 1 ,
+.Xr tac 1 ,
+.Xr tail 1 ,
+.Xr tee 1

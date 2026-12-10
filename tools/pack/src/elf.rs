@@ -23,8 +23,12 @@ const DT_RELAENT: u64 = 9;
 const DT_REL: u64 = 17;
 const DT_RELSZ: u64 = 18;
 const DT_JMPREL: u64 = 23;
+const DT_TEXTREL: u64 = 22;
+const DT_FLAGS: u64 = 30;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
+const DF_TEXTREL: u64 = 4;
+const TEXTREL: &str = "it has text relocations, which would make its code writable; rebuild it with -fPIC";
 
 const R_AARCH64_RELATIVE: u64 = 1027;
 
@@ -47,6 +51,7 @@ pub struct Elf {
     pub phnum: u16,
     pub loads: Vec<Load>,
     pub relocs: Vec<Reloc>,
+    pub interp: Option<String>,
 }
 
 fn bytes(data: &[u8], at: u64, len: u64) -> Result<&[u8], String> {
@@ -96,6 +101,7 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
     let mut loads = Vec::new();
     let mut dynamic = None;
     let mut phdr = None;
+    let mut interp = None;
     for i in 0..phnum as u64 {
         let at = phoff.checked_add(i * phentsize).ok_or("a program header offset overflows")?;
         let kind = u32_at(data, at)?;
@@ -110,7 +116,7 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
             PT_LOAD => loads.push(load),
             PT_PHDR => phdr = Some(load),
             PT_DYNAMIC => dynamic = Some(load),
-            PT_INTERP => return Err("it needs a dynamic linker (PT_INTERP); link with -pie --no-dynamic-linker".into()),
+            PT_INTERP => interp = Some(load),
             PT_TLS => {}
             _ => {}
         }
@@ -124,7 +130,22 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
         }
         bytes(data, l.offset, l.filesz)?;
     }
+    let interp = match interp {
+        Some(i) => {
+            let name = bytes(data, i.offset, i.filesz)?;
+            let name = std::str::from_utf8(name.strip_suffix(&[0]).unwrap_or(name)).map_err(|_| "the name of its dynamic linker is not text")?;
+            if phdr.is_none() {
+                return Err("it names a dynamic linker but has no PT_PHDR".into());
+            }
+            Some(name.to_string())
+        }
+        None => None,
+    };
     let relocs = match dynamic {
+        Some(d) if interp.is_some() => {
+            text_relocations(data, &d)?;
+            Vec::new()
+        }
         Some(d) => relocations(data, &loads, &d)?,
         None => Vec::new(),
     };
@@ -135,7 +156,20 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
             None => return Err("its program headers are not mapped by any PT_LOAD".into()),
         },
     };
-    Ok(Elf { entry, phdr, phnum, loads, relocs })
+    Ok(Elf { entry, phdr, phnum, loads, relocs, interp })
+}
+
+fn text_relocations(data: &[u8], dynamic: &Load) -> Result<(), String> {
+    for i in 0..dynamic.filesz / DYN_SIZE {
+        let at = dynamic.offset + i * DYN_SIZE;
+        match (u64_at(data, at)?, u64_at(data, at + 8)?) {
+            (DT_NULL, _) => break,
+            (DT_TEXTREL, _) => return Err(TEXTREL.into()),
+            (DT_FLAGS, flags) if flags & DF_TEXTREL != 0 => return Err(TEXTREL.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn file_offset(loads: &[Load], vaddr: u64, len: u64) -> Result<u64, String> {

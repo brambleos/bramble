@@ -1,0 +1,8 @@
+name = "sysinfo"
+title = "System Information"
+version = "1.0.0"
+permissions = ["home", "window"]
+icon = "icon.png"
+instances = "one"
+group = "Utilities"
+removable = false

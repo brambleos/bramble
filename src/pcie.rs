@@ -183,6 +183,18 @@ pub fn rp1_up() -> bool {
 }
 
 #[cfg(feature = "pi5")]
+pub fn rp1_maps(first: u64, last: u64) -> bool {
+    use brcm::*;
+    let rc = board::PCIE_RP1_BASE;
+    rp1_up()
+        && (0..4).any(|win| {
+            let (start, end, _) = window(rc, win);
+            start <= first && last <= end
+        })
+        && readable(first as usize)
+}
+
+#[cfg(feature = "pi5")]
 pub fn rp1_dma_offset() -> Result<u64, &'static str> {
     use brcm::*;
     let rc = board::PCIE_RP1_BASE;

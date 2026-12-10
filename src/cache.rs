@@ -17,6 +17,17 @@ pub fn clean_invalidate(addr: usize, len: usize) {
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
+pub fn clean(addr: usize, len: usize) {
+    let line = dcache_line();
+    let end = addr + len;
+    let mut a = addr & !(line - 1);
+    while a < end {
+        unsafe { asm!("dc cvac, {}", in(reg) a, options(nostack, preserves_flags)) };
+        a += line;
+    }
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 pub fn invalidate(addr: usize, len: usize) {
     let line = dcache_line();
     let end = addr + len;

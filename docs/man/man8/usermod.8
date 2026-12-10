@@ -1,0 +1,43 @@
+.Dd December 9, 2026
+.Dt USERMOD 8
+.Os
+.Sh NAME
+.Nm usermod
+.Nd let a user use sudo, or stop them
+.Sh SYNOPSIS
+.Nm
+.Fl aG Cm admin
+.Ar name
+.Nm
+.Fl rG Cm admin
+.Ar name
+.Sh DESCRIPTION
+.Nm
+adds
+.Ar name
+to, or removes them from, the admin group: the users who may run commands as
+root with
+.Xr sudo 8 .
+.Cm sudo
+and
+.Cm wheel
+are other names for the group; no other group is supported.
+.Fl a Fl G
+and
+.Fl r Fl G
+may also be written apart.
+Only root may use
+.Nm ;
+root can always use
+.Xr sudo 8 .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/sudoers
+on the SD card: the admin group, one name per line.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if nothing was changed, 2 for a usage error.
+.Sh SEE ALSO
+.Xr groups 1 ,
+.Xr adduser 8 ,
+.Xr sudo 8

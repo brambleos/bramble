@@ -1,0 +1,46 @@
+.Dd December 9, 2026
+.Dt CP 1
+.Os
+.Sh NAME
+.Nm cp
+.Nd copy files and directories
+.Sh SYNOPSIS
+.Nm
+.Op Fl afipRrv
+.Ar source target
+.Nm
+.Op Fl afipRrv
+.Ar source ... directory
+.Sh DESCRIPTION
+.Nm
+copies
+.Ar source
+to
+.Ar target ,
+or each
+.Ar source
+into
+.Ar directory
+under its own name.
+An existing file is overwritten.
+The copy keeps the mode of the source and belongs to the user.
+.Bl -tag -width Ds
+.It Fl R , Fl r , Fl a
+Copy directories and everything in them.
+Symbolic links inside are copied as links.
+.It Fl f , Fl i , Fl p , Fl v
+Accepted for compatibility; they change nothing.
+.El
+.Pp
+Without
+.Fl r ,
+a symbolic link given as a
+.Ar source
+is followed and directories are skipped with a message.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ cp -r /Volumes/USB/Photos ~/Pictures
+.Sh SEE ALSO
+.Xr ln 1 ,
+.Xr mv 1

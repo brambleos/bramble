@@ -1,5 +1,8 @@
 Wi-Fi firmware for the Raspberry Pi 3B (CYW43430) and Pi 4/5 (CYW43455),
 copied unchanged from https://github.com/RPi-Distro/firmware-nonfree (bookworm, debian/config/brcm80211).
+Bluetooth patch files BCM43430A1.hcd (Pi 3B) and BCM4345C0.hcd (Pi 4/5),
+copied unchanged from https://github.com/RPi-Distro/bluez-firmware (pios/trixie,
+debian/firmware/broadcom, commit 1ab230d88ed3dcd871b31810b68fb5eb960801e9), under the same agreement.
 Copyright: Cypress Semiconductor Corporation
 
 License: binary-redist-Cypress

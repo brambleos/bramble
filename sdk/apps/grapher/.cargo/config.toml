@@ -1,0 +1,13 @@
+[build]
+target = "aarch64-unknown-linux-musl"
+
+[target.aarch64-unknown-linux-musl]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "linker=rust-lld",
+    "-C", "link-self-contained=yes",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=4096",
+]

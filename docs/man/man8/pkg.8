@@ -1,0 +1,123 @@
+.Dd December 9, 2026
+.Dt PKG 8
+.Os
+.Sh NAME
+.Nm pkg
+.Nd install apps from the signed package repository
+.Sh SYNOPSIS
+.Nm
+.Cm update | list | installed | upgrade | verify
+.Nm
+.Cm search
+.Ar text
+.Nm
+.Cm info
+.Ar name
+.Nm
+.Cm install | remove
+.Ar name ...
+.Nm
+.Cm repo
+.Op Ar url Op Ar key
+.Sh DESCRIPTION
+.Nm
+installs apps and their files from a package repository over HTTP.
+The repository's index is signed with Ed25519 and lists each package's size and
+SHA-512 checksum, so nothing is installed unless it matches.
+An app goes in
+.Pa /Packages ;
+a package with files puts them under
+.Pa /usr .
+Apps in
+.Pa /Packages
+run only if
+.Nm
+installed them and they have not changed since.
+.Bl -tag -width Ds
+.It Cm update
+Fetch and check the index.
+An index older than the one already fetched is refused.
+.It Cm list
+List every package in the index, with a
+.Sq \(OK
+by those installed and the newer version of those that can be upgraded.
+.It Cm search Ar text
+List the packages whose name or description contains
+.Ar text .
+.It Cm info Ar name
+Print a package's version, size, checksum and description, and whether it is
+installed.
+.It Cm installed
+List the installed packages and their versions.
+.It Cm install Ar name ...
+Download, check and install each package and the packages it needs.
+Installing a package that is already there and intact does nothing; a damaged
+one is fetched again.
+Files already in
+.Pa /usr
+that belong to another package or to no package stop the install.
+.It Cm remove Ar name ...
+Remove each package and its files, unless another package needs it.
+.It Cm upgrade
+Update the index and install every newer version.
+.It Cm verify
+Check that every installed package and its files are as they were installed.
+.It Cm repo Op Ar url Op Ar key
+Print the repository address and its key, or use the repository at
+.Ar url ,
+an
+.Ql http://
+address, signed with
+.Ar key ,
+64 hex digits.
+Without a
+.Ar key
+the built-in key is used.
+.El
+.Pp
+A card image built with packages in it installs them at the first start with a
+writable SD card, as
+.Nm
+.Cm install
+would, and puts their files back in
+.Pa /usr
+at every start after that.
+A package removed later is not installed again, and a card image with a newer
+version of a package it installed upgrades it.
+.Pp
+.Cm update ,
+.Cm install ,
+.Cm remove ,
+.Cm upgrade
+and changing the repository need root.
+Without a writable SD card, installed packages last until the next restart.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /Packages/ Ns Ar name Ns .app
+an installed app.
+.It Pa /Packages/.index
+the last index fetched.
+.It Pa /Packages/.installed
+the installed packages, their versions and checksums.
+.It Pa /Packages/.repo
+the repository chosen with
+.Cm repo .
+.It Pa /Packages/.preinstalled
+the packages installed from the card image.
+.It Pa /usr/share/licenses/preinstalled-sources.txt
+where the sources of the GPL and LGPL packages in the card image are.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a usage error.
+.Pp
+.Cm verify
+exits 1 if any package is damaged.
+.Sh EXAMPLES
+.Dl # pkg update
+.Dl $ pkg search editor
+.Dl # pkg install git
+.Dl $ pkg verify
+.Sh SEE ALSO
+.Xr bramble 7 ,
+.Xr hier 7 ,
+.Xr sudo 8

@@ -1,0 +1,41 @@
+.Dd December 9, 2026
+.Dt IP 8
+.Os
+.Sh NAME
+.Nm ip
+.Nd show addresses, links and routes
+.Sh SYNOPSIS
+.Nm
+.Op Fl 4
+.Cm addr | link | route
+.Op Cm show
+.Op Cm dev Ar device
+.Sh DESCRIPTION
+.Nm
+prints network settings in the style of the Linux command of the same name.
+.Bl -tag -width Ds
+.It Cm addr , Cm address , Cm a
+Each device's link and IPv4 address, with the DHCP lease time left and the
+name servers.
+.It Cm link , Cm l
+Each device's state and Ethernet address.
+.It Cm route , Cm ro , Cm r
+The default route and the local network of each device.
+.El
+.Pp
+.Cm show
+.Pq or Cm list , Cm ls
+is the only action; use
+.Xr ifconfig 8
+to change an address.
+.Cm dev Ar device
+limits the output to one device.
+.Fl 4
+is accepted and changes nothing.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ ip addr
+.Dl $ ip route show dev eth0
+.Sh SEE ALSO
+.Xr ifconfig 8

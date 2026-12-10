@@ -1,0 +1,38 @@
+.Dd December 9, 2026
+.Dt UNIQ 1
+.Os
+.Sh NAME
+.Nm uniq
+.Nd drop repeated adjacent lines
+.Sh SYNOPSIS
+.Nm
+.Op Fl cdui
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+prints
+.Ar file ,
+or the standard input, with each run of identical adjacent lines reduced to
+one.
+Sort the input first to remove every duplicate.
+.Bl -tag -width Ds
+.It Fl c , Fl -count
+Put the number of repeats before each line.
+.It Fl d
+Print only lines that were repeated.
+.It Fl u , Fl -unique
+Print only lines that were not repeated.
+.It Fl i , Fl -ignore-case
+Compare lines without regard to case.
+.El
+.Pp
+An output file operand is not supported; redirect with
+.Ql > file
+instead.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ sort words.txt | uniq -c | sort -rn
+.Sh SEE ALSO
+.Xr comm 1 ,
+.Xr sort 1

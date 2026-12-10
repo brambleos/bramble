@@ -1,0 +1,261 @@
+--- a/cube/cube_functions.h
++++ b/cube/cube_functions.h
+@@ -36,6 +36,9 @@
+ #endif
+ 
+ #include <vulkan/vulkan.h>
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++#include <vulkan/vulkan_bramble.h>
++#endif
+ 
+ void* vulkan_library;
+ 
+@@ -69,6 +72,9 @@
+ #endif
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+ PFN_vkCreateScreenSurfaceQNX vkCreateScreenSurfaceQNX;
++#endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++PFN_vkCreateHeadlessSurfaceEXT vkCreateHeadlessSurfaceEXT;
+ #endif
+ 
+ // Instance functions
+@@ -197,6 +203,9 @@
+     }
+ 
+     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
++#elif defined(VK_USE_PLATFORM_BRAMBLE)
++    void* library = NULL;
++    vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;
+ #else  // Assume everything else supports dlopen
+     void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+     if (library == NULL) library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+@@ -252,6 +261,9 @@
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateScreenSurfaceQNX);
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    LOAD_INSTANCE_FUNCTION(instance, vkCreateHeadlessSurfaceEXT);
++#endif
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateDebugUtilsMessengerEXT);
+     LOAD_INSTANCE_FUNCTION(instance, vkCreateDevice);
+     LOAD_INSTANCE_FUNCTION(instance, vkDestroyDebugUtilsMessengerEXT);
+--- a/cube/cube.c
++++ b/cube/cube.c
+@@ -58,6 +58,9 @@
+ #include "cube_functions.h"
+ 
+ #include <vulkan/vulkan.h>
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++#include "bramble.h"
++#endif
+ 
+ #include "linmath.h"
+ #include "object_type_string_helper.h"
+@@ -307,6 +310,7 @@
+     WSI_PLATFORM_WAYLAND,
+     WSI_PLATFORM_DIRECTFB,
+     WSI_PLATFORM_DISPLAY,
++    WSI_PLATFORM_BRAMBLE,
+     WSI_PLATFORM_INVALID,  // Sentinel just to indicate invalid user input
+ } WSI_PLATFORM;
+ 
+@@ -339,6 +343,9 @@
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+     if (strcmp(str, "display") == 0) return WSI_PLATFORM_DISPLAY;
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    if (strcmp(str, "bramble") == 0) return WSI_PLATFORM_BRAMBLE;
++#endif
+     return WSI_PLATFORM_INVALID;
+ };
+ 
+@@ -382,6 +389,10 @@
+         case (WSI_PLATFORM_DISPLAY):
+             return "display";
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++        case (WSI_PLATFORM_BRAMBLE):
++            return "bramble";
++#endif
+         default:
+             return "unknown";
+     }
+@@ -450,6 +461,9 @@
+     IDirectFBSurface *directfb_window;
+     IDirectFBEventBuffer *event_buffer;
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    struct bramble_vk_window bramble_window;
++#endif
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+     struct ANativeWindow *window;
+ #endif
+@@ -2653,6 +2667,11 @@
+         demo->dfb->Release(demo->dfb);
+     }
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    if (demo->wsi_platform == WSI_PLATFORM_BRAMBLE) {
++        bw_close(demo->bramble_window.id);
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+     if (demo->wsi_platform == WSI_PLATFORM_QNX) {
+         screen_destroy_event(demo->screen_event);
+@@ -3204,6 +3223,66 @@
+         } else {
+             if (!demo->event_buffer->GetEvent(demo->event_buffer, DFB_EVENT(&event))) demo_handle_directfb_event(demo, &event);
+             if (demo->initialized && demo->swapchain_ready) {
++                demo_draw(demo);
++                if (!demo->is_minimized) {
++                    demo->curFrame++;
++                }
++                if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
++            }
++        }
++    }
++}
++#endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++static void demo_create_bramble_window(struct demo *demo) {
++    demo->bramble_window.id = bw_open(APP_LONG_NAME, demo->width, demo->height);
++    if (demo->bramble_window.id <= 0) {
++        printf("bw_open could not open a window (%d)\n", demo->bramble_window.id);
++        fflush(stdout);
++        exit(1);
++    }
++    demo->bramble_window.width = demo->width;
++    demo->bramble_window.height = demo->height;
++}
++
++static void demo_handle_bramble_event(struct demo *demo, const struct bw_event *event) {
++    switch (event->kind) {
++        case BW_CLOSE:
++            demo->quit = true;
++            break;
++        case BW_RESIZE:
++            if ((int32_t)event->a != demo->bramble_window.width || (int32_t)event->b != demo->bramble_window.height) {
++                demo->bramble_window.width = (int32_t)event->a;
++                demo->bramble_window.height = (int32_t)event->b;
++                demo->width = (int32_t)event->a;
++                demo->height = (int32_t)event->b;
++                demo_resize(demo);
++            }
++            break;
++        case BW_KEY:
++            if (event->a == BW_KEY_ESC) {
++                demo->quit = true;
++            } else if (event->a == BW_KEY_LEFT) {
++                demo->spin_angle -= demo->spin_increment;
++            } else if (event->a == BW_KEY_RIGHT) {
++                demo->spin_angle += demo->spin_increment;
++            } else if (event->a == BW_KEY_CHAR && event->c == ' ') {
++                demo->pause = !demo->pause;
++            }
++            break;
++        default:
++            break;
++    }
++}
++
++static void demo_run_bramble(struct demo *demo) {
++    while (!demo->quit) {
++        struct bw_event event;
++        if (demo->pause) {
++            if (bw_next(&event, -1)) demo_handle_bramble_event(demo, &event);
++        } else {
++            while (!demo->quit && bw_next(&event, 0)) demo_handle_bramble_event(demo, &event);
++            if (!demo->quit && demo->initialized && demo->swapchain_ready) {
+                 demo_draw(demo);
+                 if (!demo->is_minimized) {
+                     demo->curFrame++;
+@@ -3914,6 +3993,16 @@
+         }
+     }
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    if (demo->wsi_platform == WSI_PLATFORM_BRAMBLE || demo->wsi_platform == WSI_PLATFORM_AUTO) {
++        for (uint32_t i = 0; i < demo->enabled_extension_count; i++) {
++            if (strcmp(demo->extension_names[i], VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0) {
++                demo->wsi_platform = WSI_PLATFORM_BRAMBLE;
++                return;
++            }
++        }
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+     if (demo->wsi_platform == WSI_PLATFORM_DISPLAY || demo->wsi_platform == WSI_PLATFORM_AUTO) {
+         bool display_extension_available = false;
+@@ -4021,6 +4110,13 @@
+                 (demo->wsi_platform == WSI_PLATFORM_AUTO || demo->wsi_platform == WSI_PLATFORM_WAYLAND)) {
+                 platformSurfaceExtFound = true;
+                 demo->extension_names[demo->enabled_extension_count++] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
++            }
++#endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++            if (!strcmp(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, instance_extensions[i].extensionName) &&
++                (demo->wsi_platform == WSI_PLATFORM_AUTO || demo->wsi_platform == WSI_PLATFORM_BRAMBLE)) {
++                platformSurfaceExtFound = true;
++                demo->extension_names[demo->enabled_extension_count++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+             }
+ #endif
+ #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+@@ -4579,6 +4675,20 @@
+         err = demo_create_display_surface(demo);
+     }
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++    if (demo->wsi_platform == WSI_PLATFORM_BRAMBLE) {
++        VkBrambleSurfaceCreateInfo bramble_createInfo;
++        bramble_createInfo.sType = VK_STRUCTURE_TYPE_BRAMBLE_SURFACE_CREATE_INFO;
++        bramble_createInfo.pNext = NULL;
++        bramble_createInfo.window = &demo->bramble_window;
++        VkHeadlessSurfaceCreateInfoEXT headless_createInfo;
++        headless_createInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
++        headless_createInfo.pNext = &bramble_createInfo;
++        headless_createInfo.flags = 0;
++
++        err = vkCreateHeadlessSurfaceEXT(demo->inst, &headless_createInfo, NULL, &demo->surface);
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_METAL_EXT)
+     if (demo->wsi_platform == WSI_PLATFORM_METAL) {
+         VkMetalSurfaceCreateInfoEXT metal_createInfo;
+@@ -4840,6 +4950,12 @@
+             strncat(available_wsi_platforms, "|", max_str_len);
+         }
+         strncat(available_wsi_platforms, "display", max_str_len);
++#endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++        if (strlen(available_wsi_platforms) > 0) {
++            strncat(available_wsi_platforms, "|", max_str_len);
++        }
++        strncat(available_wsi_platforms, "bramble", max_str_len);
+ #endif
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+         if (strlen(available_wsi_platforms) > 0) {
+@@ -5139,6 +5255,11 @@
+ #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
+         case (WSI_PLATFORM_DIRECTFB):
+             demo_create_directfb_window(&demo);
++            break;
++#endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++        case (WSI_PLATFORM_BRAMBLE):
++            demo_create_bramble_window(&demo);
+             break;
+ #endif
+ #if defined(VK_USE_PLATFORM_SCREEN_QNX)
+@@ -5190,6 +5311,11 @@
+             demo_run_directfb(&demo);
+             break;
+ #endif
++#if defined(VK_USE_PLATFORM_BRAMBLE)
++        case (WSI_PLATFORM_BRAMBLE):
++            demo_run_bramble(&demo);
++            break;
++#endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+         case (WSI_PLATFORM_DISPLAY):
+             demo_run_display(&demo);

@@ -1,0 +1,71 @@
+.Dd December 9, 2026
+.Dt SWAPON 8
+.Os
+.Sh NAME
+.Nm swapon ,
+.Nm swapoff
+.Nd start and stop swapping to files and partitions
+.Sh SYNOPSIS
+.Nm swapon
+.Op Fl s
+.Nm swapon
+.Op Fl p Ar priority
+.Ar file | /dev/device ...
+.Nm swapon
+.Fl a
+.Nm swapoff
+.Ar file | /dev/device ...
+.Nm swapoff
+.Fl a
+.Sh DESCRIPTION
+When free memory runs low, Bramble writes memory pages that programs have not
+used lately to a swap area and reads them back when they are touched again.
+A swap area is a file on a FAT, exFAT, ext4 or BrambleFS volume, or a whole
+partition, prepared with
+.Xr mkswap 8 .
+A swap file must have no holes; its blocks are mapped once when it is turned on,
+and it cannot be written, removed or renamed, nor its volume ejected, until it
+is turned off.
+.Pp
+.Nm swapon
+with no arguments, or with
+.Fl s ,
+lists the areas in use, as
+.Pa /proc/swaps
+does.
+Given a file or device, it starts swapping to it.
+Areas with a higher priority fill first.
+.Bl -tag -width Ds
+.It Fl p Ar priority
+Use this priority, 0 to 32767.
+Without it, each new area gets a lower priority than the last, starting at -1.
+.It Fl a
+Turn on the SD card's own swap file, as at start-up, if
+.Xr swapctl 8
+says it should be on.
+.El
+.Pp
+.Nm swapoff
+reads every page of an area back into memory, or into other swap areas, and
+stops using it.
+It refuses, and leaves the area on, if there is not enough room to bring the
+pages back.
+.Fl a
+turns off every area.
+.Pp
+Only root can turn swap areas on or off.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /proc/swaps
+The areas in use, with their size, use and priority.
+.It Pa /proc/meminfo
+SwapTotal and SwapFree.
+.El
+.Sh EXAMPLES
+.Dl mkswap -s 256M /Volumes/STICK/swapfile
+.Dl swapon /Volumes/STICK/swapfile
+.Dl swapoff /Volumes/STICK/swapfile
+.Sh SEE ALSO
+.Xr free 1 ,
+.Xr mkswap 8 ,
+.Xr swapctl 8

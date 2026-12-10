@@ -1,0 +1,52 @@
+.Dd December 9, 2026
+.Dt ULIMIT 1
+.Os
+.Sh NAME
+.Nm ulimit
+.Nd show or set resource limits
+.Sh SYNOPSIS
+.Nm
+.Op Fl a
+.Nm
+.Fl c
+.Op Ar blocks | Cm unlimited
+.Nm
+.Fl n
+.Nm
+.Fl s
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+With no arguments, or with
+.Fl c
+alone, it prints the largest core dump the programs started from this shell
+may write, in 512-byte blocks.
+It is 0 when the shell starts, so no core dumps are written until it is raised.
+.Bl -tag -width Ds
+.It Fl a
+Print every limit.
+.It Fl c Ar blocks | Cm unlimited
+Set the core dump limit for the programs this shell starts from now on.
+A program whose core would be larger writes none.
+.It Fl n
+Print how many files a program may have open at once.
+.It Fl s
+Print the stack size in kilobytes.
+.El
+.Pp
+A program can lower or raise its own core dump limit with
+.Fn setrlimit RLIMIT_CORE .
+.Sh EXIT STATUS
+0, 1 if the number is not valid, or 2 for a usage mistake.
+.Sh EXAMPLES
+Turn core dumps on, run a program that crashes and look at the core:
+.Bd -literal -offset indent
+$ ulimit -c unlimited
+$ ./crash
+crash: core dumped to /cores/core.42
+$ gdb ./crash /cores/core.42
+.Ed
+.Sh SEE ALSO
+.Xr gdb 1 ,
+.Xr sh 1 ,
+.Xr core 5

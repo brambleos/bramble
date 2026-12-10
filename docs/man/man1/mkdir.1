@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt MKDIR 1
+.Os
+.Sh NAME
+.Nm mkdir
+.Nd make directories
+.Sh SYNOPSIS
+.Nm
+.Op Fl pv
+.Ar dir ...
+.Sh DESCRIPTION
+.Nm
+creates each
+.Ar dir .
+.Bl -tag -width Ds
+.It Fl p , Fl -parents
+Create missing parent directories too, and do not complain about a directory
+that is already there.
+.It Fl v
+Accepted for compatibility; nothing is printed.
+.El
+.Pp
+New directories belong to the user and have mode 755.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ mkdir -p ~/src/hello
+.Sh SEE ALSO
+.Xr chmod 1 ,
+.Xr rmdir 1

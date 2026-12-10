@@ -2,6 +2,7 @@ use super::{
     Data, DeviceInfo, EpKind, Endpoint, Error, Host, HubParams, MAX_ENDPOINTS, NONE, Poll, RootPort, Setup, Speed,
 };
 use crate::{dma, mailbox, println, timer};
+use alloc::collections::VecDeque;
 
 const MAX_CHANNELS: usize = 8;
 const CHANNEL_BUF: usize = 1024;
@@ -77,6 +78,7 @@ const INT_XACT: u32 = 1 << 7;
 const INT_ERRORS: u32 = INT_AHB_ERROR | (0xF << 7);
 
 const TYPE_CONTROL: u32 = 0;
+const TYPE_ISOC: u32 = 1;
 const TYPE_BULK: u32 = 2;
 const TYPE_INTERRUPT: u32 = 3;
 const PID_DATA0: u32 = 0;
@@ -94,6 +96,11 @@ const PIPE_ERRORS: u8 = 4;
 const MAX_PACKETS: usize = 1023;
 const MAX_SEGMENT: usize = 64 << 10;
 const BULK_ERRORS: u8 = 3;
+const ISO_BUF: usize = 16 << 10;
+const ISO_SLOTS: usize = 64;
+const FRAME_MASK: u32 = 0x3FFF;
+const INT_FRAME_OVERRUN: u32 = 1 << 9;
+pub const SPLIT_ISO_MAX: usize = 188;
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -130,11 +137,37 @@ struct Pipe {
     xfer: Option<Xfer>,
 }
 
+struct Iso {
+    ch: usize,
+    buf: usize,
+    head: usize,
+    queue: VecDeque<(usize, usize)>,
+    busy: bool,
+    started: u32,
+    step: u32,
+    due: Option<u32>,
+    sent: u64,
+    underruns: u32,
+    missed: u32,
+    errors: u32,
+}
+
+impl Iso {
+    fn place(&mut self, len: usize) -> usize {
+        let len = len.next_multiple_of(4);
+        let at = if self.head + len > ISO_BUF { 0 } else { self.head };
+        self.head = at + len;
+        at
+    }
+}
+
 pub struct Dwc2 {
     base: usize,
     channels: usize,
     bufs: [usize; MAX_CHANNELS],
     pipes: [Option<Pipe>; MAX_CHANNELS],
+    iso: Option<Iso>,
+    iso_buf: usize,
 }
 
 impl Dwc2 {
@@ -163,7 +196,7 @@ impl Dwc2 {
         if let Err(e) = mailbox::power_on(mailbox::POWER_USB) {
             println!("usb: asking the firmware to power USB: {e}; trying the controller anyway");
         }
-        let mut hc = Self { base, channels: 0, bufs: [0; MAX_CHANNELS], pipes: [None; MAX_CHANNELS] };
+        let mut hc = Self { base, channels: 0, bufs: [0; MAX_CHANNELS], pipes: [None; MAX_CHANNELS], iso: None, iso_buf: 0 };
         if hc.read(GSNPSID) >> 16 != 0x4F54 {
             return Err("no DWC2 controller found");
         }
@@ -576,9 +609,26 @@ impl Host for Dwc2 {
                 _ => (1u64 << (ep.interval.clamp(1, 16) - 1)) * MICROFRAME_US,
             };
             let mps = ep.mps.clamp(1, CHANNEL_BUF as u16);
-            let kind = if ep.kind == EpKind::Interrupt { TYPE_INTERRUPT } else { TYPE_BULK };
+            let kind = match ep.kind {
+                EpKind::Interrupt => TYPE_INTERRUPT,
+                EpKind::IsochOut => TYPE_ISOC,
+                _ => TYPE_BULK,
+            };
+            if ep.kind == EpKind::IsochOut {
+                if self.iso_buf == 0 {
+                    self.iso_buf = dma::alloc(ISO_BUF, 64).ok_or(Error::NoResources)?;
+                }
+                let f0 = self.frame();
+                timer::delay_ms(4);
+                let micro_root = self.frame().wrapping_sub(f0) & FRAME_MASK > 12;
+                let step = match dev.speed {
+                    Speed::High => 1u32 << (ep.interval.clamp(1, 16) - 1).min(12),
+                    _ => ep.interval.clamp(1, 255) as u32 * if micro_root { 8 } else { 1 },
+                };
+                self.iso = Some(Iso { ch, buf: self.iso_buf, head: 0, queue: VecDeque::new(), busy: false, started: 0, step, due: None, sent: 0, underruns: 0, missed: 0, errors: 0 });
+            }
             self.pipes[ch] = Some(Pipe {
-                target: Self::target(dev, ep.number, kind, ep.kind != EpKind::BulkOut, mps),
+                target: Self::target(dev, ep.number, kind, matches!(ep.kind, EpKind::Interrupt | EpKind::BulkIn), mps),
                 owner: dev.index,
                 interval: timer::us_to_ticks(interval_us.max(MIN_POLL_US)),
                 next_due: 0,
@@ -700,25 +750,130 @@ impl Host for Dwc2 {
     }
 
     fn service(&mut self) -> bool {
+        self.iso_kick();
         false
     }
 
-    fn next_wake(&self, _now: u64) -> Option<u64> {
-        self.pipes
+    fn next_wake(&self, now: u64) -> Option<u64> {
+        let pipes = self
+            .pipes
             .iter()
             .flatten()
             .filter(|p| p.target.kind == TYPE_INTERRUPT)
             .map(|p| if p.started.is_some() { p.check_at } else { p.next_due })
-            .min()
+            .min();
+        let iso = self.iso.as_ref().filter(|q| !q.queue.is_empty()).map(|_| now + timer::us_to_ticks(MICROFRAME_US * 4));
+        match (pipes, iso) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn iso_space(&mut self, pipe: u8) -> Option<(usize, usize)> {
+        self.iso_kick();
+        let q = self.iso.as_ref().filter(|q| q.ch == pipe as usize)?;
+        let mps = self.pipes[q.ch]?.target.mps as usize;
+        let bytes: usize = q.queue.iter().map(|e| e.1.next_multiple_of(4)).sum();
+        let by_bytes = ISO_BUF.saturating_sub(bytes + 2 * mps) / mps.max(1);
+        Some((ISO_SLOTS.saturating_sub(q.queue.len()).min(by_bytes), q.queue.len()))
+    }
+
+    fn iso_send(&mut self, pipe: u8, data: &[u8]) -> Result<(), Error> {
+        let mps = self.pipes.get(pipe as usize).copied().flatten().filter(|p| p.target.kind == TYPE_ISOC).ok_or(Error::Gone)?.target.mps as usize;
+        let q = self.iso.as_mut().filter(|q| q.ch == pipe as usize).ok_or(Error::Gone)?;
+        if data.len() > mps || q.queue.len() >= ISO_SLOTS {
+            return Err(Error::NoResources);
+        }
+        let at = q.place(data.len());
+        dma::copy_in(q.buf + at, data);
+        q.queue.push_back((at, data.len()));
+        self.iso_kick();
+        Ok(())
+    }
+
+    fn iso_stop(&mut self, pipe: u8) {
+        let Some(q) = self.iso.as_mut().filter(|q| q.ch == pipe as usize) else { return };
+        let busy = q.busy;
+        q.queue.clear();
+        q.busy = false;
+        q.head = 0;
+        q.due = None;
+        if busy {
+            self.abort(pipe as usize);
+        }
+    }
+
+    fn iso_report(&self, pipe: u8) -> Option<(u32, u32, u32)> {
+        self.iso.as_ref().filter(|q| q.ch == pipe as usize).map(|q| (q.underruns, q.missed, q.errors))
+    }
+
+    fn iso_limit(&self, dev: &DeviceInfo) -> Option<usize> {
+        dev.tt.map(|_| SPLIT_ISO_MAX)
     }
 }
 
 impl Dwc2 {
+    fn iso_kick(&mut self) {
+        let Some(mut q) = self.iso.take() else { return };
+        let Some(p) = self.pipes[q.ch] else { return };
+        let ch = q.ch;
+        let frame = self.frame();
+        if q.busy {
+            let status = self.read(self.channel(ch, HCINT));
+            if status & INT_HALTED == 0 {
+                if frame.wrapping_sub(q.started) & FRAME_MASK > 2 * q.step + 8 {
+                    self.abort(ch);
+                    q.missed += 1;
+                } else {
+                    self.iso = Some(q);
+                    return;
+                }
+            } else if status & INT_COMPLETE == 0 {
+                if status & INT_FRAME_OVERRUN != 0 {
+                    q.missed += 1;
+                } else {
+                    q.errors += 1;
+                }
+            }
+            q.queue.pop_front();
+            q.busy = false;
+            q.sent += 1;
+            if q.queue.is_empty() {
+                q.underruns += 1;
+                q.head = 0;
+                q.due = None;
+            }
+        }
+        if let Some(&(at, len)) = q.queue.front() {
+            let due = q.due.unwrap_or(frame);
+            let ahead = due.wrapping_sub(frame) & FRAME_MASK;
+            let late = ahead > FRAME_MASK / 2;
+            let t = p.target;
+            let micro = t.split.is_some() && frame & 7 >= 5;
+            if (late || ahead == 0) && !micro {
+                let due = if late && frame.wrapping_sub(due) & FRAME_MASK > 2 * q.step {
+                    q.missed += 1;
+                    frame
+                } else {
+                    due
+                };
+                self.start_at(ch, &t, PID_DATA0, q.buf + at, len, 1, false, (frame + 1) & 1 == 1);
+                q.busy = true;
+                q.started = frame;
+                q.due = Some(due.wrapping_add(q.step) & FRAME_MASK);
+            }
+        }
+        self.iso = Some(q);
+    }
+
     fn release_pipes(&mut self, owner: u8) {
         for ch in 0..MAX_CHANNELS {
             if let Some(p) = self.pipes[ch].filter(|p| p.owner == owner) {
-                if p.started.is_some() || p.xfer.is_some() {
+                if p.started.is_some() || p.xfer.is_some() || self.iso.as_ref().is_some_and(|q| q.ch == ch && q.busy) {
                     self.abort(ch);
+                }
+                if self.iso.as_ref().is_some_and(|q| q.ch == ch) {
+                    self.iso = None;
                 }
                 self.pipes[ch] = None;
             }

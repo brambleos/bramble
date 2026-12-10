@@ -80,7 +80,7 @@ def main():
                 ("printf 'wrongpass\\nnewroot99\\nnewroot99\\n' | passwd", "passwd: that is not the current password, so nothing was changed", "a wrong current password was accepted"),
                 ("printf 'root\\nnewroot99\\nnewroot99\\n' | passwd", "passwd: the password for root was changed", "root's password was not changed"),
                 ("grep -c : /etc/passwd", "\r\n2\r\n", "/etc/passwd does not list exactly root and alice"),
-                ("grep alice /etc/passwd", "alice:x:1000:1000:alice:/home/alice:/bin/sh", "/etc/passwd does not list alice"),
+                ("grep alice /etc/passwd", "alice:x:1000:1000:alice:/home/alice:/bin/zsh", "/etc/passwd does not list alice"),
                 ("ls -ld /home/alice", "alice", "/home/alice is not owned by alice"),
                 ("echo from root > /home/alice/hello.txt; cat /home/alice/hello.txt", "from root", "root cannot write in alice's home folder"),
             ]

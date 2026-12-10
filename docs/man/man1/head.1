@@ -1,0 +1,50 @@
+.Dd December 9, 2026
+.Dt HEAD 1
+.Os
+.Sh NAME
+.Nm head
+.Nd print the first lines
+.Sh SYNOPSIS
+.Nm
+.Op Fl qv
+.Op Fl n Oo Cm - Oc Ns Ar count | Fl c Oo Cm - Oc Ns Ar bytes | Fl Ns Ar count
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the first 10 lines of each
+.Ar file ,
+or of the standard input.
+A count may end in
+.Cm k
+(times 1024) or
+.Cm M
+(times 1048576).
+.Bl -tag -width Ds
+.It Fl n Ar count , Fl Ns Ar count
+Print the first
+.Ar count
+lines; with a leading
+.Sq - ,
+everything except the last
+.Ar count
+lines.
+.It Fl c Ar bytes
+Count bytes instead of lines, the same way.
+.It Fl q
+Never print headers.
+.It Fl v
+Always print headers.
+.El
+.Pp
+With more than one
+.Ar file ,
+each is headed by
+.Dq ==> name <== .
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ head -3 /etc/passwd
+.Dl $ head -n -1 list.txt
+.Sh SEE ALSO
+.Xr cat 1 ,
+.Xr tail 1

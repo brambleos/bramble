@@ -1,0 +1,88 @@
+.Dd December 9, 2026
+.Dt LS 1
+.Os
+.Sh NAME
+.Nm ls
+.Nd list directory contents
+.Sh SYNOPSIS
+.Nm
+.Op Fl aAdFhlrRSt1C
+.Op Ar path ...
+.Sh DESCRIPTION
+.Nm
+lists each
+.Ar path :
+the contents of a directory, or the name of any other file.
+With no
+.Ar path
+it lists the working directory.
+Names are sorted alphabetically and set in columns that fit the terminal;
+when the output goes to a pipe or a file there is one name per line.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl a , Fl -all
+Include names that begin with a dot, and the
+.Pa \&.
+and
+.Pa ..
+entries.
+.It Fl A , Fl -almost-all
+Include names that begin with a dot, except the
+.Pa \&.
+and
+.Pa ..
+entries.
+.It Fl C
+Set names in columns even when the output is not a terminal.
+.It Fl d , Fl -directory
+List directories themselves rather than their contents.
+.It Fl F
+Mark directories with
+.Ql / ,
+executable files with
+.Ql *
+and, outside the long format, symbolic links with
+.Ql @ .
+.It Fl h , Fl -human-readable
+With
+.Fl l ,
+give sizes in K, M and G.
+.It Fl l
+Long format: mode, link count, owner, group, size in bytes,
+modification time and name, with
+.Ql -> target
+after a symbolic link.
+A directory listing starts with the total size in kilobytes.
+.It Fl R , Fl -recursive
+List subdirectories recursively.
+.It Fl r , Fl -reverse
+Reverse the sort order.
+.It Fl S
+Sort by size, largest first.
+.It Fl t
+Sort by modification time, newest first.
+.It Fl 1
+One name per line.
+.El
+.Pp
+When more than one
+.Ar path
+is given, or with
+.Fl R ,
+each directory listing is headed by its name.
+.Sh EXIT STATUS
+.Ex -std
+It is 2 when a
+.Ar path
+cannot be found or a directory cannot be read.
+.Sh EXAMPLES
+List everything in the home folder, newest first, with sizes in K and M:
+.Pp
+.Dl $ ls -lath ~
+.Sh SEE ALSO
+.Xr du 1 ,
+.Xr find 1 ,
+.Xr stat 1 ,
+.Xr tree 1 ,
+.Xr hier 7

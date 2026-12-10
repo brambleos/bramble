@@ -1,0 +1,46 @@
+.Dd December 9, 2026
+.Dt UNAME 1
+.Os
+.Sh NAME
+.Nm uname ,
+.Nm arch
+.Nd print system information
+.Sh SYNOPSIS
+.Nm uname
+.Op Fl aimnoprsv
+.Nm arch
+.Sh DESCRIPTION
+.Nm uname
+prints the fields chosen by its options, in this order, separated by spaces;
+with no option it prints the system name.
+.Bl -tag -width Ds
+.It Fl a
+The system name, host name, release, version, machine and operating system.
+.It Fl s
+The system name,
+.Ql Bramble .
+.It Fl n
+The host name.
+.It Fl r
+The release, the Bramble version.
+.It Fl v
+The version of the build.
+.It Fl m , Fl p
+The machine,
+.Ql aarch64 .
+.It Fl i
+The board, such as
+.Ql Raspberry Pi 5
+or
+.Ql QEMU virt .
+.It Fl o
+The operating system,
+.Ql Bramble .
+.El
+.Pp
+.Nm arch
+prints the machine,
+.Ql aarch64 .
+.Sh SEE ALSO
+.Xr hostname 1 ,
+.Xr bramble 7

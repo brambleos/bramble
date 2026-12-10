@@ -21,6 +21,8 @@ static TABLE_OF: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORE
 static RUNNERS: AtomicUsize = AtomicUsize::new(0);
 static WORK: AtomicU64 = AtomicU64::new(0);
 static CORE_WORK: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+static FINISHED_SLICES: AtomicU64 = AtomicU64::new(0);
+static LOCAL: AtomicBool = AtomicBool::new(false);
 
 const IDLE: u32 = 0;
 const POSTED: u32 = 1;
@@ -92,6 +94,7 @@ pub fn start() {
     for (core, table) in TABLE_OF.iter().enumerate().skip(1) {
         table.store(mmu::make_core_table(core), Ordering::Release);
     }
+    crate::irq::enable(crate::irq::Source::Wake);
     let entry = _secondary as *const () as usize as u64;
     let mut asked = 1;
     for core in 1..MAX_CORES {
@@ -108,10 +111,6 @@ pub fn start() {
     println!("smp: {} of {} cores online, {} run apps", online(), asked, runners());
 }
 
-pub fn work_ticks() -> u64 {
-    WORK.load(Ordering::Relaxed)
-}
-
 pub fn core_work(core: usize) -> u64 {
     CORE_WORK.get(core).map_or(0, |w| w.load(Ordering::Relaxed))
 }
@@ -124,6 +123,9 @@ fn add_work(core: usize, ticks: u64) {
 }
 
 pub fn rest(wake: u64) {
+    if crate::fiber::rest(wake) {
+        return;
+    }
     let start = timer::now();
     if start >= wake {
         return;
@@ -133,8 +135,44 @@ pub fn rest(wake: u64) {
     timer::add_idle(timer::now().saturating_sub(start));
 }
 
+pub fn finished() -> u64 {
+    FINISHED_SLICES.load(Ordering::Acquire)
+}
+
+pub fn waiting() -> bool {
+    SLOTS.iter().skip(1).any(|s| s.state.load(Ordering::Acquire) != IDLE)
+}
+
 pub fn runners() -> usize {
     RUNNERS.load(Ordering::Acquire).count_ones() as usize
+}
+
+pub fn runner_mask() -> u64 {
+    RUNNERS.load(Ordering::Acquire) as u64
+}
+
+pub fn usable() -> u64 {
+    1 | runner_mask()
+}
+
+pub fn free(mask: u64) -> bool {
+    let mask = runner_mask() & mask;
+    (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].state.load(Ordering::Acquire) == IDLE)
+}
+
+fn finished_any(mask: u64) -> bool {
+    SLOTS.iter().enumerate().skip(1).any(|(c, s)| mask & (1 << c) != 0 && s.state.load(Ordering::SeqCst) == FINISHED)
+}
+
+pub fn run_local(task: &mut Task, deadline: u64, mine: u64) -> (Trap, bool) {
+    if !SLOTS.iter().skip(1).any(|s| s.state.load(Ordering::Relaxed) == POSTED) {
+        return (task.run_until(deadline), false);
+    }
+    LOCAL.store(true, Ordering::SeqCst);
+    let trap = if finished_any(mine) { Trap::Irq } else { task.run_until(deadline) };
+    LOCAL.store(false, Ordering::SeqCst);
+    let cut = matches!(trap, Trap::Irq) && finished_any(mine) && timer::now() < deadline;
+    (trap, cut)
 }
 
 fn signal() {
@@ -142,7 +180,7 @@ fn signal() {
 }
 
 pub fn post(task: &mut Task, deadline: u64) -> Option<usize> {
-    let mask = RUNNERS.load(Ordering::Acquire);
+    let mask = RUNNERS.load(Ordering::Acquire) as u64 & task.affinity();
     let free = |c: &usize| mask & (1 << c) != 0 && SLOTS[*c].state.load(Ordering::Acquire) == IDLE;
     let home = task.space_id();
     let core = (1..MAX_CORES).filter(free).find(|&c| crate::task::window(c) == home).or_else(|| (1..MAX_CORES).find(free))?;
@@ -206,7 +244,11 @@ fn run(slot: &Slot) {
         Trap::Fault(k) => k + 2,
     };
     slot.trap.store(code, Ordering::Relaxed);
-    slot.state.store(FINISHED, Ordering::Release);
+    slot.state.store(FINISHED, Ordering::SeqCst);
+    FINISHED_SLICES.fetch_add(1, Ordering::AcqRel);
+    if LOCAL.load(Ordering::SeqCst) {
+        crate::irq::wake_main();
+    }
     signal();
 }
 

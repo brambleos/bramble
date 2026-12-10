@@ -1,0 +1,12 @@
+[package]
+name = "iconsheet"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+bramble-draw = { path = "../../sdk/crates/bramble-draw" }
+
+[profile.release]
+opt-level = 3

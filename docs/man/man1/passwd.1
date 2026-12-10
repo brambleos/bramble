@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt PASSWD 1
+.Os
+.Sh NAME
+.Nm passwd
+.Nd change a password
+.Sh SYNOPSIS
+.Nm
+.Op Ar user
+.Sh DESCRIPTION
+.Nm
+changes your password: it asks for the current one, then twice for the new one.
+Root may name another
+.Ar user
+and set their password without the current one.
+.Pp
+A password has 8 or more printable ASCII characters.
+When the standard input is a pipe, the password lines are read from it.
+A wrong current password is answered after a two-second wait.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/accounts
+on the SD card: the accounts and their password hashes.
+Without a writable card, the change lasts until the next restart.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if nothing was changed, 2 for a usage error.
+.Sh SEE ALSO
+.Xr adduser 8 ,
+.Xr sudo 8

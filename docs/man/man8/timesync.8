@@ -1,0 +1,29 @@
+.Dd December 9, 2026
+.Dt TIMESYNC 8
+.Os
+.Sh NAME
+.Nm timesync
+.Nd set the clock from a time server
+.Sh SYNOPSIS
+.Nm
+.Op Ar server Ns Op : Ns Ar port
+.Sh DESCRIPTION
+.Nm
+asks
+.Ar server ,
+by default
+.Ql pool.ntp.org ,
+for the time over SNTP, sets the clock and prints the new time in UTC and how
+far the clock moved.
+Only root may set the clock.
+.Pp
+Bramble also does this by itself with
+.Ql pool.ntp.org
+once it has a network address, and again every six hours.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ timesync
+.Dl $ timesync 192.168.1.1
+.Sh SEE ALSO
+.Xr date 1

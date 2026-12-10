@@ -1,0 +1,29 @@
+.Dd December 9, 2026
+.Dt ID 1
+.Os
+.Sh NAME
+.Nm id
+.Nd print the user and group ids
+.Sh SYNOPSIS
+.Nm
+.Op Fl Ggnru
+.Sh DESCRIPTION
+.Nm
+prints the user id, group id and groups of the current user, with names.
+.Bl -tag -width Ds
+.It Fl u
+Print only the user id.
+.It Fl g , Fl G
+Print only the group id.
+.It Fl n
+With
+.Fl u
+or
+.Fl g ,
+print the name instead of the number.
+.It Fl r
+Accepted for compatibility.
+.El
+.Sh SEE ALSO
+.Xr groups 1 ,
+.Xr whoami 1

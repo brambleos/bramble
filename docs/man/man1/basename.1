@@ -1,0 +1,26 @@
+.Dd December 9, 2026
+.Dt BASENAME 1
+.Os
+.Sh NAME
+.Nm basename
+.Nd strip the directory and suffix from a name
+.Sh SYNOPSIS
+.Nm
+.Ar name
+.Op Ar suffix
+.Sh DESCRIPTION
+.Nm
+prints the last part of
+.Ar name ,
+after trailing slashes are removed.
+If
+.Ar suffix
+is given and the last part ends with it, but is not all of it, the suffix is
+removed too.
+The name is not looked up; it is only text.
+.Sh EXAMPLES
+.Dl $ basename /usr/share/man/man1/ls.1 .1
+.Dl ls
+.Sh SEE ALSO
+.Xr dirname 1 ,
+.Xr realpath 1

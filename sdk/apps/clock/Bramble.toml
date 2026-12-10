@@ -1,0 +1,8 @@
+name = "clock"
+title = "Clock"
+version = "1.0.0"
+permissions = ["window", "home"]
+icon = "icon.png"
+instances = "one"
+group = "Utilities"
+removable = false

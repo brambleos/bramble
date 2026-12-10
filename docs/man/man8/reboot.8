@@ -1,0 +1,57 @@
+.Dd December 9, 2026
+.Dt REBOOT 8
+.Os
+.Sh NAME
+.Nm reboot ,
+.Nm halt ,
+.Nm poweroff
+.Nd restart or shut down
+.Sh SYNOPSIS
+.Nm reboot
+.Nm halt
+.Nm poweroff
+.Sh DESCRIPTION
+.Nm reboot
+restarts Bramble.
+.Nm halt
+and
+.Nm poweroff
+shut it down.
+The power key, the
+.Sy Restart
+and
+.Sy Shut Down
+items in the Apple menu and the buttons on the login screen do the same.
+.Pp
+Shutting down goes in steps, shown with a progress bar on the desktop and
+as
+.Ql shutdown:
+lines on the serial console:
+.Bl -enum
+.It
+.Xr launchd 8
+stops its jobs in reverse dependency order, each with its own
+.Cm ExitTimeOut ;
+the kernel waits up to 45 seconds for it.
+.It
+Every other process gets SIGTERM, and every app with windows is asked to
+quit.
+.It
+Up to 5 seconds later, whatever is still running gets SIGKILL.
+.It
+Drives other than the SD card are unmounted, every file system is saved and
+every disk is flushed.
+.It
+The computer restarts or turns off.
+.El
+.Pp
+On the desktop the power key asks first; at the login screen and on a
+console it shuts down at once.
+Only root may use the commands; others can use
+.Xr sudo 8
+or the Apple menu.
+.Sh EXIT STATUS
+0, or 1 when not run as root.
+.Sh SEE ALSO
+.Xr launchd 8 ,
+.Xr sync 8

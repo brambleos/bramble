@@ -1,0 +1,55 @@
+.Dd December 9, 2026
+.Dt BLUETOOTH 8
+.Os
+.Sh NAME
+.Nm bluetooth
+.Nd show, find, pair and connect Bluetooth keyboards and mice
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm on | off | scan | devices
+.Nm
+.Cm connect | disconnect | forget
+.Ar address
+.Sh DESCRIPTION
+.Nm
+controls the Bluetooth radio built into the Raspberry Pi 3B and Pi 5.
+Keyboards and mice, both classic and Bluetooth Low Energy, work once
+connected.
+.Bl -tag -width Ds
+.It Cm status
+Print whether Bluetooth is on, the controller and its address.
+This is the default.
+.It Cm on , Cm off
+Turn the radio on or off.
+.It Cm scan
+Search for 10 seconds and list the devices found.
+Put the device in pairing mode first.
+.It Cm devices
+List the paired devices and whether each is connected.
+.It Cm connect Ar address
+Pair with the device if needed, then connect.
+If the device asks for a passkey or shows a number to confirm,
+.Nm
+prompts for it.
+.It Cm disconnect Ar address
+Disconnect the device but keep the pairing.
+.It Cm forget Ar address
+Remove the pairing.
+.El
+.Pp
+Pairings belong to the user who made them and are kept in their home folder.
+All users' paired keyboards and mice work at the login window.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/Library/Bluetooth/devices
+the user's paired devices and their keys.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a usage error.
+.Sh EXAMPLES
+.Dl $ bluetooth scan
+.Dl $ bluetooth connect 00:1A:7D:DA:71:13
+.Sh SEE ALSO
+.Xr wifi 8

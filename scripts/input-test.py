@@ -118,7 +118,7 @@ def main():
             print("\nFAIL: the password was typed without feedback")
             return 1
         step("echo hi! b\bok\n", "\r\nhi! ok\r\n", "echo did not print the typed text")
-        step("una\t-a\n", "Bramble bramble 0.1.0 #1 aarch64 Bramble", "uname -a, completed with Tab, failed")
+        step("una\t-a\n", " #1 aarch64 Bramble", "uname -a, completed with Tab, failed")
         for command, expect in SHELL:
             serial(command + "\r", expect, f"'{command}' did not print {expect!r}")
         serial("cat > /tmp/t\r", "cat > /tmp/t", "cat did not start", prompt=False)

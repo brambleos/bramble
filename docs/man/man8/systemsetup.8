@@ -1,0 +1,69 @@
+.Dd December 9, 2026
+.Dt SYSTEMSETUP 8
+.Os
+.Sh NAME
+.Nm systemsetup
+.Nd show, set or list the time zone
+.Sh SYNOPSIS
+.Nm
+.Fl gettimezone
+.Nm
+.Fl settimezone Ar timezone
+.Nm
+.Fl listtimezones
+.Sh DESCRIPTION
+.Nm
+works with the time zone Bramble uses for the menu bar clock,
+.Xr date 1 ,
+.Xr ls 1 ,
+Files, the logs and the times in
+.Xr launchd.plist 5 .
+The zones come from the IANA time zone database, compiled into
+.Pa /usr/share/zoneinfo .
+.Bl -tag -width Ds
+.It Fl gettimezone
+Print the time zone.
+Anyone may do this.
+.It Fl settimezone Ar timezone
+Set the time zone, such as
+.Ql Europe/London
+or
+.Ql UTC ;
+root only.
+The choice is kept on the card in
+.Pa bramble/timezone
+and
+.Pa /etc/localtime
+points to the zone file.
+Programs started afterwards get it in
+.Ev TZ .
+.It Fl listtimezones
+List the time zones that can be set, one for each country and region, from
+.Pa /usr/share/zoneinfo/zone.tab ;
+root only.
+.El
+.Pp
+System Settings, Date & Time, sets the same zone.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev TZ
+Set for one command, as in
+.Ql TZ=Asia/Tokyo date ,
+it changes the zone for that command only.
+.El
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa /usr/share/zoneinfo
+compiled zone files
+.It Pa /etc/localtime
+link to the chosen zone file
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ systemsetup -gettimezone
+.Dl # systemsetup -settimezone Europe/Warsaw
+.Dl # systemsetup -listtimezones | grep Europe
+.Sh SEE ALSO
+.Xr date 1 ,
+.Xr timesync 8

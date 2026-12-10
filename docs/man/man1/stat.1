@@ -1,0 +1,22 @@
+.Dd December 9, 2026
+.Dt STAT 1
+.Os
+.Sh NAME
+.Nm stat
+.Nd show file details
+.Sh SYNOPSIS
+.Nm
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints, for each
+.Ar file :
+its name (and target, for a symbolic link), size, blocks and kind, inode
+number and link count, mode in octal and symbolic form, owner and group,
+and modification time in local time, with its offset from UTC.
+A symbolic link is described itself, not what it points to.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr file 1 ,
+.Xr ls 1

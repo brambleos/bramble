@@ -1,0 +1,23 @@
+.Dd December 9, 2026
+.Dt HEXDUMP 1
+.Os
+.Sh NAME
+.Nm hexdump
+.Nd print files as hex and text
+.Sh SYNOPSIS
+.Nm
+.Op Fl C
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints each
+.Ar file ,
+or the standard input, in the canonical form: a hexadecimal offset, 16 bytes in
+hexadecimal and the same bytes as text between bars, then the length.
+.Fl C
+asks for that form, which is the only one.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr od 1 ,
+.Xr xxd 1

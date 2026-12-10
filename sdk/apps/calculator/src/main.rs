@@ -1,5 +1,5 @@
 use bramble_gui::ui::{self, Fonts, Rect, rounded, text_centered};
-use bramble_gui::window::{self, CMD, Event, Key, Window};
+use bramble_gui::window::{self, CMD, Event, Key, NO_TITLE, SEAMLESS, Window};
 use bramble_gui::{Screen, rgb};
 
 const KEYS: [[&str; 4]; 5] = [["C", "±", "%", "÷"], ["7", "8", "9", "×"], ["4", "5", "6", "−"], ["1", "2", "3", "+"], ["0", "0", ".", "="]];
@@ -247,6 +247,7 @@ fn main() {
         eprintln!("calculator: cannot load the system fonts");
         std::process::exit(1);
     };
+    win.set_style(SEAMLESS | NO_TITLE);
     let mut calc = Calc { shown: String::from("0"), ..Calc::default() };
     while win.open {
         let Some(e) = win.next(-1) else { continue };

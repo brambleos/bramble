@@ -2,12 +2,13 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::wire::{be16, be32, transport_checksum};
-use super::{Error, Ip};
+use super::wire::{be16, be32, seg_checksum};
+use super::{Error, Ip6};
 use crate::timer;
 
 const SLOTS: usize = 16;
 const MSS: usize = 1460;
+const MSS6: usize = 1440;
 const RECV_CAP: usize = 65535;
 const SEND_CAP: usize = 64 << 10;
 const RTO_MIN_US: u64 = 200_000;
@@ -39,6 +40,21 @@ pub enum State {
     Closed,
 }
 
+pub struct Info {
+    pub state: State,
+    pub tries: u8,
+    pub rto_us: u64,
+    pub mss: usize,
+    pub unacked: usize,
+    pub retrans: u32,
+    pub srtt_us: u64,
+    pub rttvar_us: u64,
+    pub ssthresh: usize,
+    pub cwnd: usize,
+    pub snd_wnd: usize,
+    pub rcv_wnd: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct Handle {
     idx: usize,
@@ -51,7 +67,8 @@ pub enum Recv {
     Eof,
 }
 
-pub type Segment = (Ip, Ip, Vec<u8>);
+pub type Segment = (Ip6, Ip6, Vec<u8>);
+pub type End = (Ip6, u16);
 
 fn lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
@@ -63,6 +80,10 @@ fn le(a: u32, b: u32) -> bool {
 
 fn us(v: u64) -> u64 {
     timer::us_to_ticks(v)
+}
+
+fn mss_cap(remote: &Ip6) -> usize {
+    if super::ipv6::v4(remote).is_some() { MSS } else { MSS6 }
 }
 
 #[derive(Clone, Copy)]
@@ -80,13 +101,14 @@ struct Tcb {
     state: State,
     error: Option<Error>,
     released: bool,
-    local: Ip,
+    local: Ip6,
     lport: u16,
-    remote: Ip,
+    remote: Ip6,
     rport: u16,
     iss: u32,
     una: u32,
     nxt: u32,
+    max: u32,
     wnd: usize,
     rcv_nxt: u32,
     mss: usize,
@@ -102,6 +124,7 @@ struct Tcb {
     cwnd: usize,
     ssthresh: usize,
     dups: u8,
+    retrans: u32,
     rtt: Option<(u32, u64)>,
     srtt: u64,
     rttvar: u64,
@@ -129,10 +152,11 @@ impl Tcb {
         self.adv = wnd;
         s[14..16].copy_from_slice(&(wnd as u16).to_be_bytes());
         if syn {
-            s[20..24].copy_from_slice(&[2, 4, (MSS >> 8) as u8, MSS as u8]);
+            let mss = mss_cap(&self.remote);
+            s[20..24].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
         }
         s.extend_from_slice(data);
-        let c = transport_checksum(self.local, self.remote, 6, &s);
+        let c = seg_checksum(&self.local, &self.remote, 6, &s);
         s[16..18].copy_from_slice(&c.to_be_bytes());
         (self.local, self.remote, s)
     }
@@ -154,6 +178,9 @@ impl Tcb {
 
     fn sent_fin(&mut self) {
         self.fin_sent = true;
+        if lt(self.max, self.nxt.wrapping_add(1)) {
+            self.max = self.nxt.wrapping_add(1);
+        }
         self.state = match self.state {
             State::Established => State::FinWait1,
             State::CloseWait => State::LastAck,
@@ -163,6 +190,9 @@ impl Tcb {
 
     fn output(&mut self, now: u64, out: &mut Vec<Segment>, force_ack: bool, probe: bool) {
         if !matches!(self.state, State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck) {
+            if force_ack && self.state == State::FinWait2 {
+                out.push(self.ack());
+            }
             return;
         }
         let mut sent = false;
@@ -184,6 +214,9 @@ impl Tcb {
                 self.rtt = Some((seq.wrapping_add(n as u32), now));
             }
             self.nxt = self.nxt.wrapping_add(n as u32);
+            if lt(self.max, self.nxt) {
+                self.max = self.nxt;
+            }
             if fin {
                 self.sent_fin();
             }
@@ -218,7 +251,8 @@ impl Tcb {
     }
 
     fn on_ack(&mut self, ack: u32, window: usize, quiet: bool, now: u64, out: &mut Vec<Segment>) -> bool {
-        let max = self.nxt.wrapping_add(self.fin_sent as u32);
+        let sent = self.nxt.wrapping_add(self.fin_sent as u32);
+        let max = if lt(self.max, sent) { sent } else { self.max };
         if lt(max, ack) {
             out.push(self.ack());
             return false;
@@ -228,7 +262,11 @@ impl Tcb {
             let data = acked.min(self.send.len());
             self.send.drain(..data);
             self.una = self.una.wrapping_add(data as u32);
-            if self.fin_sent && acked > data {
+            if lt(self.nxt, self.una) {
+                self.nxt = self.una;
+            }
+            if acked > data && (self.fin_sent || self.fin_queued) {
+                self.fin_sent = true;
                 self.fin_acked = true;
             }
             if let Some((seq, at)) = self.rtt
@@ -247,6 +285,7 @@ impl Tcb {
             if quiet && self.in_flight() > 0 && window == self.wnd {
                 self.dups += 1;
                 if self.dups == 3 {
+                    self.retrans += 1;
                     let half = (self.in_flight() / 2).max(2 * self.mss);
                     self.ssthresh = half;
                     self.cwnd = half;
@@ -288,6 +327,7 @@ impl Tcb {
             }
             self.una = ack;
             self.nxt = ack;
+            self.max = ack;
             self.wnd = window;
             self.state = State::Established;
             self.tries = 0;
@@ -312,9 +352,10 @@ impl Tcb {
             }
             if flags & SYN != 0 && flags & ACK != 0 {
                 self.rcv_nxt = seq.wrapping_add(1);
-                self.mss = mss_option(options).map_or(536, |m| m.clamp(64, MSS));
+                self.mss = mss_option(options).map_or(536, |m| m.clamp(64, mss_cap(&self.remote)));
                 self.una = ack;
                 self.nxt = ack;
+                self.max = ack;
                 self.wnd = window;
                 self.state = State::Established;
                 self.tries = 0;
@@ -430,6 +471,7 @@ impl Tcb {
             return;
         }
         self.tries += 1;
+        self.retrans += 1;
         self.rto = (self.rto * 2).min(us(RTO_MAX_US));
         self.ssthresh = (self.in_flight() / 2).max(2 * self.mss);
         self.cwnd = self.mss;
@@ -469,6 +511,14 @@ struct Listener {
     port: u16,
     queue: VecDeque<Handle>,
     backlog: usize,
+    v4: bool,
+    v6: bool,
+}
+
+impl Listener {
+    fn takes(&self, port: u16, dst: &Ip6) -> bool {
+        self.port == port && if super::ipv6::v4(dst).is_some() { self.v4 } else { self.v6 }
+    }
 }
 
 pub struct Table {
@@ -498,46 +548,50 @@ impl Table {
         self.listeners.iter().any(|l| l.port == port) || self.slots.iter().flatten().any(|t| t.lport == port)
     }
 
-    pub fn listen(&mut self, port: u16, backlog: usize, rnd: u32) -> Result<u16, Error> {
+    pub fn listens(&self, port: u16) -> bool {
+        self.listeners.iter().any(|l| l.port == port)
+    }
+
+    pub fn listen(&mut self, port: u16, backlog: usize, rnd: u32, (v4, v6): (bool, bool)) -> Result<u16, Error> {
         let port = if port == 0 {
             let mut p = 49152 + (rnd % 16384) as u16;
             while self.port_used(p) {
                 p = if p == u16::MAX { 49152 } else { p + 1 };
             }
             p
-        } else if self.listeners.iter().any(|l| l.port == port) {
+        } else if self.listeners.iter().any(|l| l.port == port && (l.v4 && v4 || l.v6 && v6)) {
             return Err(Error::Busy);
         } else {
             port
         };
-        self.listeners.push(Listener { port, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS) });
+        self.listeners.push(Listener { port, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS), v4, v6 });
         Ok(port)
     }
 
-    pub fn unlisten(&mut self, port: u16, now: u64) {
-        let Some(at) = self.listeners.iter().position(|l| l.port == port) else { return };
+    pub fn unlisten(&mut self, port: u16, v6: bool, now: u64) {
+        let Some(at) = self.listeners.iter().position(|l| l.port == port && l.v6 == v6) else { return };
         let l = self.listeners.remove(at);
-        for h in l.queue {
-            self.release(h, now);
-        }
         for slot in self.slots.iter_mut() {
-            if slot.as_ref().is_some_and(|t| t.listener == port && t.state == State::SynReceived) {
+            if slot.as_ref().is_some_and(|t| t.listener == port && t.state == State::SynReceived && l.takes(port, &t.local)) {
                 *slot = None;
             }
         }
+        for h in l.queue {
+            self.release(h, now);
+        }
     }
 
-    pub fn accept(&mut self, port: u16) -> Option<Handle> {
-        self.listeners.iter_mut().find(|l| l.port == port)?.queue.pop_front()
+    pub fn accept(&mut self, port: u16, v6: bool) -> Option<Handle> {
+        self.listeners.iter_mut().find(|l| l.port == port && l.v6 == v6)?.queue.pop_front()
     }
 
-    pub fn pending(&self, port: u16) -> bool {
-        self.listeners.iter().any(|l| l.port == port && !l.queue.is_empty())
+    pub fn pending(&self, port: u16, v6: bool) -> bool {
+        self.listeners.iter().any(|l| l.port == port && l.v6 == v6 && !l.queue.is_empty())
     }
 
-    fn passive(&mut self, (src, sport): (Ip, u16), (dst, dport): (Ip, u16), h: &Header, now: u64, rnd: u32) {
-        let Some(l) = self.listeners.iter().find(|l| l.port == dport) else { return };
-        let half = self.slots.iter().flatten().filter(|t| t.listener == dport && t.state == State::SynReceived).count();
+    fn passive(&mut self, (src, sport): (Ip6, u16), (dst, dport): (Ip6, u16), h: &Header, now: u64, rnd: u32) {
+        let Some(l) = self.listeners.iter().find(|l| l.takes(dport, &dst)) else { return };
+        let half = self.slots.iter().flatten().filter(|t| t.listener == dport && t.state == State::SynReceived && l.takes(dport, &t.local)).count();
         if l.queue.len() + half >= l.backlog {
             return;
         }
@@ -557,9 +611,10 @@ impl Table {
             iss,
             una: iss,
             nxt: iss.wrapping_add(1),
+            max: iss.wrapping_add(1),
             wnd: h.window,
             rcv_nxt: h.seq.wrapping_add(1),
-            mss: mss_option(h.options).map_or(536, |m| m.clamp(64, MSS)),
+            mss: mss_option(h.options).map_or(536, |m| m.clamp(64, mss_cap(&src))),
             send: VecDeque::new(),
             recv: VecDeque::new(),
             fin_queued: false,
@@ -572,6 +627,7 @@ impl Table {
             cwnd: 10 * MSS,
             ssthresh: CWND_MAX,
             dups: 0,
+            retrans: 0,
             rtt: Some((iss.wrapping_add(1), now)),
             srtt: 0,
             rttvar: 0,
@@ -592,12 +648,27 @@ impl Table {
         self.slots.get_mut(h.idx)?.as_mut().filter(|t| t.generation == h.generation)
     }
 
-    pub fn connect(&mut self, local: Ip, remote: Ip, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
-        let Some(idx) = self.free_slot() else { return Err(Error::Busy) };
+    pub fn connect(&mut self, local: Ip6, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
         let mut lport = 49152 + (rnd % 16384) as u16;
         while self.port_used(lport) {
             lport = if lport == u16::MAX { 49152 } else { lport + 1 };
         }
+        self.connect_from(local, lport, remote, port, now, rnd)
+    }
+
+    pub fn connect_reserved(&mut self, local: Ip6, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
+        let mut lport = 600 + (rnd % 424) as u16;
+        for _ in 0..424 {
+            if !self.port_used(lport) {
+                return self.connect_from(local, lport, remote, port, now, rnd);
+            }
+            lport = if lport >= 1023 { 600 } else { lport + 1 };
+        }
+        Err(Error::Busy)
+    }
+
+    fn connect_from(&mut self, local: Ip6, lport: u16, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
+        let Some(idx) = self.free_slot() else { return Err(Error::Busy) };
         self.generation = self.generation.wrapping_add(1);
         let iss = rnd.rotate_left(13) ^ (now as u32);
         let mut t = Tcb {
@@ -613,6 +684,7 @@ impl Table {
             iss,
             una: iss,
             nxt: iss.wrapping_add(1),
+            max: iss.wrapping_add(1),
             wnd: 0,
             rcv_nxt: 0,
             mss: 536,
@@ -628,6 +700,7 @@ impl Table {
             cwnd: 10 * MSS,
             ssthresh: CWND_MAX,
             dups: 0,
+            retrans: 0,
             rtt: Some((iss.wrapping_add(1), now)),
             srtt: 0,
             rttvar: 0,
@@ -639,6 +712,25 @@ impl Table {
         t.timer = Some(now + t.rto);
         self.slots[idx] = Some(t);
         Ok(Handle { idx, generation: self.generation })
+    }
+
+    pub fn info(&self, h: Handle) -> Option<Info> {
+        let t = self.get(h)?;
+        let segs = |bytes: usize| bytes.div_ceil(t.mss.max(1));
+        Some(Info {
+            state: t.state,
+            tries: t.tries,
+            rto_us: timer::ticks_to_us(t.rto),
+            mss: t.mss,
+            unacked: segs(t.in_flight()),
+            retrans: t.retrans,
+            srtt_us: timer::ticks_to_us(t.srtt),
+            rttvar_us: timer::ticks_to_us(t.rttvar),
+            ssthresh: segs(t.ssthresh),
+            cwnd: segs(t.cwnd),
+            snd_wnd: t.wnd,
+            rcv_wnd: t.window(),
+        })
     }
 
     pub fn state(&self, h: Handle) -> Result<State, Error> {
@@ -723,8 +815,8 @@ impl Table {
         }
     }
 
-    pub fn input(&mut self, src: Ip, dst: Ip, seg: &[u8], now: u64, rnd: u32) {
-        if seg.len() < 20 || transport_checksum(src, dst, 6, seg) != 0 {
+    pub fn input(&mut self, src: Ip6, dst: Ip6, seg: &[u8], now: u64, rnd: u32) {
+        if seg.len() < 20 || seg_checksum(&src, &dst, 6, seg) != 0 {
             return;
         }
         let (sport, dport) = (be16(seg, 0), be16(seg, 2));
@@ -737,7 +829,7 @@ impl Table {
         }
         let header = Header { seq, ack, flags, window, options: &seg[20..off] };
         let at = self.slots.iter().position(|s| s.as_ref().is_some_and(|t| t.local == dst && t.lport == dport && t.remote == src && t.rport == sport));
-        if at.is_none() && flags & (SYN | ACK | RST) == SYN && self.listeners.iter().any(|l| l.port == dport) {
+        if at.is_none() && flags & (SYN | ACK | RST) == SYN && self.listeners.iter().any(|l| l.takes(dport, &dst)) {
             self.passive((src, sport), (dst, dport), &header, now, rnd);
             return;
         }
@@ -749,7 +841,7 @@ impl Table {
                 t.segment(&header, &seg[off..], now, &mut out);
                 if was == State::SynReceived && t.state != State::SynReceived && t.state != State::Closed {
                     let h = Handle { idx: i, generation: t.generation };
-                    if let Some(l) = self.listeners.iter_mut().find(|l| l.port == t.listener) {
+                    if let Some(l) = self.listeners.iter_mut().find(|l| l.takes(t.listener, &t.local)) {
                         t.released = false;
                         l.queue.push_back(h);
                     }
@@ -768,7 +860,7 @@ impl Table {
                     r[13] = RST | ACK;
                 }
                 r[12] = 5 << 4;
-                let c = transport_checksum(dst, src, 6, &r);
+                let c = seg_checksum(&dst, &src, 6, &r);
                 r[16..18].copy_from_slice(&c.to_be_bytes());
                 out.push((dst, src, r));
             }
@@ -777,8 +869,21 @@ impl Table {
         self.out = out;
     }
 
-    pub fn ends(&self, h: Handle) -> Option<((Ip, u16), (Ip, u16))> {
+    pub fn ends(&self, h: Handle) -> Option<((Ip6, u16), (Ip6, u16))> {
         self.get(h).map(|t| ((t.local, t.lport), (t.remote, t.rport)))
+    }
+
+    pub fn unreachable(&mut self, (local, lport): (Ip6, u16), (remote, rport): (Ip6, u16), e: Error) -> bool {
+        let found = self.slots.iter_mut().flatten().find(|t| t.state == State::SynSent && t.local == local && t.lport == lport && t.remote == remote && t.rport == rport);
+        found.map(|t| t.fail(e)).is_some()
+    }
+
+    pub fn connections(&self) -> Vec<(End, End, bool)> {
+        self.slots.iter().flatten().filter(|t| t.state != State::Closed).map(|t| ((t.local, t.lport), (t.remote, t.rport), t.listener == 0)).collect()
+    }
+
+    pub fn accepts(&self, (local, lport): (&Ip6, u16), (remote, rport): (&Ip6, u16)) -> bool {
+        self.listeners.iter().any(|l| l.takes(lport, local)) || self.slots.iter().flatten().any(|t| t.local == *local && t.lport == lport && t.remote == *remote && t.rport == rport)
     }
 
     pub fn queued(&self, h: Handle) -> usize {

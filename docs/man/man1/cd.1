@@ -1,0 +1,32 @@
+.Dd December 9, 2026
+.Dt CD 1
+.Os
+.Sh NAME
+.Nm cd
+.Nd change the working directory
+.Sh SYNOPSIS
+.Nm
+.Op Ar dir | Cm -
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+It makes
+.Ar dir
+the working directory, or the home folder
+.Pq Ev HOME
+when no
+.Ar dir
+is given.
+.Ql cd -
+goes back to the previous directory and prints its name.
+.Ev PWD
+and
+.Ev OLDPWD
+follow the change.
+.Sh EXIT STATUS
+0, or 1 if
+.Ar dir
+is not a directory or may not be entered.
+.Sh SEE ALSO
+.Xr pwd 1 ,
+.Xr sh 1

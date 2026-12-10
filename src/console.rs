@@ -273,10 +273,14 @@ pub fn screen_size() -> Option<(usize, usize)> {
     screen.active.then_some((screen.cols, screen.rows))
 }
 
-pub const TERMINALS: usize = 16;
+pub const TERMINALS: usize = 32;
+pub const DESKTOP_TERMINALS: usize = 16;
+static CLAIMED: AtomicU32 = AtomicU32::new(0);
+static DESK_CLAIMED: AtomicU32 = AtomicU32::new(0);
 const SINK_SCREEN: usize = 0;
 const SINK_LOG: usize = 1;
 const SINK_CAPTURE: usize = usize::MAX;
+const SINK_DMESG: usize = usize::MAX - 1;
 const CAPTURE_MAX: usize = 4 << 20;
 const TERM_OUT_MAX: usize = 4 << 20;
 const LOG_LEN: usize = 64 << 10;
@@ -302,6 +306,13 @@ impl Log {
             self.head = (self.head + 1) % LOG_LEN;
             self.full |= self.head == 0;
         }
+    }
+}
+
+pub fn log_line(s: &str) {
+    if let Some(mut log) = LOG.try_lock() {
+        log.push(s);
+        log.push("\n");
     }
 }
 
@@ -336,6 +347,33 @@ pub fn to_log() -> usize {
     SINK.swap(SINK_LOG, Ordering::Relaxed)
 }
 
+pub fn to_dmesg() -> usize {
+    SINK.swap(SINK_DMESG, Ordering::Relaxed)
+}
+
+struct Dmesg;
+
+impl Write for Dmesg {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if let Some(mut log) = LOG.try_lock() {
+            log.push(s);
+        }
+        Ok(())
+    }
+}
+
+pub fn capturing() -> bool {
+    SINK.load(Ordering::Relaxed) == SINK_CAPTURE
+}
+
+pub fn sink() -> usize {
+    SINK.load(Ordering::Relaxed)
+}
+
+pub fn swap_sink(next: usize) -> usize {
+    SINK.swap(next, Ordering::Relaxed)
+}
+
 pub fn capture() -> usize {
     CAPTURE.lock().clear();
     SINK.swap(SINK_CAPTURE, Ordering::Relaxed)
@@ -354,9 +392,55 @@ pub fn set_terminal_size(slot: usize, cols: usize, rows: usize) {
     TERM_SIZE[slot].store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
 }
 
+pub fn claim_terminal() -> Option<usize> {
+    let mut now = CLAIMED.load(Ordering::Relaxed);
+    loop {
+        let free = (0..TERMINALS - DESKTOP_TERMINALS).find(|i| now & (1 << i) == 0)?;
+        match CLAIMED.compare_exchange(now, now | (1 << free), Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                let slot = DESKTOP_TERMINALS + free;
+                discard_output(slot);
+                set_terminal_size(slot, 80, 24);
+                return Some(slot);
+            }
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+pub fn claim_desktop_terminal() -> Option<usize> {
+    let mut now = DESK_CLAIMED.load(Ordering::Relaxed);
+    loop {
+        let free = (0..DESKTOP_TERMINALS).find(|i| now & (1 << i) == 0)?;
+        match DESK_CLAIMED.compare_exchange(now, now | (1 << free), Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                discard_output(free);
+                set_terminal_size(free, 80, 24);
+                return Some(free);
+            }
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+pub fn release_terminal(slot: usize) {
+    if slot < DESKTOP_TERMINALS {
+        discard_output(slot);
+        DESK_CLAIMED.fetch_and(!(1 << slot), Ordering::AcqRel);
+    }
+    if (DESKTOP_TERMINALS..TERMINALS).contains(&slot) {
+        discard_output(slot);
+        CLAIMED.fetch_and(!(1 << (slot - DESKTOP_TERMINALS)), Ordering::AcqRel);
+    }
+}
+
 pub fn take_output(slot: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut outs = TERM_OUT.lock();
     (!outs[slot].is_empty()).then(|| core::mem::take(&mut outs[slot]))
+}
+
+pub fn output_len(slot: usize) -> usize {
+    TERM_OUT.lock()[slot].len()
 }
 
 pub fn discard_output(slot: usize) {
@@ -403,7 +487,7 @@ impl Write for TermWriter {
             out.extend_from_slice(s.as_bytes());
         }
         #[cfg(feature = "qemu")]
-        for b in s.bytes() {
+        for b in s.bytes().filter(|_| self.0 < DESKTOP_TERMINALS) {
             if b == b'\n' {
                 uart::putc(b'\r');
             }
@@ -411,6 +495,18 @@ impl Write for TermWriter {
         }
         Ok(())
     }
+}
+
+pub fn mirror(bytes: &[u8]) {
+    #[cfg(feature = "qemu")]
+    for &b in bytes {
+        if b == b'\n' {
+            uart::putc(b'\r');
+        }
+        uart::putc(b);
+    }
+    #[cfg(not(feature = "qemu"))]
+    let _ = bytes;
 }
 
 pub fn print(args: fmt::Arguments) {
@@ -427,6 +523,9 @@ pub fn print(args: fmt::Arguments) {
         SINK_CAPTURE => {
             let _ = Capture.write_fmt(args);
         }
+        SINK_DMESG => {
+            let _ = Dmesg.write_fmt(args);
+        }
         n => {
             let _ = TermWriter((n - 2) % TERMINALS).write_fmt(args);
         }
@@ -434,6 +533,9 @@ pub fn print(args: fmt::Arguments) {
 }
 
 pub fn clear() {
+    if SINK.load(Ordering::Relaxed) == SINK_DMESG {
+        return;
+    }
     if SINK.load(Ordering::Relaxed) == SINK_CAPTURE {
         let _ = Capture.write_str("\x1b[H\x1b[2J");
         return;

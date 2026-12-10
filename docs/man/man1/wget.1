@@ -1,0 +1,36 @@
+.Dd December 9, 2026
+.Dt WGET 1
+.Os
+.Sh NAME
+.Nm wget
+.Nd download a file over HTTP
+.Sh SYNOPSIS
+.Nm
+.Op Fl q
+.Op Fl O Ar file
+.Ar url
+.Sh DESCRIPTION
+.Nm
+downloads
+.Ar url
+over HTTP into the working directory, named after the last part of its path, or
+.Pa index.html .
+It reports the connection, the length and the speed.
+Redirects are followed, up to ten.
+HTTPS is not supported yet, and a file may be at most 64 MiB.
+.Bl -tag -width Ds
+.It Fl O Ar file
+Save to
+.Ar file ;
+.Ql -O -
+writes to the standard output.
+.It Fl q
+Print no progress.
+.El
+.Sh EXIT STATUS
+0 on success, 1 for a bad URL, 3 if the file could not be written, 4 for a
+network failure and 8 if the server answered with an error.
+.Sh EXAMPLES
+.Dl $ wget http://example.com/file.tar.gz
+.Sh SEE ALSO
+.Xr curl 1

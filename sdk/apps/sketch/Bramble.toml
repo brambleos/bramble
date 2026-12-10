@@ -3,3 +3,4 @@ title = "Sketch"
 version = "1.0.0"
 permissions = ["home", "window"]
 icon = "icon.png"
+removable = false

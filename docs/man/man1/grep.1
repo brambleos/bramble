@@ -1,0 +1,95 @@
+.Dd December 9, 2026
+.Dt GREP 1
+.Os
+.Sh NAME
+.Nm grep
+.Nd print lines that match a pattern
+.Sh SYNOPSIS
+.Nm
+.Op Fl cEFGhHiLlnqRrsvy
+.Op Fl e Ar pattern
+.Op Ar pattern
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the lines of each
+.Ar file ,
+or of the standard input, that match
+.Ar pattern .
+With
+.Fl e ,
+which may be repeated, the patterns come from the options and every operand
+is a file.
+A pattern with newlines in it is several patterns.
+A line is printed when any pattern matches it.
+.Pp
+Patterns are regular expressions with
+.Sq \&. ,
+.Sq * ,
+.Sq ^
+at the start,
+.Sq $
+at the end, bracket expressions such as
+.Ql [a-z]
+or
+.Ql [^[:digit:]] ,
+and
+.Sq \e
+to make the next character literal.
+.Ql \e+
+and
+.Ql \e?
+repeat once or more and at most once;
+with
+.Fl E
+they are written
+.Sq +
+and
+.Sq \&? .
+Groups, alternation and repeat counts are not supported.
+.Bl -tag -width Ds
+.It Fl c , Fl -count
+Print only the number of matching lines of each file.
+.It Fl E , Fl -extended-regexp
+Use extended regular expressions.
+.It Fl F , Fl -fixed-strings
+Match the patterns as plain text.
+.It Fl G
+Use basic regular expressions, the default.
+.It Fl h , Fl -no-filename
+Never put the file name before a line.
+.It Fl H , Fl -with-filename
+Always put the file name before a line.
+.It Fl i , Fl y , Fl -ignore-case
+Ignore case.
+.It Fl L , Fl -files-without-match
+Print only the names of files with no match.
+.It Fl l , Fl -files-with-matches
+Print only the names of files with a match.
+.It Fl n , Fl -line-number
+Put the line number before each line.
+.It Fl q , Fl -quiet
+Print nothing; stop at the first match.
+.It Fl R , Fl r , Fl -recursive
+Search directories recursively; with no
+.Ar file ,
+the working directory.
+.It Fl s
+Do not report files that cannot be read.
+.It Fl v , Fl -invert-match
+Select lines that do not match.
+.El
+.Pp
+With more than one file, or with
+.Fl r ,
+lines are prefixed by the file name.
+.Sh EXIT STATUS
+0 if a line was selected, 1 if none was, and 2 if a file could not be read or
+the pattern is not valid.
+.Sh EXAMPLES
+.Dl $ grep -rn TODO ~/src
+.Dl $ dmesg | grep -i usb
+.Sh SEE ALSO
+.Xr awk 1 ,
+.Xr find 1 ,
+.Xr sed 1

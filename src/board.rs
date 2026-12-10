@@ -12,6 +12,8 @@ const _: () = assert!(
 
 #[cfg(feature = "pi3")]
 mod consts {
+    pub const SOC: &str = "Broadcom BCM2837B0";
+    pub const BUILD: &str = "Pi 3";
     pub const PERIPHERAL_BASE: usize = 0x3F00_0000;
     pub const MAILBOX_BASE: usize = PERIPHERAL_BASE + 0xB880;
     pub const UART_BASE: usize = PERIPHERAL_BASE + 0x20_1000;
@@ -25,6 +27,8 @@ mod consts {
 
 #[cfg(feature = "pi4")]
 mod consts {
+    pub const SOC: &str = "Broadcom BCM2711";
+    pub const BUILD: &str = "Pi 4";
     pub const PERIPHERAL_BASE: usize = 0xFE00_0000;
     pub const MAILBOX_BASE: usize = PERIPHERAL_BASE + 0xB880;
     pub const PM_BASE: usize = PERIPHERAL_BASE + 0x10_0000;
@@ -43,6 +47,8 @@ mod consts {
 
 #[cfg(feature = "pi5")]
 mod consts {
+    pub const SOC: &str = "Broadcom BCM2712";
+    pub const BUILD: &str = "Pi 5";
     pub const PERIPHERAL_BASE: usize = 0x10_7C00_0000;
     pub const MAILBOX_BASE: usize = PERIPHERAL_BASE + 0x1_3880;
     pub const PM_BASE: usize = PERIPHERAL_BASE + 0x120_0000;
@@ -60,6 +66,8 @@ mod consts {
 
 #[cfg(feature = "virt")]
 mod consts {
+    pub const SOC: &str = "QEMU virt (Cortex-A72)";
+    pub const BUILD: &str = "virt test board";
     pub const UART_BASE: usize = 0x0900_0000;
     pub const GICD_BASE: usize = 0x0800_0000;
     pub const GICC_BASE: usize = 0x0801_0000;
@@ -67,6 +75,7 @@ mod consts {
     pub const PCIE_MMIO: u64 = 0x1000_0000;
     pub const RAM_START: u64 = 0x4000_0000;
     pub const RAM_SIZE: u64 = 512 << 20;
+    pub const RAM_MAX: u64 = 3 << 30;
     pub const DEVICE_RANGES: [(u64, u64); 1] = [(0, 0x4000_0000)];
 }
 
@@ -99,12 +108,14 @@ pub fn probe() -> Info {
         }
         Err(why) => (None, Some(why)),
     };
+    crate::v3d::probe(ram_end);
     Info { revision, ram_end, framebuffer, display_error }
 }
 
 #[cfg(feature = "virt")]
 pub fn probe() -> Info {
     let _ = FALLBACK_RAM_SIZE;
+    crate::v3d::probe(RAM_START + RAM_SIZE);
     Info { revision: 0, ram_end: RAM_START + RAM_SIZE, framebuffer: None, display_error: None }
 }
 
@@ -124,6 +135,10 @@ pub fn regions(info: &Info) -> [Region; MAX_REGIONS] {
     let (dma_start, dma_end) = dma::pool_range();
     regions[n] = Region { start: dma_start, end: dma_end, kind: Memory::NonCacheable };
     n += 1;
+    if let Some((start, end)) = crate::v3d::memory() {
+        regions[n] = Region { start, end, kind: Memory::NonCacheable };
+        n += 1;
+    }
     regions[n] = Region { start: RAM_START, end: info.ram_end, kind: Memory::Normal };
     regions
 }

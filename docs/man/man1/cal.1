@@ -1,0 +1,22 @@
+.Dd December 9, 2026
+.Dt CAL 1
+.Os
+.Sh NAME
+.Nm cal
+.Nd print a calendar of a month
+.Sh SYNOPSIS
+.Nm
+.Op Ar month year
+.Sh DESCRIPTION
+.Nm
+prints a calendar of the current month, or of
+.Ar month
+(1 to 12) of
+.Ar year ,
+with weeks starting on Sunday.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ cal 2 2028
+.Sh SEE ALSO
+.Xr date 1

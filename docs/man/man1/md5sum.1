@@ -1,0 +1,26 @@
+.Dd December 9, 2026
+.Dt MD5SUM 1
+.Os
+.Sh NAME
+.Nm md5sum
+.Nd print MD5 checksums
+.Sh SYNOPSIS
+.Nm
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the MD5 digest of each
+.Ar file ,
+or of the standard input, in hexadecimal, two spaces and the name.
+There is no
+.Fl c ;
+compare digests with
+.Xr grep 1
+or
+.Xr cmp 1 .
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr cksum 1 ,
+.Xr sha256sum 1 ,
+.Xr sha512sum 1

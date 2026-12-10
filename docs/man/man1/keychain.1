@@ -1,0 +1,43 @@
+.Dd December 9, 2026
+.Dt KEYCHAIN 1
+.Os
+.Sh NAME
+.Nm keychain
+.Nd list or forget the network passwords you saved
+.Sh SYNOPSIS
+.Nm
+.Op Cm list
+.Nm
+.Cm forget
+.Cm smb:// Ns Ar server
+.Op Ar user
+.Sh DESCRIPTION
+Passwords for SMB servers, saved by
+.Xr open 1
+or
+.Ql mount_smbfs -k ,
+are kept in your keychain, encrypted with a key made from your login password.
+.Bl -tag -width Ds
+.It Cm list
+Print each saved server and user, separated by a tab.
+Passwords are not shown.
+.It Cm forget Cm smb:// Ns Ar server Op Ar user
+Forget the passwords for
+.Ar server ,
+or only the one for
+.Ar user .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/Library/Keychains/network-shares
+the keychain.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if nothing was found or the keychain could not be read, 64 for
+a usage error.
+.Sh EXAMPLES
+.Dl $ keychain forget smb://nas.local alice
+.Sh SEE ALSO
+.Xr open 1 ,
+.Xr passwd 1 ,
+.Xr mount_smbfs 8

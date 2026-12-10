@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt DESKTOP 1
+.Os
+.Sh NAME
+.Nm desktop
+.Nd show the desktop's frame times, input delay and memory
+.Sh SYNOPSIS
+.Nm
+.Cm stats
+.Op Cm reset
+.Sh DESCRIPTION
+.Nm Cm stats
+prints how many frames the desktop has drawn since it started or was reset,
+whether the display engine or the CPU composites them, the time taken by
+frames, from input to the screen and to decode pictures, and how memory is
+divided between the kernel heap, display and device buffers and programs.
+.Pp
+.Nm Cm stats reset
+starts the counts again.
+.Sh EXIT STATUS
+0, or 2 for a usage error.
+.Sh SEE ALSO
+.Xr free 1 ,
+.Xr top 1 ,
+.Xr gpu 8

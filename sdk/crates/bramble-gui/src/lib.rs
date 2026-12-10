@@ -11,6 +11,7 @@ pub mod fs;
 pub mod image;
 pub mod keys;
 pub mod screen;
+pub mod sound;
 pub mod sys;
 pub mod term;
 pub mod ui;

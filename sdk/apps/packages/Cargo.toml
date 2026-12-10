@@ -1,0 +1,11 @@
+[package]
+name = "packages"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bramble-gui = { path = "../../crates/bramble-gui" }
+bramble-draw = { path = "../../crates/bramble-draw" }
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,46 @@
+.Dd December 9, 2026
+.Dt HTOP 1
+.Os
+.Sh NAME
+.Nm htop
+.Nd interactive process viewer
+.Sh SYNOPSIS
+.Nm
+.Op Fl C
+.Op Fl d Ar tenths
+.Op Fl u Ar user
+.Sh DESCRIPTION
+.Nm
+shows a meter for each CPU core and for memory, the load and running time, and
+a list of processes that can be scrolled, updated every 1.5 seconds.
+It needs a terminal; use
+.Ql top -b
+in pipes.
+.Bl -tag -width Ds
+.It Fl C
+Do not use colour.
+.It Fl d Ar tenths
+Update every
+.Ar tenths
+of a second.
+.It Fl u Ar user
+Show only the processes of
+.Ar user .
+.El
+.Pp
+While it runs:
+.Bl -tag -width Ds -compact
+.It Up , Down , Cm k , j , Page Up , Page Down , Home , End
+Move the selection.
+.It Cm P , M , T , N
+Sort by CPU use, memory, CPU time or process id.
+.It F6 , Cm > , \&.
+Sort by the next column.
+.It Cm q , F10
+Quit.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr ps 1 ,
+.Xr top 1

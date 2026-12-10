@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt OD 1
+.Os
+.Sh NAME
+.Nm od
+.Nd print files in octal or as characters
+.Sh SYNOPSIS
+.Nm
+.Op Fl c
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints each
+.Ar file ,
+or the standard input, as an octal offset followed by 16 bytes read as eight
+little-endian 16-bit octal words, then the length.
+.Bl -tag -width Ds
+.It Fl c
+Print the bytes as characters, with
+.Ql \en ,
+.Ql \et ,
+.Ql \er ,
+.Ql \e0
+and octal for the rest.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr xxd 1

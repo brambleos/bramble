@@ -27,7 +27,11 @@ pub struct Process {
     pub running: bool,
     pub stopped: bool,
     pub zombie: bool,
+    pub pgid: u32,
+    pub sid: u32,
     local: u64,
+    posted: u64,
+    sender: (u32, u32),
 }
 
 impl Process {
@@ -52,8 +56,26 @@ struct Load {
 static TABLE: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
 static LOAD: SpinLock<Load> = SpinLock::new(Load { next: 0, avg: [0; 3] });
 static NEXT: AtomicU32 = AtomicU32::new(2);
+static CURRENT: AtomicU32 = AtomicU32::new(0);
 static BOOT: AtomicU64 = AtomicU64::new(0);
 static GONE_LOCAL: AtomicU64 = AtomicU64::new(0);
+static MACHINE: SpinLock<(&str, u64)> = SpinLock::new(("", 0));
+
+pub fn set_machine(board: &'static str, ram: u64) {
+    *MACHINE.lock() = (board, ram);
+}
+
+pub fn machine() -> (&'static str, u64) {
+    *MACHINE.lock()
+}
+
+pub fn boot() -> u64 {
+    BOOT.load(Ordering::Relaxed)
+}
+
+pub fn since_boot() -> u64 {
+    timer::now().saturating_sub(boot())
+}
 
 const FSHIFT: u32 = 11;
 const FIXED_1: u64 = 1 << FSHIFT;
@@ -79,8 +101,20 @@ pub fn init(boot: u64) {
         running: false,
         stopped: false,
         zombie: false,
+        pgid: 1,
+        sid: 1,
         local: 0,
+        posted: 0,
+        sender: (0, 0),
     });
+}
+
+pub fn set_current(pid: u32) {
+    CURRENT.store(pid, Ordering::Relaxed);
+}
+
+pub fn current() -> u32 {
+    CURRENT.load(Ordering::Relaxed)
 }
 
 pub fn next_id() -> u32 {
@@ -102,7 +136,11 @@ pub fn start(ppid: u32, uid: u32, name: &str, kind: Kind) -> u32 {
         running: false,
         stopped: false,
         zombie: false,
+        pgid: pid,
+        sid: pid,
         local: 0,
+        posted: 0,
+        sender: (0, 0),
     };
     let mut t = TABLE.lock();
     if t.try_reserve(1).is_ok() {
@@ -114,6 +152,7 @@ pub fn start(ppid: u32, uid: u32, name: &str, kind: Kind) -> u32 {
 }
 
 pub fn end(pid: u32) {
+    crate::shell::process_gone(pid);
     let mut t = TABLE.lock();
     if let Some(i) = t.iter().position(|p| p.pid == pid) {
         GONE_LOCAL.fetch_add(t[i].local, Ordering::Relaxed);
@@ -145,6 +184,39 @@ pub fn zombie(pid: u32) {
     }
 }
 
+pub fn set_group(pid: u32, pgid: u32, sid: u32) {
+    if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.pgid = pgid;
+        p.sid = sid;
+    }
+}
+
+static POSTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn posts() -> u64 {
+    POSTS.load(Ordering::Acquire)
+}
+
+pub fn post(pid: u32, sig: u32, from: u32, uid: u32) -> bool {
+    if !(1..=64).contains(&sig) {
+        return false;
+    }
+    let mut t = TABLE.lock();
+    let Some(p) = t.iter_mut().find(|p| p.pid == pid) else { return false };
+    p.posted |= 1 << (sig - 1);
+    p.sender = (from, uid);
+    drop(t);
+    POSTS.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+pub fn take_posted(pid: u32) -> Option<(u64, u32, u32)> {
+    let mut t = TABLE.lock();
+    let p = t.iter_mut().find(|p| p.pid == pid && p.posted != 0)?;
+    let bits = core::mem::take(&mut p.posted);
+    Some((bits, p.sender.0, p.sender.1))
+}
+
 pub fn rename(pid: u32, name: &str) {
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.name = String::from(name);
@@ -166,6 +238,10 @@ pub fn list() -> Vec<Process> {
 
 pub fn exists(pid: u32) -> bool {
     TABLE.lock().iter().any(|p| p.pid == pid)
+}
+
+pub fn alive(pid: u32) -> bool {
+    TABLE.lock().iter().any(|p| p.pid == pid && !p.zombie)
 }
 
 pub fn load() -> [u64; 3] {

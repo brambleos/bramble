@@ -1,0 +1,71 @@
+.Dd December 9, 2026
+.Dt IFCONFIG 8
+.Os
+.Sh NAME
+.Nm ifconfig
+.Nd show network devices, or give one a fixed address or DHCP
+.Sh SYNOPSIS
+.Nm
+.Op Fl a
+.Op Ar device
+.Nm
+.Ar device
+.Cm dhcp
+.Nm
+.Ar device
+.Ar address Ns Op / Ns Ar prefix
+.Op Cm netmask Ar mask
+.Op Cm gateway Ar ip
+.Op Cm dns Ar ip Ns Op , Ns Ar ip ...
+.Sh DESCRIPTION
+With no address,
+.Nm
+prints each network device, or only
+.Ar device :
+whether it is up, its IPv4 address, netmask and broadcast address, whether the
+address comes from DHCP or was set by hand, its Ethernet address, link speed,
+and packet counts.
+.Fl a
+is accepted and changes nothing.
+.Pp
+.Ql ifconfig Ar device Cm dhcp
+makes the device get its address from DHCP, the default.
+.Ql ifconfig Ar device address Ns / Ns Ar prefix
+gives it a fixed IPv4 address instead.
+.Bl -tag -width Ds
+.It Cm netmask Ar mask
+The subnet mask, such as 255.255.255.0, instead of
+.Ar prefix .
+.Cm mask
+is the same.
+.It Cm gateway Ar ip
+The router.
+.Cm gw
+and
+.Cm router
+are the same.
+.It Cm dns Ar ip Ns Op , Ns Ar ip ...
+The name servers.
+.Cm nameserver
+is the same.
+.El
+.Pp
+Only root may change addresses.
+The setting takes effect at once and is kept for the next start when the SD
+card can be written.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/network.conf
+on the SD card: fixed addresses.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ ifconfig eth0
+.Dl # ifconfig eth0 192.168.1.50/24 gateway 192.168.1.1 dns 1.1.1.1
+.Dl # ifconfig eth0 dhcp
+.Sh SEE ALSO
+.Xr host 1 ,
+.Xr ip 8 ,
+.Xr ping 8 ,
+.Xr wifi 8

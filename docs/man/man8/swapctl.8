@@ -1,0 +1,57 @@
+.Dd December 9, 2026
+.Dt SWAPCTL 8
+.Os
+.Sh NAME
+.Nm swapctl
+.Nd list swap areas and set the SD card's swap file
+.Sh SYNOPSIS
+.Nm
+.Op Fl l
+.Nm
+.Fl s
+.Nm
+.Cm default
+.Op Cm auto | off | Ar size
+.Sh DESCRIPTION
+.Nm
+.Fl l ,
+or
+.Nm
+alone, lists each swap area with its size, use and priority in 1 KiB blocks,
+and a total when there is more than one.
+.Fl s
+prints the total only.
+.Pp
+On a Raspberry Pi, Bramble keeps a swap file at
+.Pa bramble/swapfile
+on the SD card's boot volume, makes it at start-up if it is missing, and turns
+it on.
+.Nm
+.Cm default
+shows or sets its size, which takes effect at the next start or with
+.Nm swapon Fl a :
+.Bl -tag -width Ds
+.It Cm auto
+1 GiB on boards with up to 2 GiB of memory, 512 MiB with up to 4 GiB, and
+256 MiB with more; never more than a quarter of the volume's free space, and
+not at all if that is under 64 MiB.
+This is the default on a Raspberry Pi.
+.It Cm off
+No swap file.
+This is the default on QEMU and the simulator.
+.It Ar size
+This size, such as 768M or 2G, at least 64M.
+.El
+.Pp
+Only root can change the setting.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/swap.conf
+The setting, on the SD card's boot volume.
+.It Pa bramble/swapfile
+The swap file.
+.El
+.Sh SEE ALSO
+.Xr free 1 ,
+.Xr mkswap 8 ,
+.Xr swapon 8

@@ -1,0 +1,208 @@
+.Dd December 9, 2026
+.Dt PF.CONF 5
+.Os
+.Sh NAME
+.Nm pf.conf
+.Nd packet filter rules
+.Sh SYNOPSIS
+.Pa /etc/pf.conf
+.Sh DESCRIPTION
+.Xr pfctl 8
+loads rules in this language, a subset of the one macOS and the BSDs use.
+Bramble loads
+.Pa /etc/pf.conf
+at every start; its copy is kept on the SD card when
+.Ic pfctl -f /etc/pf.conf
+loads it.
+.Pp
+A
+.Sq #
+starts a comment, and a line ending in
+.Sq \e
+goes on to the next.
+.Ss Macros
+.Dl name = \(dqvalue\(dq
+defines a macro, used later as
+.Li $name .
+.Ss Options
+.Bl -tag -width Ds
+.It Ic set block-policy drop | return
+What
+.Ic block
+does in rules after this line that do not say: drop the packet silently
+(the default), or answer TCP with a reset and UDP with an ICMP or ICMPv6 port
+unreachable message.
+.It Ic set skip on Ar interface | Brq Ar interface ...
+Do not filter on these interfaces.
+.It Ic set timeout Ar name seconds | Brq Ar name seconds , ...
+How long states last:
+.Cm tcp.first , tcp.opening , tcp.established , tcp.closing , tcp.finwait ,
+.Cm tcp.closed , udp.first , udp.single , udp.multiple , icmp.first ,
+.Cm icmp.error , other.first , other.single , other.multiple ,
+and
+.Cm interval ,
+how often expired states are removed.
+.It Ic set limit states Ar number
+The most states at once, 4096 unless set, at most 65536.
+.It Ic set loginterface Ar interface
+Accepted and shown; counters are kept for all interfaces together.
+.El
+.Ss Rules
+.Bd -literal
+action [direction] [log | log (all)] [quick] [on [!] interface]
+       [inet | inet6] [proto protocol]
+       [all | from source [port ports] to destination [port ports]]
+       [flags a/b | flags any] [icmp-type type [code code]]
+       [icmp6-type type [code code]]
+       [keep state [(options)] | no state] [label "text"]
+.Ed
+.Pp
+For each packet the rules are read in order and the last that matches
+decides, unless a rule with
+.Ic quick
+matches first, which decides at once.
+A packet no rule matches passes.
+.Bl -tag -width Ds
+.It Ic pass , block , block drop , block return
+Let the packet through, or stop it as
+.Ic set block-policy
+says, silently, or with a reply
+.Pf ( Ic return-rst , return-icmp
+and
+.Ic return-icmp6
+mean
+.Ic return ) .
+.It Ic in , out
+Only packets coming in, or going out.
+.It Ic log , log (all)
+Write the packet to the kernel log; with
+.Ic (all) ,
+every packet of the state it makes.
+.It Ic on Ar interface
+Only this interface, such as
+.Cm eth0
+or
+.Cm wlan0 ;
+.Ic on !
+means any other.
+.It Ic inet , inet6
+Only IPv4 or IPv6.
+.It Ic proto Ar protocol
+.Cm tcp , udp , icmp , icmp6 ,
+another name from the protocol list, or a number.
+.It Ic from , to
+An address
+.Pq 10.0.0.1 , fe80::1 ,
+a prefix
+.Pq 192.168.0.0/16 , 2001:db8::/32 ,
+.Cm any
+or
+.Cm self
+(this computer's addresses), each with an optional
+.Sq !\&
+in front.
+.It Ic port
+For TCP and UDP: a number or service name
+.Pq Cm ssh , http ...
+after
+.Cm = , != , < , <= , >
+or
+.Cm >= ,
+a range
+.Ar low Ns Cm \&: Ns Ar high ,
+or
+.Ar low Cm >< Ar high
+(between, not counting the ends) or
+.Ar low Cm <> Ar high
+(outside).
+.It Ic flags Ar a Ns / Ns Ar b
+For TCP: of the flags in
+.Ar b ,
+exactly those in
+.Ar a
+are set, as in
+.Cm flags S/SA
+for the first packet of a connection.
+.It Ic icmp-type , icmp6-type
+A type name such as
+.Cm echoreq
+or
+.Cm unreach ,
+or a number, with an optional
+.Ic code .
+.It Ic keep state
+Track the connection the packet starts, so that its other packets, both
+ways, pass without reading the rules, and so do ICMP errors about it.
+.Ic pass
+rules keep state unless they say
+.Ic no state ;
+TCP rules that keep state match
+.Cm flags S/SA
+unless they say otherwise.
+In brackets,
+.Cm max Ar n
+limits the rule's states,
+.Cm max-src-states Ar n
+those from one source address, and
+.Cm max-src-conn-rate Ar n Ns / Ns Ar seconds
+the new connections from one source; a packet over a limit is dropped.
+.It Ic label Ar text
+A name shown with the rule.
+.El
+.Pp
+Lists in braces, such as
+.Li port { 22, 80 }
+or
+.Li from { 10.0.0.0/8, 192.168.0.0/16 } ,
+make one rule for each combination.
+.Ss Anchors
+.Dl anchor \(dqname\(dq [in | out] [all]
+reads the rules loaded into the anchor
+.Ar name
+at that point, as
+.Ic pfctl -a Ar name Fl f Ar file
+loads them.
+A
+.Ic quick
+rule that matches inside an anchor ends the reading.
+The firewall in System Settings keeps its rules in
+.Cm com.bramble.firewall .
+.Ss Always passed
+Whatever the rules say, DHCP (UDP ports 67 and 68), DHCPv6 (547 and 546),
+neighbour discovery, router advertisements and multicast listener messages
+pass, and packets on interfaces named in
+.Ic set skip
+are not filtered.
+.Sh EXAMPLES
+The rules Bramble starts with:
+.Bd -literal -offset indent
+set skip on lo0
+set block-policy return
+anchor "com.bramble.firewall"
+pass out all keep state
+.Ed
+.Pp
+A small server:
+.Bd -literal -offset indent
+ext = "eth0"
+set block-policy drop
+block in all
+pass in on $ext proto tcp to self port { ssh, http } \e
+    keep state (max-src-conn-rate 10/30)
+pass in inet proto icmp icmp-type echoreq
+pass in inet6 proto icmp6 icmp6-type echoreq
+block return in log quick proto tcp to port 23
+pass out all keep state
+.Ed
+.Sh SEE ALSO
+.Xr pfctl 8 ,
+.Xr socketfilterfw 8
+.Sh BUGS
+Tables, translation
+.Pq Ic nat , rdr , binat ,
+.Ic scrub ,
+.Ic match ,
+queues, user and group matches, route options, operating system
+fingerprints, wildcard and nested anchors and
+.Ic set state-policy if-bound
+are not supported and are refused with an error.

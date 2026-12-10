@@ -59,6 +59,17 @@ pub fn add(start: u64, end: u64) -> usize {
     end - start
 }
 
+pub fn free_all(addrs: &mut [u64], layout: Layout) {
+    addrs.sort_unstable();
+    let (size, _) = size_of_request(layout);
+    let mut heap = HEAP.0.lock();
+    let mut prev = null_mut();
+    for &a in addrs.iter() {
+        prev = heap.insert_from(prev, a as usize, size);
+        heap.used -= size;
+    }
+}
+
 pub fn usage() -> (usize, usize) {
     let heap = HEAP.0.lock();
     (heap.used, heap.size)
@@ -112,8 +123,12 @@ impl Heap {
     }
 
     fn insert(&mut self, addr: usize, size: usize) {
-        let mut prev: *mut Hole = null_mut();
-        let mut next = self.head;
+        self.insert_from(null_mut(), addr, size);
+    }
+
+    fn insert_from(&mut self, from: *mut Hole, addr: usize, size: usize) -> *mut Hole {
+        let mut prev = from;
+        let mut next = if from.is_null() { self.head } else { unsafe { (*from).next } };
         while !next.is_null() && (next as usize) < addr {
             prev = next;
             next = unsafe { (*next).next };
@@ -128,13 +143,16 @@ impl Heap {
         }
         if prev.is_null() {
             self.head = hole;
+            hole
         } else if prev as usize + unsafe { (*prev).size } == addr {
             unsafe {
                 (*prev).size += (*hole).size;
                 (*prev).next = (*hole).next;
             }
+            prev
         } else {
             unsafe { (*prev).next = hole };
+            hole
         }
     }
 }

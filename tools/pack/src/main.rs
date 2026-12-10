@@ -6,9 +6,12 @@ use std::process::ExitCode;
 
 use elf::{Elf, PF_R, PF_W, PF_X};
 
-const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--icon ICON.png] [--stack SIZE]";
+const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--launchpad yes|no] [--group NAME] [--removable yes|no] [--icon ICON.png] [--stack SIZE]\n       pack --kind files DIR OUTPUT.pkg --name NAME --version V [--depends a,b]";
 const MAGIC: &[u8; 8] = b"BRAMBLE\0";
 const VERSION: u16 = 1;
+const FILES_VERSION: u16 = 2;
+const FILES_MAX: usize = 100_000;
+const PATH_MAX: usize = 1024;
 const HEADER: usize = 96;
 const SEGMENT: usize = 32;
 const PAGE: u64 = 4096;
@@ -24,7 +27,7 @@ const RELOCS_MAX: usize = 1_000_000;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const EXECUTE: u32 = 4;
-const PERMISSIONS: [&str; 4] = ["home", "drives", "network", "window"];
+const PERMISSIONS: [&str; 6] = ["home", "drives", "network", "window", "accounts", "shell"];
 
 struct Options {
     input: String,
@@ -34,9 +37,14 @@ struct Options {
     title: Option<String>,
     opens: Vec<String>,
     instances: Option<String>,
+    launchpad: Option<String>,
+    group: Option<String>,
+    removable: Option<String>,
     permissions: Vec<String>,
     icon: Option<String>,
     stack: u64,
+    kind: Option<String>,
+    depends: Vec<String>,
 }
 
 struct Segment {
@@ -58,7 +66,8 @@ fn size(text: &str) -> Option<u64> {
 fn options(args: &[String]) -> Result<Options, String> {
     let mut files = Vec::new();
     let (mut name, mut version, mut permissions, mut stack, mut title) = (None, None, Vec::new(), STACK_DEFAULT, None);
-    let (mut opens, mut instances, mut icon) = (Vec::new(), None, None);
+    let (mut opens, mut instances, mut icon, mut launchpad, mut group) = (Vec::new(), None, None, None, None);
+    let (mut removable, mut kind, mut depends) = (None, None, Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if !arg.starts_with("--") {
@@ -72,6 +81,11 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--title" => title = Some(value.clone()),
             "--opens" => opens = value.split(',').map(|p| p.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|p| !p.is_empty()).collect(),
             "--instances" => instances = Some(value.clone()),
+            "--launchpad" => launchpad = Some(value.clone()),
+            "--group" => group = Some(value.clone()),
+            "--removable" => removable = Some(value.clone()),
+            "--kind" => kind = Some(value.clone()),
+            "--depends" => depends = value.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
             "--icon" => icon = Some(value.clone()),
             "--permissions" => permissions = value.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
             "--stack" => stack = size(value).ok_or_else(|| format!("--stack {value} is not a size"))?,
@@ -81,7 +95,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| USAGE.to_string())?;
     let name = name.ok_or("--name is required")?;
     let version = version.ok_or("--version is required")?;
-    Ok(Options { input, output, name, version, title, opens, instances, permissions, icon, stack })
+    Ok(Options { input, output, name, version, title, opens, instances, launchpad, group, removable, permissions, icon, stack, kind, depends })
 }
 
 fn manifest(o: &Options) -> Result<String, String> {
@@ -114,6 +128,22 @@ fn manifest(o: &Options) -> Result<String, String> {
         None => {}
         Some(v @ ("one" | "many")) => text += &format!("instances = {v}\n"),
         Some(v) => return Err(format!("--instances must be one or many, not '{v}'")),
+    }
+    match o.launchpad.as_deref() {
+        None => {}
+        Some(v @ ("yes" | "no")) => text += &format!("launchpad = {v}\n"),
+        Some(v) => return Err(format!("--launchpad must be yes or no, not '{v}'")),
+    }
+    match o.removable.as_deref() {
+        None => {}
+        Some(v @ ("yes" | "no")) => text += &format!("removable = {v}\n"),
+        Some(v) => return Err(format!("--removable must be yes or no, not '{v}'")),
+    }
+    if let Some(g) = &o.group {
+        if g.trim() != g || g.is_empty() || g.chars().count() > 32 || g.contains(['|', ';', ',', '=', '\n', '\r']) {
+            return Err(format!("--group '{g}' must be a name of up to 32 characters without | ; , ="));
+        }
+        text += &format!("group = {g}\n");
     }
     if let Some(path) = &o.icon {
         let png = std::fs::read(path).map_err(|e| format!("cannot read the icon {path}: {e}"))?;
@@ -268,15 +298,104 @@ fn pack(o: &Options) -> Result<String, String> {
     let image = check(&elf, base, &segments, &relocs, o.stack)?;
     let app = build(o, &elf, base, image, &manifest, &segments, &relocs);
     std::fs::write(&o.output, &app).map_err(|e| format!("cannot write {}: {e}", o.output))?;
-    Ok(format!(
-        "{}: {} bytes, {} segments, {} relocations, {} KiB image, {} KiB stack",
-        o.output,
-        app.len(),
-        segments.len(),
-        relocs.len(),
-        image >> 10,
-        o.stack >> 10
-    ))
+    let linked = match &elf.interp {
+        Some(i) => format!("linked dynamically by {i}"),
+        None => format!("{} relocations", relocs.len()),
+    };
+    Ok(format!("{}: {} bytes, {} segments, {linked}, {} KiB image, {} KiB stack", o.output, app.len(), segments.len(), image >> 10, o.stack >> 10))
+}
+
+fn good_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 32 && !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn good_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() <= 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn good_path(p: &str) -> bool {
+    p.len() <= PATH_MAX
+        && p.starts_with("usr/")
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255 && !c.chars().any(char::is_control))
+}
+
+fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<(String, u32, Vec<u8>)>) -> Result<(), String> {
+    let dir = root.join(rel);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+    names.sort();
+    for name in names {
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        let full = root.join(&path);
+        let meta = std::fs::metadata(&full).map_err(|e| format!("{path}: {e}"))?;
+        if meta.is_dir() {
+            if std::fs::symlink_metadata(&full).map_err(|e| format!("{path}: {e}"))?.file_type().is_symlink() {
+                return Err(format!("{path} is a link to a folder; copy the folder instead"));
+            }
+            walk(root, &path, out)?;
+        } else if meta.is_file() {
+            if !good_path(&path) {
+                return Err(format!("{path}: every file must be under usr/, with plain names"));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if meta.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+            let data = std::fs::read(&full).map_err(|e| format!("{path}: {e}"))?;
+            out.push((path, mode, data));
+        } else {
+            return Err(format!("{path} is not a file or a folder"));
+        }
+    }
+    Ok(())
+}
+
+fn pack_files(o: &Options) -> Result<String, String> {
+    if !good_name(&o.name) || !good_version(&o.version) {
+        return Err(String::from("--name must be lowercase letters, digits and '-', and --version up to four numbers"));
+    }
+    if let Some(d) = o.depends.iter().find(|d| !good_name(d) || **d == o.name) {
+        return Err(format!("--depends: '{d}' is not another package name"));
+    }
+    let mut files = Vec::new();
+    walk(std::path::Path::new(&o.input), "", &mut files)?;
+    if files.is_empty() || files.len() > FILES_MAX {
+        return Err(format!("{} files; a package holds 1 to {FILES_MAX}", files.len()));
+    }
+    let mut manifest = format!("name = {}\nversion = {}\nkind = files\n", o.name, o.version);
+    if !o.depends.is_empty() {
+        manifest += &format!("depends = {}\n", o.depends.join(", "));
+    }
+    let mut list = String::new();
+    for (path, mode, data) in &files {
+        list += &format!("{mode:o} {} {path}\n", data.len());
+    }
+    let list_at = (HEADER + manifest.len()).next_multiple_of(8);
+    let data_at = (list_at + list.len()).next_multiple_of(8);
+    let data_len: usize = files.iter().map(|f| f.2.len()).sum();
+    let total = data_at + data_len + 64;
+    if total as u64 > IMAGE_MAX {
+        return Err(format!("the package would be {} KiB, more than {} KiB", total >> 10, IMAGE_MAX >> 10));
+    }
+    let mut out = vec![0u8; data_at];
+    out[..8].copy_from_slice(MAGIC);
+    put(&mut out, 8, &FILES_VERSION.to_le_bytes());
+    put(&mut out, 12, &(HEADER as u32).to_le_bytes());
+    put(&mut out, 16, &(total as u64).to_le_bytes());
+    for (at, value) in [(44, HEADER), (48, manifest.len()), (52, list_at), (56, list.len()), (60, data_at), (64, data_len)] {
+        put(&mut out, at, &(value as u32).to_le_bytes());
+    }
+    put(&mut out, HEADER, manifest.as_bytes());
+    put(&mut out, list_at, list.as_bytes());
+    for (_, _, data) in &files {
+        out.extend_from_slice(data);
+    }
+    let hash = sha512::digest(&out);
+    out.extend_from_slice(&hash);
+    std::fs::write(&o.output, &out).map_err(|e| format!("cannot write {}: {e}", o.output))?;
+    Ok(format!("{}: {} bytes, {} files", o.output, out.len(), files.len()))
 }
 
 fn main() -> ExitCode {
@@ -288,7 +407,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match pack(&o) {
+    let packed = match o.kind.as_deref() {
+        None if !o.depends.is_empty() => Err(String::from("--depends is only for --kind files")),
+        None => pack(&o),
+        Some("files") => pack_files(&o),
+        Some(k) => Err(format!("--kind must be files, not '{k}'")),
+    };
+    match packed {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS
@@ -374,6 +499,28 @@ mod tests {
         let text = packed(&[]).unwrap();
         assert!(!text.lines().any(|l| l.starts_with("opens")));
         assert!(!text.lines().any(|l| l.starts_with("instances")));
+    }
+
+    #[test]
+    fn files_package_lists_every_file_under_usr() {
+        let dir = std::env::temp_dir().join(format!("pack-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/include/x")).unwrap();
+        std::fs::write(dir.join("usr/include/x/a.h"), b"int a;\n").unwrap();
+        std::fs::write(dir.join("usr/include/b.h"), b"").unwrap();
+        let out = dir.with_extension("pkg");
+        let args: Vec<String> = ["--kind", "files", dir.to_str().unwrap(), out.to_str().unwrap(), "--name", "x", "--version", "1.2", "--depends", "zlib"].into_iter().map(String::from).collect();
+        super::pack_files(&options(&args).unwrap()).unwrap();
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(&data[..8], b"BRAMBLE\0");
+        assert_eq!(u16::from_le_bytes([data[8], data[9]]), 2);
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("kind = files\ndepends = zlib\n"));
+        assert!(text.contains("644 0 usr/include/b.h\n644 7 usr/include/x/a.h\n"));
+        assert_eq!(&data[data.len() - 64..], &crate::sha512::digest(&data[..data.len() - 64]));
+        std::fs::write(dir.join("stray.txt"), b"x").unwrap();
+        assert!(super::pack_files(&options(&args).unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&out).unwrap();
     }
 
     #[test]

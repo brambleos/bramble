@@ -27,7 +27,7 @@ fn checks() -> [(&'static str, i64, i64); 12] {
         ("nanosleep with tv_sec -1", sleep(-1, 0), EINVAL),
         ("nanosleep from a null pointer", rt::syscall(SYS_NANOSLEEP, 0, 0, 0), EFAULT),
         ("nanosleep for 0", sleep(0, 0), 0),
-        ("clock_gettime of clock 7", rt::clock_gettime(7, &mut Timespec::default()), EINVAL),
+        ("clock_gettime of clock 99", rt::clock_gettime(99, &mut Timespec::default()), EINVAL),
         ("clock_gettime into a null pointer", rt::syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, 0, 0), EFAULT),
         ("clock_gettime into read-only memory", rt::syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, READ_ONLY.as_ptr() as u64, 0), EFAULT),
         ("clock_gettime of CLOCK_REALTIME", rt::clock_gettime(CLOCK_REALTIME, &mut Timespec::default()), 0),

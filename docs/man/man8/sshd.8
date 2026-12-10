@@ -1,0 +1,133 @@
+.Dd December 10, 2026
+.Dt SSHD 8
+.Os
+.Sh NAME
+.Nm sshd
+.Nd run the SSH server in the background, now or at every boot
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm start
+.Op Ar port
+.Nm
+.Cm stop
+.Nm
+.Cm enable
+.Op Ar port
+.Nm
+.Cm disable
+.Nm
+.Cm set
+.Cm on | off
+.Op Ar port
+.Sh DESCRIPTION
+.Nm
+runs the Dropbear SSH server,
+.Pa /Applications/dropbear.app ,
+in the background, so you can log in to Bramble from another computer with
+.Xr ssh 1
+or
+.Xr dbclient 1 .
+The server is the launch daemon
+.Cm com.bramble.sshd ,
+off until switched on, and
+.Xr launchd 8
+starts it again if it fails.
+Its messages go to
+.Pa /var/log/system.log ;
+see
+.Xr log 1 .
+.Bl -tag -width Ds
+.It Cm status
+Say whether the server is running, on which port and with which process id.
+This is the default.
+.It Cm start Op Ar port
+Start the server on
+.Ar port ,
+22 by default.
+Host keys are made the first time they are needed.
+.It Cm stop
+Stop the server, waiting up to five seconds.
+.It Cm enable Op Ar port
+Start the server at every boot on
+.Ar port ,
+22 by default, and start it now if it is not running.
+A server already running on another port is restarted on the new one.
+.It Cm disable
+Do not start the server at boot.
+.It Cm set on | off Op Ar port
+What the Remote Login switch in System Settings \(-> Network does:
+.Cm on
+is
+.Cm enable ,
+and
+.Cm off
+saves the port, stops the server and does not start it at boot.
+Without
+.Ar port
+the saved port is kept.
+.El
+.Pp
+A port that another program already listens on is refused.
+When the server cannot be started or stopped, the reason is kept in
+.Pa /var/run/com.bramble.sshd.error
+until the next change works, and System Settings shows it.
+An administrator can do the same from
+System Settings \(-> Network \(-> Remote Login,
+which shows the
+.Xr ssh 1
+command to log in with, and says when the firewall would block the port; see
+.Xr socketfilterfw 8 .
+.Pp
+These are
+.Cm launchctl load -F ,
+.Cm bootout ,
+.Cm enable
+and
+.Cm disable
+on
+.Cm system/com.bramble.sshd ,
+which work too; see
+.Xr launchctl 1 .
+.Nm Fl D ,
+which
+.Xr launchd 8
+runs, starts Dropbear in the foreground on the saved port.
+.Pp
+Everything except
+.Cm status
+needs root.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /root/.dropbear/
+the host keys.
+.It Pa /root/.dropbear/port
+the port, written by
+.Cm start ,
+.Cm enable
+and
+.Cm set .
+.It Pa /var/run/com.bramble.sshd.error
+why the last change failed.
+.It Pa /System/Library/LaunchDaemons/com.bramble.sshd.plist
+the launch daemon.
+.It Pa ~/.ssh/authorized_keys
+public keys that may log in as that user.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a bad port or action.
+.Cm status
+exits 3 when the server is not running.
+.Sh EXAMPLES
+.Dl # sshd enable
+.Dl $ sshd status
+.Dl $ log show --process com.bramble.sshd
+.Sh SEE ALSO
+.Xr dbclient 1 ,
+.Xr dropbearkey 1 ,
+.Xr launchctl 1 ,
+.Xr log 1 ,
+.Xr ssh 1 ,
+.Xr launchd 8 ,
+.Xr socketfilterfw 8

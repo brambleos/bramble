@@ -90,13 +90,13 @@ pub fn reboot() -> ! {
 pub fn poweroff() -> ! {
     crate::vfs::sync_all();
     cpu::irq_disable();
-    #[cfg(feature = "qemu-exit")]
+    #[cfg(any(feature = "qemu-exit", feature = "sim"))]
     crate::semihost::exit(0);
-    #[cfg(not(feature = "qemu-exit"))]
+    #[cfg(not(any(feature = "qemu-exit", feature = "sim")))]
     halt_system()
 }
 
-#[cfg(not(feature = "qemu-exit"))]
+#[cfg(not(any(feature = "qemu-exit", feature = "sim")))]
 fn halt_system() -> ! {
     const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
     #[cfg(feature = "pi5")]

@@ -1,0 +1,95 @@
+.Dd December 9, 2026
+.Dt CORE 5
+.Os
+.Sh NAME
+.Nm core
+.Nd core dump files
+.Sh DESCRIPTION
+When a program is ended by a signal that dumps core
+.Pq Dv SIGQUIT , SIGILL , SIGTRAP , SIGABRT , SIGBUS , SIGFPE , SIGSEGV , SIGXCPU , SIGXFSZ No or Dv SIGSYS ,
+Bramble writes a picture of its memory and registers to
+.Pa /cores/core. Ns Ar pid ,
+where
+.Ar pid
+is the process ID of the program.
+The kernel prints
+.Dq Ar name : core dumped to Pa /cores/core. Ns Ar pid ,
+and the shell and
+.Xr wait 2
+report the program as ended by the signal with a core dump.
+.Pp
+No core is written when:
+.Bl -bullet
+.It
+the core dump limit is 0, which is how every shell starts; raise it with
+.Ql ulimit -c unlimited
+or
+.Fn setrlimit RLIMIT_CORE ;
+.It
+the core would be larger than the limit;
+.It
+the program changed its user or group, ran a set-user-ID or set-group-ID
+program, or turned dumping off with
+.Fn prctl PR_SET_DUMPABLE 0 .
+.El
+.Pp
+.Pa /cores
+is made on the first dump, writable by everyone and sticky, so users can only
+remove their own cores.
+Each core belongs to the program's user and can be read only by that user.
+A newer dump from a process with the same ID replaces the old file.
+.Ss Format
+A core is an ELF file of type
+.Dv ET_CORE
+for AArch64, as on Linux, so
+.Xr gdb 1
+reads it with
+.Ql gdb Ar program Pa /cores/core. Ns Ar pid .
+It holds one
+.Dv PT_NOTE
+segment and one
+.Dv PT_LOAD
+segment for each stretch of memory.
+The notes are:
+.Bl -tag -width NT_PRSTATUS
+.It Dv NT_PRSTATUS
+The signal, process IDs and registers, one note for each thread.
+.It Dv NT_PRPSINFO
+The program's name, state and user.
+.It Dv NT_SIGINFO
+The signal that ended it and the faulting address.
+.It Dv NT_AUXV
+The auxiliary vector the program started with, including
+.Dv AT_BASE ,
+where the dynamic linker was loaded.
+.It Dv NT_FILE
+The files mapped into memory: the program, the dynamic linker and the shared
+libraries.
+.It Dv NT_FPREGSET
+The floating-point and SIMD registers of each thread.
+.It Dv NT_ARM_TLS
+The thread pointer of each thread.
+.El
+.Pp
+Which memory is written follows the default Linux
+.Pa coredump_filter
+of 0x33:
+.Bl -bullet
+.It
+private memory, such as the stack, the heap and the data of the program and its
+libraries, is written in full;
+.It
+anonymous shared memory is written in full;
+.It
+shared mappings of files are left out, since the file holds them;
+.It
+program and library code that was never written is left out, except for its
+first page with the ELF header, which lets a debugger match the file.
+.El
+.Pp
+Pages that are left out, or that hold only zeros, take up no room in the file.
+.Sh SEE ALSO
+.Xr gdb 1 ,
+.Xr strace 1 ,
+.Xr ulimit 1 ,
+.Xr hier 7

@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt EXIT 1
+.Os
+.Sh NAME
+.Nm exit ,
+.Nm logout
+.Nd log out
+.Sh SYNOPSIS
+.Nm exit
+.Op Ar status
+.Nm logout
+.Op Ar status
+.Sh DESCRIPTION
+.Nm exit
+and
+.Nm logout
+are built into the shell.
+They end the shell with
+.Ar status ,
+or with the status of the last command.
+In a terminal window that closes the window; on the console it goes back to the
+login prompt; in a script it ends the script.
+Ctrl-D on an empty line does the same.
+.Sh SEE ALSO
+.Xr sh 1

@@ -1,3 +1,7 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::sync::SpinLock;
 use crate::{clock, timer};
 
 pub const EPERM: i64 = -1;
@@ -12,6 +16,7 @@ pub const ENOENT: i64 = -2;
 pub const EINTR: i64 = -4;
 pub const EIO: i64 = -5;
 pub const EAGAIN: i64 = -11;
+pub const EBUSY: i64 = -16;
 pub const ENOSPC: i64 = -28;
 pub const ERANGE: i64 = -34;
 pub const ENOTEMPTY: i64 = -39;
@@ -27,6 +32,7 @@ pub const ELOOP: i64 = -40;
 pub const ENOTTY: i64 = -25;
 pub const ETIMEDOUT: i64 = -110;
 pub const ENOSYS: i64 = -38;
+pub const EOPNOTSUPP: i64 = -95;
 
 pub const UTSNAME: u64 = 390;
 pub const SYSINFO: u64 = 112;
@@ -41,6 +47,10 @@ const RLIMIT_STACK: u64 = 3;
 pub const TIMESPEC: u64 = 16;
 const CLOCK_REALTIME: u64 = 0;
 const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_MONOTONIC_RAW: u64 = 4;
+const CLOCK_REALTIME_COARSE: u64 = 5;
+const CLOCK_MONOTONIC_COARSE: u64 = 6;
+const CLOCK_BOOTTIME: u64 = 7;
 const NANOS: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy)]
@@ -49,9 +59,20 @@ pub enum Call {
     Exit,
     Nanosleep,
     ClockGettime,
+    ClockGetres,
+    Eventfd2,
+    TimerfdCreate,
+    Signalfd4,
+    TimerfdSettime,
+    TimerfdGettime,
+    EpollCreate1,
+    EpollCtl,
+    EpollPwait,
+    EpollPwait2,
     SetTidAddress,
     GetTid,
     GetPid,
+    Getrusage,
     GetPpid,
     GetUid,
     GetEuid,
@@ -94,6 +115,7 @@ pub enum Call {
     Fstat,
     Newfstatat,
     Statx,
+    Xattr,
     Getdents64,
     Mkdirat,
     Unlinkat,
@@ -108,6 +130,9 @@ pub enum Call {
     Fchown,
     Fchownat,
     Readlinkat,
+    Utimensat,
+    Statfs,
+    Fstatfs,
     ExitGroup,
     Socket,
     Socketpair,
@@ -125,6 +150,19 @@ pub enum Call {
     Sendmsg,
     Recvmsg,
     Accept4,
+    Pselect6,
+    Setregid,
+    Setgid,
+    Setreuid,
+    Setuid,
+    Setresuid,
+    Getresuid,
+    Setresgid,
+    Getresgid,
+    Setfsuid,
+    Setfsgid,
+    Getgroups,
+    Setgroups,
     Clone,
     Execve,
     Wait4,
@@ -141,9 +179,102 @@ pub enum Call {
     Linkat,
     Ftruncate,
     Fsync,
+    Setitimer,
+    Getitimer,
+    TimerCreate,
+    TimerSettime,
+    TimerGettime,
+    TimerGetoverrun,
+    TimerDelete,
+    Setpriority,
+    Getpriority,
+    Mknodat,
+    RtSigtimedwait,
+    RtSigpending,
+    Fadvise64,
+    CopyFileRange,
+    InotifyInit1,
+    InotifyAddWatch,
+    InotifyRmWatch,
+    Truncate,
+    Fallocate,
+    Preadv,
+    Pwritev,
+    Preadv2,
+    Pwritev2,
+    Sendfile,
+    Splice,
+    Tee,
+    Vmsplice,
+    Flock,
+    Mount,
+    Umount2,
+    Chroot,
+    Sethostname,
+    Setdomainname,
+    Reboot,
+    Settimeofday,
+    ClockSettime,
+    Adjtimex,
+    ClockAdjtime,
+    MqOpen,
+    MqUnlink,
+    MqTimedsend,
+    MqTimedreceive,
+    MqNotify,
+    MqGetsetattr,
+    Getcpu,
+    SchedSetparam,
+    SchedSetscheduler,
+    SchedGetscheduler,
+    SchedGetparam,
+    SchedGetPriorityMax,
+    SchedGetPriorityMin,
+    SchedRrGetInterval,
+    Mlock,
+    Munlock,
+    Mlockall,
+    Munlockall,
+    Mlock2,
+    Personality,
+    Capget,
+    Capset,
+    RestartSyscall,
+    Ptrace,
+    ProcessVmReadv,
+    ProcessVmWritev,
+    BrambleOpenApp,
+    Sound(u64),
+    WinServer(u64),
+    MemfdCreate,
+    Msync,
+    Shmget,
+    Shmctl,
+    Shmat,
+    Shmdt,
+    Semget,
+    Semctl,
+    Semtimedop,
+    Semop,
+    SchedSetaffinity,
+    Membarrier,
+    Rseq,
+    Clone3,
+    Getrlimit,
+    Setrlimit,
+    Fdatasync,
+    Sync,
+    Syncfs,
+    SyncFileRange,
+    RtSigsuspend,
+    Waitid,
+    Times,
+    CloseRange,
+    Swapon,
+    Swapoff,
 }
 
-const CALLS: [(u64, Call); 96] = [
+const CALLS: [(u64, Call); 239] = [
     (64, Call::Write),
     (93, Call::Exit),
     (94, Call::ExitGroup),
@@ -151,6 +282,16 @@ const CALLS: [(u64, Call); 96] = [
     (99, Call::SetRobustList),
     (101, Call::Nanosleep),
     (113, Call::ClockGettime),
+    (114, Call::ClockGetres),
+    (19, Call::Eventfd2),
+    (85, Call::TimerfdCreate),
+    (74, Call::Signalfd4),
+    (86, Call::TimerfdSettime),
+    (87, Call::TimerfdGettime),
+    (20, Call::EpollCreate1),
+    (21, Call::EpollCtl),
+    (22, Call::EpollPwait),
+    (441, Call::EpollPwait2),
     (115, Call::ClockNanosleep),
     (123, Call::SchedGetaffinity),
     (124, Call::SchedYield),
@@ -158,6 +299,7 @@ const CALLS: [(u64, Call); 96] = [
     (134, Call::RtSigaction),
     (135, Call::RtSigprocmask),
     (160, Call::Uname),
+    (165, Call::Getrusage),
     (166, Call::Umask),
     (167, Call::Prctl),
     (172, Call::GetPid),
@@ -195,6 +337,21 @@ const CALLS: [(u64, Call); 96] = [
     (66, Call::Writev),
     (73, Call::Ppoll),
     (78, Call::Readlinkat),
+    (5, Call::Xattr),
+    (6, Call::Xattr),
+    (7, Call::Xattr),
+    (8, Call::Xattr),
+    (9, Call::Xattr),
+    (10, Call::Xattr),
+    (11, Call::Xattr),
+    (12, Call::Xattr),
+    (13, Call::Xattr),
+    (14, Call::Xattr),
+    (15, Call::Xattr),
+    (16, Call::Xattr),
+    (88, Call::Utimensat),
+    (43, Call::Statfs),
+    (44, Call::Fstatfs),
     (198, Call::Socket),
     (199, Call::Socketpair),
     (200, Call::Bind),
@@ -211,6 +368,19 @@ const CALLS: [(u64, Call); 96] = [
     (211, Call::Sendmsg),
     (212, Call::Recvmsg),
     (242, Call::Accept4),
+    (72, Call::Pselect6),
+    (143, Call::Setregid),
+    (144, Call::Setgid),
+    (145, Call::Setreuid),
+    (146, Call::Setuid),
+    (147, Call::Setresuid),
+    (148, Call::Getresuid),
+    (149, Call::Setresgid),
+    (150, Call::Getresgid),
+    (151, Call::Setfsuid),
+    (152, Call::Setfsgid),
+    (158, Call::Getgroups),
+    (159, Call::Setgroups),
     (220, Call::Clone),
     (221, Call::Execve),
     (260, Call::Wait4),
@@ -239,7 +409,111 @@ const CALLS: [(u64, Call); 96] = [
     (276, Call::Renameat2),
     (278, Call::Getrandom),
     (1024, Call::BrambleRun),
+    (1042, Call::Sound(1042)),
+    (1043, Call::Sound(1043)),
+    (1044, Call::Sound(1044)),
+    (1045, Call::Sound(1045)),
+    (1046, Call::Sound(1046)),
     (291, Call::Statx),
+    (103, Call::Setitimer),
+    (107, Call::TimerCreate),
+    (108, Call::TimerGettime),
+    (109, Call::TimerGetoverrun),
+    (110, Call::TimerSettime),
+    (111, Call::TimerDelete),
+    (102, Call::Getitimer),
+    (140, Call::Setpriority),
+    (141, Call::Getpriority),
+    (33, Call::Mknodat),
+    (137, Call::RtSigtimedwait),
+    (136, Call::RtSigpending),
+    (223, Call::Fadvise64),
+    (285, Call::CopyFileRange),
+    (26, Call::InotifyInit1),
+    (27, Call::InotifyAddWatch),
+    (28, Call::InotifyRmWatch),
+    (45, Call::Truncate),
+    (47, Call::Fallocate),
+    (69, Call::Preadv),
+    (70, Call::Pwritev),
+    (286, Call::Preadv2),
+    (287, Call::Pwritev2),
+    (71, Call::Sendfile),
+    (76, Call::Splice),
+    (77, Call::Tee),
+    (75, Call::Vmsplice),
+    (32, Call::Flock),
+    (439, Call::Faccessat),
+    (279, Call::MemfdCreate),
+    (227, Call::Msync),
+    (194, Call::Shmget),
+    (195, Call::Shmctl),
+    (196, Call::Shmat),
+    (197, Call::Shmdt),
+    (190, Call::Semget),
+    (191, Call::Semctl),
+    (192, Call::Semtimedop),
+    (193, Call::Semop),
+    (122, Call::SchedSetaffinity),
+    (283, Call::Membarrier),
+    (293, Call::Rseq),
+    (435, Call::Clone3),
+    (163, Call::Getrlimit),
+    (164, Call::Setrlimit),
+    (83, Call::Fdatasync),
+    (81, Call::Sync),
+    (267, Call::Syncfs),
+    (84, Call::SyncFileRange),
+    (133, Call::RtSigsuspend),
+    (95, Call::Waitid),
+    (153, Call::Times),
+    (436, Call::CloseRange),
+    (40, Call::Mount),
+    (39, Call::Umount2),
+    (51, Call::Chroot),
+    (161, Call::Sethostname),
+    (162, Call::Setdomainname),
+    (142, Call::Reboot),
+    (170, Call::Settimeofday),
+    (112, Call::ClockSettime),
+    (171, Call::Adjtimex),
+    (266, Call::ClockAdjtime),
+    (180, Call::MqOpen),
+    (181, Call::MqUnlink),
+    (182, Call::MqTimedsend),
+    (183, Call::MqTimedreceive),
+    (184, Call::MqNotify),
+    (185, Call::MqGetsetattr),
+    (168, Call::Getcpu),
+    (118, Call::SchedSetparam),
+    (119, Call::SchedSetscheduler),
+    (120, Call::SchedGetscheduler),
+    (121, Call::SchedGetparam),
+    (125, Call::SchedGetPriorityMax),
+    (126, Call::SchedGetPriorityMin),
+    (127, Call::SchedRrGetInterval),
+    (228, Call::Mlock),
+    (229, Call::Munlock),
+    (230, Call::Mlockall),
+    (231, Call::Munlockall),
+    (284, Call::Mlock2),
+    (92, Call::Personality),
+    (90, Call::Capget),
+    (91, Call::Capset),
+    (128, Call::RestartSyscall),
+    (117, Call::Ptrace),
+    (270, Call::ProcessVmReadv),
+    (271, Call::ProcessVmWritev),
+    (1049, Call::BrambleOpenApp),
+    (224, Call::Swapon),
+    (225, Call::Swapoff),
+    (1050, Call::WinServer(1050)),
+    (1051, Call::WinServer(1051)),
+    (1052, Call::WinServer(1052)),
+    (1053, Call::WinServer(1053)),
+    (1054, Call::WinServer(1054)),
+    (1055, Call::WinServer(1055)),
+    (1056, Call::WinServer(1056)),
 ];
 
 pub fn fixed_string(out: &mut [u8], text: &str) {
@@ -248,32 +522,55 @@ pub fn fixed_string(out: &mut [u8], text: &str) {
     out[..n].copy_from_slice(&text.as_bytes()[..n]);
 }
 
+pub const NAME_MAX: usize = 64;
+
+static NAMES: SpinLock<[Option<Vec<u8>>; 2]> = SpinLock::new([None, None]);
+
+fn name_bytes(which: usize) -> Vec<u8> {
+    NAMES.lock()[which].clone().unwrap_or_else(|| Vec::from([NODENAME, DOMAIN][which].as_bytes()))
+}
+
+pub fn hostname() -> String {
+    String::from_utf8_lossy(&name_bytes(0)).into_owned()
+}
+
+pub fn domainname() -> String {
+    String::from_utf8_lossy(&name_bytes(1)).into_owned()
+}
+
+pub fn set_names(host: Option<&[u8]>, domain: Option<&[u8]>) {
+    let mut names = NAMES.lock();
+    for (slot, value) in names.iter_mut().zip([host, domain]) {
+        if let Some(v) = value {
+            *slot = Some(Vec::from(&v[..v.len().min(NAME_MAX)]));
+        }
+    }
+}
+
 pub fn utsname() -> [u8; UTSNAME as usize] {
     let mut out = [0; UTSNAME as usize];
     for (i, text) in [SYSNAME, NODENAME, RELEASE, VERSION, MACHINE, DOMAIN].iter().enumerate() {
         fixed_string(&mut out[i * 65..(i + 1) * 65], text);
+    }
+    for (field, which) in [(1, 0), (5, 1)] {
+        let name = name_bytes(which);
+        let slot = &mut out[field * 65..(field + 1) * 65];
+        slot.fill(0);
+        slot[..name.len().min(NAME_MAX)].copy_from_slice(&name[..name.len().min(NAME_MAX)]);
     }
     out
 }
 
 pub fn sysinfo(free_ram: u64, total_ram: u64, procs: u16) -> [u8; SYSINFO as usize] {
     let mut out = [0; SYSINFO as usize];
-    out[..8].copy_from_slice(&(clock::now() as i64).to_le_bytes());
-    let unit = (total_ram >> 10) as u32;
-    let free = (free_ram >> 10) as u32;
-    for at in [16, 24, 32] {
-        out[at..at + 4].copy_from_slice(&unit.to_le_bytes());
-        out[at + 4..at + 8].copy_from_slice(&free.to_le_bytes());
-    }
+    out[..8].copy_from_slice(&(timer::ticks_to_us(timer::now()) / 1_000_000).to_le_bytes());
+    out[32..40].copy_from_slice(&total_ram.to_le_bytes());
+    out[40..48].copy_from_slice(&free_ram.to_le_bytes());
+    let (swap_total, swap_free) = crate::swap::totals();
+    out[64..72].copy_from_slice(&swap_total.to_le_bytes());
+    out[72..80].copy_from_slice(&swap_free.to_le_bytes());
     out[80..82].copy_from_slice(&procs.to_le_bytes());
-    out[88..].copy_from_slice(&(1u32).to_le_bytes());
-    out
-}
-
-pub fn rlimit_stack(size: u64) -> [u8; 16] {
-    let mut out = [0; 16];
-    out[..8].copy_from_slice(&size.to_le_bytes());
-    out[8..].copy_from_slice(&size.to_le_bytes());
+    out[104..108].copy_from_slice(&1u32.to_le_bytes());
     out
 }
 
@@ -311,16 +608,21 @@ pub fn duration_us(timespec: &[u8]) -> Option<u64> {
     Some((sec as u64).saturating_mul(1_000_000).saturating_add((nsec as u64).div_ceil(1000)))
 }
 
+pub fn resolution(id: u64) -> Option<[u8; TIMESPEC as usize]> {
+    clock(id)?;
+    let mut out = [0; TIMESPEC as usize];
+    out[8..].copy_from_slice(&NANOS.div_ceil(timer::freq().max(1)).max(1).to_le_bytes());
+    Some(out)
+}
+
 pub fn clock(id: u64) -> Option<[u8; TIMESPEC as usize]> {
-    let base = match id {
-        CLOCK_REALTIME => clock::offset(),
-        CLOCK_MONOTONIC => 0,
+    let ns = match id {
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => clock::now_ns(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => (timer::now() as u128 * NANOS as u128 / timer::freq().max(1) as u128) as u64,
         _ => return None,
     };
-    let (ticks, freq) = (timer::now(), timer::freq().max(1));
-    let nsec = (ticks % freq) as u128 * NANOS as u128 / freq as u128;
     let mut out = [0; TIMESPEC as usize];
-    out[..8].copy_from_slice(&(base + ticks / freq).to_le_bytes());
-    out[8..].copy_from_slice(&(nsec as u64).to_le_bytes());
+    out[..8].copy_from_slice(&(ns / NANOS).to_le_bytes());
+    out[8..].copy_from_slice(&(ns % NANOS).to_le_bytes());
     Some(out)
 }

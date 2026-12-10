@@ -1,0 +1,5 @@
+name = "windowserver"
+title = "Window Server"
+version = "1.0.0"
+launchpad = false
+permissions = "home, drives, shell"

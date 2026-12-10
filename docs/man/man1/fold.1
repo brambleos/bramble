@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt FOLD 1
+.Os
+.Sh NAME
+.Nm fold
+.Nd wrap each line to a width
+.Sh SYNOPSIS
+.Nm
+.Op Fl s
+.Op Fl w Ar width
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+breaks lines of each
+.Ar file ,
+or of the standard input, that are longer than
+.Ar width
+bytes, 80 by default.
+.Bl -tag -width Ds
+.It Fl s
+Break after the last space that fits, when there is one.
+.It Fl w Ar width
+Wrap at
+.Ar width .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr cut 1 ,
+.Xr expand 1

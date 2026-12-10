@@ -1,0 +1,7 @@
+name = "notes"
+title = "Notes"
+version = "1.0.0"
+permissions = ["home", "window"]
+icon = "icon.png"
+instances = "one"
+removable = false

@@ -1,0 +1,7 @@
+name = "settings"
+title = "System Settings"
+version = "1.0.0"
+permissions = ["window", "shell"]
+icon = "icon.png"
+instances = "one"
+removable = false

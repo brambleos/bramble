@@ -1,0 +1,122 @@
+.Dd December 9, 2026
+.Dt HIER 7
+.Os
+.Sh NAME
+.Nm hier
+.Nd layout of the Bramble file system
+.Sh DESCRIPTION
+.Bl -tag -width "/System/Applications"
+.It Pa /
+The root folder.
+Folders made here are kept on the SD card.
+.It Pa /Applications
+The apps that come with Bramble, as
+.Pa .app
+files.
+Read-only.
+.It Pa /Library/LaunchDaemons
+Your daemons for
+.Xr launchd 8 ,
+with agents in
+.Pa /Library/LaunchAgents .
+.It Pa /Packages
+Apps installed with
+.Xr pkg 8 .
+.It Pa /System/Applications
+The apps that are part of the desktop, such as Calendar and System
+Information.
+.It Pa /System/Library/CoreServices
+Programs the desktop runs for itself, and system programs such as
+.Xr launchd 8
+and
+.Xr launchctl 1 .
+.It Pa /System/Library/Documents
+Documents that come with Bramble.
+.It Pa /System/Library/Fonts
+The fonts.
+.It Pa /System/Library/LaunchDaemons
+The daemons that come with Bramble, with agents in
+.Pa /System/Library/LaunchAgents .
+Read-only.
+.It Pa /Volumes
+USB drives, the SD card and network shares, each in a folder named after it.
+.It Pa /bin
+One entry for each command built into the shell, links to each command-line
+app, and
+.Pa sh
+and
+.Pa zsh ,
+links to
+.Pa /usr/bin/zsh .
+.It Pa /cores
+Core dumps of programs that crashed, as
+.Pa core. Ns Ar pid ;
+see
+.Xr core 5 .
+.It Pa /dev
+Devices such as
+.Pa null ,
+.Pa zero ,
+.Pa random ,
+.Pa urandom ,
+.Pa tty ,
+.Pa ptmx ,
+.Pa pts
+and the system log socket
+.Pa log .
+Not kept.
+.It Pa /etc
+System files made at start-up:
+.Pa passwd ,
+.Pa group ,
+.Pa shadow ,
+.Pa hosts ,
+.Pa hostname ,
+.Pa os-release
+and
+.Pa resolv.conf .
+.It Pa /home
+The users' home folders.
+.It Pa /lib/firmware
+Firmware for devices such as the Wi-Fi chip.
+.It Pa /proc
+Information about running processes, for programs that read it.
+.It Pa /root
+Root's home folder.
+.It Pa /tmp
+Temporary files, in memory.
+Not kept.
+.It Pa /usr
+Ported programs' data, such as
+.Pa /usr/share/man ,
+the manual pages and their index
+.Pa mandoc.db .
+Read-only.
+.It Pa /var/log
+The system log,
+.Pa system.log ;
+see
+.Xr log 1 .
+.It Pa /var/run
+.Pa launchd.sock ,
+which
+.Xr launchctl 1
+talks to.
+.El
+.Pp
+Apps can read the system folders
+.Pa /usr ,
+.Pa /Applications ,
+.Pa /Packages ,
+.Pa /etc ,
+.Pa /System ,
+.Pa /var/log
+and
+.Pa /var/run ,
+but not write them.
+.Sh SEE ALSO
+.Xr ls 1 ,
+.Xr core 5 ,
+.Xr bramble 7 ,
+.Xr mount 8 ,
+.Xr pkg 8

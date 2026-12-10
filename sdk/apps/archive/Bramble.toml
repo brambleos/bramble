@@ -1,0 +1,7 @@
+name = "archive"
+title = "Archive Utility"
+version = "1.0.0"
+permissions = ["home", "drives", "window"]
+opens = ["zip", "tar", "gz", "tgz", "tz", "cpio", "7z", "iso", "rar", "cab", "lha", "warc"]
+instances = "one"
+icon = "icon.png"

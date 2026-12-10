@@ -1,0 +1,34 @@
+.Dd December 9, 2026
+.Dt DU 1
+.Os
+.Sh NAME
+.Nm du
+.Nd show the space used by files
+.Sh SYNOPSIS
+.Nm
+.Op Fl achs
+.Op Ar path ...
+.Sh DESCRIPTION
+.Nm
+prints the size of each
+.Ar path ,
+or of the working directory, in kilobytes, and of every directory below it.
+Sizes are file lengths rounded up to whole kilobytes.
+.Bl -tag -width Ds
+.It Fl a , Fl -all
+Print files as well as directories.
+.It Fl c
+Print a grand total at the end.
+.It Fl h , Fl -human-readable
+Print sizes in K, M and G.
+.It Fl s , Fl -summarize
+Print only the total for each
+.Ar path .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ du -sh ~/*
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr ls 1

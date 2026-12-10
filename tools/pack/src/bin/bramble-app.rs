@@ -14,8 +14,8 @@ const RUST_MISSING: &str = "Rust is not installed. Install it from https://rustu
 const RUST_FLAGS: &str = r#"target.aarch64-unknown-linux-musl.rustflags=["-C","relocation-model=pie","-C","linker=rust-lld","-C","link-self-contained=yes","-C","link-arg=-pie","-C","link-arg=--no-dynamic-linker","-C","link-arg=-z","-C","link-arg=max-page-size=4096"]"#;
 
 const WRAPPERS: [(&str, &str); 4] = [
-    ("cc", "#!/bin/sh\nlink=-pie\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E|-shared) link= ;; esac; done\nexec zig cc -target aarch64-linux-musl -fPIE $link \"$@\"\n"),
-    ("c++", "#!/bin/sh\nlink=-pie\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E|-shared) link= ;; esac; done\nexec zig c++ -target aarch64-linux-musl -fPIE $link \"$@\"\n"),
+    ("cc", "#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig cc -target aarch64-linux-musl $pic $link \"$@\"\n"),
+    ("c++", "#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig c++ -target aarch64-linux-musl $pic $link \"$@\"\n"),
     ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n"),
     ("ranlib", "#!/bin/sh\nexec zig ranlib \"$@\"\n"),
 ];
@@ -158,7 +158,10 @@ fn pack_app(dir: &Path, text: &str, elf: &Path) -> Result<(), String> {
     let permissions = setting(text, "permissions").map(|p| permission_list(&p)).unwrap_or_default();
     let title = setting(text, "title");
     let opens = setting(text, "opens").map(|p| permission_list(&p)).unwrap_or_default();
-    let single = setting(text, "single").is_some_and(|v| v.trim() == "true");
+    let single = setting(text, "single").is_some_and(|v| v.trim() == "true") || setting(text, "instances").is_some_and(|v| v.trim() == "one");
+    let hidden = setting(text, "launchpad").is_some_and(|v| v.trim() == "false");
+    let group = setting(text, "group").filter(|g| !g.is_empty());
+    let fixed = setting(text, "removable").is_some_and(|v| v.trim() == "false");
     let icon = setting(text, "icon").map(|i| dir.join(i));
     if !elf.is_file() {
         return Err(format!("the build did not produce {}", elf.display()));
@@ -180,6 +183,15 @@ fn pack_app(dir: &Path, text: &str, elf: &Path) -> Result<(), String> {
     }
     if single {
         command.args(["--instances", "one"]);
+    }
+    if hidden {
+        command.args(["--launchpad", "no"]);
+    }
+    if let Some(g) = &group {
+        command.args(["--group", g]);
+    }
+    if fixed {
+        command.args(["--removable", "no"]);
     }
     if let Some(i) = &icon {
         command.arg("--icon").arg(i);

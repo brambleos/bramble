@@ -1,0 +1,10 @@
+[package]
+name = "bramble-tz"
+version = "1.0.0"
+edition = "2024"
+description = "Bramble's local time: TZif zone files from IANA tzdata and POSIX TZ strings, shared by the kernel, launchd and the apps"
+
+[features]
+std = []
+
+[dependencies]

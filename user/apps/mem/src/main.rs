@@ -163,8 +163,8 @@ extern "C" fn main() -> i32 {
         rt::println!("munmap: a zero length or unaligned address was not refused");
         ok = false;
     }
-    if rt::mmap(0, PAGE, RW, rt::MAP_PRIVATE) != rt::EINVAL || rt::mmap(0, 0, RW, ANON) != rt::EINVAL {
-        rt::println!("mmap: a file mapping or zero length was not refused");
+    if rt::mmap(0, PAGE, RW, rt::MAP_PRIVATE) != rt::EBADF || rt::mmap(0, 0, RW, ANON) != rt::EINVAL {
+        rt::println!("mmap: a file mapping without a file or zero length was not refused");
         ok = false;
     }
     let top = rt::brk(0);
@@ -203,8 +203,8 @@ extern "C" fn main() -> i32 {
         rt::println!("madvise: failed");
         ok = false;
     }
-    if rt::mremap(0, PAGE, 2 * PAGE, 0) != rt::ENOMEM {
-        rt::println!("mremap: did not answer -ENOMEM");
+    if rt::mremap(0, PAGE, 2 * PAGE, 0) != rt::EFAULT {
+        rt::println!("mremap: an unmapped address did not answer -EFAULT");
         ok = false;
     }
     rt::println!("mem ok");

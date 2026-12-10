@@ -1,0 +1,42 @@
+.Dd December 9, 2026
+.Dt MKSWAP 8
+.Os
+.Sh NAME
+.Nm mkswap
+.Nd prepare a file or partition as swap space
+.Sh SYNOPSIS
+.Nm
+.Op Fl f
+.Op Fl s Ar size
+.Op Fl L Ar label
+.Ar file | /dev/device
+.Sh DESCRIPTION
+.Nm
+writes a swap signature at the start of a file or partition so that
+.Xr swapon 8
+can use it.
+The signature is the usual one, so other systems can use the area too.
+.Bl -tag -width Ds
+.It Fl s Ar size
+Make the file this size first, writing zeros through it so that it has no
+holes.
+The size is a number with K, M or G after it, and at least 64 KiB.
+Without
+.Fl s ,
+the file keeps its size.
+.It Fl L Ar label
+Put this label in the signature.
+.It Fl f
+Write the signature even on a partition that holds a mounted volume.
+This destroys the volume.
+.El
+.Pp
+.Nm
+refuses an area that is in use as swap.
+Only root can run it.
+.Sh EXAMPLES
+.Dl mkswap -s 512M /Volumes/STICK/swapfile
+.Dl mkswap /dev/usb0-3p2
+.Sh SEE ALSO
+.Xr lsblk 8 ,
+.Xr swapon 8

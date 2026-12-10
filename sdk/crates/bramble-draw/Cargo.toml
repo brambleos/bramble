@@ -1,0 +1,7 @@
+[package]
+name = "bramble-draw"
+version = "1.0.0"
+edition = "2024"
+description = "Bramble's drawing code, shared by the kernel and desktop apps"
+
+[dependencies]

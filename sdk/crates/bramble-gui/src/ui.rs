@@ -202,3 +202,35 @@ pub fn wrap(face: &Face, size: f32, text: &str, width: i32) -> Vec<alloc::string
     }
     lines
 }
+
+static DARK_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static ACCENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(rgb(10, 122, 255));
+
+pub fn dark() -> bool {
+    DARK_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn accent() -> u32 {
+    ACCENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn theme() -> &'static Theme {
+    if dark() { &DARK } else { &LIGHT }
+}
+
+pub fn sync_appearance() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Ok(text) = crate::fs::read_text("/proc/bramble/desktop", 4096) else { return false };
+    let mut changed = false;
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("dark", v)) => changed |= DARK_ON.swap(v == "1", Relaxed) != (v == "1"),
+            Some(("accent", v)) => {
+                let c = u32::from_str_radix(v, 16).unwrap_or(0x000A_7AFF) | 0xFF00_0000;
+                changed |= ACCENT.swap(c, Relaxed) != c;
+            }
+            _ => {}
+        }
+    }
+    changed
+}

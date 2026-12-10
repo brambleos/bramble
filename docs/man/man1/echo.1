@@ -1,0 +1,42 @@
+.Dd December 9, 2026
+.Dt ECHO 1
+.Os
+.Sh NAME
+.Nm echo
+.Nd print the arguments
+.Sh SYNOPSIS
+.Nm
+.Op Fl neE
+.Op Ar text ...
+.Sh DESCRIPTION
+.Nm
+prints its arguments separated by single spaces and followed by a newline.
+.Bl -tag -width Ds
+.It Fl n
+Do not print the newline.
+.It Fl e
+Interpret backslash escapes:
+.Ql \ea ,
+.Ql \eb ,
+.Ql \ee ,
+.Ql \ef ,
+.Ql \en ,
+.Ql \er ,
+.Ql \et ,
+.Ql \ev ,
+.Ql \e\e ,
+.Ql \ex Ns Ar HH ,
+.Ql \e0 Ns Ar nnn ,
+and
+.Ql \ec ,
+which ends the output there.
+.It Fl E
+Do not interpret escapes, the default.
+.El
+.Pp
+Only leading words made of these letters are options;
+.Ql echo --help
+prints
+.Ql --help .
+.Sh SEE ALSO
+.Xr printf 1

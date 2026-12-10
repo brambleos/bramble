@@ -1,0 +1,29 @@
+.Dd December 9, 2026
+.Dt HELP 1
+.Os
+.Sh NAME
+.Nm help
+.Nd list the commands, or show how to use one
+.Sh SYNOPSIS
+.Nm
+.Op Ar command
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+With no argument it lists every built-in command and says what the shell can
+do.
+With a
+.Ar command ,
+it prints its usage line and what it does, as
+.Ql Ar command Fl -help
+does.
+For the full description use
+.Xr man 1 .
+.Sh EXIT STATUS
+0, or 1 if
+.Ar command
+is not a built-in command.
+.Sh SEE ALSO
+.Xr man 1 ,
+.Xr sh 1 ,
+.Xr bramble 7

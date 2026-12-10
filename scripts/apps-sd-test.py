@@ -107,33 +107,51 @@ class Guest:
             self.proc.kill()
 
 
+def login(g):
+    if not g.wait(rb"bramble login: ", 120, 0):
+        fail("no login prompt")
+    if not re.search(rb"SD card", g.out):
+        fail("the card was not found")
+    g.send("root\r")
+    time.sleep(0.3)
+    g.send("root\r")
+    if not g.wait(re.escape(PROMPT), 20, 0):
+        fail("root could not log in over serial")
+
+
+def poweroff(g):
+    start = len(g.out)
+    g.send("poweroff\r")
+    if not g.wait(rb"Shutting down", 20, start):
+        fail("poweroff did not start")
+    time.sleep(1.0)
+
+
 def main():
     qemu = sys.argv[1:]
     tmp = tempfile.mkdtemp(prefix="bramble-apps-sd-")
     sd = card(tmp)
     g = Guest(qemu, tmp, sd)
     try:
-        if not g.wait(rb"bramble login: ", 120, 0):
-            fail("no login prompt")
-        if not re.search(rb"SD card", g.out):
-            fail("the card was not found")
-        g.send("root\r")
-        time.sleep(0.3)
-        g.send("root\r")
-        if not g.wait(re.escape(PROMPT), 20, 0):
-            fail("root could not log in over serial")
+        login(g)
         g.run("pwd", ["/root"], 0)
         for command, expect, status in APPS:
             g.run(command, expect, status)
-        start = len(g.out)
-        g.send("poweroff\r")
-        if not g.wait(rb"Shutting down", 20, start):
-            fail("poweroff did not start")
-        time.sleep(1.0)
+        g.run("sshd enable", ["sshd will start at boot on port 22", "sshd started on port 22"], 0)
+        poweroff(g)
     finally:
         g.close()
     inspect(tmp, sd)
-    print(f"\nPASS: {len(APPS)} commands: file programs ran from /root on the SD card, /Packages lives on the card and refuses apps pkg did not install, and fsck_msdos found the card clean")
+    g = Guest(qemu, tmp, sd)
+    try:
+        login(g)
+        g.run("sshd status", ["sshd is running (port 22"], 0)
+        g.run("sshd disable; sshd stop", ["sshd will not start at boot"], 0)
+        poweroff(g)
+    finally:
+        g.close()
+    inspect(tmp, sd)
+    print(f"\nPASS: {len(APPS)} commands: file programs ran from /root on the SD card, /Packages lives on the card and refuses apps pkg did not install, sshd enable started the SSH server again at the next boot, and fsck_msdos found the card clean")
 
 
 if __name__ == "__main__":

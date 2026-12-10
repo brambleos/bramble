@@ -1,0 +1,45 @@
+.Dd December 9, 2026
+.Dt SHUF 1
+.Os
+.Sh NAME
+.Nm shuf
+.Nd shuffle lines of input
+.Sh SYNOPSIS
+.Nm
+.Op Fl n Ar count
+.Op Ar file ...
+.Nm
+.Op Fl n Ar count
+.Fl e
+.Ar word ...
+.Nm
+.Op Fl n Ar count
+.Fl i Ar lo Ns - Ns Ar hi
+.Sh DESCRIPTION
+.Nm
+prints the lines of each
+.Ar file ,
+or of the standard input, in random order.
+.Bl -tag -width Ds
+.It Fl e
+Shuffle the
+.Ar word
+arguments instead.
+.It Fl i Ar lo Ns - Ns Ar hi
+Shuffle the whole numbers from
+.Ar lo
+to
+.Ar hi ,
+at most about a million of them.
+.It Fl n Ar count
+Print at most
+.Ar count
+lines.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ shuf -n 1 -i 1-6
+.Sh SEE ALSO
+.Xr seq 1 ,
+.Xr sort 1

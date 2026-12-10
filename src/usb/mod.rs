@@ -1,10 +1,15 @@
+mod audio;
 #[cfg(feature = "pi3")]
 pub mod dwc2;
-mod hid;
+pub mod hid;
+mod lan;
+mod net;
 mod storage;
+pub mod uac;
 #[cfg(not(feature = "pi3"))]
 pub mod xhci;
 
+use alloc::string::String;
 use core::fmt;
 
 use crate::sync::Owned;
@@ -35,6 +40,12 @@ const DESC_SS_COMPANION: u8 = 0x30;
 const CLASS_HID: u8 = 3;
 const CLASS_STORAGE: u8 = 8;
 const CLASS_HUB: u8 = 9;
+const CLASS_CDC: u8 = 2;
+const CLASS_CDC_DATA: u8 = 0x0A;
+const CLASS_VENDOR: u8 = 0xFF;
+const CDC_ECM: u8 = 6;
+const CDC_ETHERNET: u8 = 0x0F;
+const DESC_CS_INTERFACE: u8 = 0x24;
 const STORAGE_SCSI: u8 = 6;
 const STORAGE_BULK_ONLY: u8 = 0x50;
 
@@ -132,6 +143,7 @@ pub enum EpKind {
     Interrupt,
     BulkIn,
     BulkOut,
+    IsochOut,
 }
 
 #[derive(Clone, Copy)]
@@ -230,9 +242,25 @@ pub trait Host {
     fn bulk_cancel(&mut self, pipe: u8);
     fn bulk_reset(&mut self, pipe: u8);
     fn port_present(&self, port: u8) -> bool;
+    fn port_info(&self, _port: u8) -> Option<(u8, u32)> {
+        None
+    }
     fn release(&mut self, dev: &DeviceInfo);
     fn service(&mut self) -> bool;
     fn next_wake(&self, now: u64) -> Option<u64>;
+    fn iso_space(&mut self, _pipe: u8) -> Option<(usize, usize)> {
+        None
+    }
+    fn iso_send(&mut self, _pipe: u8, _data: &[u8]) -> Result<(), Error> {
+        Err(Error::NoResources)
+    }
+    fn iso_stop(&mut self, _pipe: u8) {}
+    fn iso_report(&self, _pipe: u8) -> Option<(u32, u32, u32)> {
+        None
+    }
+    fn iso_limit(&self, _dev: &DeviceInfo) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -297,6 +325,8 @@ struct Device {
     hub: Option<Hub>,
     functions: [Option<Function>; MAX_FUNCTIONS],
     storage: Option<Storage>,
+    nic: Option<net::Nic>,
+    audio: Option<audio::Audio>,
 }
 
 impl Device {
@@ -319,6 +349,8 @@ impl Device {
         hub: None,
         functions: [None; MAX_FUNCTIONS],
         storage: None,
+        nic: None,
+        audio: None,
     };
 }
 
@@ -417,6 +449,10 @@ impl<H: Host> Bus<H> {
                 core::str::from_utf8(&ports[..text.len()]).unwrap_or("hub")
             } else if d.storage.is_some() {
                 "mass storage"
+            } else if d.nic.is_some() {
+                "network adapter"
+            } else if d.audio.is_some() {
+                "audio output"
             } else {
                 let mut kinds = d.functions.iter().flatten().map(|f| f.kind);
                 match (kinds.next(), kinds.next()) {
@@ -427,6 +463,22 @@ impl<H: Host> Bus<H> {
                 }
             };
             let _ = writeln!(w, "{ids}  {kind:<19} {speed:<11} {path}");
+        }
+        let mut ports = String::new();
+        for port in 1..=self.host.root_ports() {
+            let Some((major, sc)) = self.host.port_info(port) else { continue };
+            let state = if self.child(NONE, port).is_some() {
+                "in use"
+            } else if sc & 1 != 0 {
+                "device not started"
+            } else {
+                "empty"
+            };
+            let link = ["U0", "U1", "U2", "U3", "disabled", "RxDetect", "inactive", "polling", "recovery", "hot reset", "compliance", "test", "12", "13", "14", "resume"][((sc >> 5) & 0xF) as usize];
+            ports += &alloc::format!("{}{port} USB {major} {state} ({link}, {sc:08x})", if ports.is_empty() { "" } else { "; " });
+        }
+        if !ports.is_empty() {
+            let _ = writeln!(w, "usb{} root ports: {ports}", self.number);
         }
         any
     }
@@ -441,6 +493,9 @@ impl<H: Host> Bus<H> {
                 wake = wake.min(h.ready_at.max(now));
             }
             if let Some(t) = d.storage.and_then(|s| s.next_wake()) {
+                wake = wake.min(t.max(now));
+            }
+            if let Some(t) = d.audio.and_then(|a| a.next_wake(now)) {
                 wake = wake.min(t.max(now));
             }
         }
@@ -474,6 +529,16 @@ impl<H: Host> Bus<H> {
         for i in 0..MAX_DEVICES {
             if self.devices[i].used && self.devices[i].storage.is_some() {
                 self.poll_storage(i, now);
+            }
+        }
+        for i in 0..MAX_DEVICES {
+            if self.devices[i].used && self.devices[i].nic.is_some() {
+                self.poll_nic(i);
+            }
+        }
+        for i in 0..MAX_DEVICES {
+            if self.devices[i].used && self.devices[i].audio.is_some() {
+                self.poll_audio(i, now);
             }
         }
     }
@@ -571,16 +636,31 @@ impl<H: Host> Bus<H> {
         self.devices[index].vendor = vendor;
         self.devices[index].product = product;
 
-        let mut config = [0u8; 512];
-        if self.control(index, Setup::get_descriptor(DESC_CONFIG, 0, 9), Data::In(&mut config[..9]))? < 9 {
-            return Err(Error::Protocol);
-        }
-        let total = (u16::from_le_bytes([config[2], config[3]]) as usize).clamp(9, config.len());
-        let got = self.control(index, Setup::get_descriptor(DESC_CONFIG, 0, total), Data::In(&mut config[..total]))?;
-        let config = &config[..got];
-        let value = config[5];
-
-        let parsed = parse_config(config, device_class);
+        let mut config = [0u8; 1024];
+        let mut which = 0;
+        let (value, parsed, sound) = loop {
+            if self.control(index, Setup::get_descriptor(DESC_CONFIG, which, 9), Data::In(&mut config[..9]))? < 9 {
+                return Err(Error::Protocol);
+            }
+            let total = (u16::from_le_bytes([config[2], config[3]]) as usize).clamp(9, config.len());
+            let got = self.control(index, Setup::get_descriptor(DESC_CONFIG, which, total), Data::In(&mut config[..total]))?;
+            let mut parsed = parse_config(&config[..got], device_class);
+            if parsed.nic.is_none()
+                && let (Some(chip), Some((ins, out))) = (lan::chip(vendor, product), parsed.vendor)
+            {
+                parsed.nic = Some(NicEps { comm: 0, data: 0, alt: 0, mac: 0, ins, out, chip: Some(chip) });
+            }
+            let sound = uac::parse(&config[..got]);
+            let usable = parsed.hub.is_some()
+                || parsed.functions.iter().any(Option::is_some)
+                || parsed.storage.is_some()
+                || parsed.nic.is_some_and(|n| n.ins.is_some() && n.out.is_some())
+                || sound.as_ref().is_some_and(|a| !a.version2 && a.choose().is_some());
+            if usable || which + 1 >= desc[17].min(4) {
+                break (config[5], parsed, sound);
+            }
+            which += 1;
+        };
         let info = self.devices[index].info;
         let path = self.path(self.devices[index].parent, self.devices[index].port);
         let ids = Ids(vendor, product);
@@ -613,6 +693,21 @@ impl<H: Host> Bus<H> {
                 endpoints[count] = ep;
                 count += 1;
             }
+        }
+        let nic = parsed.nic.filter(|n| n.ins.is_some() && n.out.is_some() && storage.is_none());
+        if let Some(n) = nic {
+            for ep in [n.ins, n.out].into_iter().flatten() {
+                endpoints[count] = ep;
+                count += 1;
+            }
+        }
+        let sound = match sound {
+            Some(a) if storage.is_none() && nic.is_none() && count < MAX_ENDPOINTS => self.audio_plan(index, &a, &path, &ids),
+            _ => None,
+        };
+        if let Some((_, ep)) = &sound {
+            endpoints[count] = *ep;
+            count += 1;
         }
         if count == 0 {
             match parsed.other_storage {
@@ -662,6 +757,16 @@ impl<H: Host> Bus<H> {
         }
         if let Some(s) = storage {
             self.setup_storage(index, s, pipes[next], pipes[next + 1], now);
+            next += 2;
+        }
+        if let Some(n) = nic {
+            if let Err(e) = self.setup_nic(index, n, pipes[next], pipes[next + 1]) {
+                println!("{path}: {ids} network adapter not started: {e:?}");
+            }
+            next += 2;
+        }
+        if let Some((a, _)) = sound {
+            self.setup_audio(index, &a, pipes[next], &path, &ids);
         }
         Ok(())
     }
@@ -873,9 +978,17 @@ impl<H: Host> Bus<H> {
         if let Some(s) = d.storage {
             s.unregister();
         }
+        if let Some(a) = d.audio {
+            crate::sound::unregister(a.output);
+        }
         self.host.release(&d.info);
+        if d.nic.is_some() {
+            net::down();
+        }
         self.devices[index].used = false;
         self.devices[index].storage = None;
+        self.devices[index].nic = None;
+        self.devices[index].audio = None;
         if d.vendor != 0 || d.product != 0 {
             println!("{}: {} disconnected", self.path(d.parent, d.port), Ids(d.vendor, d.product));
         }
@@ -897,7 +1010,20 @@ struct StorageEps {
     out: Option<Endpoint>,
 }
 
+#[derive(Clone, Copy)]
+struct NicEps {
+    comm: u8,
+    data: u8,
+    alt: u8,
+    mac: u8,
+    ins: Option<Endpoint>,
+    out: Option<Endpoint>,
+    chip: Option<lan::frames::Chip>,
+}
+
 struct Parsed {
+    nic: Option<NicEps>,
+    vendor: Option<(Option<Endpoint>, Option<Endpoint>)>,
     hub: Option<Endpoint>,
     functions: [Option<(Kind, Endpoint, u8)>; MAX_FUNCTIONS],
     storage: Option<StorageEps>,
@@ -906,9 +1032,10 @@ struct Parsed {
 }
 
 fn parse_config(config: &[u8], device_class: u8) -> Parsed {
-    let mut parsed = Parsed { hub: None, functions: [None; MAX_FUNCTIONS], storage: None, other_storage: None, report_len: [(0xFF, 0); MAX_FUNCTIONS] };
+    let mut parsed = Parsed { nic: None, vendor: None, hub: None, functions: [None; MAX_FUNCTIONS], storage: None, other_storage: None, report_len: [(0xFF, 0); MAX_FUNCTIONS] };
     let mut current: Option<(u8, u8, u8, u8)> = None;
     let mut last_bulk: Option<EpKind> = None;
+    let mut cdc_data: Option<(u8, u8)> = None;
     let mut at = 0;
     while at + 2 <= config.len() {
         let len = config[at] as usize;
@@ -919,6 +1046,10 @@ fn parse_config(config: &[u8], device_class: u8) -> Parsed {
         match d[1] {
             DESC_INTERFACE if len >= 9 => {
                 current = (d[3] == 0).then_some((d[2], d[5], d[6], d[7]));
+                cdc_data = (d[5] == CLASS_CDC_DATA).then_some((d[2], d[3]));
+                if d[5] == CLASS_CDC && d[6] == CDC_ECM {
+                    parsed.nic.get_or_insert(NicEps { comm: d[2], data: 0, alt: 0, mac: 0, ins: None, out: None, chip: None });
+                }
                 last_bulk = None;
                 if let Some((_, CLASS_STORAGE, sub, proto)) = current
                     && (sub, proto) != (STORAGE_SCSI, STORAGE_BULK_ONLY)
@@ -934,6 +1065,45 @@ fn parse_config(config: &[u8], device_class: u8) -> Parsed {
                     if let Some(i) = (0..n).find(|i| 6 + i * 3 + 2 < len && d[6 + i * 3] == DESC_REPORT as u8) {
                         *free = (interface, u16::from_le_bytes([d[7 + i * 3], d[8 + i * 3]]));
                     }
+                }
+            }
+            DESC_CS_INTERFACE if len >= 4 && d[2] == CDC_ETHERNET => {
+                if let Some(n) = parsed.nic.as_mut() {
+                    n.mac = d[3];
+                }
+            }
+            DESC_ENDPOINT if len >= 7 && d[3] & 3 == 2 && cdc_data.is_some() && parsed.nic.is_some() => {
+                let (data, alt) = cdc_data.unwrap_or((0, 0));
+                let ep = Endpoint {
+                    number: d[2] & 0x0F,
+                    mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
+                    interval: d[6],
+                    kind: if d[2] & 0x80 != 0 { EpKind::BulkIn } else { EpKind::BulkOut },
+                    burst: 0,
+                };
+                if let Some(n) = parsed.nic.as_mut()
+                    && (n.ins.is_none() || n.out.is_none())
+                {
+                    if n.data != data || n.alt != alt {
+                        (n.data, n.alt, n.ins, n.out) = (data, alt, None, None);
+                    }
+                    let slot = if ep.kind == EpKind::BulkIn { &mut n.ins } else { &mut n.out };
+                    *slot = Some(ep);
+                }
+            }
+            DESC_ENDPOINT if len >= 7 && d[3] & 3 == 2 && matches!(current, Some((_, CLASS_VENDOR, _, _))) => {
+                last_bulk = None;
+                let ep = Endpoint {
+                    number: d[2] & 0x0F,
+                    mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
+                    interval: d[6],
+                    kind: if d[2] & 0x80 != 0 { EpKind::BulkIn } else { EpKind::BulkOut },
+                    burst: 0,
+                };
+                let v = parsed.vendor.get_or_insert((None, None));
+                let slot = if ep.kind == EpKind::BulkIn { &mut v.0 } else { &mut v.1 };
+                if slot.is_none() {
+                    *slot = Some(ep);
                 }
             }
             DESC_ENDPOINT if len >= 7 => {

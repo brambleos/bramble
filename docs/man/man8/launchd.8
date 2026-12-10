@@ -1,0 +1,129 @@
+.Dd December 9, 2026
+.Dt LAUNCHD 8
+.Os
+.Sh NAME
+.Nm launchd
+.Nd start and watch the system's daemons and each user's agents
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+is the first program the kernel starts once the file systems are up.
+It is not run by hand; the kernel starts it again 10 seconds after it ends.
+.Pp
+At boot it loads the daemons in
+.Pa /System/Library/LaunchDaemons
+and
+.Pa /Library/LaunchDaemons
+into the
+.Cm system
+domain and runs them as root, or as the job's
+.Cm UserName .
+When a user first logs in, at the console, over SSH or on the desktop, it
+loads the agents in
+.Pa /System/Library/LaunchAgents ,
+.Pa /Library/LaunchAgents
+and
+.Pa ~/Library/LaunchAgents
+into
+.Cm gui/ Ns Ar uid
+and runs them as that user; when the user's last session ends it stops them.
+Agents that open windows, those whose program is an app with windows or whose
+.Cm LimitLoadToSessionType
+is
+.Cm Aqua ,
+wait until the user is on the desktop and stop when the user logs out of it;
+an app is opened on the desktop and watched like any other job, and quitting
+it counts as a clean exit.
+Login items added in
+.Sy System Settings
+are such agents.
+An agent's file must belong to the user or root and must not be writable by
+others.
+.Pp
+Each job is described by a property list; see
+.Xr launchd.plist 5 .
+A job that ends is started again when its
+.Cm KeepAlive
+asks for it, but no sooner than its
+.Cm ThrottleInterval
+after its last start.
+A job being stopped gets SIGTERM and, after its
+.Cm ExitTimeOut ,
+SIGKILL.
+At shutdown and restart jobs are stopped in reverse dependency order: user
+agents first, then daemons, and a job named in another's
+.Cm DependsOn
+only after that job has stopped; each gets SIGTERM and, after its own
+.Cm ExitTimeOut ,
+SIGKILL.
+Jobs that depend on each other in a loop are stopped together, and anything
+still running 40 seconds after shutdown began is killed.
+The kernel then sends SIGTERM to every other process, waits up to 5 seconds,
+kills what is left, and saves and unmounts the file systems; see
+.Xr reboot 8 .
+.Pp
+.Nm
+also keeps the system log.
+Lines a job writes to a standard output or error with no path of its own,
+the kernel's boot messages and
+.Xr syslog 3
+messages sent to
+.Pa /dev/log
+go to
+.Pa /var/log/system.log ,
+which is turned over at 512 KiB.
+.Pp
+It is driven with
+.Xr launchctl 1
+through
+.Pa /var/run/launchd.sock ,
+which tells it who is asking.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /System/Library/LaunchDaemons/
+built-in daemons.
+.It Pa /Library/LaunchDaemons/
+your daemons.
+.It Pa ~/Library/LaunchAgents/
+a user's agents.
+.It Pa ~/Library/Preferences/com.bramble.launchd/disabled.plist
+jobs switched on or off with
+.Cm launchctl enable
+and
+.Cm disable ;
+root's file holds the
+.Cm system
+domain's.
+.It Pa /var/log/system.log
+the system log, with older logs in
+.Pa system.log.0
+to
+.Pa system.log.4 .
+.It Pa /var/run/launchd.sock
+the socket
+.Xr launchctl 1
+talks to.
+.It Pa /dev/log
+the socket
+.Xr syslog 3
+writes to.
+.El
+.Sh SEE ALSO
+.Xr launchctl 1 ,
+.Xr log 1 ,
+.Xr logger 1 ,
+.Xr plutil 1 ,
+.Xr launchd.plist 5 ,
+.Xr reboot 8 ,
+.Xr sshd 8
+.Sh CAVEATS
+A job whose program is
+.Pa /bin/sh
+runs inside the kernel's shell, so a long wait in it such as
+.Xr sleep 1
+holds up the other jobs and
+.Xr launchctl 1 ;
+use a program for anything that runs for long.
+Only an agent can open an app with windows, and only while its user is on the
+desktop.

@@ -1,0 +1,51 @@
+.Dd December 9, 2026
+.Dt CUT 1
+.Os
+.Sh NAME
+.Nm cut
+.Nd print selected fields or characters
+.Sh SYNOPSIS
+.Nm
+.Fl f Ar list
+.Op Fl s
+.Op Fl d Ar delim
+.Op Ar file ...
+.Nm
+.Fl c Ar list | Fl b Ar list
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints parts of each line of each
+.Ar file ,
+or of the standard input.
+A
+.Ar list
+is a comma-separated list of positions counted from 1, each a number
+.Ar n ,
+a range
+.Ar n Ns - Ns Ar m ,
+or an open range
+.Ar n Ns -
+or
+.No - Ns Ar m .
+.Bl -tag -width Ds
+.It Fl f Ar list , Fl -fields
+Print the listed fields, joined by the delimiter.
+A line without the delimiter is printed whole.
+.It Fl d Ar delim , Fl -delimiter
+Fields are separated by the single character
+.Ar delim ;
+the default is a tab.
+.It Fl s
+Leave out lines that do not contain the delimiter.
+.It Fl c Ar list , Fl b Ar list
+Print the listed bytes.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ cut -d: -f1,7 /etc/passwd
+.Sh SEE ALSO
+.Xr awk 1 ,
+.Xr column 1 ,
+.Xr paste 1

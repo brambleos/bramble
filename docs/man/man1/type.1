@@ -1,0 +1,35 @@
+.Dd December 9, 2026
+.Dt TYPE 1
+.Os
+.Sh NAME
+.Nm type
+.Nd tell what a command is
+.Sh SYNOPSIS
+.Nm
+.Ar name ...
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+For each
+.Ar name
+it says whether it is a shell builtin
+.Po
+.Nm cd ,
+.Nm exit ,
+.Nm export ,
+.Nm help ,
+.Nm history ,
+.Nm logout ,
+.Nm type ,
+.Nm unset
+.Pc
+or a command in
+.Pa /bin .
+Apps are not looked up.
+.Sh EXIT STATUS
+0, or 1 if any
+.Ar name
+was not found.
+.Sh SEE ALSO
+.Xr help 1 ,
+.Xr which 1

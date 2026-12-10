@@ -1,0 +1,24 @@
+#!/bin/sh
+p=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+data=$p/share/llvm-config.txt
+answer() {
+    sed -n "s|^$1=||p" "$data" | sed "s|@PREFIX@|$p|g"
+}
+for a in "$@"; do
+    case $a in
+        --link-shared) echo "llvm-config: error: this LLVM was built as static libraries only" >&2; exit 1 ;;
+    esac
+done
+for a in "$@"; do
+    case $a in
+        --link-static) ;;
+        --prefix) echo "$p" ;;
+        --bindir) echo "$p/bin" ;;
+        --includedir) echo "$p/include" ;;
+        --libdir) echo "$p/lib" ;;
+        --version|--components|--targets-built|--host-target|--has-rtti|--assertion-mode|--build-mode|--shared-mode|\
+        --cppflags|--cflags|--cxxflags|--ldflags|--system-libs|--libs|--libnames|--libfiles)
+            answer "${a#--}" ;;
+        -*) echo "llvm-config: error: $a is not something Bramble's cross llvm-config knows" >&2; exit 1 ;;
+    esac
+done

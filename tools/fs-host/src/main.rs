@@ -8,16 +8,19 @@ mod ctx;
 mod img;
 mod parts;
 mod dirty;
+mod ext4test;
 mod recover;
+mod replace;
 mod scen;
 mod shim;
 mod stress;
 mod suites;
+mod swapfiles;
 mod util;
 #[path = "../../../src/fs/mod.rs"]
 mod fs;
 
-pub use shim::{clock, ramfs, timer};
+pub use shim::{clock, note, ramfs, timer};
 
 use std::path::PathBuf;
 
@@ -34,6 +37,19 @@ fn main() {
     let cuts: usize = opt("--cuts").and_then(|v| v.parse().ok()).unwrap_or(400);
     std::fs::create_dir_all(&work).unwrap();
     let work = work.canonicalize().unwrap();
+    if what == "mkbfs" {
+        let img = only.expect("mkbfs needs --only <image>");
+        match bfstest::make(std::path::Path::new(&img), &opt("--label").unwrap_or_else(|| "Bramble".into())) {
+            Ok(text) => {
+                println!("mkbfs: {text}");
+                return;
+            }
+            Err(e) => {
+                println!("mkbfs FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if !["newfs_msdos", "fsck_msdos", "hdiutil"].iter().all(|c| have(c)) {
         println!("fs-host needs macOS (newfs_msdos, fsck_msdos, hdiutil)");
         std::process::exit(1);
@@ -82,9 +98,27 @@ fn main() {
             rep.lines.push(l);
         }
     }
+    if all || what == "replace" {
+        println!("replace: config.txt swapped in one step, with power cuts");
+        replace::suite(&work, &mut rep);
+    }
     if all || what == "bfs" {
         println!("bfs: BrambleFS");
         bfstest::suite(&mut rep, only.as_deref() == Some("quick"), &work);
+    }
+    if all || what == "ext4" {
+        if ext4test::available() {
+            println!("ext4: images made by mke2fs, checked by e2fsck and debugfs");
+            ext4test::suite(&work, &mut rep, only.as_deref());
+        } else if all {
+            println!("ext4: skipped, e2fsprogs not found (brew install e2fsprogs)");
+        } else {
+            rep.bad("ext4", "e2fsprogs not found (brew install e2fsprogs)");
+        }
+    }
+    if all || what == "swap" {
+        println!("swap: swap files mapped to their blocks");
+        swapfiles::suite(&work, &mut rep);
     }
     if all || what == "fuzz" {
         println!("fuzz: corrupted images");

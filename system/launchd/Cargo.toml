@@ -1,0 +1,41 @@
+[package]
+name = "launchd"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bramble-tz = { path = "../../sdk/crates/bramble-tz", features = ["std"] }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "launchd"
+path = "src/main.rs"
+
+[[bin]]
+name = "launchctl"
+path = "src/bin/launchctl.rs"
+
+[[bin]]
+name = "log"
+path = "src/bin/log.rs"
+
+[[bin]]
+name = "logger"
+path = "src/bin/logger.rs"
+
+[[bin]]
+name = "sshd"
+path = "src/bin/sshd.rs"
+
+[[bin]]
+name = "plutil"
+path = "src/bin/plutil.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

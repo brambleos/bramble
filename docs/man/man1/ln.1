@@ -1,0 +1,53 @@
+.Dd December 9, 2026
+.Dt LN 1
+.Os
+.Sh NAME
+.Nm ln
+.Nd make links between files
+.Sh SYNOPSIS
+.Nm
+.Op Fl fnsTv
+.Ar target
+.Op Ar link
+.Nm
+.Op Fl fnsv
+.Ar target ... directory
+.Sh DESCRIPTION
+.Nm
+makes
+.Ar link
+point to
+.Ar target .
+With no
+.Ar link
+the link is made in the working directory under the target's name; with a
+.Ar directory
+each link is made there under its target's name.
+Without
+.Fl s
+it makes hard links, which FAT and exFAT drives cannot hold and which cannot
+cross volumes.
+.Bl -tag -width Ds
+.It Fl s
+Make symbolic links.
+.It Fl f , Fl -force
+Replace an existing
+.Ar link .
+.It Fl n
+Treat a
+.Ar link
+that is a symbolic link to a directory as a file.
+.It Fl T
+Treat
+.Ar link
+as a file name even when it is a directory.
+.It Fl v
+Print each link made.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ ln -s /Volumes/USB/music ~/Music/usb
+.Sh SEE ALSO
+.Xr cp 1 ,
+.Xr readlink 1

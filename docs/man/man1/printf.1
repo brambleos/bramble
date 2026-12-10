@@ -1,0 +1,56 @@
+.Dd December 9, 2026
+.Dt PRINTF 1
+.Os
+.Sh NAME
+.Nm printf
+.Nd print formatted text
+.Sh SYNOPSIS
+.Nm
+.Ar format
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+prints
+.Ar format ,
+replacing each conversion with the next
+.Ar argument .
+When arguments are left over, the format is used again until they are all
+used; missing arguments count as empty or zero.
+.Pp
+Backslash escapes in the format are those of
+.Xr echo 1
+with
+.Fl e .
+A conversion is
+.Sq % ,
+optional flags
+.Sq - ,
+.Sq + ,
+space and
+.Sq 0 ,
+an optional width, an optional
+.Sq \&.
+and precision, and one of:
+.Bl -tag -width Ds -compact
+.It Cm s
+a string, cut to the precision
+.It Cm b
+a string with backslash escapes interpreted
+.It Cm c
+the first character of the argument
+.It Cm d , i
+a signed integer; an argument starting with a quote gives the character's code
+.It Cm u , o , x , X
+an unsigned, octal or hexadecimal integer
+.It Cm %
+a percent sign
+.El
+.Pp
+Floating-point conversions are not supported.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ printf '%-8s %5d\en' apples 12 pears 7
+.Sh SEE ALSO
+.Xr echo 1 ,
+.Xr seq 1

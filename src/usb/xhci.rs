@@ -2,6 +2,7 @@ use super::{
     Data, DeviceInfo, EpKind, Endpoint, Error, Host, HubParams, MAX_DEVICES, MAX_ENDPOINTS, Poll, RootPort, Setup, Speed,
 };
 use crate::{dma, timer};
+use alloc::collections::VecDeque;
 
 const PIPES: usize = 16;
 const EVENT_TRBS: usize = 256;
@@ -14,6 +15,9 @@ const TRB: usize = 16;
 const TD_TRBS: usize = 4;
 const TRB_SPAN: usize = 64 << 10;
 const BULK_AVG_TRB: u32 = 3072;
+const ISO_TRBS: usize = 256;
+const ISO_BUF: usize = 64 << 10;
+const ISO_SPARE: usize = 4;
 
 const CAP_HCSPARAMS1: usize = 0x04;
 const CAP_HCSPARAMS2: usize = 0x08;
@@ -50,8 +54,23 @@ const PORT_CSC: u32 = 1 << 17;
 const PORT_PRC: u32 = 1 << 21;
 const PORT_CHANGES: u32 = 0x7F << 17;
 const PORT_KEEP: u32 = PORT_PP | (3 << 14) | (7 << 25);
+const PORT_WRC: u32 = 1 << 19;
+const PORT_WPR: u32 = 1 << 31;
+const PLS_INACTIVE: u32 = 6;
+const PLS_COMPLIANCE: u32 = 10;
+const DWC3_GCTL: usize = 0xC110;
+const DWC3_GUCTL1: usize = 0xC11C;
+const DWC3_GSNPSID: usize = 0xC120;
+const DWC3_GUSB2PHYCFG: usize = 0xC200;
+const DWC3_GUSB3PIPECTL: usize = 0xC2C0;
+#[cfg(feature = "pi5")]
+const PIPE_DISRXDETINP3: u32 = 1 << 28;
+#[cfg(feature = "pi5")]
+const GUCTL1_PARKMODE_OFF: u32 = 7 << 15;
+const LINK_STATES: [&str; 16] = ["U0", "U1", "U2", "U3", "disabled", "RxDetect", "inactive", "polling", "recovery", "hot reset", "compliance", "test", "12", "13", "14", "resume"];
 
 const TRB_NORMAL: u32 = 1;
+const TRB_ISOCH: u32 = 5;
 const TRB_SETUP: u32 = 2;
 const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
@@ -76,11 +95,17 @@ const TRB_CHAIN: u32 = 1 << 4;
 const TRB_IOC: u32 = 1 << 5;
 const TRB_IDT: u32 = 1 << 6;
 const TRB_IN: u32 = 1 << 16;
+const TRB_SIA: u32 = 1 << 31;
 
 const CODE_SUCCESS: u8 = 1;
 const CODE_STALL: u8 = 6;
 const CODE_SHORT: u8 = 13;
+const CODE_RING_UNDERRUN: u8 = 14;
+const CODE_MISSED_SERVICE: u8 = 23;
+const CODE_STOPPED: u8 = 26;
+const CODE_STOPPED_SHORT: u8 = 28;
 
+const EP_ISOCH_OUT: u32 = 1;
 const EP_BULK_OUT: u32 = 2;
 const EP_CONTROL: u32 = 4;
 const EP_BULK_IN: u32 = 6;
@@ -202,6 +227,60 @@ impl Pipe {
     }
 }
 
+struct Iso {
+    pipe: usize,
+    ring: Ring,
+    buf: usize,
+    head: usize,
+    flight: VecDeque<(u64, usize, usize)>,
+    underruns: u32,
+    missed: u32,
+    errors: u32,
+}
+
+impl Iso {
+    fn used(&self) -> usize {
+        match (self.flight.front(), self.flight.back()) {
+            (Some(&(_, first, _)), Some(&(_, last, len))) => {
+                let end = last + len;
+                if end >= first { end - first } else { ISO_BUF - first + end }
+            }
+            _ => 0,
+        }
+    }
+
+    fn room(&self, mps: usize) -> usize {
+        let trbs = (ISO_TRBS - 1).saturating_sub(self.flight.len() + ISO_SPARE);
+        let bytes = ISO_BUF.saturating_sub(self.used() + 2 * mps.max(1));
+        trbs.min(bytes / mps.max(1))
+    }
+
+    fn place(&mut self, len: usize) -> usize {
+        let at = if self.head + len > ISO_BUF { 0 } else { self.head };
+        self.head = at + len;
+        at
+    }
+
+    fn complete(&mut self, event: &Event) {
+        let code = event.code();
+        match code {
+            CODE_RING_UNDERRUN => {
+                self.underruns += 1;
+                return;
+            }
+            CODE_MISSED_SERVICE => self.missed += 1,
+            CODE_SUCCESS | CODE_SHORT | CODE_STOPPED..=CODE_STOPPED_SHORT => {}
+            _ => self.errors += 1,
+        }
+        if let Some(i) = self.flight.iter().position(|t| t.0 == event.param) {
+            self.flight.drain(..=i);
+        }
+        if self.flight.is_empty() {
+            self.head = 0;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     id: u8,
@@ -229,6 +308,10 @@ pub struct Xhci {
     slots: [Slot; MAX_DEVICES],
     pipes: [Pipe; PIPES],
     port_event: bool,
+    usb3: u32,
+    warmed: u32,
+    iso: Option<Iso>,
+    iso_mem: Option<(Ring, usize)>,
 }
 
 fn wait(timeout_us: u64, mut done: impl FnMut() -> bool) -> bool {
@@ -263,6 +346,13 @@ fn interval(speed: Speed, b_interval: u8) -> u32 {
     }
 }
 
+fn iso_interval(speed: Speed, b_interval: u8) -> u32 {
+    match speed {
+        Speed::Low | Speed::Full => b_interval.clamp(1, 16) as u32 + 2,
+        Speed::High | Speed::Super => b_interval.clamp(1, 16) as u32 - 1,
+    }
+}
+
 impl Xhci {
     pub fn new(base: usize, offset: u64) -> Result<Self, &'static str> {
         if crate::exception::probe_faults(base as u64, false) {
@@ -286,6 +376,7 @@ impl Xhci {
         let scratchpads = (((hcs2 >> 21) & 0x1F) << 5 | (hcs2 >> 27)) as usize;
 
         legacy_handoff(base, hcc1);
+        let (usb2, usb3) = protocols(base, hcc1);
 
         if !wait(1_000_000, || dma::read32(op + OP_USBSTS) & STS_NOT_READY == 0) {
             return Err("controller not ready");
@@ -298,6 +389,11 @@ impl Xhci {
         }
         dma::write32(op + OP_USBCMD, CMD_RESET);
         timer::delay_ms(1);
+        #[cfg(feature = "pi5")]
+        if matches!(dma::read32(base + DWC3_GSNPSID) >> 16, 0x5533 | 0x3331 | 0x3332) {
+            dma::write32(base + DWC3_GUSB3PIPECTL, dma::read32(base + DWC3_GUSB3PIPECTL) | PIPE_DISRXDETINP3);
+            dma::write32(base + DWC3_GUCTL1, dma::read32(base + DWC3_GUCTL1) | GUCTL1_PARKMODE_OFF);
+        }
         if !wait(1_000_000, || {
             dma::read32(op + OP_USBCMD) & CMD_RESET == 0 && dma::read32(op + OP_USBSTS) & STS_NOT_READY == 0
         }) {
@@ -379,6 +475,10 @@ impl Xhci {
             slots,
             pipes,
             port_event: false,
+            usb3,
+            warmed: 0,
+            iso: None,
+            iso_mem: None,
         };
         if hc.command(0, TRB_NOOP_COMMAND << 10).is_err() {
             dma::write32(op + OP_USBCMD, 0);
@@ -392,6 +492,18 @@ impl Xhci {
             }
         }
         timer::delay_ms(20);
+        let mut line = alloc::format!("usb: xHCI at {base:#x}: {ports} ports, USB 2 on {}, USB 3 on {}", port_list(usb2), port_list(usb3));
+        let id = dma::read32(base + DWC3_GSNPSID);
+        if matches!(id >> 16, 0x5533 | 0x3331 | 0x3332) {
+            line += &alloc::format!(
+                ", DWC3 {id:08x} GCTL {:08x} GUCTL1 {:08x} PHY2 {:08x} PIPE3 {:08x}",
+                dma::read32(base + DWC3_GCTL),
+                dma::read32(base + DWC3_GUCTL1),
+                dma::read32(base + DWC3_GUSB2PHYCFG),
+                dma::read32(base + DWC3_GUSB3PIPECTL)
+            );
+        }
+        crate::println!("{line}");
         Ok(hc)
     }
 
@@ -433,7 +545,13 @@ impl Xhci {
         match event.kind() {
             EVENT_TRANSFER => {
                 let (slot, dci) = (event.slot(), event.endpoint());
-                if let Some(p) = self.pipes.iter_mut().find(|p| p.used && p.slot == slot && p.dci == dci) {
+                if let Some(iso) = self.iso.as_mut()
+                    && self.pipes[iso.pipe].used
+                    && self.pipes[iso.pipe].slot == slot
+                    && self.pipes[iso.pipe].dci == dci
+                {
+                    iso.complete(&event);
+                } else if let Some(p) = self.pipes.iter_mut().find(|p| p.used && p.slot == slot && p.dci == dci) {
                     if p.kind == EpKind::Interrupt {
                         p.state = PipeState::Done(event.code(), event.residual());
                     } else if p.state == PipeState::Pending {
@@ -521,6 +639,38 @@ impl Xhci {
     }
 }
 
+fn protocols(base: usize, hcc1: u32) -> (u32, u32) {
+    let (mut usb2, mut usb3) = (0u32, 0u32);
+    let mut offset = ((hcc1 >> 16) as usize) << 2;
+    let mut guard = 0;
+    while offset != 0 && guard < 64 {
+        let at = base + offset;
+        let cap = dma::read32(at);
+        if cap & 0xFF == 2 {
+            let ports = dma::read32(at + 8);
+            let (first, count) = (ports & 0xFF, (ports >> 8) & 0xFF);
+            let mask = (first..first + count).filter(|&p| (1..32).contains(&p)).fold(0u32, |m, p| m | 1 << p);
+            match cap >> 24 {
+                3 => usb3 |= mask,
+                2 => usb2 |= mask,
+                _ => {}
+            }
+        }
+        let next = ((cap >> 8) & 0xFF) as usize;
+        if next == 0 {
+            break;
+        }
+        offset += next << 2;
+        guard += 1;
+    }
+    (usb2, usb3)
+}
+
+fn port_list(mask: u32) -> alloc::string::String {
+    let ports: alloc::vec::Vec<alloc::string::String> = (1..32).filter(|p| mask & 1 << p != 0).map(|p: u32| alloc::format!("{p}")).collect();
+    if ports.is_empty() { alloc::string::String::from("none") } else { ports.join(",") }
+}
+
 fn legacy_handoff(base: usize, hcc1: u32) {
     let mut offset = ((hcc1 >> 16) as usize) << 2;
     let mut guard = 0;
@@ -555,7 +705,23 @@ impl Host for Xhci {
         if sc & PORT_CHANGES != 0 {
             dma::write32(reg, (sc & PORT_KEEP) | (sc & PORT_CHANGES));
         }
+        let bit = 1u32 << port.min(31);
+        let pls = (sc >> 5) & 0xF;
+        if self.usb3 & bit != 0 && sc & PORT_CCS == 0 && sc & PORT_PR == 0 && matches!(pls, PLS_INACTIVE | PLS_COMPLIANCE) {
+            if self.warmed & bit == 0 {
+                self.warmed |= bit;
+                crate::println!("usb: port {port}: SuperSpeed link {}, warm reset", LINK_STATES[pls as usize]);
+                dma::write32(reg, (sc & PORT_KEEP) | PORT_WPR);
+            }
+        } else if sc & PORT_CCS != 0 {
+            self.warmed &= !bit;
+        }
         RootPort { connected: sc & PORT_CCS != 0, changed: sc & PORT_CSC != 0 }
+    }
+
+    fn port_info(&self, port: u8) -> Option<(u8, u32)> {
+        let sc = dma::read32(self.portsc(port));
+        Some((if self.usb3 & 1 << port.min(31) != 0 { 3 } else { 2 }, sc))
     }
 
     fn reset_root_port(&mut self, port: u8) -> Result<Speed, Error> {
@@ -564,14 +730,20 @@ impl Host for Xhci {
         if sc & PORT_CCS == 0 {
             return Err(Error::Gone);
         }
-        dma::write32(reg, (sc & PORT_KEEP) | PORT_PR);
-        if !wait(500_000, || dma::read32(reg) & PORT_PRC != 0) {
-            return Err(Error::Timeout);
+        let usb3 = self.usb3 & 1 << port.min(31) != 0;
+        if !(usb3 && sc & PORT_PED != 0) {
+            let (go, done) = if usb3 { (PORT_WPR, PORT_PRC | PORT_WRC) } else { (PORT_PR, PORT_PRC) };
+            dma::write32(reg, (sc & PORT_KEEP) | go);
+            if !wait(500_000, || dma::read32(reg) & done != 0) {
+                crate::println!("usb: port {port}: reset did not finish (portsc {:08x})", dma::read32(reg));
+                return Err(Error::Timeout);
+            }
+            dma::write32(reg, (dma::read32(reg) & PORT_KEEP) | done);
         }
-        dma::write32(reg, (dma::read32(reg) & PORT_KEEP) | PORT_PRC);
         timer::delay_ms(10);
         let sc = dma::read32(reg);
         if sc & PORT_PED == 0 {
+            crate::println!("usb: port {port}: not enabled after reset (portsc {sc:08x}, link {})", LINK_STATES[((sc >> 5) & 0xF) as usize]);
             return Err(Error::Protocol);
         }
         match (sc >> 10) & 0xF {
@@ -703,15 +875,29 @@ impl Host for Xhci {
                 EpKind::Interrupt => (EP_INTERRUPT_IN, ep.number * 2 + 1),
                 EpKind::BulkIn => (EP_BULK_IN, ep.number * 2 + 1),
                 EpKind::BulkOut => (EP_BULK_OUT, ep.number * 2),
+                EpKind::IsochOut => (EP_ISOCH_OUT, ep.number * 2),
             };
             let mps = ep.mps.clamp(1, PIPE_BUF as u16) as u32;
-            let ctx = if ep.kind == EpKind::Interrupt {
-                [interval(dev.speed, ep.interval) << 16, 3 << 1 | ep_type << 3 | mps << 16, mps | mps << 16]
-            } else {
-                [0, 3 << 1 | ep_type << 3 | (ep.burst as u32) << 8 | mps << 16, BULK_AVG_TRB]
+            let ctx = match ep.kind {
+                EpKind::Interrupt => [interval(dev.speed, ep.interval) << 16, 3 << 1 | ep_type << 3 | mps << 16, mps | mps << 16],
+                EpKind::IsochOut => [iso_interval(dev.speed, ep.interval) << 16, ep_type << 3 | mps << 16, mps | mps << 16],
+                _ => [0, 3 << 1 | ep_type << 3 | (ep.burst as u32) << 8 | mps << 16, BULK_AVG_TRB],
             };
             let mut ring = self.pipes[p].ring;
             ring.reset(self.offset);
+            if ep.kind == EpKind::IsochOut {
+                if self.iso_mem.is_none() {
+                    let (Some(r), Some(b)) = (Ring::alloc(ISO_TRBS, self.offset), dma::alloc(ISO_BUF, 4096)) else {
+                        self.free_pipes(slot.id);
+                        return Err(Error::NoResources);
+                    };
+                    self.iso_mem = Some((r, b));
+                }
+                let Some((mut r, b)) = self.iso_mem else { return Err(Error::NoResources) };
+                r.reset(self.offset);
+                self.iso = Some(Iso { pipe: p, ring: r, buf: b, head: 0, flight: VecDeque::new(), underruns: 0, missed: 0, errors: 0 });
+                self.write_ep_context(dci, ctx, &r);
+            }
             self.pipes[p] = Pipe {
                 used: true,
                 kind: ep.kind,
@@ -729,7 +915,9 @@ impl Host for Xhci {
             pipes[i] = p as u8;
             add |= 1 << dci;
             slot.entries = slot.entries.max(dci);
-            self.write_ep_context(dci, ctx, &ring);
+            if ep.kind != EpKind::IsochOut {
+                self.write_ep_context(dci, ctx, &ring);
+            }
         }
         dma::write32(self.input + 4, add);
         self.write_slot_context(self.input + self.ctx, dev, slot.entries, slot.hub);
@@ -780,7 +968,7 @@ impl Host for Xhci {
 
     fn bulk_start(&mut self, pipe: u8, addr: usize, len: usize) -> Result<(), Error> {
         let i = pipe as usize;
-        let Some(mut p) = self.pipes.get(i).copied().filter(|p| p.used && p.kind != EpKind::Interrupt) else {
+        let Some(mut p) = self.pipes.get(i).copied().filter(|p| p.used && matches!(p.kind, EpKind::BulkIn | EpKind::BulkOut)) else {
             return Err(Error::Gone);
         };
         let mut parts = [(0usize, 0usize); TD_TRBS];
@@ -836,7 +1024,7 @@ impl Host for Xhci {
 
     fn bulk_cancel(&mut self, pipe: u8) {
         let i = pipe as usize;
-        let Some(p) = self.pipes.get(i).copied().filter(|p| p.used && p.kind != EpKind::Interrupt) else { return };
+        let Some(p) = self.pipes.get(i).copied().filter(|p| p.used && matches!(p.kind, EpKind::BulkIn | EpKind::BulkOut)) else { return };
         if p.state == PipeState::Pending {
             self.pipes[i].state = PipeState::Idle;
             self.recover(p.slot, p.dci, p.ring);
@@ -846,7 +1034,7 @@ impl Host for Xhci {
 
     fn bulk_reset(&mut self, pipe: u8) {
         let i = pipe as usize;
-        let Some(p) = self.pipes.get(i).copied().filter(|p| p.used && p.kind != EpKind::Interrupt) else { return };
+        let Some(p) = self.pipes.get(i).copied().filter(|p| p.used && matches!(p.kind, EpKind::BulkIn | EpKind::BulkOut)) else { return };
         self.pipes[i].state = PipeState::Idle;
         let ep = (p.slot as u32) << 24 | (p.dci as u32) << 16;
         let _ = self.command(0, TRB_RESET_ENDPOINT << 10 | ep);
@@ -896,6 +1084,45 @@ impl Host for Xhci {
             .any(|p| p.used && p.kind == EpKind::Interrupt)
             .then(|| now + timer::us_to_ticks(POLL_INTERVAL_US))
     }
+
+    fn iso_space(&mut self, pipe: u8) -> Option<(usize, usize)> {
+        self.drain();
+        let mps = self.pipes.get(pipe as usize).filter(|p| p.used && p.kind == EpKind::IsochOut)?.len;
+        let iso = self.iso.as_ref().filter(|i| i.pipe == pipe as usize)?;
+        Some((iso.room(mps), iso.flight.len()))
+    }
+
+    fn iso_send(&mut self, pipe: u8, data: &[u8]) -> Result<(), Error> {
+        let p = self.pipes.get(pipe as usize).copied().filter(|p| p.used && p.kind == EpKind::IsochOut).ok_or(Error::Gone)?;
+        let offset = self.offset;
+        let iso = self.iso.as_mut().filter(|i| i.pipe == pipe as usize).ok_or(Error::Gone)?;
+        if data.len() > p.len || iso.room(p.len) == 0 {
+            return Err(Error::NoResources);
+        }
+        let at = iso.place(data.len());
+        dma::copy_in(iso.buf + at, data);
+        let trb = iso.ring.push(iso.buf as u64 + at as u64 + offset, data.len() as u32, TRB_ISOCH << 10 | TRB_SIA | TRB_IOC);
+        iso.flight.push_back((trb as u64 + offset, at, data.len()));
+        self.ring_doorbell(p.slot, p.dci);
+        Ok(())
+    }
+
+    fn iso_stop(&mut self, pipe: u8) {
+        let Some(p) = self.pipes.get(pipe as usize).copied().filter(|p| p.used && p.kind == EpKind::IsochOut) else { return };
+        let ep = (p.slot as u32) << 24 | (p.dci as u32) << 16;
+        let _ = self.command(0, TRB_STOP_ENDPOINT << 10 | ep);
+        let offset = self.offset;
+        let Some(iso) = self.iso.as_mut().filter(|i| i.pipe == pipe as usize) else { return };
+        iso.ring.reset(offset);
+        iso.flight.clear();
+        iso.head = 0;
+        let dequeue = iso.ring.dequeue(offset);
+        let _ = self.command(dequeue, TRB_SET_DEQUEUE << 10 | ep);
+    }
+
+    fn iso_report(&self, pipe: u8) -> Option<(u32, u32, u32)> {
+        self.iso.as_ref().filter(|i| i.pipe == pipe as usize).map(|i| (i.underruns, i.missed, i.errors))
+    }
 }
 
 impl Xhci {
@@ -927,6 +1154,9 @@ impl Xhci {
     }
 
     fn free_pipes(&mut self, slot: u8) {
+        if self.iso.as_ref().is_some_and(|i| self.pipes[i.pipe].used && self.pipes[i.pipe].slot == slot) {
+            self.iso = None;
+        }
         for p in self.pipes.iter_mut().filter(|p| p.used && p.slot == slot) {
             p.used = false;
             p.state = PipeState::Idle;

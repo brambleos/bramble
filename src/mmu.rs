@@ -7,6 +7,9 @@ const ENTRIES: usize = 512;
 const L2_TABLES: usize = 6;
 const GIB: u64 = 1 << 30;
 const BLOCK_SIZE: u64 = 2 << 20;
+#[cfg(feature = "pi3")]
+const KERNEL_BLOCKS: usize = 6;
+#[cfg(not(feature = "pi3"))]
 const KERNEL_BLOCKS: usize = 4;
 pub const KERNEL_SPAN: u64 = KERNEL_BLOCKS as u64 * BLOCK_SIZE;
 const PAGE_SIZE: u64 = 4096;
@@ -24,13 +27,20 @@ const USER_ACCESS: u64 = 1 << 6;
 const READ_ONLY: u64 = 1 << 7;
 const INNER_SHAREABLE: u64 = 0b11 << 8;
 const ACCESS_FLAG: u64 = 1 << 10;
+pub const SW_OWNED: u64 = 1 << 55;
+pub const SW_SHARED: u64 = 1 << 56;
+pub const SW_COW: u64 = 1 << 57;
+pub const SW_SWAP: u64 = 1 << 58;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
 
 pub const USER_BASE: u64 = 0x40_0000_0000;
 pub const USER_SIZE: u64 = GIB;
+pub const USER_SLOTS: usize = 256;
+pub const USER_SPAN: u64 = USER_SLOTS as u64 * GIB;
 const USER_SLOT: usize = (USER_BASE / GIB) as usize;
+const USER_SLOT_END: usize = USER_SLOT + USER_SLOTS;
 
 const VA_BITS: u64 = 39;
 const TCR_T0SZ: u64 = 64 - VA_BITS;
@@ -127,7 +137,7 @@ pub fn map_ram(start: u64, end: u64) -> u64 {
     let mut at = start;
     while at < end {
         let gib = (at / GIB) as usize;
-        if gib >= ENTRIES || gib == USER_SLOT {
+        if gib >= ENTRIES || (USER_SLOT..USER_SLOT_END).contains(&gib) {
             break;
         }
         let stop = ((gib as u64 + 1) * GIB).min(end);
@@ -211,7 +221,7 @@ fn uniform(regions: &[Region], start: u64, end: u64) -> Option<Memory> {
 pub fn init(regions: &[Region]) {
     let tables = unsafe { &mut *TABLES.0.get() };
     let block = kernel_block();
-    assert!(symbol(unsafe { &__kernel_end }) <= block + KERNEL_SPAN, "kernel image is larger than its 8 MiB");
+    assert!(symbol(unsafe { &__kernel_end }) <= block + KERNEL_SPAN, "kernel image is larger than its window");
     for (k, table) in tables.kernel.iter_mut().enumerate() {
         for (i, page) in table.0.iter_mut().enumerate() {
             *page = kernel_page(block + k as u64 * BLOCK_SIZE + i as u64 * PAGE_SIZE);
@@ -238,7 +248,7 @@ pub fn init(regions: &[Region]) {
             }
         };
     }
-    assert!(tables.l1.0[USER_SLOT] == 0, "the memory map covers the app window at {USER_BASE:#x}");
+    assert!(tables.l1.0[USER_SLOT..USER_SLOT_END].iter().all(|&e| e == 0), "the memory map covers the app window at {USER_BASE:#x}");
     L2_USED.store(used, core::sync::atomic::Ordering::Relaxed);
 
     let ips = (sysreg!(id_aa64mmfr0_el1) & 0x7).min(5);
@@ -259,6 +269,7 @@ pub fn init(regions: &[Region]) {
     let sctlr = sysreg!(sctlr_el1) | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I;
     unsafe { set_sysreg!(sctlr_el1, sctlr) };
     cpu::isb();
+    crate::sync::mmu_on();
 }
 
 pub fn enabled() -> bool {
@@ -288,8 +299,24 @@ pub fn user_page(addr: u64, writable: bool, executable: bool) -> u64 {
     d
 }
 
+pub fn uncached(entry: u64) -> u64 {
+    (entry & !(7 << 2)) | (ATTR_NON_CACHEABLE << 2)
+}
+
+pub fn is_uncached(entry: u64) -> bool {
+    (entry >> 2) & 7 == ATTR_NON_CACHEABLE
+}
+
+pub fn user_none(addr: u64) -> u64 {
+    addr | (ATTR_NORMAL << 2) | INNER_SHAREABLE | ACCESS_FLAG | PXN | UXN | DESC_PAGE
+}
+
 pub fn page_frame(entry: u64) -> Option<u64> {
-    (entry & DESC_TYPE == DESC_PAGE && entry & USER_ACCESS != 0).then_some(entry & ADDRESS)
+    (entry & DESC_TYPE == DESC_PAGE).then_some(entry & ADDRESS)
+}
+
+pub fn page_readable(entry: u64) -> bool {
+    entry & USER_ACCESS != 0
 }
 
 pub fn with_frame(entry: u64, frame: u64) -> u64 {
@@ -297,11 +324,27 @@ pub fn with_frame(entry: u64, frame: u64) -> u64 {
 }
 
 pub fn page_writable(entry: u64) -> bool {
-    entry & READ_ONLY == 0
+    entry & USER_ACCESS != 0 && entry & READ_ONLY == 0
 }
 
 pub fn page_executable(entry: u64) -> bool {
     entry & UXN == 0
+}
+
+pub fn page_young(entry: u64) -> bool {
+    entry & ACCESS_FLAG != 0
+}
+
+pub fn young(entry: u64) -> u64 {
+    entry | ACCESS_FLAG
+}
+
+pub fn old(entry: u64) -> u64 {
+    entry & !ACCESS_FLAG
+}
+
+pub fn read_only(entry: u64) -> u64 {
+    entry | READ_ONLY
 }
 
 pub fn next_table(entry: u64) -> Option<u64> {
@@ -325,7 +368,7 @@ pub fn make_core_table(core: usize) -> u64 {
     let kernel = unsafe { &(*TABLES.0.get()).l1.0 };
     let own = l1_of(core);
     own.0.copy_from_slice(kernel);
-    own.0[USER_SLOT] = 0;
+    own.0[USER_SLOT..USER_SLOT_END].fill(0);
     cpu::dsb_sy();
     own as *const Table as u64
 }
@@ -337,9 +380,20 @@ pub fn use_core_table(table: u64) {
     }
 }
 
-pub fn set_user_window(l2: Option<u64>) {
-    l1_of(crate::smp::core_id()).0[USER_SLOT] = l2.map_or(0, table_entry);
-    unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags)) };
+pub fn set_user_window(dir: u64) -> bool {
+    let l1 = &mut l1_of(crate::smp::core_id()).0[USER_SLOT..USER_SLOT_END];
+    let mut changed = false;
+    for (k, entry) in l1.iter_mut().enumerate() {
+        let want = if dir == 0 { 0 } else { unsafe { core::ptr::read_volatile((dir as *const u64).add(k)) } };
+        if *entry != want {
+            *entry = want;
+            changed = true;
+        }
+    }
+    if changed {
+        unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags)) };
+    }
+    changed
 }
 
 #[cfg(any(feature = "pi3", feature = "pi4"))]

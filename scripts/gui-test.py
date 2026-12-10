@@ -63,14 +63,27 @@ def main():
             raise AssertionError(f"{why}: did not see {text!r}")
         mark = out.index(text.encode(), mark) + len(text)
 
+    def expect_re(pattern, why, seconds=30):
+        nonlocal mark
+        end = time.time() + seconds
+        while True:
+            m = re.search(pattern.encode(), out[mark:])
+            if m:
+                mark += m.end()
+                return m
+            if time.time() > end:
+                raise AssertionError(f"{why}: did not see {pattern!r}")
+            pump(None, 0.2)
+
     def type_text(text):
         for k in keys(text):
             send(f"sendkey {k}", 0.05)
 
     def keep(name):
-        shot(name)
+        got = shot(name)
         if os.environ.get("BRAMBLE_SHOTS"):
             shutil.copy(os.path.join(tmp, name + ".ppm"), os.environ["BRAMBLE_SHOTS"])
+        return got
 
     def click():
         send("mouse_button 1", 0.15)
@@ -78,11 +91,14 @@ def main():
 
     def shot(name):
         path = os.path.join(tmp, name + ".ppm")
-        send(f"screendump {path}", 0.5)
-        for _ in range(40):
-            if os.path.exists(path) and os.path.getsize(path) >= WIDTH * HEIGHT * 3:
+        for _ in range(2):
+            send(f"screendump {path}", 0.5)
+            for _ in range(60):
+                if os.path.exists(path) and os.path.getsize(path) >= WIDTH * HEIGHT * 3:
+                    break
+                pump(None, 0.1)
+            if os.path.exists(path):
                 break
-            pump(None, 0.1)
         return pixels(path)
 
     def bright(p):
@@ -106,7 +122,12 @@ def main():
         pump(None, 2.5)
         type_text("root\n")
         expect("desktop: root logged in", "login with the default password failed")
-        expect("desktop: terminal 1 opened", "no terminal window after login")
+        m = expect_re(r"desktop: Terminal opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)", "the Terminal app did not open a window")
+        expect("terminal: tab 1 opened", "no Terminal tab after login")
+        tw, tx0, ty0, tfw, tfh = (int(v) for v in m.groups())
+        m = expect_re(r"terminal: window \d+ grid (\d+) (\d+) (\d+) (\d+) \d+x\d+ in (\d+)x(\d+)", "the Terminal app did not lay out its grid")
+        gx, gy, cw, ch, _, sh = (int(v) for v in m.groups())
+        title_h = tfh - sh
         pump(None, 1)
         type_text("echo hello from bramble\n")
         expect("hello from bramble\r\nroot@bramble", "the terminal did not run echo")
@@ -120,69 +141,78 @@ def main():
         pump(None, 1)
         send("sendkey ctrl-c", 0.5)
         type_text("echo st=$?\n")
-        expect("st=130", "Ctrl-C did not stop sleep in the terminal window")
+        expect("st=130", "Ctrl-C did not stop sleep in the Terminal app")
         pump(None, 1)
         _, _, px = shot("desktop")
         assert bright(px(WIDTH // 2, 8)) < 160, "menu bar missing"
-        whites = sum(1 for x in range(300, 900, 20) for y in range(150, 400, 20) if px(x, y) == (255, 255, 255))
-        assert whites > 100, f"terminal window not drawn ({whites} white samples)"
-        send("mouse_move -320 -197", 0.3)
+        whites = sum(1 for x in range(tx0 + 40, tx0 + tfw - 40, 20) for y in range(ty0 + title_h + 260, ty0 + tfh - 20, 20) if px(x, y) == (255, 255, 255))
+        assert whites > 50, f"terminal window not drawn ({whites} white samples)"
+        send("mouse_move -3000 -3000", 0.3)
+        pos = [0, 0]
+
+        def go(x, y):
+            send(f"mouse_move {x - pos[0]} {y - pos[1]}", 0.3)
+            pos[0], pos[1] = x, y
+
+        go(tx0 + gx + cw * 2 + cw // 2, ty0 + title_h + gy + ch * 2 + ch // 2)
         for _ in range(2):
             send("mouse_button 1", 0.08)
             send("mouse_button 0", 0.08)
         send("sendkey meta_l-c", 0.3)
         send("sendkey meta_l-v", 0.3)
         send("sendkey ret", 0.3)
-        expect("hello: command not found", "double-click, Cmd+C and Cmd+V did not paste the line")
-        send("sendkey meta_l-n", 0.5)
-        expect("desktop: terminal 2 opened", "Cmd+N did not open a second terminal")
-        send("sendkey meta_l-w", 0.5)
-        expect("desktop: terminal 2 closed", "Cmd+W did not close the terminal")
+        expect("hello: command not found", "double-click, Cmd+C and Cmd+V did not paste the word")
+        send("sendkey meta_l-n", 0.8)
+        expect("terminal: tab 2 opened", "Cmd+N did not open a second Terminal window")
+        m = expect_re(r"terminal: window (\d+) grid", "the second Terminal window did not lay out")
+        second = m.group(1).decode()
+        send("sendkey meta_l-w", 0.8)
+        expect("terminal: tab 2 closed", "Cmd+W did not close the tab in the second window")
+        expect(f"terminal: window {second} closed", "Cmd+W did not close the second window")
         send("sendkey meta_l-t", 0.8)
-        expect("desktop: terminal 3 opened", "Cmd+T did not open a terminal tab")
-        expect("desktop: tab 3 shown", "the new tab was not shown")
+        expect("terminal: tab 3 opened", "Cmd+T did not open a terminal tab")
+        expect("terminal: tab 3 shown", "the new tab was not shown")
         pump(None, 0.5)
         type_text("echo in-tab-two\n")
         expect("in-tab-two\r\nroot@bramble", "typing did not reach the new tab")
         keep("terminal-tabs")
         send("sendkey ctrl-tab", 0.6)
-        expect("desktop: tab 1 shown", "Ctrl+Tab did not switch to the first tab")
+        expect("terminal: tab 1 shown", "Ctrl+Tab did not switch to the first tab")
         type_text("echo back-in-one\n")
         expect("back-in-one\r\nroot@bramble", "typing did not reach the first tab")
         send("sendkey meta_l-shift-bracket_right", 0.6)
-        expect("desktop: tab 3 shown", "Cmd+Shift+] did not switch tabs")
+        expect("terminal: tab 3 shown", "Cmd+Shift+] did not switch tabs")
         send("sendkey meta_l-w", 0.8)
-        expect("desktop: tab 1 shown", "closing a tab did not show the other one")
-        expect("desktop: terminal 3 closed", "Cmd+W did not close the tab")
+        expect("terminal: tab 3 closed", "Cmd+W did not close the tab")
+        expect("terminal: tab 1 shown", "closing a tab did not show the other one")
         type_text("echo after-close\n")
         expect("after-close\r\nroot@bramble", "the remaining tab did not take typing")
         type_text("printf '\\e[31mred \\e[32mgreen \\e[34mblue\\e[0m\\n'\n")
         expect("blue", "printf with colours did not run")
         send("sendkey meta_l-comma", 0.8)
-        expect("desktop: settings pane Terminal in window at ", "Cmd+, in Terminal did not open the Terminal settings")
-        pump(None, 0.3)
-        wx, wy = map(int, out[mark:].split(b"\n", 1)[0].split())
-        expect("settings: terminal tiles ", "the Terminal pane did not draw its schemes")
-        pump(None, 0.3)
-        v = [int(t) for t in out[mark:].split(b"\n", 1)[0].replace(b"font", b"").replace(b"opacity", b"").split()]
-        tx, ty, tdx, tdy, jx, jy, ox0, ox1, oy = v
-        pos = [320, 163]
-
-        def go(x, y):
-            send(f"mouse_move {x - pos[0]} {y - pos[1]}", 0.3)
-            pos[0], pos[1] = x, y
-
+        m = expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) \d+x\d+", "Cmd+, in Terminal did not open a window")
+        expect("terminal: settings opened", "Cmd+, in Terminal did not open its settings")
+        wx, wy = (int(v) for v in m.groups())
+        wy += title_h
+        m = expect_re(r"terminal: settings tiles (\d+) (\d+) (\d+) (\d+) font (\d+) (\d+) opacity (\d+) (\d+) (\d+)", "the Terminal settings did not draw its schemes")
+        tx, ty, tdx, tdy, jx, jy, ox0, ox1, oy = (int(v) for v in m.groups())
         go(wx + tx + 2 * tdx, wy + ty)
         click()
-        expect("desktop: terminal style Midnight, DejaVu Sans Mono", "clicking the Midnight tile did not change the scheme")
+        expect("terminal: style Midnight, DejaVu Sans Mono", "clicking the Midnight tile did not change the scheme")
         go(wx + jx, wy + jy)
         click()
-        expect("desktop: terminal style Midnight, JetBrains Mono", "clicking JetBrains Mono did not change the font")
+        expect("terminal: style Midnight, JetBrains Mono", "clicking JetBrains Mono did not change the font")
         go(wx + ox0 + (ox1 - ox0) * 6 // 10, wy + oy)
         click()
-        expect("desktop: terminal style Midnight, JetBrains Mono, 12 pt, 7", "clicking the opacity slider did not make the terminal see-through")
+        expect("terminal: style Midnight, JetBrains Mono, 12 pt, 7", "clicking the opacity slider did not make the terminal see-through")
         pump(None, 0.6)
         keep("terminal-settings")
+        go(wx + 14, wy - title_h + 15)
+        click()
+        pump(None, 2.5)
+        assert b"terminal.app did not close its window" not in out, "closing Terminal Settings with its close button stopped Terminal"
+        send("sendkey meta_l-comma", 0.8)
+        expect("terminal: settings opened", "Terminal Settings did not open again after its close button")
         send("sendkey meta_l-w", 0.8)
         pump(None, 0.8)
         keep("terminal-styled")
@@ -192,10 +222,13 @@ def main():
         send(f"mouse_move {settings_x - 320} {dock_y - 163}", 0.3)
         send("mouse_button 1", 0.2)
         send("mouse_button 0", 0.8)
-        expect("desktop: System Settings opened", "clicking the dock did not open System Settings")
-        expect("desktop: wifi network Bramble Lab at ", "the Wi-Fi pane did not list networks")
+        m = expect_re(r"desktop: System Settings opened window \d+ at (-?\d+) (-?\d+) ", "clicking the dock did not open System Settings")
+        sfx, sfy = int(m[1]), int(m[2])
+        expect("settings: wifi network Bramble Lab at ", "the Wi-Fi pane did not list networks")
         pump(None, 0.2)
         x, y = map(int, out[mark:].split(b"\n", 1)[0].split())
+        x, y = sfx + x, sfy + title_h + y
+        keep("settings-wifi")
         send(f"mouse_move {x - settings_x} {y - dock_y}", 0.3)
         send("mouse_button 1", 0.1)
         send("mouse_button 0", 0.4)
@@ -208,23 +241,22 @@ def main():
         send("mouse_button 0", 0.8)
         expect(" opened at /root", "clicking the dock did not open Files")
         send("sendkey meta_l-t", 0.8)
-        expect(" opened at /root", "Cmd+T did not open a Files tab")
-        expect("desktop: tab ", "the Files tab was not shown")
+        expect("files: tab 2 opened at /root", "Cmd+T did not open a Files tab")
         pump(None, 0.5)
         keep("files-tabs")
         send("sendkey meta_l-w", 0.8)
-        expect("desktop: tab ", "closing the Files tab did not show the first one")
+        expect("files: tab 1 shown", "closing the Files tab did not show the first one")
         pump(None, 0.5)
         type_text("binme")
         send("sendkey meta_l-i", 0.8)
-        expect("desktop: info for /root/binme.txt: TXT text document", "Cmd+I did not open Get Info for the file")
-        expect("desktop: info window ", "the Info window did not open")
+        expect("files: info for /root/binme.txt: TXT text document", "Cmd+I did not open Get Info for the file")
+        expect("files: info window ", "the Info window did not open")
         pump(None, 1.2)
         keep("info")
         send("sendkey esc", 0.6)
         pump(None, 1.2)
         send("sendkey spc", 0.8)
-        expect("desktop: quick look /root/binme.txt", "Space did not Quick Look the file")
+        expect("files: quick look /root/binme.txt", "Space did not Quick Look the file")
         pump(None, 0.6)
         keep("quick-look")
         send("sendkey spc", 0.8)
@@ -277,7 +309,12 @@ def main():
         send("mouse_button 1", 0.08)
         send("mouse_button 0", 0.5)
         expect(" opened at /root/Desktop/stuff", "double-clicking a desktop folder did not open it")
-        fx, fy, fw, fh = map(int, re.findall(rb"desktop: Files \d+ at /root/Desktop/stuff frame (-?\d+) (-?\d+) (\d+) (\d+)", out)[-1])
+        def files_frame(path):
+            wid = re.findall(rb"files: window (\d+) opened at " + re.escape(path.encode()) + rb"\r?\n", out)[-1].decode()
+            return map(int, re.findall(rb"desktop: Files opened window " + wid.encode() + rb" at (-?\d+) (-?\d+) (\d+)x(\d+)", out)[-1])
+
+        fx, fy, fw, fh = files_frame("/root/Desktop/stuff")
+        fy += title_h
         pump(None, 0.8)
         drag((fx + 239, fy + 96), (60, 400), 8)
         expect("files: dropped 1 item(s) into /root/Desktop", "dragging a file out of a Files window onto the desktop did not move it there")
@@ -285,7 +322,7 @@ def main():
         assert "inner.txt" in icons(), "the file dragged to the desktop did not appear there"
         keep("desktop-drop")
         send("sendkey meta_l-w", 0.6)
-        rx, ry, rw, rh = map(int, re.findall(rb"desktop: Files \d+ at /root frame (-?\d+) (-?\d+) (\d+) (\d+)", out)[-1])
+        rx, ry, rw, rh = files_frame("/root")
         drag(icons()["stuff"], (rx + rw - 60, ry + rh - 50))
         expect("files: dropped 1 item(s) into /root", "dragging a desktop folder into a Files window did not move it")
         pump(None, 2.5)
@@ -294,14 +331,62 @@ def main():
         send(f"mouse_move {cal_x - bin_x} 0", 0.3)
         send("mouse_button 1", 0.2)
         send("mouse_button 0", 0.8)
-        expect("desktop: Calendar opened", "clicking the dock did not open Calendar")
-        at = (cal_x, dock_y)
+        m = expect_re(r"desktop: Calendar opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", "clicking the dock did not open the Calendar app")
+        cfx, cfy = int(m[1]), int(m[2])
+        m = expect_re(r"calendar: settings button (\d+) (\d+)", "the Calendar app did not draw")
+        pos[0], pos[1] = cal_x, dock_y
+        pump(None, 0.6)
+        keep("calendar")
+        go(cfx + int(m[1]), cfy + title_h + int(m[2]))
+        click()
+        expect("desktop: sent time to settings.app", "the Calendar app's Date & Time Settings button did not reach the open System Settings")
+        expect("desktop: settings pane Date & Time", "the Calendar app's Date & Time Settings button did not open Settings")
+        expect("settings: pane Date & Time", "System Settings did not switch to the Date & Time pane")
+        pump(None, 0.6)
+        keep("settings-time")
+        send("sendkey meta_l-spc", 0.6)
+        type_text("general")
+        pump(None, 0.6)
+        send("sendkey ret", 0.6)
+        expect("settings: software update shows Bramble ", "the General pane did not show the Software Update status")
+        expect("settings: pane General", "Spotlight did not open the General pane of System Settings")
+        pump(None, 0.6)
+        keep("settings-general")
+        send("sendkey meta_l-w", 0.8)
+        at = (pos[0], pos[1])
         send("sendkey meta_l-spc", 0.6)
         type_text("moni")
         pump(None, 0.6)
         keep("spotlight")
         send("sendkey ret", 0.6)
-        expect("desktop: Monitor opened", "Spotlight (Cmd+Space) did not find and open Monitor")
+        expect("desktop: Activity Monitor opened", "Spotlight (Cmd+Space) did not find and open Activity Monitor")
+        fx, fy, fw, fh = map(int, re.findall(rb"desktop: Activity Monitor opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", out)[-1])
+        pump(None, 2.2)
+        keep("activity-cpu")
+        tab = (fx + (fw - 304) // 2 + 114, fy + 48)
+        send(f"mouse_move {tab[0] - at[0]} {tab[1] - at[1]}", 0.3)
+        click()
+        pump(None, 1.2)
+        keep("activity-memory")
+        at = tab
+        send("sendkey meta_l-m", 0.12)
+        keep("genie")
+        expect("desktop: Minimize animation for window", "Cmd+M did not animate the window into the Dock")
+        pump(None, 0.8)
+        send("sendkey meta_l-spc", 0.6)
+        type_text("activity")
+        pump(None, 0.6)
+        send("sendkey ret", 0.12)
+        keep("genie-back")
+        expect("desktop: Restore animation for window", "opening the minimised Activity Monitor did not animate it back")
+        pump(None, 0.8)
+        green = (fx + 53, fy + 14)
+        send(f"mouse_move {green[0] - at[0]} {green[1] - at[1]}", 0.3)
+        at = green
+        click()
+        expect("desktop: Zoom animation for window", "the green button did not animate the zoom")
+        pump(None, 0.8)
+        keep("zoomed")
         ix, wx, sx, cx, sy = map(int, re.findall(rb"desktop: status items at (\d+) (\d+) (\d+) (\d+) (\d+)", out)[-1])
         send(f"mouse_move {ix - at[0]} {sy - at[1]}", 0.3)
         click()
@@ -321,14 +406,79 @@ def main():
         send("sendkey ret", 0.6)
         pump(None, 0.5)
         at = (sx, sy)
+        send(f"mouse_move {20 - sx} 0", 0.3)
+        click()
+        at = (20, sy)
+        send("sendkey down", 0.3)
+        send("sendkey ret", 0.6)
+        expect("desktop: About This Bramble opened", "About This Bramble in the logo menu did not open the About window")
+        ax, ay, aw, ah = map(int, re.findall(rb"desktop: About This Bramble opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", out)[-1])
+        ab = expect_re(r"about: buttons (\d+) (\d+) and (\d+) (\d+)", "the About app did not draw")
+        pump(None, 0.8)
+        _, _, px = keep("about")
+        # The wordmark is the Bramble green; count its pixels where it is drawn.
+        green = sum(1 for y in range(ay + ah // 8, ay + ah // 2) for x in range(ax + aw // 8, ax + aw * 7 // 8) if (lambda p: p[1] > p[0] + 30 and p[1] > p[2] + 20)(px(x, y)))
+        assert green > 60, f"the BrambleOS logo is missing from the About window ({green} green pixels)"
+        # The About window's first button opens System Information, which announces its own geometry.
+        btn = (ax + int(ab[1]), ay + title_h + int(ab[2]))
+        send(f"mouse_move {btn[0] - at[0]} {btn[1] - at[1]}", 0.3)
+        click()
+        expect("desktop: System Information opened", "the System Information button in About did not open the app")
+        six, siy = map(int, re.findall(rb"desktop: System Information opened window \d+ at (-?\d+) (-?\d+)", out)[-1])
+        pump(None, 1.2)
+        keep("system-information")
+        at = btn
+
+        def geo(name):
+            hits = re.findall(rb"sysinfo: " + name.encode() + rb" at (-?\d+) (-?\d+) (\d+) (\d+)", out)
+            assert hits, f"System Information never announced {name}"
+            x, y, w, h = map(int, hits[-1])
+            x, y = x + six, y + siy + title_h
+            return (x + w // 2, y + h // 2)
+
+        for want in ["Overview", "Storage", "Network", "Software", "copy", "save"]:
+            assert geo(want), want
+        keep("system-information-overview")
+        for section in ["Storage", "Memory"]:
+            here = geo(section)
+            send(f"mouse_move {here[0] - at[0]} {here[1] - at[1]}", 0.3)
+            click()
+            at = here
+            pump(None, 0.8)
+            keep("system-information-" + section.lower())
+        here = geo("copy")
+        send(f"mouse_move {here[0] - at[0]} {here[1] - at[1]}", 0.3)
+        at = here
+        click()
+        expect("sysinfo: report copied", "Copy Report did not put the report on the clipboard")
+        pump(None, 0.6)
+        keep("system-information-copied")
+        send("sendkey down", 0.3)
+        expect("sysinfo: section Displays", "the down arrow did not move to Displays")
+        send("sendkey down", 0.3)
+        expect("sysinfo: section Storage", "the down arrow did not move to Storage")
+        pump(None, 0.8)
+        keep("system-information-storage-by-key")
+        send("sendkey up", 0.3)
+        expect("sysinfo: section Displays", "the up arrow did not move back to Displays")
+        send("sendkey meta_l-w", 0.6)
         send("sendkey meta_l-shift-q", 0.6)
         send("sendkey ret", 0.6)
-        expect("desktop: terminal 1 closed", "log out did not close the terminal")
         expect("desktop: root logged out", "log out did not finish")
+        expect("stats: memory:", "log out did not report the desktop stats")
+        expect_re(r"desktop: terminal\.app \(process \d+\) ended", "log out did not end the Terminal app")
+        stats = re.findall(rb"stats: ([^\r\n]*)", out)
+        report = "\n".join(s.decode(errors="replace") for s in stats) + "\n"
+        if os.environ.get("BRAMBLE_SHOTS"):
+            open(os.path.join(os.environ["BRAMBLE_SHOTS"], "desktop-stats.txt"), "w").write(report)
         pump(None, 1)
         _, _, px = shot("after")
         assert bright(px(WIDTH // 2, HEIGHT // 6)) > 20, "login screen not shown after log out"
-        print("\nPASS: login screen, wrong password, terminal window, Ctrl-C, copy and paste, Cmd+N and Cmd+W, terminal tabs (Cmd+T, Ctrl+Tab, Cmd+Shift+], Cmd+W), Terminal settings (scheme, font, opacity), a Files tab, Get Info, Quick Look, Bin (Cmd+Delete, dock Bin, Put Back, Empty Bin), desktop folder (icons, drag to the Bin, drag out of and into Files), dock, Wi-Fi join with Option-3 in the password, Files, Calendar, Spotlight, input menu, Control Centre, log out")
+        bad = re.findall(rb"gpu: sim (?:mismatch|cannot show)[^\r\n]*", out)
+        assert not bad, "the simulated display engine differs from the CPU compositor: " + bad[0].decode(errors="replace")
+        if b"desktop: composited by the display engine" in out:
+            assert b"gpu: sim check" in out, "the simulated display engine was never checked"
+        print("\nPASS: login screen, wrong password, terminal window, Ctrl-C, copy and paste, Cmd+N and Cmd+W, terminal tabs (Cmd+T, Ctrl+Tab, Cmd+Shift+], Cmd+W), Terminal settings (scheme, font, opacity), a Files tab, Get Info, Quick Look, Bin (Cmd+Delete, dock Bin, Put Back, Empty Bin), desktop folder (icons, drag to the Bin, drag out of and into Files), dock, Wi-Fi join with Option-3 in the password, Files, Calendar, Spotlight, Activity Monitor tabs, minimise, restore and zoom animations, input menu, Control Centre, About with the BrambleOS logo, System Information (sections, copy, arrow keys), log out")
         return 0
     except AssertionError as e:
         print(f"\nFAIL: {e}")

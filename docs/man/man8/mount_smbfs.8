@@ -1,0 +1,86 @@
+.Dd December 9, 2026
+.Dt MOUNT_SMBFS 8
+.Os
+.Sh NAME
+.Nm mount_smbfs
+.Nd mount an SMB share in /Volumes
+.Sh SYNOPSIS
+.Nm
+.Op Fl kN
+.Op Fl o Ar options
+.Sm off
+.No // Oo Ar user Oo : Ar password Oc @ Oc
+.Ar server Op : Ar port
+.No / Ar share
+.Sm on
+.Op Pa /Volumes/ Ns Ar name
+.Sh DESCRIPTION
+.Nm
+connects to
+.Ar share
+on an SMB 2 or 3 server, such as a Mac, Windows or Samba, and mounts it in
+.Pa /Volumes ,
+under
+.Ar name
+or the share's name.
+The address may also be written
+.Ql smb:// Ns Ar server Ns / Ns Ar share ,
+.Ar user
+may be
+.Ar domain Ns \&; Ns Ar user ,
+and names ending in
+.Ql .local
+are found with multicast DNS.
+.Pp
+Without a
+.Ar user ,
+or as
+.Ql guest ,
+.Nm
+logs in as a guest.
+With a
+.Ar user
+and no
+.Ar password ,
+it uses the password saved in your keychain, or asks for one.
+.Pp
+Files on the share belong to the user who mounted it, and only that user or
+root can unmount it.
+Mounting the same address again prints nothing and leaves the mount as it is.
+.Bl -tag -width Ds
+.It Fl N
+Do not ask for a password.
+.It Fl k
+Save the password in your keychain; see
+.Xr keychain 1 .
+.It Fl o Ar options
+A comma-separated list of:
+.Bl -tag -width Ds -compact
+.It Cm ro , rw
+read-only or read-write, the default
+.It Cm guest
+log in as a guest
+.It Cm vers Ns = Ns Ar v
+the newest SMB version to use: 2.0, 2.1, 3.0, 3.0.2 or 3.1.1, the default
+.It Cm filemode Ns = Ns Ar mode , Cm dirmode Ns = Ns Ar mode
+octal modes shown for files and folders, 600 and 700 by default
+.El
+.Cm nobrowse , nodev , nosuid , soft , hard , tcp , intr
+and
+.Cm nolocks
+are accepted and change nothing.
+The same options may follow a
+.Sq \&?
+in the address.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if the share could not be mounted, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ mount_smbfs //alice@nas.local/Photos
+.Dl $ mount_smbfs -o ro //guest@192.168.1.10/Public /Volumes/Public
+.Sh SEE ALSO
+.Xr keychain 1 ,
+.Xr open 1 ,
+.Xr smbutil 1 ,
+.Xr mount 8 ,
+.Xr umount 8

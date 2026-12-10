@@ -1,7 +1,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bramble_gui::ui::{self, Fonts, Rect, rounded, text_centered};
-use bramble_gui::window::{CTRL, Event, Key, Window};
+use bramble_gui::window::{CTRL, Event, Key, SEAMLESS, Window};
 use bramble_gui::{Screen, rgb};
 
 const LEVELS: [(usize, usize, usize, &str); 3] = [(9, 9, 10, "Easy"), (16, 16, 40, "Medium"), (30, 16, 99, "Hard")];
@@ -289,6 +289,7 @@ fn main() {
         eprintln!("mines: cannot load the system fonts");
         std::process::exit(1);
     };
+    win.set_style(SEAMLESS);
     let mut shown_secs = 0;
     while win.open {
         let timeout = if g.state == State::Playing { 250 } else { -1 };

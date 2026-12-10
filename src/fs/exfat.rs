@@ -2062,6 +2062,22 @@ impl FileSystem for Exfat {
         Ok((self.count as u64 * self.cs, self.free as u64 * self.cs))
     }
 
+    fn extents(&mut self, ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
+        self.chain(ino)?;
+        let runs = self.file(ino)?.chain.clone().ok_or(Error::Io)?;
+        let bs = self.disk.bs();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for r in runs {
+            let start = (self.disk.base() + self.at(r.at)) / bs;
+            let count = r.len as u64 * self.cs / bs;
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == start => last.1 += count,
+                _ => out.push((start, count)),
+            }
+        }
+        Ok(out)
+    }
+
     fn sync(&mut self) -> Result<(), Error> {
         if self.ro {
             return Ok(());

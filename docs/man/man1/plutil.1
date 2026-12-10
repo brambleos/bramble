@@ -1,0 +1,77 @@
+.Dd December 9, 2026
+.Dt PLUTIL 1
+.Os
+.Sh NAME
+.Nm plutil
+.Nd check and convert property lists
+.Sh SYNOPSIS
+.Nm
+.Fl lint
+.Op Fl s
+.Ar file ...
+.Nm
+.Fl convert Cm xml1 | binary1 | json
+.Op Fl o Ar path
+.Op Fl e Ar extension
+.Ar file ...
+.Nm
+.Fl p
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+reads property lists in XML or in the binary
+.Ql bplist00
+form, as
+.Xr launchd 8
+does.
+A
+.Ar file
+named
+.Fl
+is the standard input.
+.Bl -tag -width Ds
+.It Fl lint
+Check each file and print
+.Ql Ar file : OK
+or what is wrong with it.
+.Fl s
+prints only the problems.
+This is what
+.Nm
+does when given only files.
+.It Fl convert Ar format
+Rewrite each file in place as
+.Cm xml1 ,
+.Cm binary1
+or
+.Cm json .
+JSON has no dates, data or infinite numbers, so lists holding them cannot be
+written as JSON.
+.Fl o
+writes one file to
+.Ar path
+instead,
+.Fl
+being the standard output;
+.Fl e
+writes each file next to the original with another extension.
+.It Fl p
+Print each file in a readable form, keys in order.
+.El
+.Pp
+.Nm
+can read and change files in your home folder,
+.Pa /tmp
+and drives; it can read
+.Pa /Library
+and
+.Pa /System .
+.Sh EXIT STATUS
+0 when every file was read and written, 1 otherwise.
+.Sh EXAMPLES
+.Dl $ plutil -lint ~/Library/LaunchAgents/*.plist
+.Dl $ plutil -convert binary1 -o /tmp/job.plist job.plist
+.Dl $ plutil -p /tmp/job.plist
+.Sh SEE ALSO
+.Xr launchctl 1 ,
+.Xr launchd.plist 5

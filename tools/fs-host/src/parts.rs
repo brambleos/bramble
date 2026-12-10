@@ -13,8 +13,8 @@ fn guid(s: &str) -> [u8; 16] {
 }
 
 const EFI: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const BASIC: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
-const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+pub const BASIC: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+pub const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
 fn put32(d: &mut [u8], o: usize, v: u32) {
     d[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -24,7 +24,7 @@ fn put64(d: &mut [u8], o: usize, v: u64) {
     d[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn gpt(bs: usize, blocks: u64, parts: &[(&str, u64, u64, &str)]) -> Vec<u8> {
+pub fn gpt(bs: usize, blocks: u64, parts: &[(&str, u64, u64, &str)]) -> Vec<u8> {
     let mut d = vec![0u8; bs * blocks as usize];
     d[446 + 4] = 0xEE;
     put32(&mut d, 446 + 8, 1);
@@ -68,7 +68,7 @@ fn gpt(bs: usize, blocks: u64, parts: &[(&str, u64, u64, &str)]) -> Vec<u8> {
     d
 }
 
-fn mbr_entry(d: &mut [u8], base: usize, i: usize, t: u8, start: u32, count: u32) {
+pub fn mbr_entry(d: &mut [u8], base: usize, i: usize, t: u8, start: u32, count: u32) {
     let o = base + 446 + i * 16;
     d[o + 4] = t;
     put32(d, o + 8, start);

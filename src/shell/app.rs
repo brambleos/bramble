@@ -1,17 +1,21 @@
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use super::commands::{self, Ctx, Out};
-use super::files;
-use super::sock;
+use super::files::{self, Desc};
+use super::{sock, splice};
 use crate::exception::{self, KIND_SYNC_EL0};
-use crate::syscall::{self, Call, EBADF, EFAULT, EINVAL, ENOSYS, TIMESPEC};
+use crate::syscall::{self, Call, EBADF, EFAULT, EINVAL, ENOSYS, EOPNOTSUPP, TIMESPEC};
 use crate::task::{self, MapError, Start, Task};
 use crate::vfs::{self, Error};
+use crate::sync::SpinLock;
 use crate::{app, console, heap, mmu, println, syscall as calls, timer};
 
 const APPS: &str = "/Applications/";
+const CORE: &str = "/System/Library/CoreServices/";
 pub(super) const SLICE_US: u64 = 10_000;
 pub(super) const AWAY_US: u64 = 4_000;
 pub(super) const MOVE_US: u64 = 2_000;
@@ -21,7 +25,14 @@ const SIGACTION: u64 = 32;
 const SIGSET: u64 = 8;
 const STACK_T: u64 = 24;
 const ROBUST_LIST: u64 = 24;
-const AFFINITY: u64 = 8;
+const SS_DISABLE: i32 = 2;
+const MADV_DONTNEED: u64 = 4;
+const MADV_FREE: u64 = 8;
+const RLIMIT_NOFILE: u64 = 7;
+const CLK_TCK: u64 = 100;
+const RLIMIT_NLIMITS: u64 = 16;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
 const READ_MAX: u64 = 1 << 20;
 const PATH_MAX: usize = 4096;
 const GRND_NONBLOCK: u64 = 1;
@@ -34,6 +45,20 @@ const POLLIN: u16 = 1;
 const POLLOUT: u16 = 4;
 const POLLERR: u16 = 8;
 const POLLHUP: u16 = 16;
+const TIOCSWINSZ: u64 = 0x5414;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
+const TIOCGPTPEER: u64 = 0x5441;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCNOTTY: u64 = 0x5422;
+const TIOCGPGRP: u64 = 0x540f;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCGSID: u64 = 0x5429;
+const TIOCOUTQ: u64 = 0x5411;
+const TCFLSH: u64 = 0x540b;
+const TCSBRK: u64 = 0x5409;
+const TCXONC: u64 = 0x540a;
+const GROUPS_MAX: u64 = 64;
 const FIONREAD: u64 = 0x541b;
 const FIONBIO: u64 = 0x5421;
 const FIONCLEX: u64 = 0x5450;
@@ -52,6 +77,23 @@ const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
+const MAP_SHARED: u64 = 1;
+const MAP_SHARED_VALIDATE: u64 = 3;
+const MS_SYNC: u64 = 4;
+const PROT_EXEC: u64 = 4;
+const MAP_PRIVATE: u64 = 2;
+const MAP_TYPE: u64 = 0xf;
+const MAP_ANON: u64 = 0x20;
+const MAP_CHUNK: u64 = 1 << 20;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const ENODEV: i64 = -19;
+const F_GETLK: u64 = 5;
+const F_SETLK: u64 = 6;
+const F_SETLKW: u64 = 7;
+const F_OFD_GETLK: u64 = 36;
+const F_OFD_SETLK: u64 = 37;
+const F_OFD_SETLKW: u64 = 38;
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
 const SIGINT: i32 = 2;
@@ -69,6 +111,7 @@ const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
+const SIGKILL: i32 = 9;
 const SIGSEGV: i32 = 11;
 const SIGPIPE: i32 = 13;
 
@@ -82,79 +125,237 @@ const EC_DATA_ABORT: u64 = 0x24;
 const EC_SP_ALIGNMENT: u64 = 0x26;
 const EC_FP: u64 = 0x2c;
 const EC_SERROR: u64 = 0x2f;
+const EC_SOFTWARE_STEP: u64 = 0x32;
 const EC_BRK: u64 = 0x3c;
 const DFSC_ALIGNMENT: u64 = 0x21;
+
+pub const TOOLS: &str = "/usr/bin";
+pub const ZSH: &str = "/usr/bin/zsh";
+
+pub fn zsh() -> bool {
+    vfs::with(|fs| fs.resolve(vfs::ROOT, ZSH).ok().and_then(|id| fs.node(id)).is_some_and(|n| !n.is_dir() && n.len > 0)).unwrap_or(false)
+}
 
 pub fn find(word: &str) -> Option<String> {
     if word.contains('/') {
         return Some(word.into());
     }
-    if !word.ends_with(".app") {
-        return None;
+    if word == "sh" && zsh() {
+        return Some(ZSH.into());
     }
-    [format!("{}/{word}", vfs::PACKAGES), format!("{APPS}{word}")].into_iter().find(|p| vfs::with(|fs| fs.resolve(vfs::ROOT, p).is_ok()).unwrap_or(false))
+    let word = if word.ends_with(".app") {
+        String::from(word)
+    } else {
+        let path = format!("{TOOLS}/{word}");
+        let file = vfs::with(|fs| fs.resolve(vfs::ROOT, &path).ok().and_then(|id| fs.node(id)).is_some_and(|n| !n.is_dir())).unwrap_or(false);
+        if file {
+            return Some(path);
+        }
+        if word.is_empty() || word.starts_with('.') {
+            return None;
+        }
+        format!("{word}.app")
+    };
+    let ldd = (word == "ldd.app").then(|| String::from(app::LDSO));
+    [format!("{}/{word}", vfs::PACKAGES), format!("{APPS}{word}"), format!("{CORE}{word}")].into_iter().chain(ldd).find(|p| vfs::with(|fs| fs.resolve(vfs::ROOT, p).is_ok()).unwrap_or(false))
 }
 
-static RUNNING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CAPTURING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-struct Running;
+struct Capturing;
 
-impl Drop for Running {
+impl Drop for Capturing {
     fn drop(&mut self) {
-        RUNNING.store(false, core::sync::atomic::Ordering::Release);
+        CAPTURING.store(false, core::sync::atomic::Ordering::Release);
     }
 }
 
-pub fn run(ctx: &mut Ctx, path: &str, args: &[String], out: &mut Out) -> i32 {
+pub(super) struct Loaded {
+    pub(super) task: Task,
+    pub(super) permissions: u32,
+    pub(super) name: String,
+    pub(super) exe: String,
+}
+
+pub(super) fn load(ctx: &mut Ctx, path: &str, args: &[String]) -> Result<Loaded, i32> {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
-    if RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        println!("sh: {name}: an app cannot be started from inside another app yet");
-        return 126;
-    }
-    let _running = Running;
     let file = match commands::read_program(ctx, path) {
         Ok(file) => file,
         Err(e) => {
             println!("sh: {path}: {}", e.text());
-            return if matches!(e, Error::NotFound) { 127 } else { 126 };
+            return Err(if matches!(e, Error::NotFound) { 127 } else { 126 });
         }
     };
     let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{path}", ctx.cwd) };
     let full = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or(full);
     if let Err(why) = super::pkg::check(&full, &file) {
         println!("{name}: {why}");
-        return 126;
+        return Err(126);
     }
     let (uid, gid) = ctx.ids();
     let env = environment(ctx);
-    let start = Start { argv: args, env: &env, path, uid, gid };
+    let start = Start { argv: args, env: &env, path, uid, gid, secure: app::set_id(&full) };
     let mut random = [0u8; 16];
     calls::getrandom(&mut random);
     let limit = memory_limit(ctx);
-    let parsed = app::parse(&file);
+    let parsed = app::open_program(&file, app::PERM_PROGRAM, &full);
     let permissions = parsed.as_ref().map(|a| a.permissions).unwrap_or(0);
     if permissions & app::PERM_WINDOW != 0 && crate::input::desktop_active() {
         drop(parsed);
         super::proc::request(&full, args.get(1..).unwrap_or(&[]), ctx.user);
         println!("{name}: opening in its own window");
-        return 0;
+        return Err(0);
     }
-    let task = parsed.and_then(|a| Task::load(&a, &file, &start, random, limit));
-    drop(file);
-    match task {
-        Ok(task) => {
-            let keep = ctx.keep_interrupt;
-            let pid = crate::process::start(ctx.pid, uid, name, crate::process::Kind::App);
-            let status = super::group::run(ctx, task, name, out, permissions, pid);
-            crate::process::end(pid);
-            ctx.keep_interrupt = keep;
-            status
-        }
+    match parsed.and_then(|a| Task::load(&a, &file, &start, random, limit)) {
+        Ok(task) => Ok(Loaded { task, permissions, name: String::from(name), exe: app::program_path(&full, args, ctx.cwd) }),
         Err(why) => {
             println!("{name}: {why}");
-            126
+            Err(126)
         }
     }
+}
+
+struct Inherit(Vec<(u32, files::Stdio, bool)>);
+
+unsafe impl Send for Inherit {}
+
+static INHERIT: SpinLock<Inherit> = SpinLock::new(Inherit(Vec::new()));
+
+pub(super) fn lend(pid: u32, fds: files::Stdio) {
+    INHERIT.lock().0.push((pid, fds, false));
+}
+
+pub(super) fn take_back(pid: u32) {
+    let mut list = INHERIT.lock();
+    if let Some(at) = list.0.iter().rposition(|e| e.0 == pid) {
+        list.0.remove(at);
+    }
+}
+
+pub(super) fn relend(pid: u32, fds: files::Stdio) {
+    if let Some(top) = INHERIT.lock().0.iter_mut().rev().find(|e| e.0 == pid) {
+        top.1 = fds;
+    }
+}
+
+static PIPED: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
+
+pub(super) fn piped(pid: u32, on: bool) {
+    let mut list = PIPED.lock();
+    list.retain(|&p| p != pid);
+    if on {
+        list.push(pid);
+    }
+}
+
+pub(super) fn piped_stdin(pid: u32) -> Option<Rc<RefCell<Desc>>> {
+    if !PIPED.lock().contains(&pid) {
+        return None;
+    }
+    INHERIT.lock().0.iter().rev().find(|e| e.0 == pid).and_then(|e| e.1.first().cloned().flatten())
+}
+
+pub(super) fn stdout_piped(pid: u32) -> bool {
+    INHERIT.lock().0.iter().rev().find(|e| e.0 == pid).and_then(|e| e.1.get(1).cloned().flatten()).is_some_and(|d| matches!(&*d.borrow(), Desc::Pipe(_) | Desc::File(_) | Desc::Socket(_)))
+}
+
+pub(super) fn stdin_lent(pid: u32) -> bool {
+    INHERIT.lock().0.iter().rev().find(|e| e.0 == pid).is_some_and(|e| e.2)
+}
+
+pub(super) fn inherited(pid: u32, fd: usize) -> Rc<RefCell<Desc>> {
+    INHERIT.lock().0.iter().rev().find(|e| e.0 == pid).and_then(|e| e.1.get(fd).cloned().flatten()).unwrap_or_else(|| files::shared(Desc::Terminal))
+}
+
+fn mark_stdin(pid: u32, stdin: Option<&Rc<RefCell<Desc>>>, on: bool) -> bool {
+    let mut list = INHERIT.lock();
+    let Some(top) = list.0.iter_mut().rev().find(|e| e.0 == pid) else { return false };
+    let shared = match (stdin, top.1.first().cloned().flatten()) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, &b),
+        _ => false,
+    };
+    if shared {
+        top.2 = on;
+    }
+    shared
+}
+
+pub(super) fn comm(name: &str) -> &str {
+    name.strip_suffix(".app").filter(|n| !n.is_empty()).unwrap_or(name)
+}
+
+pub(super) struct Spec {
+    pub(super) args: Vec<String>,
+    pub(super) stdio: files::Stdio,
+    pub(super) ok: bool,
+}
+
+pub fn run(ctx: &mut Ctx, _path: &str, args: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
+    let (reader, writer) = match out {
+        Out::Buffer(_) => {
+            let (r, w) = files::PipeEnd::pair();
+            (Some(files::shared(Desc::Pipe(r))), Some(files::shared(Desc::Pipe(w))))
+        }
+        Out::Console => (None, None),
+    };
+    let stdin = input.map_or_else(|| inherited(ctx.pid, 0), |d| files::shared(Desc::Pipe(files::PipeEnd::filled(d.to_vec()))));
+    let stdio = alloc::vec![Some(stdin), Some(writer.unwrap_or_else(|| inherited(ctx.pid, 1))), Some(inherited(ctx.pid, 2))];
+    let (status, data) = launch(ctx, alloc::vec![Spec { args: args.to_vec(), stdio, ok: true }], reader);
+    if !data.is_empty() {
+        ctx.emit(out, &data);
+    }
+    status
+}
+
+pub(super) fn launch(ctx: &mut Ctx, specs: Vec<Spec>, capture: Option<Rc<RefCell<Desc>>>) -> (i32, Vec<u8>) {
+    if CAPTURING.load(core::sync::atomic::Ordering::Acquire) {
+        let name = specs.first().and_then(|s| s.args.first()).map_or("", |a| a.rsplit('/').next().unwrap_or(a));
+        println!("sh: {name}: an app cannot be started from inside another app yet");
+        return (126, Vec::new());
+    }
+    let count = specs.len();
+    let mut stages = Vec::new();
+    let mut status = 0;
+    for (k, spec) in specs.into_iter().enumerate() {
+        let last = k + 1 == count;
+        if !spec.ok {
+            if last {
+                status = 1;
+            }
+            continue;
+        }
+        let loaded = commands::with_assignments(ctx, &spec.args, |ctx, args| match args.first().and_then(|a| find(a)) {
+            Some(path) => load(ctx, &path, args),
+            None => {
+                println!("sh: {}: command not found", args.first().map_or("", String::as_str));
+                Err(127)
+            }
+        });
+        match loaded {
+            Ok(loaded) => {
+                let pid = crate::process::start(ctx.pid, ctx.user.uid, comm(&loaded.name), crate::process::Kind::App);
+                stages.push(super::group::Stage { loaded, pid, stdio: spec.stdio, last });
+            }
+            Err(s) if last => status = s,
+            Err(_) => {}
+        }
+    }
+    if stages.is_empty() {
+        return (status, Vec::new());
+    }
+    let stages_stdin = stages[0].stdio.first().cloned().flatten();
+    let lent = mark_stdin(ctx.pid, stages[0].stdio.first().cloned().flatten().as_ref(), true);
+    let keep = ctx.keep_interrupt;
+    let ran_last = stages.last().is_some_and(|s| s.last);
+    let (s, data) = super::group::run_stages(ctx, stages, capture);
+    ctx.keep_interrupt = keep;
+    if lent {
+        mark_stdin(ctx.pid, stages_stdin.as_ref(), false);
+    }
+    if ran_last {
+        status = s;
+    }
+    (status, data)
 }
 
 pub(super) fn memory_limit(ctx: &Ctx) -> u64 {
@@ -163,7 +364,7 @@ pub(super) fn memory_limit(ctx: &Ctx) -> u64 {
     let (_, pool) = crate::dma::usage();
     let used = mmu::kernel_size() + pool as u64 + heap_used as u64;
     let free = total.saturating_sub(used);
-    task::LIMIT_CAP.min(free / 2).max(task::MIN_LIMIT)
+    task::LIMIT_CAP.min(free / 2 + crate::swap::totals().1).max(task::MIN_LIMIT)
 }
 
 pub(super) fn environment(ctx: &Ctx) -> Vec<String> {
@@ -171,9 +372,24 @@ pub(super) fn environment(ctx: &Ctx) -> Vec<String> {
     env.push(format!("HOME={}", ctx.user.home));
     env.push(format!("USER={}", ctx.user.name));
     env.push(format!("PWD={}", ctx.cwd));
-    env.push(String::from("PATH=/Packages:/Applications"));
+    let path = ctx.env.iter().find(|(k, _)| k == "PATH").map_or("/bin:/usr/bin", |(_, v)| v.as_str());
+    env.push(format!("PATH={path}:/Packages:/Applications"));
+    for (k, v) in ctx.env.iter() {
+        if !matches!(k.as_str(), "HOME" | "USER" | "PWD" | "PATH" | "TERM" | "LANG") && !k.is_empty() && !k.contains('=') {
+            env.push(format!("{k}={v}"));
+        }
+    }
     env.push(format!("TERM={}", if console::screen_size().is_some() { "xterm-256color" } else { "dumb" }));
     env.push(String::from("LANG=C.UTF-8"));
+    if !ctx.env.iter().any(|(k, _)| k == "TZ") {
+        env.push(format!("TZ={}", crate::tz::env_value()));
+    }
+    if !ctx.env.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
+        env.push(format!("XDG_RUNTIME_DIR={}", super::runtime::dir(&ctx.user)));
+    }
+    if crate::input::desktop_active() && !ctx.env.iter().any(|(k, _)| k == "WAYLAND_DISPLAY") {
+        env.push(String::from("WAYLAND_DISPLAY=wayland-0"));
+    }
     env
 }
 
@@ -192,30 +408,60 @@ impl Usage {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(super) struct State {
     pub(super) umask: u16,
     pub(super) sigactions: Vec<(u64, [u8; SIGACTION as usize])>,
     pub(super) sigmask: [u8; SIGSET as usize],
     name: [u8; NAME_LEN as usize],
     no_new_privs: u64,
+    pub(super) nice: i32,
+    pub(super) admin: super::admin::Local,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { umask: 0o022, sigactions: Vec::new(), sigmask: [0; SIGSET as usize], name: [0; NAME_LEN as usize], no_new_privs: 0, nice: 0, admin: super::admin::Local::default() }
+    }
 }
 
 pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, table: &mut files::Table, call: Call) -> Result<i64, i32> {
     let [a0, a1, a2, a3, a4, a5, ..] = task.regs().x;
-    let (uid, gid) = ctx.ids();
     match call {
         Call::Exit | Call::ExitGroup => Err(ctx.end(a0 as u8 as i32)),
         Call::Nanosleep => nanosleep(ctx, task, a0),
         Call::ClockGettime => Ok(clock_gettime(task, a0, a1)),
+        Call::ClockGetres => Ok(match syscall::resolution(a0) {
+            Some(res) if a1 == 0 || task.write(a1, &res) => 0,
+            Some(_) => EFAULT,
+            None => EINVAL,
+        }),
         Call::SetTidAddress => {
             task.set_tid_address(a0);
             Ok(1)
         }
         Call::GetTid | Call::GetPid => Ok(1),
+        Call::Getrusage => Ok(ENOSYS),
         Call::GetPpid => Ok(0),
-        Call::GetUid | Call::GetEuid => Ok(uid as i64),
-        Call::GetGid | Call::GetEgid => Ok(gid as i64),
+        Call::Sound(n) => Ok(crate::sound::syscall(&mut table.sound, task, n, [a0, a1, a2, a3])),
+        Call::WinServer(n) => Ok(crate::winserver::syscall(task, table.permissions, n, [a0, a1, a2, a3, a4, a5])),
+        Call::GetUid => Ok(table.ruid as i64),
+        Call::GetEuid => Ok(table.uid() as i64),
+        Call::GetGid => Ok(table.rgid as i64),
+        Call::GetEgid => Ok(table.gid() as i64),
+        Call::Setuid => Ok(table.setuid(a0 as u32)),
+        Call::Setgid => Ok(table.setgid(a0 as u32)),
+        Call::Setreuid => Ok(table.setreuid(id(a0), id(a1))),
+        Call::Setregid => Ok(table.setregid(id(a0), id(a1))),
+        Call::Setresuid => Ok(table.set_uids(id(a0), id(a1), id(a2))),
+        Call::Setresgid => Ok(table.set_gids(id(a0), id(a1), id(a2))),
+        Call::Getresuid => Ok(ids_out(task, [a0, a1, a2], [table.ruid, table.uid(), table.suid])),
+        Call::Getresgid => Ok(ids_out(task, [a0, a1, a2], [table.rgid, table.gid(), table.sgid])),
+        Call::Setfsuid => Ok(table.uid() as i64),
+        Call::Setfsgid => Ok(table.gid() as i64),
+        Call::Getgroups => Ok(getgroups(task, table, a0, a1)),
+        Call::Setgroups => Ok(setgroups(task, table, a0, a1)),
+        Call::Pselect6 => pselect6(ctx, task, table, [a0, a1, a2, a3, a4]),
         Call::Uname => write_out(task, a0, &calls::utsname()),
         Call::Umask => {
             let old = state.umask;
@@ -225,28 +471,48 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::Prctl => prctl(task, state, a0, a1),
         Call::Getrandom => getrandom(task, a0, a1, a2),
         Call::SchedYield => Ok(0),
-        Call::SchedGetaffinity => {
-            if a1 != AFFINITY {
-                return Ok(EINVAL);
-            }
-            write_out(task, a0, &1u64.to_le_bytes())
-        }
-        Call::Prlimit64 => {
-            let limit = if calls::is_stack_limit(a0) { task.stack_size() } else { u64::MAX };
-            write_out(task, a2, &calls::rlimit_stack(limit))
-        }
+        Call::SchedGetaffinity | Call::SchedSetaffinity => Ok(super::cores::own(task, call, a0, a1, a2, crate::smp::usable())),
+        Call::Prlimit64 => Ok(rlimit(task, table, a1, a2, a3)),
+        Call::Getrlimit => Ok(rlimit(task, table, a0, 0, a1)),
+        Call::Setrlimit => Ok(rlimit(task, table, a0, a1, 0)),
+        Call::Membarrier => Ok(if a0 == 0 && a1 == 0 { 0 } else { EINVAL }),
+        Call::Rseq | Call::Clone3 => Ok(ENOSYS),
+        Call::MemfdCreate => Ok(super::shm::memfd_create(task, table, a0, a1)),
+        Call::Fallocate => Ok(files::fallocate(table, a0, a1, a2, a3)),
+        Call::Msync => Ok(if !a0.is_multiple_of(task::PAGE) || a2 & !7 != 0 || a2 & 5 == 5 {
+            EINVAL
+        } else if !task.mapped(a0, a1) {
+            syscall::ENOMEM
+        } else if task.msync(a0, a1, a2 & MS_SYNC != 0) {
+            0
+        } else {
+            syscall::EIO
+        }),
+        Call::Shmget => Ok(super::shm::shmget(table, a0, a1, a2)),
+        Call::Shmat => Ok(super::shm::shmat(task, table, a0, a1, a2)),
+        Call::Shmdt => Ok(super::shm::shmdt(task, a0)),
+        Call::Shmctl => Ok(super::shm::shmctl(task, table, a0, a1, a2)),
+        Call::Semget => Ok(super::shm::semget(table, a0, a1, a2)),
+        Call::Semop => Ok(super::shm::semop(task, table, a0, a1, a2, None)),
+        Call::Semtimedop => Ok(super::shm::semop(task, table, a0, a1, a2, Some(a3))),
+        Call::Semctl => Ok(super::shm::semctl(task, table, a0, a1, a2, a3)),
         Call::Sysinfo => {
             let (used, total) = heap::usage();
             let total = total as u64;
-            write_out(task, a0, &calls::sysinfo(total.saturating_sub(used as u64), total, 2))
+            write_out(task, a0, &calls::sysinfo(total.saturating_sub(used as u64), total, crate::process::list().len().min(u16::MAX as usize) as u16))
         }
         Call::RtSigaction => sigaction(task, state, a0, a1, a2),
         Call::RtSigprocmask => rt_sigprocmask(task, state, a0, a1, a2, a3),
         Call::Sigaltstack => {
-            if a1 != 0 && task.read(a1, STACK_T).is_none() {
+            if a0 != 0 && task.read(a0, STACK_T).is_none() {
                 return Ok(EFAULT);
             }
-            write_out(task, a2, &[0; STACK_T as usize])
+            if a1 == 0 {
+                return Ok(0);
+            }
+            let mut old = [0; STACK_T as usize];
+            old[8..12].copy_from_slice(&SS_DISABLE.to_le_bytes());
+            write_out(task, a1, &old)
         }
         Call::SetRobustList => {
             if a0 != 0 && a1 != 0 && task.read(a0, ROBUST_LIST).is_none() {
@@ -255,6 +521,7 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(0)
         }
         Call::Brk => Ok(task.brk(a0) as i64),
+        Call::Mmap if a3 & MAP_ANON == 0 => Ok(map_file(task, table, [a0, a1, a2, a3, a4, a5])),
         Call::Mmap => match task.mmap(a0, a1, a2, a3) {
             Ok(at) => Ok(at as i64),
             Err(e) => Ok(code(e)),
@@ -267,15 +534,21 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(()) => 0,
             Err(e) => code(e),
         }),
-        Call::Mremap => Ok(match task.mremap() {
+        Call::Mremap => Ok(match task.mremap(a0, a1, a2, a3, a4) {
             Ok(at) => at as i64,
             Err(e) => code(e),
         }),
-        Call::Madvise => Ok(0),
+        Call::Madvise => Ok(match a2 {
+            MADV_DONTNEED | MADV_FREE => task.discard(a0, a1).map_or_else(code, |()| 0),
+            _ => 0,
+        }),
         Call::Write => Ok(files::write(ctx, task, out, table, a0, a1, a2)),
         Call::Openat => {
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
-            Ok(files::open(table, dirfd(a0), &path, a2, a3))
+            if let Some(r) = files::open_own(task, table, dirfd(a0), &path, a2) {
+                return Ok(r);
+            }
+            Ok(files::open(table, dirfd(a0), &path, a2, a3 & !(state.umask as u64)))
         }
         Call::Pread64 => Ok(files::pread(task, table, a0, a1, a2, a3)),
         Call::Pwrite64 => Ok(files::pwrite(task, table, a0, a1, a2, a3)),
@@ -285,11 +558,42 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
             Ok(files::stat_path(table, task, dirfd(a0), &path, a3, a2))
         }
-        Call::Statx => Ok(files::statx()),
+        Call::Statx => {
+            let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
+            Ok(files::statx(task, table, dirfd(a0), &path, a2, a4))
+        }
+        // Bramble's filesystems keep no extended attributes, and `EOPNOTSUPP` is how a filesystem
+        // without them says so; `ENOSYS` would claim the call itself is missing from the kernel.
+        Call::Xattr => Ok(EOPNOTSUPP),
         Call::Getdents64 => Ok(files::getdents(task, table, a0, a1, a2)),
+        Call::Mknodat => {
+            let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
+            Ok(files::mknod(table, dirfd(a0), &path, (a2 & files::S_IFMT) | (a2 & 0o7777 & !(state.umask as u64))))
+        }
+        Call::Fadvise64 => Ok(if table.is_open(a0) { 0 } else { EBADF }),
+        Call::Flock => Ok(files::flock(table, a0, ctx.pid, a1)),
+        Call::CopyFileRange => Ok(files::copy_range(task, table, a0, a1, a2, a3, a4, a5)),
+        Call::InotifyInit1 => Ok(super::event::inotify_init(table, a0)),
+        Call::InotifyAddWatch => {
+            let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
+            Ok(super::event::inotify_add(table, a0, &path, a2))
+        }
+        Call::InotifyRmWatch => Ok(super::event::inotify_rm(table, a0, a1)),
+        Call::Truncate => {
+            let Some(path) = path_of(task, a0) else { return Ok(EFAULT) };
+            Ok(files::truncate_path(table, &path, a1))
+        }
+        Call::Preadv | Call::Preadv2 => Ok(splice::preadv(ctx, task, table, a0, a1, a2, a3, if matches!(call, Call::Preadv2) { a5 } else { 0 }, matches!(call, Call::Preadv2))),
+        Call::Pwritev | Call::Pwritev2 => Ok(splice::pwritev(ctx, task, out, table, a0, a1, a2, a3, if matches!(call, Call::Pwritev2) { a5 } else { 0 }, matches!(call, Call::Pwritev2))),
+        Call::Sendfile => Ok(splice::sendfile(ctx, out, task, table, a0, a1, a2, a3)),
+        Call::Splice => Ok(splice::splice(ctx, out, task, table, a0, a1, a2, a3, a4, a5)),
+        Call::Tee => Ok(splice::tee(table, a0, a1, a2, a3)),
+        Call::Vmsplice => Ok(splice::vmsplice(task, table, a0, a1, a2, a3)),
+        Call::Getpriority => Ok(if a0 > 2 { EINVAL } else { 20 - state.nice as i64 }),
+        Call::Setpriority => Ok(setpriority(state, table, a0, a2)),
         Call::Mkdirat => {
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
-            Ok(files::mkdir(table, dirfd(a0), &path, a2))
+            Ok(files::mkdir(table, dirfd(a0), &path, a2 & !(state.umask as u64)))
         }
         Call::Unlinkat => {
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
@@ -325,6 +629,23 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
             Ok(files::chown(table, dirfd(a0), &path, a2, a3, task.regs().x[4]))
         }
+        Call::Utimensat => {
+            // A null path pointer is not an error here: it is futimens(), whose file is the dirfd.
+            let path = if a1 == 0 {
+                None
+            } else {
+                match path_of(task, a1) {
+                    Some(p) => Some(p),
+                    None => return Ok(EFAULT),
+                }
+            };
+            Ok(files::utimensat(table, task, dirfd(a0), path.as_deref(), a2, a3))
+        }
+        Call::Statfs => {
+            let Some(path) = path_of(task, a0) else { return Ok(EFAULT) };
+            Ok(files::statfs_path(table, task, &path, a1))
+        }
+        Call::Fstatfs => Ok(files::statfs_fd(table, task, a0, a1)),
         Call::Readlinkat => {
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
             Ok(files::readlink(table, task, dirfd(a0), &path, a2, a3))
@@ -340,17 +661,57 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(files::link(table, dirfd(a0), &old, dirfd(a2), &new, task.regs().x[4]))
         }
         Call::Ftruncate => Ok(files::truncate(table, a0, a1)),
-        Call::Fsync => Ok(files::fsync(table, a0)),
+        Call::Fsync | Call::Fdatasync => Ok(files::fsync(table, a0)),
+        Call::Sync => {
+            let _ = vfs::sync();
+            Ok(0)
+        }
+        Call::Syncfs => Ok(match table.is_open(a0).then(vfs::sync) {
+            Some(Ok(())) => 0,
+            Some(Err(e)) => files::code(e),
+            None => EBADF,
+        }),
+        Call::SyncFileRange => Ok(files::sync_range(table, a0, a1 as i64, a2 as i64, a3)),
+        Call::Times => Ok(times(task, a0)),
+        Call::CloseRange => Ok(files::close_range(table, a0 as u32 as u64, a1 as u32 as u64, a2, |_| {})),
         Call::Read => Ok(files::read(ctx, task, table, a0, a1, a2)),
         Call::Readv => readv(ctx, task, table, a0, a1, a2),
         Call::Writev => writev(ctx, task, out, table, a0, a1, a2),
-        Call::Close => Ok(files::close(table, a0)),
+        Call::Close => {
+            if let Some(f) = table.get(a0) {
+                files::drop_locks(ctx.pid as u64, Some(f.id));
+            }
+            Ok(files::close(table, a0))
+        }
         Call::Dup => Ok(table.dup(a0)),
         Call::Dup3 => Ok(table.dup3(a0, a1, a2 & files::O_CLOEXEC != 0)),
-        Call::Fcntl => fcntl(table, a0, a1, a2),
+        Call::Fcntl => fcntl(task, table, ctx.pid, a0, a1, a2),
         Call::Ppoll => ppoll(ctx, task, table, a0, a1, a2),
-        Call::Ioctl => ioctl(ctx, task, table, a0, a1, a2),
+        Call::Eventfd2 => Ok(super::event::eventfd(table, a0, a1)),
+        Call::TimerfdCreate => Ok(super::event::timerfd(table, a0, a1)),
+        Call::Signalfd4 => Ok(super::event::signalfd(task, table, a0, a1, a2, a3)),
+        Call::TimerfdSettime => Ok(super::event::timer_set(task, table, a0, a1, a2, a3)),
+        Call::TimerfdGettime => Ok(super::event::timer_get(task, table, a0, a1)),
+        Call::EpollCreate1 => Ok(super::event::epoll_create(table, a0)),
+        Call::EpollCtl => Ok(super::event::epoll_ctl(task, table, a0, a1, a2, a3)),
+        Call::EpollPwait => {
+            let ms = a3 as i32;
+            super::event::epoll_wait(ctx, task, table, a0, a1, a2 as i32 as i64 as u64, (ms >= 0).then(|| ms as u64 * 1000))
+        }
+        Call::EpollPwait2 => {
+            let timeout = if a3 == 0 {
+                None
+            } else {
+                let Some(spec) = task.read(a3, TIMESPEC) else { return Ok(EFAULT) };
+                let Some(us) = syscall::duration_us(&spec) else { return Ok(EINVAL) };
+                Some(us)
+            };
+            super::event::epoll_wait(ctx, task, table, a0, a1, a2 as i32 as i64 as u64, timeout)
+        }
+        Call::Ioctl => ioctl(ctx, task, table, a0, a1 as u32 as u64, a2),
+        Call::BrambleRun if table.permissions & crate::app::PERM_SHELL == 0 => Ok(syscall::EPERM),
         Call::BrambleRun => run_command(ctx, task, table, a0, a1, a2, a3, a4),
+        Call::BrambleOpenApp => Ok(super::gui_jobs::open(task, table, [a0, a1, a2, a3, a4])),
         Call::ClockNanosleep => {
             if syscall::clock(a0).is_none() {
                 return Ok(EINVAL);
@@ -366,7 +727,7 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         }
         Call::Socket => Ok(sock::socket(table, a0, a1, a2)),
         Call::Socketpair => Ok(sock::socketpair(task, table, a0, a1, a3)),
-        Call::Bind => Ok(sock::bind(task, table, a0, a1, a2)),
+        Call::Bind => Ok(sock::bind(task, table, a0, a1, a2, state.umask as u32)),
         Call::Listen => Ok(sock::listen(table, a0, a1)),
         Call::Accept => retrying(table, |t, r| sock::accept(task, t, a0, a1, a2, 0, r)),
         Call::Accept4 => retrying(table, |t, r| sock::accept(task, t, a0, a1, a2, a3, r)),
@@ -380,8 +741,175 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::Setsockopt => Ok(sock::setsockopt(task, table, a0, a1, a2, a3, a4)),
         Call::Getsockopt => Ok(sock::getsockopt(task, table, a0, a1, a2, a3, a4)),
         Call::Shutdown => Ok(sock::shutdown(table, a0, a1)),
-        Call::Clone | Call::Execve | Call::Wait4 | Call::Kill | Call::Tkill | Call::Tgkill | Call::Pipe2 | Call::Setpgid | Call::Getpgid | Call::Getsid | Call::Setsid | Call::RtSigreturn => Ok(ENOSYS),
+        Call::Mount => Ok(super::admin::mount(task, table, &state.admin, [a0, a1, a2, a3, a4])),
+        Call::Umount2 => Ok(super::admin::umount(task, table, &state.admin, a0, a1)),
+        Call::Chroot => Ok(super::admin::chroot(task, table, &state.admin, a0)),
+        Call::Sethostname => Ok(super::admin::set_name(task, table, &state.admin, a0, a1, false)),
+        Call::Setdomainname => Ok(super::admin::set_name(task, table, &state.admin, a0, a1, true)),
+        Call::Reboot => super::admin::reboot(ctx, task, table, &state.admin, [a0, a1, a2, a3]),
+        Call::Settimeofday => Ok(super::admin::settimeofday(task, table, &state.admin, a0, a1)),
+        Call::ClockSettime => Ok(super::admin::clock_settime(task, table, &state.admin, a0, a1)),
+        Call::Adjtimex => Ok(super::admin::adjtime(task, table, &state.admin, 0, a0)),
+        Call::ClockAdjtime => Ok(super::admin::adjtime(task, table, &state.admin, a0, a1)),
+        Call::MqOpen => Ok(super::mqueue::open(task, table, super::admin::mq_admin(&state.admin, table), [a0, a1, a2, a3], state.umask)),
+        Call::MqUnlink => Ok(super::mqueue::unlink(task, table.uid(), a0)),
+        Call::MqTimedsend => {
+            let from = super::admin::caller(ctx).0;
+            retrying(table, |t, r| super::mqueue::send(task, t, [a0, a1, a2, a3, a4], from, r))
+        }
+        Call::MqTimedreceive => retrying(table, |t, r| super::mqueue::receive(task, t, [a0, a1, a2, a3, a4], r)),
+        Call::MqNotify => Ok(super::mqueue::notify(task, table, a0, a1, super::admin::caller(ctx).0)),
+        Call::MqGetsetattr => Ok(super::mqueue::getsetattr(task, table, a0, a1, a2)),
+        Call::Getcpu => Ok(super::admin::getcpu(task, a0, a1)),
+        Call::SchedSetparam | Call::SchedSetscheduler | Call::SchedGetscheduler | Call::SchedGetparam | Call::SchedRrGetInterval => {
+            Ok(super::admin::sched(ctx, task, table, &mut state.admin, call, [a0, a1, a2]))
+        }
+        Call::SchedGetPriorityMax => Ok(super::admin::priority_bound(a0, true)),
+        Call::SchedGetPriorityMin => Ok(super::admin::priority_bound(a0, false)),
+        Call::Mlock => Ok(super::admin::mlock(task, table, &mut state.admin, a0, a1, 0)),
+        Call::Mlock2 => Ok(super::admin::mlock(task, table, &mut state.admin, a0, a1, a2)),
+        Call::Munlock => Ok(super::admin::munlock(task, &mut state.admin, a0, a1)),
+        Call::Mlockall => Ok(super::admin::mlockall(task, table, &mut state.admin, a0)),
+        Call::Munlockall => Ok(super::admin::munlockall(task, &mut state.admin)),
+        Call::Swapon => Ok(super::swapcmd::swapon_call(task, table, &state.admin, a0, a1)),
+        Call::Swapoff => Ok(super::swapcmd::swapoff_call(task, table, &state.admin, a0)),
+        Call::Personality => Ok(super::admin::personality(&mut state.admin, a0)),
+        Call::Capget => Ok(super::admin::capget(ctx, task, table, &state.admin, a0, a1)),
+        Call::Capset => Ok(super::admin::capset(ctx, task, table, &mut state.admin, a0, a1)),
+        Call::RestartSyscall => Ok(syscall::EINTR),
+        Call::Clone
+        | Call::Execve
+        | Call::Wait4
+        | Call::Kill
+        | Call::Tkill
+        | Call::Tgkill
+        | Call::Pipe2
+        | Call::Setpgid
+        | Call::Getpgid
+        | Call::Getsid
+        | Call::Setsid
+        | Call::RtSigreturn
+        | Call::Setitimer
+        | Call::Getitimer
+        | Call::TimerCreate
+        | Call::TimerSettime
+        | Call::TimerGettime
+        | Call::TimerGetoverrun
+        | Call::TimerDelete
+        | Call::RtSigtimedwait
+        | Call::RtSigsuspend
+        | Call::Waitid
+        | Call::RtSigpending
+        | Call::Ptrace
+        | Call::ProcessVmReadv
+        | Call::ProcessVmWritev => Ok(ENOSYS),
     }
+}
+
+fn map_file(task: &mut Task, table: &files::Table, [at, len, prot, flags, fd, offset]: [u64; 6]) -> i64 {
+    let Some(desc) = table.desc(fd) else { return EBADF };
+    if matches!(&*desc.borrow(), files::Desc::Device(super::dev::Device::Zero)) {
+        return task.mmap(at, len, prot, flags | MAP_ANON).map_or_else(code, |b| b as i64);
+    }
+    if let files::Desc::Device(super::dev::Device::Gpu(client)) = &*desc.borrow() {
+        if flags & MAP_TYPE != MAP_SHARED || prot & PROT_EXEC != 0 {
+            return EINVAL;
+        }
+        return match crate::v3d::map(*client, offset, len) {
+            Ok((pages, size, keep)) => task
+                .map_object(at, len, prot, flags, (task::Object::device(pages, size, alloc::boxed::Box::new(keep)), 0, true))
+                .map_or_else(code, |b| b as i64),
+            Err(e) => e,
+        };
+    }
+    if let files::Desc::Shm(m) = &*desc.borrow() {
+        if !offset.is_multiple_of(task::PAGE) || len == 0 {
+            return EINVAL;
+        }
+        return super::shm::map(task, m, [at, len, prot, flags, offset]).map_or_else(code, |b| b as i64);
+    }
+    let Some(file) = table.get(fd) else { return ENODEV };
+    let shared = matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
+    if offset % crate::task::PAGE != 0 || len == 0 || (!shared && flags & MAP_TYPE != MAP_PRIVATE) {
+        return EINVAL;
+    }
+    if shared && prot & PROT_WRITE != 0 && !file.writable {
+        return syscall::EACCES;
+    }
+    if shared && prot & PROT_EXEC == 0 {
+        let Some(node) = vfs::with(|fs| fs.node(file.id)).flatten() else { return ENODEV };
+        if node.is_dir() {
+            return ENODEV;
+        }
+        let Some(object) = task::file_object(vfs::inode(file.id), node.len) else { return syscall::ENOMEM };
+        return task.map_object(at, len, prot, flags, (object, offset, file.writable)).map_or_else(code, |b| b as i64);
+    }
+    if prot & PROT_EXEC != 0
+        && let Err(e) = library(table, file.id)
+    {
+        return e;
+    }
+    let base = match task.mmap(at, len, PROT_READ | PROT_WRITE, (flags & !MAP_TYPE) | MAP_PRIVATE | MAP_ANON) {
+        Ok(b) => b,
+        Err(e) => return code(e),
+    };
+    let fail = |task: &mut Task, e: i64| {
+        let _ = task.munmap(base, len);
+        e
+    };
+    let mut buf = Vec::new();
+    if buf.try_reserve(len.min(MAP_CHUNK) as usize).is_err() {
+        return fail(task, syscall::ENOMEM);
+    }
+    buf.resize(len.min(MAP_CHUNK) as usize, 0);
+    let mut done = 0u64;
+    while done < len {
+        let want = (len - done).min(MAP_CHUNK) as usize;
+        match crate::vfs::with(|fs| fs.read_at(file.id, offset + done, &mut buf[..want])).unwrap_or(Err(crate::vfs::Error::NotFound)) {
+            Ok(0) => break,
+            Ok(n) if task.write(base + done, &buf[..n]) => done += n as u64,
+            Ok(_) => return fail(task, EFAULT),
+            Err(e) => return fail(task, files::code(e)),
+        }
+    }
+    if prot != PROT_READ | PROT_WRITE
+        && let Err(e) = task.mprotect(base, len, prot)
+    {
+        return fail(task, code(e));
+    }
+    if let Some(path) = vfs::with(|fs| fs.path(file.id)) {
+        task.name_copy(base, len, &path, offset);
+    }
+    base as i64
+}
+
+fn library(table: &files::Table, id: usize) -> Result<(), i64> {
+    let path = vfs::with(|fs| fs.path(id)).unwrap_or_default();
+    if !app::library_allowed(&path, &table.exe) {
+        println!("{path}: refused, libraries load only from /lib, /usr/lib and the program's own folder");
+        return Err(syscall::EACCES);
+    }
+    let mut read = |at: u64, len: usize| {
+        let mut buf = alloc::vec![0u8; len];
+        vfs::with(|fs| fs.read_at(id, at, &mut buf)).and_then(Result::ok).filter(|&n| n == len).map(|_| buf)
+    };
+    if app::text_relocations(&mut read) {
+        println!("{path}: refused, it has text relocations, which would make its code writable; rebuild it with -fPIC");
+        return Err(syscall::EACCES);
+    }
+    Ok(())
+}
+
+pub(super) fn setpriority(state: &mut State, table: &files::Table, which: u64, prio: u64) -> i64 {
+    if which > 2 {
+        return EINVAL;
+    }
+    let nice = (prio as i32).clamp(-20, 19);
+    if nice < state.nice && table.uid() != 0 {
+        return syscall::EACCES;
+    }
+    state.nice = nice;
+    0
 }
 
 fn readv(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, iov: u64, count: u64) -> Result<i64, i32> {
@@ -435,10 +963,16 @@ fn writev(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut files::Tabl
     Ok(total)
 }
 
-fn fcntl(table: &mut files::Table, fd: u64, cmd: u64, arg: u64) -> Result<i64, i32> {
+pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64, cmd: u64, arg: u64) -> Result<i64, i32> {
     let Some(desc) = table.desc(fd) else { return Ok(EBADF) };
+    let owner = if matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) { files::ofd_owner(&desc) } else { pid as u64 };
     Ok(match cmd {
+        F_GETLK | F_OFD_GETLK => files::record_lock(table, task, fd, owner, pid, files::LockOp::Get, arg),
+        F_SETLK | F_OFD_SETLK => files::record_lock(table, task, fd, owner, pid, files::LockOp::Set, arg),
+        F_SETLKW | F_OFD_SETLKW => files::record_lock(table, task, fd, owner, pid, files::LockOp::Wait, arg),
         F_DUPFD | F_DUPFD_CLOEXEC => table.dup_from(fd, arg, cmd == F_DUPFD_CLOEXEC),
+        F_ADD_SEALS => super::shm::seals(table, fd, Some(arg as u32)),
+        F_GET_SEALS => super::shm::seals(table, fd, None),
         F_GETFD => table.cloexec(fd).map_or(EBADF, |c| c as i64),
         F_SETFD => {
             table.set_cloexec(fd, arg & FD_CLOEXEC != 0);
@@ -448,12 +982,20 @@ fn fcntl(table: &mut files::Table, fd: u64, cmd: u64, arg: u64) -> Result<i64, i
             files::Desc::File(f) => (if f.writable { 2 } else { 0 }) | if f.append { O_APPEND as i64 } else { 0 },
             files::Desc::Pipe(end) => (if end.nonblock { files::O_NONBLOCK as i64 } else { 0 }) | if end.is_write() { 1 } else { 0 },
             files::Desc::Socket(s) => s.flags(),
-            files::Desc::Terminal => 2,
+            files::Desc::Pty(p) => 2 | if p.nonblock { files::O_NONBLOCK as i64 } else { 0 },
+            files::Desc::Device(_) | files::Desc::Terminal => 2,
+            files::Desc::Proc(_) => 0,
+            files::Desc::Event(e) => e.access() | if e.nonblock { files::O_NONBLOCK as i64 } else { 0 },
+            files::Desc::Shm(m) => (if m.writable { if m.readable { 2 } else { 1 } } else { 0 }) | if m.append { O_APPEND as i64 } else { 0 },
+            files::Desc::Sound(s) => 1 | if s.nonblock() { files::O_NONBLOCK as i64 } else { 0 },
         },
         F_SETFL => {
             match &mut *desc.borrow_mut() {
+                files::Desc::Event(e) => e.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Pipe(end) => end.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Socket(s) => s.nonblock = arg & files::O_NONBLOCK != 0,
+                files::Desc::Pty(p) => p.nonblock = arg & files::O_NONBLOCK != 0,
+                files::Desc::Sound(s) => s.set_nonblock(arg & files::O_NONBLOCK != 0),
                 _ => {}
             }
             0
@@ -473,7 +1015,7 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
         None => {
             let Some(spec) = task.read(timeout, TIMESPEC) else { return Ok(EFAULT) };
             let Some(us) = syscall::duration_us(&spec) else { return Ok(EINVAL) };
-            Some(timer::now() + us)
+            Some(timer::deadline_us(us))
         }
     };
     loop {
@@ -518,19 +1060,14 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
                                 revents |= if end.is_write() { POLLERR } else { POLLHUP };
                             }
                         }
-                        files::Desc::Socket(s) => {
-                            let (readable, writable, hup) = s.poll();
-                            if readable && events & POLLIN != 0 {
-                                revents |= POLLIN;
-                            }
-                            if writable && events & POLLOUT != 0 {
-                                revents |= POLLOUT;
-                            }
-                            if hup {
-                                revents |= POLLHUP;
-                            }
+                        files::Desc::Socket(s) => revents |= mask(s.poll(), events),
+                        files::Desc::Pty(p) => revents |= mask(p.poll(), events),
+                        files::Desc::Event(e) => {
+                            let (r, w) = e.poll();
+                            revents |= mask((r, w, false), events);
                         }
-                        files::Desc::File(_) => revents |= events & (POLLIN | POLLOUT),
+                        files::Desc::Sound(s) => revents |= mask(s.poll(), events),
+                        files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => revents |= events & (POLLIN | POLLOUT),
                     },
                 }
             }
@@ -556,7 +1093,7 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
         {
             return Ok(0);
         }
-        if table.group {
+        if super::event::scheduled_wait(table) {
             table.retry_until = until;
             return Ok(files::BLOCK);
         }
@@ -579,8 +1116,13 @@ fn run_command(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, line: u
     let saved_cwd = core::mem::replace(ctx.cwd, table.cwd.clone());
     let keep = core::mem::replace(&mut ctx.keep_interrupt, false);
     let (status_before, action_before, logout_before) = (ctx.status, ctx.action.take(), ctx.logout);
+    if CAPTURING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return Ok(syscall::EBUSY);
+    }
+    let capturing = Capturing;
     let sink = console::capture();
     let status = super::parse::run_line(text, ctx);
+    drop(capturing);
     if ctx.action.is_some() || ctx.logout {
         println!("{text}: restart, shut down and log out work in the shell, not here");
     }
@@ -603,6 +1145,18 @@ fn run_command(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, line: u
 
 fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, request: u64, arg: u64) -> Result<i64, i32> {
     let Some(desc) = table.desc(fd) else { return Ok(EBADF) };
+    let gpu = match *desc.borrow() {
+        files::Desc::Device(super::dev::Device::Gpu(client)) => Some(client),
+        _ => None,
+    };
+    if let Some(client) = gpu
+        && !matches!(request, FIOCLEX | FIONCLEX)
+    {
+        let mut retry = table.retry_until.take();
+        let v = crate::v3d::ioctl(client, task, &mut retry, request, arg);
+        table.retry_until = if v.is_none() { retry } else { None };
+        return Ok(v.unwrap_or(files::BLOCK));
+    }
     match request {
         FIONBIO => {
             let Some(v) = task.read(arg, 4) else { return Ok(EFAULT) };
@@ -610,6 +1164,8 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
             match &mut *desc.borrow_mut() {
                 files::Desc::Pipe(end) => end.nonblock = on,
                 files::Desc::Socket(s) => s.nonblock = on,
+                files::Desc::Pty(p) => p.nonblock = on,
+                files::Desc::Sound(s) => s.set_nonblock(on),
                 _ => {}
             }
             return Ok(0);
@@ -619,9 +1175,26 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
             let n = match &*desc.borrow() {
                 files::Desc::Pipe(end) => end.queued(),
                 files::Desc::Socket(s) => s.queued(),
+                files::Desc::Pty(p) => p.queued(),
+                files::Desc::Event(e) => e.queued(),
                 _ => 0,
             } as u32;
             return write_out(task, arg, &n.to_le_bytes());
+        }
+        _ if matches!(*desc.borrow(), files::Desc::Pty(_)) => {
+            let mut opened = None;
+            let r = match &*desc.borrow() {
+                files::Desc::Pty(p) => pty_ioctl(task, p, request, arg, &mut opened),
+                _ => Ok(syscall::ENOTTY),
+            };
+            if let Some((peer, cloexec)) = opened {
+                return Ok(table.install(files::Desc::Pty(peer), cloexec).map_or(syscall::EMFILE, |fd| fd as i64));
+            }
+            return r;
+        }
+        _ if matches!(*desc.borrow(), files::Desc::Sound(_)) => {
+            let files::Desc::Sound(s) = &mut *desc.borrow_mut() else { return Ok(syscall::ENOTTY) };
+            return Ok(super::oss::ioctl(task, s, request, arg));
         }
         _ if !matches!(*desc.borrow(), files::Desc::Terminal) => return Ok(syscall::ENOTTY),
         _ => {}
@@ -647,6 +1220,185 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
     }
 }
 
+fn pty_ioctl(task: &mut Task, p: &super::dev::PtyEnd, request: u64, arg: u64, opened: &mut Option<(super::dev::PtyEnd, bool)>) -> Result<i64, i32> {
+    match request {
+        TCGETS => write_out(task, arg, &p.termios()),
+        TCSETS | TCSETSW | TCSETSF => {
+            let Some(data) = task.read(arg, super::tty::TERMIOS as u64) else { return Ok(EFAULT) };
+            p.set_termios(&data, request == TCSETSF);
+            Ok(0)
+        }
+        TIOCGWINSZ => write_out(task, arg, &p.winsize()),
+        TIOCSWINSZ => {
+            let Some(w) = task.read(arg, 8) else { return Ok(EFAULT) };
+            p.set_winsize(&w);
+            Ok(0)
+        }
+        TIOCGPTN if p.is_master() => write_out(task, arg, &(p.number() as u32).to_le_bytes()),
+        TIOCSPTLCK if p.is_master() => {
+            let Some(v) = task.read(arg, 4) else { return Ok(EFAULT) };
+            p.set_lock(u32::from_le_bytes([v[0], v[1], v[2], v[3]]) != 0);
+            Ok(0)
+        }
+        TIOCGPTPEER if p.is_master() => match p.peer(arg & files::O_NONBLOCK != 0) {
+            Ok(peer) => {
+                *opened = Some((peer, arg & files::O_CLOEXEC != 0));
+                Ok(0)
+            }
+            Err(e) => Ok(e),
+        },
+        TCFLSH => {
+            p.flush(arg);
+            Ok(0)
+        }
+        TCSBRK | TCXONC => Ok(0),
+        TIOCOUTQ => write_out(task, arg, &0u32.to_le_bytes()),
+        TIOCGPGRP => {
+            let (fg, _) = p.control();
+            write_out(task, arg, &fg.to_le_bytes())
+        }
+        TIOCGSID => match p.control() {
+            (_, 0) => Ok(syscall::ENOTTY),
+            (_, sid) => write_out(task, arg, &sid.to_le_bytes()),
+        },
+        TIOCSPGRP => {
+            let Some(v) = task.read(arg, 4) else { return Ok(EFAULT) };
+            p.set_control(Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]])), None);
+            Ok(0)
+        }
+        TIOCSCTTY | TIOCNOTTY => Ok(0),
+        _ => Ok(syscall::ENOTTY),
+    }
+}
+
+fn mask((readable, writable, hup): (bool, bool, bool), events: u16) -> u16 {
+    (if readable { events & POLLIN } else { 0 }) | (if writable { events & POLLOUT } else { 0 }) | if hup { POLLHUP } else { 0 }
+}
+
+fn id(v: u64) -> Option<u32> {
+    (v as u32 != u32::MAX).then_some(v as u32)
+}
+
+fn ids_out(task: &mut Task, at: [u64; 3], ids: [u32; 3]) -> i64 {
+    for (a, v) in at.iter().zip(ids) {
+        if !task.write(*a, &v.to_le_bytes()) {
+            return EFAULT;
+        }
+    }
+    0
+}
+
+fn getgroups(task: &mut Task, table: &files::Table, size: u64, at: u64) -> i64 {
+    let n = table.groups.len() as u64;
+    if size == 0 {
+        return n as i64;
+    }
+    if size < n {
+        return EINVAL;
+    }
+    let bytes: Vec<u8> = table.groups.iter().flat_map(|g| g.to_le_bytes()).collect();
+    if task.write(at, &bytes) { n as i64 } else { EFAULT }
+}
+
+fn setgroups(task: &mut Task, table: &mut files::Table, size: u64, at: u64) -> i64 {
+    if size > GROUPS_MAX {
+        return EINVAL;
+    }
+    let Some(raw) = task.read(at, size * 4) else { return EFAULT };
+    table.set_groups(raw.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+fn select_ready(ctx: &mut Ctx, table: &files::Table, fd: u64, want_read: bool) -> Option<(bool, bool, bool)> {
+    let desc = table.desc(fd)?;
+    let d = desc.borrow();
+    Some(match &*d {
+        files::Desc::Terminal => {
+            let r = want_read && table.tty.borrow_mut().readable(ctx).unwrap_or(true);
+            (r, true, false)
+        }
+        files::Desc::Pipe(end) => {
+            let (r, w, closed) = end.poll();
+            (r || (closed && !end.is_write()), w || (closed && end.is_write()), false)
+        }
+        files::Desc::Socket(s) => {
+            let (r, w, hup) = s.poll();
+            (r || hup, w, false)
+        }
+        files::Desc::Pty(p) => {
+            let (r, w, hup) = p.poll();
+            (r || hup, w, false)
+        }
+        files::Desc::Event(e) => {
+            let (r, w) = e.poll();
+            (r, w, false)
+        }
+        files::Desc::Sound(s) => s.poll(),
+        files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => (true, true, false),
+    })
+}
+
+fn pselect6(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, [nfds, rset, wset, eset, timeout]: [u64; 5]) -> Result<i64, i32> {
+    if nfds > files::FD_MAX * 16 {
+        return Ok(EINVAL);
+    }
+    let bytes = nfds.div_ceil(64) * 8;
+    let load = |task: &Task, at: u64| -> Option<Vec<u8>> { if at == 0 { Some(alloc::vec![0; bytes as usize]) } else { task.read(at, bytes) } };
+    let (Some(r), Some(w), Some(e)) = (load(task, rset), load(task, wset), load(task, eset)) else { return Ok(EFAULT) };
+    let until = match table.retry_until.take() {
+        Some(t) => Some(t),
+        None if timeout == 0 => None,
+        None => {
+            let Some(spec) = task.read(timeout, TIMESPEC) else { return Ok(EFAULT) };
+            let Some(us) = syscall::duration_us(&spec) else { return Ok(EINVAL) };
+            Some(timer::deadline_us(us))
+        }
+    };
+    let has = |set: &[u8], fd: u64| set[(fd / 8) as usize] & (1 << (fd % 8)) != 0;
+    loop {
+        let mut out_r = alloc::vec![0u8; bytes as usize];
+        let mut out_w = alloc::vec![0u8; bytes as usize];
+        let out_e = alloc::vec![0u8; bytes as usize];
+        let mut ready = 0i64;
+        for fd in 0..nfds {
+            let (wr, ww, we) = (has(&r, fd), has(&w, fd), has(&e, fd));
+            if !(wr || ww || we) {
+                continue;
+            }
+            let Some((cr, cw, _)) = select_ready(ctx, table, fd, wr) else { return Ok(EBADF) };
+            if wr && cr {
+                out_r[(fd / 8) as usize] |= 1 << (fd % 8);
+                ready += 1;
+            }
+            if ww && cw {
+                out_w[(fd / 8) as usize] |= 1 << (fd % 8);
+                ready += 1;
+            }
+        }
+        if ctx.interrupted {
+            return Err(ctx.end(128 + SIGINT));
+        }
+        if ready > 0 || until.is_some_and(|end| timer::now() >= end) {
+            for (at, set) in [(rset, &out_r), (wset, &out_w), (eset, &out_e)] {
+                if at != 0 && !task.write(at, set) {
+                    return Ok(EFAULT);
+                }
+            }
+            return Ok(ready);
+        }
+        if super::event::scheduled_wait(table) {
+            table.retry_until = until;
+            return Ok(files::BLOCK);
+        }
+        if ctx.poll() {
+            return Err(ctx.end(128 + SIGINT));
+        }
+        match until {
+            Some(end) => timer::wake_at(timer::deadline_us(SLICE_US).min(end)),
+            None => timer::wake_at(timer::deadline_us(SLICE_US)),
+        }
+    }
+}
+
 fn futex(ctx: &mut Ctx, task: &Task, at: u64, op: u64, value: u64, timeout: u64, _: u64) -> Result<i64, i32> {
     match op & 0x7f {
         FUTEX_WAIT => {
@@ -659,7 +1411,7 @@ fn futex(ctx: &mut Ctx, task: &Task, at: u64, op: u64, value: u64, timeout: u64,
             }
             let Some(spec) = task.read(timeout, TIMESPEC) else { return Ok(EFAULT) };
             let Some(us) = syscall::duration_us(&spec) else { return Ok(EINVAL) };
-            let end = timer::now() + us;
+            let end = timer::deadline_us(us);
             while timer::now() < end {
                 if ctx.poll() {
                     return Err(ctx.end(128 + SIGINT));
@@ -673,12 +1425,60 @@ fn futex(ctx: &mut Ctx, task: &Task, at: u64, op: u64, value: u64, timeout: u64,
     }
 }
 
+fn times(task: &mut Task, at: u64) -> i64 {
+    let clock = |us: u64| (us / (1_000_000 / CLK_TCK)) as i64;
+    let me = crate::process::current();
+    let cpu = crate::process::list().iter().find(|p| p.pid == me).map_or(0, |p| p.cpu);
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&clock(timer::ticks_to_us(cpu)).to_le_bytes());
+    if at != 0 && !task.write(at, &out) {
+        return EFAULT;
+    }
+    clock(timer::ticks_to_us(timer::now()))
+}
+
+fn rlimit(task: &mut Task, table: &mut files::Table, resource: u64, new: u64, old: u64) -> i64 {
+    let now = match resource {
+        RLIMIT_NOFILE => table.nofile,
+        _ if calls::is_stack_limit(resource) => [task.stack_size(); 2],
+        _ if resource < RLIMIT_NLIMITS => [u64::MAX; 2],
+        _ => return EINVAL,
+    };
+    let want = if new == 0 {
+        None
+    } else {
+        let Some(raw) = task.read(new, 16) else { return EFAULT };
+        let cur = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let max = u64::from_le_bytes(raw[8..].try_into().unwrap());
+        if cur > max {
+            return EINVAL;
+        }
+        Some([cur, max])
+    };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&now[0].to_le_bytes());
+    out[8..].copy_from_slice(&now[1].to_le_bytes());
+    if old != 0 && !task.write(old, &out) {
+        return EFAULT;
+    }
+    if let Some([cur, max]) = want
+        && resource == RLIMIT_NOFILE
+    {
+        if max > files::FD_HARD || (max > now[1] && table.uid() != 0) {
+            return syscall::EPERM;
+        }
+        table.nofile = [cur, max];
+    }
+    0
+}
+
 fn code(e: MapError) -> i64 {
     match e {
         MapError::Access => syscall::EACCES,
         MapError::Invalid => syscall::EINVAL,
         MapError::Exists => syscall::EEXIST,
         MapError::NoMemory => syscall::ENOMEM,
+        MapError::Fault => EFAULT,
     }
 }
 
@@ -821,6 +1621,9 @@ fn clock_gettime(task: &mut Task, id: u64, tp: u64) -> i64 {
 }
 
 pub(super) fn fault(task: &mut Task, kind: u64) -> (String, i32) {
+    if task.starved() {
+        return (format!("out of memory at {:#x}", task.regs().far), SIGKILL);
+    }
     if kind != KIND_SYNC_EL0 {
         return (format!("{} exception", exception::kind_name(kind)), SIGBUS);
     }
@@ -838,6 +1641,7 @@ pub(super) fn fault(task: &mut Task, kind: u64) -> (String, i32) {
         EC_SP_ALIGNMENT => (String::from("misaligned stack pointer"), SIGBUS),
         EC_FP => (String::from("floating-point exception"), SIGFPE),
         EC_SERROR => (String::from("SError"), SIGBUS),
+        EC_SOFTWARE_STEP => (String::from("single step"), SIGTRAP),
         EC_BRK => (String::from("breakpoint"), SIGTRAP),
         ec => (format!("exception class {ec:#x}"), SIGILL),
     }

@@ -33,6 +33,13 @@ _start:
     mov     x2, #0x33ff
     msr     cptr_el2, x2
     msr     hstr_el2, xzr
+    mrs     x2, id_aa64dfr0_el1
+    ubfx    x2, x2, #8, #4
+    cbz     x2, 21f
+    mrs     x2, pmcr_el0
+    ubfx    x2, x2, #11, #5
+21:
+    msr     mdcr_el2, x2
     ldr     x2, =0x30d00800
     msr     sctlr_el1, x2
     mov     x2, #0x3c5
@@ -95,6 +102,13 @@ _secondary:
     mov     x2, #0x33ff
     msr     cptr_el2, x2
     msr     hstr_el2, xzr
+    mrs     x2, id_aa64dfr0_el1
+    ubfx    x2, x2, #8, #4
+    cbz     x2, 22f
+    mrs     x2, pmcr_el0
+    ubfx    x2, x2, #11, #5
+22:
+    msr     mdcr_el2, x2
     mov     x2, #0x3c5
     msr     spsr_el2, x2
     adr     x2, 13f

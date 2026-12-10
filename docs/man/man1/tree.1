@@ -1,0 +1,33 @@
+.Dd December 9, 2026
+.Dt TREE 1
+.Os
+.Sh NAME
+.Nm tree
+.Nd list directory contents in a tree
+.Sh SYNOPSIS
+.Nm
+.Op Fl ad
+.Op Fl L Ar level
+.Op Ar dir
+.Sh DESCRIPTION
+.Nm
+draws
+.Ar dir ,
+or the working directory, and everything below it as a tree, then counts the
+directories and files.
+.Bl -tag -width Ds
+.It Fl a
+Show names starting with a dot.
+.It Fl d
+Show directories only.
+.It Fl L Ar level
+Descend at most
+.Ar level
+directories.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr du 1 ,
+.Xr find 1 ,
+.Xr ls 1

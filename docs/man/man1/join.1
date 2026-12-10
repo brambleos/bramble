@@ -1,0 +1,33 @@
+.Dd December 9, 2026
+.Dt JOIN 1
+.Os
+.Sh NAME
+.Nm join
+.Nd join lines of two sorted files on their first field
+.Sh SYNOPSIS
+.Nm
+.Op Fl t Ar char
+.Ar file1 file2
+.Sh DESCRIPTION
+.Nm
+reads two files sorted on their first field and, for each first field found in
+both, prints it followed by the other fields of the line from
+.Ar file1
+and then from
+.Ar file2 .
+Lines whose field is in only one file are left out.
+Either file may be
+.Sq -
+for the standard input.
+.Bl -tag -width Ds
+.It Fl t Ar char
+Fields are separated by
+.Ar char
+instead of a single space.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr comm 1 ,
+.Xr paste 1 ,
+.Xr sort 1

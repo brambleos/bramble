@@ -94,6 +94,9 @@ def make_files(g):
     g.check("printf '123456789' > /tmp/k3", [], "creating /tmp/k3")
     g.check("printf 'hello\\n' > /tmp/ftext", [], "creating /tmp/ftext")
     g.check("printf '' > /tmp/fempty", [], "creating /tmp/fempty")
+    g.check("printf 'caf\\xc3\\xa9 au lait\\tok\\n' > /tmp/futf8", [], "creating /tmp/futf8")
+    g.check("printf 'tab\\there\\n' > /tmp/ftab", [], "creating /tmp/ftab")
+    g.check("printf 'a\\x00b\\x01' > /tmp/fbin", [], "creating /tmp/fbin")
     g.check("mkdir /tmp/fdir", [], "creating /tmp/fdir")
     g.check("printf '%%PDF-1.4\\n' > /tmp/fpdf", [], "creating /tmp/fpdf")
     g.check("mkdir /tmp/x", [], "creating /tmp/x")
@@ -136,6 +139,9 @@ def run_checks(g):
     g.check("tree -z /tmp/t", ["tree: invalid option -- 'z'", "Try 'help tree' for more information."], "an unknown option")
     g.check("file /tmp/ftext", ["/tmp/ftext: ASCII text"], "file of a text file")
     g.check("file /tmp/fempty", ["/tmp/fempty: empty"], "file of an empty file")
+    g.check("file /tmp/futf8", ["/tmp/futf8: Unicode text, UTF-8 text"], "file of UTF-8 text with ASCII letters")
+    g.check("file /tmp/ftab", ["/tmp/ftab: ASCII text"], "file of ASCII text with a tab")
+    g.check("file /tmp/fbin", ["/tmp/fbin: data"], "file of binary data")
     g.check("file /tmp/fdir", ["/tmp/fdir: directory"], "file of a directory")
     g.check("file /tmp/fpdf", ["/tmp/fpdf: PDF document"], "file of a PDF")
     g.check("file /nope; echo rc=$?", ["/nope: cannot open", "rc=1"], "file of a missing file")
@@ -148,6 +154,18 @@ def run_checks(g):
     g.check("cksum /tmp/k2", ["4294967295 0 /tmp/k2"], "cksum of nothing")
     g.check("cksum /tmp/k3", ["930766865 9 /tmp/k3"], "cksum of 123456789")
     g.check("printf 'abc' | cksum", ["1219131554 3"], "cksum from stdin")
+    g.check("printf 'secret123\\nsecret123\\n' | adduser alice",
+            ["adduser: added alice (uid 1000) with the home folder /home/alice (there is no SD card, so this lasts until the next restart)"], "adding alice")
+    g.check("sudo -u alice timesync; echo rc=$?", ["timesync: cannot set date: Operation not permitted", "rc=1"], "timesync as a user")
+    for action in ("connect Lab secret123", "disconnect", "forget Lab"):
+        g.check(f"sudo -u alice wifi {action}; echo rc=$?", ["wifi: only an administrator can change network settings", "rc=1"], f"wifi {action} as a user")
+    g.check("sudo -u alice wifi known", ["no remembered networks"], "wifi known as a user")
+    g.check("wifi disconnect; echo rc=$?", ["wifi: no Wi-Fi hardware on this board", "rc=1"], "wifi disconnect as root")
+    g.check("curl https://example.com; echo rc=$?", ["curl: (1) HTTPS is not supported yet", "rc=1"], "curl prints its errors")
+    g.check("curl -s https://example.com; echo rc=$?", ["rc=1"], "curl -s hides its errors")
+    g.check("curl -sS https://example.com; echo rc=$?", ["curl: (1) HTTPS is not supported yet", "rc=1"], "curl -sS shows its errors")
+    g.check("help wifi", ["Usage: wifi status | scan | connect SSID [PASSWORD] | disconnect | known | forget SSID",
+                          "show, scan for, join and forget Wi-Fi networks"], "help wifi")
 
 
 def main():
@@ -161,7 +179,7 @@ def main():
     finally:
         g.close()
     print()
-    print("PASS: second batch of shell commands on virt: cal, cksum, column, expr, file, join, realpath, shuf, tree")
+    print("PASS: second batch of shell commands on virt: cal, cksum, column, expr, file, join, realpath, shuf, tree, root-only timesync and wifi, wifi usage, curl -s and -S")
     return 0
 
 

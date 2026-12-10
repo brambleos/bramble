@@ -1,5 +1,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use bramble_draw::keymap::{self, Layout};
+
 use crate::sync::SpinLock;
 use crate::{console, timer};
 
@@ -7,10 +9,6 @@ const QUEUE_LEN: usize = 256;
 static REPEAT_DELAY_US: AtomicU64 = AtomicU64::new(500_000);
 static REPEAT_RATE_US: AtomicU64 = AtomicU64::new(33_000);
 static MODS: AtomicU8 = AtomicU8::new(0);
-pub const SHIFT: u8 = MOD_SHIFT;
-pub const CTRL: u8 = MOD_CTRL;
-pub const GUI: u8 = MOD_GUI;
-pub const ALT: u8 = MOD_ALT;
 pub const KEY_UP: u8 = 0x80;
 pub const KEY_DOWN: u8 = 0x81;
 pub const KEY_RIGHT: u8 = 0x82;
@@ -24,28 +22,34 @@ const MOD_CTRL: u8 = 0x01 | 0x10;
 const MOD_SHIFT: u8 = 0x02 | 0x20;
 const MOD_ALT: u8 = 0x04 | 0x40;
 const MOD_GUI: u8 = 0x08 | 0x80;
+const MOD_RIGHT_ALT: u8 = 0x40;
 const EVENTS: usize = 64;
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
-static BRITISH: AtomicBool = AtomicBool::new(false);
+static PENDING: AtomicU64 = AtomicU64::new(0);
 
-pub fn set_british(on: bool) {
-    BRITISH.store(on, Ordering::Relaxed);
+fn arrived(now: u64) {
+    let _ = PENDING.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
 }
 
-fn layout_text(usage: u8, shift: bool, alt: bool) -> Option<&'static str> {
-    let british = BRITISH.load(Ordering::Relaxed);
-    Some(match (usage, shift, alt, british) {
-        (0x20, false, true, true) => "#",
-        (0x20, true, false, true) => "£",
-        (0x20, false, true, false) => "£",
-        (0x1F, false, true, true) => "€",
-        (0x32, false, false, true) => "\\",
-        (0x32, true, false, true) => "|",
-        (0x64, false, false, true) => "§",
-        (0x64, true, false, true) => "±",
-        _ => return None,
-    })
+pub fn take_pending() -> Option<u64> {
+    match PENDING.swap(0, Ordering::Relaxed) {
+        0 => None,
+        t => Some(t),
+    }
+}
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_layout(layout: Layout) {
+    LAYOUT.store(layout.index() as u8, Ordering::Relaxed);
+}
+
+pub fn layout() -> Layout {
+    Layout::from_index(LAYOUT.load(Ordering::Relaxed) as usize)
+}
+
+fn text(out: &mut [u8; 8], c: char) -> usize {
+    c.encode_utf8(&mut out[..4]).len()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -54,17 +58,19 @@ pub struct Mouse {
     pub dx: i32,
     pub dy: i32,
     pub wheel: i32,
+    pub x: i32,
+    pub y: i32,
 }
 
 struct Events {
-    mouse: [Mouse; EVENTS],
+    mouse: [(u64, Mouse); EVENTS],
     mouse_len: usize,
-    shortcuts: [u8; EVENTS],
+    shortcuts: [(u64, u8); EVENTS],
     shortcut_len: usize,
 }
 
 static EVENTS_QUEUE: SpinLock<Events> =
-    SpinLock::new(Events { mouse: [Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 }; EVENTS], mouse_len: 0, shortcuts: [0; EVENTS], shortcut_len: 0 });
+    SpinLock::new(Events { mouse: [(0, Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0, x: 0, y: 0 }); EVENTS], mouse_len: 0, shortcuts: [(0, 0); EVENTS], shortcut_len: 0 });
 
 pub fn desktop_active() -> bool {
     DESKTOP.load(Ordering::Relaxed)
@@ -74,13 +80,18 @@ pub fn set_desktop(on: bool) {
     DESKTOP.store(on, Ordering::Relaxed);
 }
 
-pub fn take_mouse(out: &mut alloc::vec::Vec<Mouse>) {
+pub fn take_mouse_marked(out: &mut alloc::vec::Vec<(u64, Mouse)>) {
     let mut e = EVENTS_QUEUE.lock();
     out.extend_from_slice(&e.mouse[..e.mouse_len]);
     e.mouse_len = 0;
 }
 
-pub fn take_shortcuts(out: &mut alloc::vec::Vec<u8>) {
+pub fn events_waiting() -> bool {
+    let e = EVENTS_QUEUE.lock();
+    e.mouse_len > 0 || e.shortcut_len > 0 || POWER_KEY.load(Ordering::Acquire)
+}
+
+pub fn take_shortcuts_marked(out: &mut alloc::vec::Vec<(u64, u8)>) {
     let mut e = EVENTS_QUEUE.lock();
     out.extend_from_slice(&e.shortcuts[..e.shortcut_len]);
     e.shortcut_len = 0;
@@ -131,6 +142,16 @@ fn shortcut(usage: u8, mods: u8) -> Option<u8> {
 
 const KEY_CAPS_LOCK: u8 = 0x39;
 const KEY_NUM_LOCK: u8 = 0x53;
+const KEY_MUTE: u8 = 0x7F;
+const KEY_VOLUME_UP: u8 = 0x80;
+const KEY_VOLUME_DOWN: u8 = 0x81;
+const KEY_POWER: u8 = 0x66;
+
+static POWER_KEY: AtomicBool = AtomicBool::new(false);
+
+pub fn take_power_key() -> bool {
+    POWER_KEY.swap(false, Ordering::AcqRel)
+}
 
 const PLAIN: &[u8; 53] = b"abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\x7f\t -=[]\\#;'`,./";
 const SHIFTED: &[u8; 53] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\x7f\t _+{}|~:\"~<>?";
@@ -140,6 +161,8 @@ struct State {
     queue: [u8; QUEUE_LEN],
     head: usize,
     tail: usize,
+    pushed: u64,
+    taken: u64,
     caps: bool,
     num: bool,
     repeat: Option<(u8, u8)>,
@@ -150,6 +173,8 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     queue: [0; QUEUE_LEN],
     head: 0,
     tail: 0,
+    pushed: 0,
+    taken: 0,
     caps: false,
     num: true,
     repeat: None,
@@ -166,6 +191,7 @@ impl State {
             self.queue[self.head] = b;
             self.head = (self.head + 1) % QUEUE_LEN;
         }
+        self.pushed += bytes.len() as u64;
     }
 
     fn emit(&mut self, usage: u8, mods: u8) {
@@ -253,8 +279,17 @@ fn translate(usage: u8, mods: u8, caps: bool, num: bool, out: &mut [u8; 8]) -> u
     if usage == 0x2B && shift && !ctrl && !alt {
         return sequence(out, b"\x1b[Z");
     }
-    if !ctrl && let Some(s) = layout_text(usage, shift, alt) {
-        return sequence(out, s.as_bytes());
+    let layout = layout();
+    let option = !ctrl && if layout.both_alts() { alt } else { mods & MOD_RIGHT_ALT != 0 };
+    if option && let Some(c) = keymap::option(layout, usage, shift ^ (caps && keymap::letter(usage))) {
+        return text(out, c);
+    }
+    if let Some(c) = keymap::base(layout, usage, shift) {
+        if c.is_ascii() {
+            byte = c as u8;
+        } else if !ctrl {
+            return text(out, c);
+        }
     }
     if alt && !ctrl && byte.is_ascii_graphic() {
         out[0] = 0x1B;
@@ -276,6 +311,9 @@ fn translate(usage: u8, mods: u8, caps: bool, num: bool, out: &mut [u8; 8]) -> u
 }
 
 pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
+    if pressed {
+        arrived(now);
+    }
     let mut s = STATE.lock();
     if !pressed {
         if s.repeat.is_some_and(|(u, _)| u == usage) {
@@ -286,15 +324,20 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
     match usage {
         KEY_CAPS_LOCK => s.caps = !s.caps,
         KEY_NUM_LOCK => s.num = !s.num,
+        KEY_MUTE | KEY_VOLUME_UP | KEY_VOLUME_DOWN | KEY_POWER => {
+            drop(s);
+            media(usage);
+        }
         _ => {
             if DESKTOP.load(Ordering::Relaxed)
                 && let Some(c) = shortcut(usage, mods)
             {
+                let at = s.pushed;
                 drop(s);
                 let mut e = EVENTS_QUEUE.lock();
                 if e.shortcut_len < EVENTS {
                     let n = e.shortcut_len;
-                    e.shortcuts[n] = c;
+                    e.shortcuts[n] = (at, c);
                     e.shortcut_len += 1;
                 }
                 return;
@@ -303,6 +346,25 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
             s.repeat = Some((usage, mods));
             s.repeat_at = now + timer::us_to_ticks(REPEAT_DELAY_US.load(Ordering::Relaxed));
         }
+    }
+}
+
+pub fn media(usage: u8) {
+    match usage {
+        KEY_MUTE => {
+            let muted = !crate::sound::settings().muted;
+            crate::sound::set_muted(muted);
+            crate::println!("input: mute key, sound {}", if muted { "muted" } else { "on" });
+        }
+        KEY_VOLUME_UP | KEY_VOLUME_DOWN => {
+            let v = crate::sound::nudge(usage == KEY_VOLUME_UP);
+            crate::println!("input: volume key, volume {}%", (v * 100.0 + 0.5) as u32);
+        }
+        KEY_POWER => {
+            POWER_KEY.store(true, Ordering::Release);
+            crate::println!("input: power key");
+        }
+        _ => {}
     }
 }
 
@@ -337,26 +399,35 @@ pub fn has_input() -> bool {
 }
 
 pub fn read_byte() -> Option<u8> {
+    read_byte_marked().map(|(_, b)| b)
+}
+
+pub fn read_byte_marked() -> Option<(u64, u8)> {
     let mut s = STATE.lock();
     if s.head == s.tail {
         return None;
     }
     let b = s.queue[s.tail];
     s.tail = (s.tail + 1) % QUEUE_LEN;
-    Some(b)
+    s.taken += 1;
+    Some((s.taken - 1, b))
 }
 
 pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
     if DESKTOP.load(Ordering::Relaxed) {
+        arrived(timer::now());
+        let (x, y) = crate::cursor::moved(dx, dy);
+        let at = STATE.lock().pushed;
         let mut e = EVENTS_QUEUE.lock();
         let n = e.mouse_len;
-        if n > 0 && e.mouse[n - 1].buttons == buttons {
-            let last = &mut e.mouse[n - 1];
+        if n > 0 && e.mouse[n - 1].1.buttons == buttons && e.mouse[n - 1].0 == at {
+            let last = &mut e.mouse[n - 1].1;
             last.dx += dx;
             last.dy += dy;
             last.wheel += wheel;
+            (last.x, last.y) = (x, y);
         } else if n < EVENTS {
-            e.mouse[n] = Mouse { buttons, dx, dy, wheel };
+            e.mouse[n] = (at, Mouse { buttons, dx, dy, wheel, x, y });
             e.mouse_len += 1;
         }
         return;

@@ -1,0 +1,22 @@
+.Dd December 9, 2026
+.Dt UPTIME 1
+.Os
+.Sh NAME
+.Nm uptime
+.Nd show how long the system has been running
+.Sh SYNOPSIS
+.Nm
+.Op Fl p | Fl s
+.Sh DESCRIPTION
+.Nm
+prints the local time, how long Bramble has been running, the number of users
+logged in and the load averages over 1, 5 and 15 minutes.
+.Bl -tag -width Ds
+.It Fl p
+Print only the running time, in words.
+.It Fl s
+Print when the system started, in local time.
+.El
+.Sh SEE ALSO
+.Xr date 1 ,
+.Xr top 1

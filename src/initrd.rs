@@ -2,16 +2,31 @@ use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const ADDR: u64 = if cfg!(feature = "virt") { 0x5800_0000 } else { 0x2000_0000 };
-const LIMIT: u64 = 64 << 20;
+const LIMIT: u64 = 1 << 30;
+const S_IFMT: u64 = 0o170000;
+const S_IFREG: u64 = 0o100000;
+const S_IFDIR: u64 = 0o040000;
+const S_IFLNK: u64 = 0o120000;
+const TREES: [(&str, &str); 1] = [("usr/", "/usr")];
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const HEADER: u64 = 110;
 pub const FIRMWARE_DIR: &str = "lib/firmware/";
-const PUBLISHED: [(&str, &str, u16); 3] = [(FIRMWARE_DIR, "/lib/firmware", 0o444), ("apps/", "/Applications", 0o555), ("docs/", "/System/Library/Documents", 0o444)];
+const PUBLISHED: [(&str, &str, u16); 8] = [
+    (FIRMWARE_DIR, "/lib/firmware", 0o444),
+    ("lib/", "/lib", 0o555),
+    ("apps/", "/Applications", 0o555),
+    ("docs/", "/System/Library/Documents", 0o444),
+    ("system/", "/System/Library/CoreServices", 0o555),
+    ("sysapps/", "/System/Applications", 0o555),
+    ("daemons/", "/System/Library/LaunchDaemons", 0o444),
+    ("agents/", "/System/Library/LaunchAgents", 0o444),
+];
 
 static START: AtomicU64 = AtomicU64::new(0);
 pub static POWER_RESET: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static MAX_CURRENT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static PM_RSTS: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static TRYBOOT: AtomicU64 = AtomicU64::new(u64::MAX);
 static END: AtomicU64 = AtomicU64::new(0);
 
 fn byte(addr: u64) -> u8 {
@@ -112,6 +127,7 @@ fn chosen(dtb: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
                         1 if name_is(name, dtb + size, b"power_reset") => Some(&POWER_RESET),
                         1 if name_is(name, dtb + size, b"max_current") => Some(&MAX_CURRENT),
                         2 if name_is(name, dtb + size, b"pm_rsts") => Some(&PM_RSTS),
+                        2 if name_is(name, dtb + size, b"tryboot") => Some(&TRYBOOT),
                         _ => None,
                     };
                     if let Some(slot) = slot {
@@ -136,7 +152,7 @@ fn hex(field: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-fn walk(start: u64, end: u64, mut f: impl FnMut(&'static str, &'static [u8])) -> Option<u64> {
+fn walk(start: u64, end: u64, mut f: impl FnMut(&'static str, u64, &'static [u8])) -> Option<u64> {
     let mut p = start;
     while p + HEADER <= end {
         let h = bytes(p, HEADER);
@@ -154,8 +170,8 @@ fn walk(start: u64, end: u64, mut f: impl FnMut(&'static str, &'static [u8])) ->
         if name == "TRAILER!!!" {
             return Some(next);
         }
-        if mode & 0o170000 == 0o100000 {
-            f(name.trim_start_matches("./").trim_start_matches('/'), bytes(data, size));
+        if matches!(mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
+            f(name.trim_start_matches("./").trim_start_matches('/'), mode, bytes(data, size));
         }
         p = next;
     }
@@ -166,7 +182,7 @@ pub fn locate(dtb: u64, ram_start: u64, ram_end: u64) -> Option<&'static str> {
     let (range, how) = match chosen(dtb, ram_start, ram_end) {
         Some(r) => (r, "device tree"),
         None if ram_start <= ADDR && ADDR + HEADER <= ram_end && readable(ADDR, ADDR + HEADER) && bytes(ADDR, 6) == b"070701" => {
-            ((ADDR, walk(ADDR, ram_end.min(ADDR + LIMIT), |_, _| {})?), "fixed address")
+            ((ADDR, walk(ADDR, ram_end.min(ADDR + LIMIT), |_, _, _| {})?), "fixed address")
         }
         None => return None,
     };
@@ -183,9 +199,13 @@ pub fn range() -> Option<(u64, u64)> {
     (start != 0).then(|| (start, END.load(Ordering::Relaxed)))
 }
 
-pub fn each(f: impl FnMut(&'static str, &'static [u8])) {
+pub fn each(mut f: impl FnMut(&'static str, &'static [u8])) {
     if let Some((start, end)) = range() {
-        walk(start, end, f);
+        walk(start, end, |name, mode, data| {
+            if mode & S_IFMT == S_IFREG {
+                f(name, data)
+            }
+        });
     }
 }
 
@@ -213,21 +233,57 @@ pub fn publish() -> usize {
     let mut published = 0;
     each(|name, data| {
         for &(prefix, dir, mode) in &PUBLISHED {
-            if let Some(base) = name.strip_prefix(prefix)
+            if let Some(base) = name.strip_prefix(prefix).filter(|b| !b.contains('/'))
                 && publish_file(dir, base, data, mode)
             {
                 published += 1;
             }
         }
     });
+    if let Some((start, end)) = range() {
+        walk(start, end, |name, mode, data| {
+            for &(prefix, dir) in &TREES {
+                if let Some(rest) = name.strip_prefix(prefix).filter(|r| !r.is_empty())
+                    && publish_tree(dir, rest, mode, data)
+                {
+                    published += 1;
+                }
+            }
+        });
+    }
     published
+}
+
+fn publish_tree(root: &str, rest: &str, mode: u64, data: &'static [u8]) -> bool {
+    if rest.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return false;
+    }
+    let full = alloc::format!("{root}/{rest}");
+    let (dir, name) = full.rsplit_once('/').unwrap_or(("/", &full));
+    crate::ramfs::with(|fs| {
+        let Ok(parent) = fs.mkdir_all(dir, 0, 0) else { return false };
+        for end in dir.match_indices('/').skip(1).map(|(i, _)| i).chain([dir.len()]) {
+            if let Ok(id) = fs.resolve(crate::ramfs::ROOT, &dir[..end]) {
+                let _ = fs.set_mode(id, 0o555);
+            }
+        }
+        match mode & S_IFMT {
+            S_IFDIR => fs.mkdir_all(&full, 0, 0).and_then(|id| fs.set_mode(id, 0o555)).is_ok(),
+            S_IFLNK => core::str::from_utf8(data).ok().is_some_and(|target| fs.symlink(parent, name, target, 0, 0).is_ok()),
+            _ => {
+                let Ok(id) = fs.create(parent, name, false, 0, 0) else { return false };
+                fs.set_static(id, data).is_ok() && fs.set_mode(id, if mode & 0o111 != 0 { 0o555 } else { 0o444 }).is_ok()
+            }
+        }
+    })
+    .unwrap_or(false)
 }
 
 pub fn publish_fonts() -> usize {
     crate::gfx::font::files().iter().filter(|(name, data)| publish_file("/System/Library/Fonts", name, data, 0o444)).count()
 }
 
-fn publish_file(dir: &str, name: &str, data: &[u8], mode: u16) -> bool {
+fn publish_file(dir: &str, name: &str, data: &'static [u8], mode: u16) -> bool {
     crate::ramfs::with(|fs| {
         let Ok(parent) = fs.mkdir_all(dir, 0, 0) else { return false };
         for end in dir.match_indices('/').skip(1).map(|(i, _)| i).chain([dir.len()]) {
@@ -236,7 +292,7 @@ fn publish_file(dir: &str, name: &str, data: &[u8], mode: u16) -> bool {
             }
         }
         let Ok(id) = fs.create(parent, name, false, 0, 0) else { return false };
-        fs.write(id, data, false).is_ok() && fs.set_mode(id, mode).is_ok()
+        fs.set_static(id, data).is_ok() && fs.set_mode(id, mode).is_ok()
     })
     .unwrap_or(false)
 }

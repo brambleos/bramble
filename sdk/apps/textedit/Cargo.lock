@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bramble-draw"
+version = "1.0.0"
+
+[[package]]
 name = "bramble-gui"
 version = "1.0.0"
 
@@ -10,5 +14,6 @@ version = "1.0.0"
 name = "textedit"
 version = "1.0.0"
 dependencies = [
+ "bramble-draw",
  "bramble-gui",
 ]

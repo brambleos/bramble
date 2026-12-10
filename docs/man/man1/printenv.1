@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt PRINTENV 1
+.Os
+.Sh NAME
+.Nm printenv
+.Nd print environment variables
+.Sh SYNOPSIS
+.Nm
+.Op Ar name ...
+.Sh DESCRIPTION
+With no
+.Ar name ,
+.Nm
+prints every environment variable as
+.Ar name Ns = Ns Ar value .
+Otherwise it prints the value of each
+.Ar name ,
+one per line.
+.Sh EXIT STATUS
+0, or 1 if any
+.Ar name
+is not set.
+.Sh SEE ALSO
+.Xr env 1 ,
+.Xr export 1

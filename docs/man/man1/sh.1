@@ -1,0 +1,180 @@
+.Dd December 9, 2026
+.Dt SH 1
+.Os
+.Sh NAME
+.Nm sh
+.Nd the Bramble command shell
+.Sh SYNOPSIS
+.Nm
+.Op Fl c Ar line
+.Sh DESCRIPTION
+.Pa /bin/sh
+is
+.Xr zsh 1 ,
+which emulates the POSIX shell when it is started as
+.Nm .
+It runs
+.Ql sh -c Ar line ,
+the
+.Fn system
+and
+.Fn popen
+calls of programs, and scripts that start with
+.Ql #!/bin/sh .
+The login shell of each account, which Terminal windows and SSH logins start,
+is
+.Pa /bin/zsh
+until it is changed with
+.Xr chsh 1 .
+.Pp
+The rest of this page is about the shell built into the Bramble kernel.
+It runs at the serial console login, and in place of zsh when
+.Pa /usr/bin/zsh
+is not there or a login shell cannot be started.
+Its commands are also programs:
+.Pa /bin
+holds an entry for each, so zsh and other programs can run them.
+.Pa /bin
+also links to each command-line app in
+.Pa /Packages
+and
+.Pa /Applications ,
+so that
+.Ql command -v
+and configure scripts find them.
+.Pp
+The shell reads one line at a time and runs each command in it.
+A command is either built in, and listed by
+.Xr help 1 ,
+or an app found by name in
+.Pa /usr/bin ,
+.Pa /Packages
+or
+.Pa /Applications ,
+in that order.
+A name with a slash in it is run as a path.
+.Ss Command lines
+.Bl -tag -width Ds
+.It Ar a Li \&| Ar b
+Send the output of
+.Ar a
+to the input of
+.Ar b .
+.It Ar a Li \&; Ar b
+Run
+.Ar a ,
+then
+.Ar b .
+.It Ar a Li && Ar b
+Run
+.Ar b
+if
+.Ar a
+succeeded.
+.It Ar a Li || Ar b
+Run
+.Ar b
+if
+.Ar a
+failed.
+.It Li > Ar file , Li >> Ar file , Li < Ar file
+Write the output to
+.Ar file ,
+append it, or read the input from it.
+A digit before the operator names another descriptor, as in
+.Ql 2> errors.txt ;
+.Ql 2>&1
+sends errors where the output goes.
+.It Ar name Ns = Ns Ar value
+Set a variable; before a command, set it for that command only.
+.It Li # Ar text
+A comment, to the end of the line.
+.El
+.Pp
+Running commands in the background with
+.Sq &
+is not supported, and there are no
+.Ic if ,
+.Ic for
+or
+.Ic while ,
+functions, command substitution or scripts; zsh has all of them.
+.Ss Words
+.Bl -tag -width Ds
+.It Li \&' Ns Ar text Ns Li \&'
+Taken as it is.
+.It Li \&" Ns Ar text Ns Li \&"
+Taken as it is except for
+.Sq $
+variables and backslash before
+.Sq \&" ,
+.Sq \e
+and
+.Sq $ .
+.It Li \e Ns Ar c
+The character
+.Ar c
+itself.
+.It Li $ Ns Ar NAME , Li ${ Ns Ar NAME Ns Li }
+The value of a variable, or nothing.
+.Li $?
+is the status of the last command,
+.Li $0
+is
+.Ql sh .
+.It Li ~
+The home folder, at the start of a word.
+.It Li * , \&? , [ Ns Ar ... Ns Li \&]
+Patterns matched against file names, as in
+.Ql *.txt .
+A pattern that matches nothing is left as it is.
+.El
+.Ss Typing
+.Bl -tag -width "Up, Down" -compact
+.It Tab
+Complete a command or file name.
+.It Up , Down
+Step through earlier lines; see
+.Xr history 1 .
+.It Ctrl-C
+Stop the running command, or drop the line being typed.
+.It Ctrl-D
+Log out, on an empty line; end typed input to a command.
+.It Ctrl-L
+Clear the screen.
+.It Ctrl-U
+Erase the line being typed.
+.El
+.Sh ENVIRONMENT
+At login the shell sets
+.Ev HOME ,
+.Ev USER ,
+.Ev LOGNAME ,
+.Ev SHELL ,
+.Ev PATH ,
+.Ev HOSTNAME
+and
+.Ev TERM ;
+.Xr cd 1
+sets
+.Ev PWD
+and
+.Ev OLDPWD .
+.Ev PATH
+is passed to apps; the shell itself always looks in the places above.
+.Sh EXIT STATUS
+The status of the last command; 127 if a command was not found, 130 if it was
+stopped with Ctrl-C.
+.Sh EXAMPLES
+.Dl $ ls -l ~ | grep txt > list.txt 2>&1
+.Dl $ make && ./hello || echo failed
+.Sh SEE ALSO
+.Xr cd 1 ,
+.Xr chsh 1 ,
+.Xr env 1 ,
+.Xr export 1 ,
+.Xr help 1 ,
+.Xr history 1 ,
+.Xr test 1 ,
+.Xr zsh 1 ,
+.Xr bramble 7

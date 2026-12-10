@@ -11,6 +11,18 @@ pub mod clock {
     }
 }
 
+pub mod note {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static QUIET: AtomicBool = AtomicBool::new(false);
+
+    pub fn say(text: &str) {
+        if !QUIET.load(Ordering::Relaxed) {
+            println!("{text}");
+        }
+    }
+}
+
 pub mod ramfs {
     #[allow(dead_code)]
     #[derive(Clone, Copy, PartialEq, Debug)]

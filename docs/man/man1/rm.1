@@ -1,0 +1,40 @@
+.Dd December 9, 2026
+.Dt RM 1
+.Os
+.Sh NAME
+.Nm rm
+.Nd remove files or directories
+.Sh SYNOPSIS
+.Nm
+.Op Fl dfiRrv
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+removes each
+.Ar file .
+A symbolic link is removed, not what it points to.
+Nothing goes to the Bin; use Files for that.
+.Bl -tag -width Ds
+.It Fl d , Fl -directory
+Remove empty directories too.
+.It Fl f , Fl -force
+Do not complain about files that do not exist.
+.It Fl R , Fl r , Fl -recursive
+Remove directories and everything in them.
+.It Fl i , Fl v
+Accepted for compatibility; there is no prompt and nothing is printed.
+.El
+.Pp
+.Nm
+refuses to remove
+.Pa \&. ,
+.Pa ..
+and
+.Pa / .
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ rm -rf ~/build
+.Sh SEE ALSO
+.Xr rmdir 1 ,
+.Xr unlink 1

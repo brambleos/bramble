@@ -1,20 +1,45 @@
+mod admin;
 mod app;
+mod cores;
 mod files;
 mod group;
 mod sock;
+mod shm;
+mod splice;
+mod swapcmd;
+mod dev;
+mod event;
+mod service;
+mod sound;
+mod systemsetup;
+mod oss;
 mod commands;
+mod ctl_files;
+mod ctl;
 mod extra;
 mod lsblk;
 mod more;
+mod mqueue;
 mod net;
+mod netfs;
 mod parse;
 mod pattern;
+mod pfctl;
 mod pkg;
+mod softwareupdate;
+pub mod procfs;
 pub mod proc;
+pub mod surface;
+mod runtime;
+mod bluetooth;
 mod top;
 mod tty;
+mod turn;
 mod users;
 mod wifi;
+mod gui_jobs;
+mod remote_login;
+mod ending;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -24,11 +49,18 @@ use crate::accounts::{self, Account};
 use crate::{console, print, println, timer, vfs};
 
 pub use commands::Info;
+pub use shm::futex_post;
+pub use ending::{signal_all, survivors};
+pub use service::{Seat, launchd_running, login, logout, next_wake as service_wake, start_at_boot, step as step_services, stop_launchd};
+pub use ctl_files::step as step_share_jobs;
+pub use pkg::restore as restore_packages;
 
-const LINE_MAX: usize = 400;
+const LINE_MAX: usize = 4096;
 const NAME_MAX: usize = 32;
 const HISTORY: usize = 200;
 pub const HOSTNAME: &str = "bramble";
+
+pub use admin::load_names;
 const FAIL_DELAY_US: u64 = 2_000_000;
 const LOCKOUT_DELAY_US: u64 = 30_000_000;
 const LOCKOUT_AFTER: u32 = 5;
@@ -37,6 +69,29 @@ pub enum Action {
     None,
     Reboot,
     PowerOff,
+}
+
+static REQUESTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn process_gone(pid: u32) {
+    files::drop_locks(pid as u64, None);
+}
+
+pub fn request_action(a: &Action) {
+    let v = match a {
+        Action::None => 0,
+        Action::Reboot => 1,
+        Action::PowerOff => 2,
+    };
+    REQUESTED.store(v, core::sync::atomic::Ordering::Release);
+}
+
+pub fn take_action() -> Option<Action> {
+    match REQUESTED.swap(0, core::sync::atomic::Ordering::AcqRel) {
+        1 => Some(Action::Reboot),
+        2 => Some(Action::PowerOff),
+        _ => None,
+    }
 }
 
 pub enum Poll {
@@ -79,6 +134,90 @@ pub fn command_names() -> Vec<&'static str> {
     commands::names().collect()
 }
 
+static LINKED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn relink_programs() {
+    if LINKED_AT.load(core::sync::atomic::Ordering::Acquire) != vfs::generation() {
+        link_programs();
+    }
+}
+
+pub fn link_programs() {
+    LINKED_AT.store(vfs::generation(), core::sync::atomic::Ordering::Release);
+    let mut found: Vec<(String, String)> = Vec::new();
+    vfs::with(|fs| {
+        for dir in [vfs::PACKAGES, "/Applications"] {
+            let Ok(d) = fs.resolve(vfs::ROOT, dir) else { continue };
+            for c in fs.children(d).unwrap_or_default() {
+                let Some(n) = fs.node(c).filter(|n| !n.is_dir()) else { continue };
+                if let Some(name) = n.name.strip_suffix(".app").filter(|s| !s.is_empty() && !s.starts_with('.')) {
+                    found.push((String::from(name), alloc::format!("{dir}/{}", n.name)));
+                }
+            }
+        }
+    });
+    let window = |head: &[u8]| crate::app::manifest_value(head, "permissions").is_some_and(|p| p.split(',').any(|w| w.trim() == "window"));
+    found.retain(|(_, path)| crate::app::manifest_head(path).is_some_and(|h| !crate::app::is_tree(&h) && !window(&h)));
+    let shells: &[&str] = if app::zsh() { &["sh", "zsh"] } else { &[] };
+    vfs::with(|fs| {
+        let Ok(bin) = fs.resolve(vfs::ROOT, "/bin") else { return };
+        for c in fs.children(bin).unwrap_or_default() {
+            let shell = fs.node(c).is_some_and(|n| shells.contains(&n.name.as_str()));
+            if shell || fs.readlink(c).is_ok_and(|t| t.ends_with(".app")) {
+                let _ = fs.remove(c, false);
+            }
+        }
+        for name in shells {
+            let _ = fs.symlink(bin, name, app::ZSH, 0, 0);
+        }
+        for (name, path) in &found {
+            if fs.lookup(bin, name).is_err() {
+                let _ = fs.symlink(bin, name, path, 0, 0);
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy, Default)]
+struct Utf8 {
+    buf: [u8; 4],
+    len: usize,
+}
+
+impl Utf8 {
+    fn push(&mut self, b: u8) -> Option<char> {
+        match b {
+            0xC2..=0xF4 => {
+                self.buf[0] = b;
+                self.len = 1;
+                None
+            }
+            0x80..=0xBF if self.len > 0 => {
+                self.buf[self.len] = b;
+                self.len += 1;
+                let want = match self.buf[0] {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    _ => 4,
+                };
+                if self.len < want {
+                    return None;
+                }
+                let n = core::mem::take(&mut self.len);
+                core::str::from_utf8(&self.buf[..n]).ok().and_then(|t| t.chars().next()).filter(|c| !c.is_control())
+            }
+            _ => {
+                self.len = 0;
+                None
+            }
+        }
+    }
+}
+
+fn fit(text: &str, room: usize) -> &str {
+    &text[..text.floor_char_boundary(room)]
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Login,
@@ -94,6 +233,7 @@ pub struct Session {
     name: String,
     user: Option<Account>,
     escape: u8,
+    utf8: Utf8,
     last_cr: bool,
     failures: u32,
     wait_until: u64,
@@ -105,7 +245,11 @@ pub struct Session {
     status: i32,
     info: Info,
     windowed: bool,
+    remote: bool,
+    local: bool,
+    quiet: bool,
     pid: u32,
+    seat: Option<(u32, Seat)>,
 }
 
 impl Drop for Session {
@@ -116,17 +260,62 @@ impl Drop for Session {
 
 impl Session {
     fn leave(&mut self) {
-        if self.pid != 0 {
+        if self.pid != 0 && !self.remote {
             crate::process::end(self.pid);
             self.pid = 0;
+            if let Some(user) = self.user {
+                service::logout(user.uid, Seat::Console);
+            }
+        }
+        if let Some((uid, seat)) = self.seat.take() {
+            service::logout(uid, seat);
         }
     }
 
-    pub fn windowed(board: &'static str, ram_bytes: u64, boot: u64, account: Account) -> Self {
-        let mut s = Self::new(board, ram_bytes, boot);
+    pub fn terminal(info: &Info, account: Account, pid: u32) -> Self {
+        let mut s = Self::new(info.board, info.ram_bytes, info.boot);
         s.windowed = true;
+        s.remote = true;
+        s.local = true;
+        s.pid = pid;
         s.logged_in(account);
         s
+    }
+
+    pub fn remote(info: &Info, account: Account, env: &[(String, String)], interactive: bool, pid: u32, login: bool) -> Self {
+        let mut s = Self::new(info.board, info.ram_bytes, info.boot);
+        s.windowed = true;
+        s.remote = true;
+        s.quiet = !interactive;
+        s.pid = pid;
+        s.logged_in(account);
+        if login {
+            s.seat = Some((account.uid, Seat::Ssh));
+            service::login(account.uid, Seat::Ssh);
+        }
+        for (k, v) in env {
+            if !matches!(k.as_str(), "HOME" | "USER" | "LOGNAME" | "SHELL" | "PATH" | "HOSTNAME") && !k.is_empty() {
+                commands::set_env(&mut s.env, k, v);
+            }
+        }
+        s
+    }
+
+    pub fn run_once(&mut self, line: &str, tick: Tick) -> (Action, i32) {
+        let action = self.execute(line, tick);
+        (action, self.status)
+    }
+
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+
+    pub fn start_in(&mut self, dir: &str) {
+        let is_dir = vfs::with(|fs| fs.resolve(vfs::ROOT, dir).ok().and_then(|id| fs.node(id)).is_some_and(|n| n.is_dir())).unwrap_or(false);
+        if is_dir && dir.starts_with('/') {
+            self.cwd = dir.to_string();
+            self.oldpwd = self.cwd.clone();
+        }
     }
 
     pub fn closed(&self) -> bool {
@@ -141,6 +330,7 @@ impl Session {
             name: String::new(),
             user: None,
             escape: 0,
+            utf8: Utf8::default(),
             last_cr: false,
             failures: 0,
             wait_until: 0,
@@ -152,7 +342,11 @@ impl Session {
             status: 0,
             info: Info { board, ram_bytes, boot },
             windowed: false,
+            remote: false,
+            local: false,
+            quiet: false,
             pid: 0,
+            seat: None,
         }
     }
 
@@ -179,8 +373,11 @@ impl Session {
     }
 
     fn prompt(&self) {
+        if self.quiet {
+            return;
+        }
         match self.mode {
-            Mode::Login => print!("{HOSTNAME} login: "),
+            Mode::Login => print!("{} login: ", crate::syscall::hostname()),
             Mode::Password => print!("Password: "),
             Mode::Shell => {
                 let (name, root) = self.user.map_or(("?", false), |u| (u.name, u.uid == 0));
@@ -191,7 +388,7 @@ impl Session {
                     }
                     _ => self.cwd.clone(),
                 };
-                print!("{name}@{HOSTNAME}:{shown}{} ", if root { '#' } else { '$' });
+                print!("{name}@{}:{shown}{} ", crate::syscall::hostname(), if root { '#' } else { '$' });
             }
             Mode::Waiting | Mode::Closed => {}
         }
@@ -214,14 +411,6 @@ impl Session {
         }
     }
 
-    pub fn folder(&self) -> &str {
-        &self.cwd
-    }
-
-    pub fn home_folder(&self) -> &str {
-        self.home()
-    }
-
     pub fn tick(&mut self, now: u64) {
         if self.mode == Mode::Waiting && now >= self.wait_until {
             println!("Login incorrect");
@@ -241,6 +430,20 @@ impl Session {
         }
         let after_cr = self.last_cr;
         self.last_cr = b == b'\r';
+        if self.quiet && self.mode == Mode::Shell {
+            match b {
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' => return self.enter(now, tick),
+                _ => {
+                    if let Some(c) = if b < 0x80 { Some(b as char) } else { self.utf8.push(b) }
+                        && self.line.len() + c.len_utf8() <= LINE_MAX
+                    {
+                        self.line.push(c);
+                    }
+                }
+            }
+            return Action::None;
+        }
         match self.escape {
             1 if b == b'[' || b == b'O' => {
                 self.escape = 2;
@@ -260,6 +463,7 @@ impl Session {
             }
             _ => {}
         }
+        let decoded = self.utf8.push(b);
         match b {
             0x1B => self.escape = 1,
             b'\n' if after_cr => {}
@@ -279,7 +483,12 @@ impl Session {
             }
             0x04 if self.mode == Mode::Shell && self.line.is_empty() => {
                 println!("logout");
-                self.greet();
+                if self.remote {
+                    self.mode = Mode::Closed;
+                    self.user = None;
+                } else {
+                    self.greet();
+                }
             }
             0x0C => {
                 console::clear();
@@ -288,18 +497,27 @@ impl Session {
             }
             0x15 => self.erase_typed(),
             b'\t' if self.mode == Mode::Shell => self.complete(),
-            0x20..=0x7E if self.line.len() < LINE_MAX => {
-                self.line.push(b as char);
-                let mut tmp = [0u8; 4];
-                self.show((b as char).encode_utf8(&mut tmp));
+            0x20..=0x7E if self.line.len() < LINE_MAX => self.type_char(b as char),
+            0x80..=0xFF => {
+                if let Some(c) = decoded
+                    && self.line.len() + c.len_utf8() <= LINE_MAX
+                {
+                    self.type_char(c);
+                }
             }
             _ => {}
         }
         Action::None
     }
 
+    fn type_char(&mut self, c: char) {
+        self.line.push(c);
+        let mut tmp = [0u8; 4];
+        self.show(c.encode_utf8(&mut tmp));
+    }
+
     fn erase_typed(&mut self) {
-        for _ in 0..self.line.len() {
+        for _ in 0..self.line.chars().count() {
             print!("\x08 \x08");
         }
         self.line.clear();
@@ -307,7 +525,7 @@ impl Session {
 
     fn replace_typed(&mut self, text: &str) {
         self.erase_typed();
-        self.line.push_str(&text[..text.len().min(LINE_MAX)]);
+        self.line.push_str(fit(text, LINE_MAX));
         self.show(&self.line);
     }
 
@@ -339,20 +557,23 @@ impl Session {
         let start = self.line.rfind(' ').map_or(0, |i| i + 1);
         let word = self.line[start..].to_string();
         let candidates: Vec<String> = if start == 0 && !word.contains('/') {
-            commands::names().filter(|c| c.starts_with(word.as_str())).map(|c| c.to_string() + " ").collect()
+            let tools = vfs::with(|fs| fs.resolve(vfs::ROOT, app::TOOLS).ok().map(|d| commands::sorted_children(fs, d))).flatten().unwrap_or_default();
+            let mut all: Vec<String> = commands::names().map(String::from).chain(tools.into_iter().map(|(_, n)| n)).filter(|c| c.starts_with(word.as_str())).map(|c| c + " ").collect();
+            all.sort();
+            all.dedup();
+            all
         } else {
             commands::complete_path(&self.cwd, self.home(), &word)
         };
         let Some(first) = candidates.first() else { return };
         let mut common = first.clone();
         for c in &candidates[1..] {
-            let n = common.bytes().zip(c.bytes()).take_while(|(a, b)| a == b).count();
+            let n = common.chars().zip(c.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
             common.truncate(n);
         }
         if common.len() > word.len() {
             let add = common[word.len()..].to_string();
-            let room = LINE_MAX.saturating_sub(self.line.len());
-            let add = &add[..add.len().min(room)];
+            let add = fit(&add, LINE_MAX.saturating_sub(self.line.len()));
             self.line.push_str(add);
             print!("{add}");
             return;
@@ -370,7 +591,9 @@ impl Session {
     }
 
     fn enter(&mut self, now: u64, tick: Tick) -> Action {
-        println!();
+        if !self.quiet {
+            println!();
+        }
         match self.mode {
             Mode::Login => {
                 let name = self.line.trim().to_string();
@@ -398,6 +621,12 @@ impl Session {
                     }
                 }
             }
+            Mode::Shell if parse::incomplete(&self.line) && self.line.len() < LINE_MAX => {
+                self.line.push('\n');
+                if !self.quiet {
+                    print!("> ");
+                }
+            }
             Mode::Shell => {
                 self.remember();
                 let line = core::mem::take(&mut self.line);
@@ -417,24 +646,32 @@ impl Session {
         self.failures = 0;
         self.user = Some(account);
         self.mode = Mode::Shell;
-        self.leave();
-        self.pid = crate::process::start(1, account.uid, "sh", crate::process::Kind::Shell);
+        if !self.remote {
+            self.leave();
+            self.pid = crate::process::start(1, account.uid, "sh", crate::process::Kind::Shell);
+            service::login(account.uid, Seat::Console);
+        }
         let home = vfs::with(|fs| fs.resolve(vfs::ROOT, account.home).is_ok()).unwrap_or(false);
         self.cwd = if home { account.home.to_string() } else { "/".to_string() };
         self.oldpwd = self.cwd.clone();
         self.status = 0;
+        let host = crate::syscall::hostname();
+        let shell = accounts::shell(account.uid);
         self.env = [
             ("HOME", account.home),
             ("USER", account.name),
             ("LOGNAME", account.name),
-            ("SHELL", "/bin/sh"),
-            ("PATH", "/bin"),
-            ("HOSTNAME", HOSTNAME),
+            ("SHELL", shell.as_str()),
+            ("PATH", "/bin:/usr/bin"),
+            ("HOSTNAME", host.as_str()),
             ("TERM", "linux"),
         ]
         .iter()
         .map(|&(k, v)| (k.to_string(), v.to_string()))
         .collect();
+        if self.quiet {
+            return;
+        }
         if self.windowed {
             for (k, v) in self.env.iter_mut() {
                 if k == "TERM" {
@@ -442,6 +679,9 @@ impl Session {
                 }
             }
             println!("Bramble {} on {}. Type help to see the commands.", env!("CARGO_PKG_VERSION"), self.info.board);
+            if self.remote && !self.local && account.has_default_password() {
+                println!("This account still has the default password; change it with passwd.");
+            }
         } else {
             println!("Welcome to Bramble {}. Type help to see the commands.", env!("CARGO_PKG_VERSION"));
             if crate::vfs::with(|v| v.can_save()).unwrap_or(false) {

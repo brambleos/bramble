@@ -1,0 +1,52 @@
+# NAME<TAB>CATEGORY<TAB>LICENCE, for the signed package details (meta) beside the index; the Packages app groups Discover by category
+bterm	Apps	Part of Bramble
+bedit	Editors	Part of Bramble
+bview	Apps	Part of Bramble
+notes	Apps	Part of Bramble
+archive	Archives	Part of Bramble
+nano	Editors	GPL-3.0-or-later
+zip	Archives	Info-ZIP
+unzip	Archives	Info-ZIP
+tar	Archives	GPL-3.0-or-later
+gzip	Archives	GPL-3.0-or-later
+bsdtar	Archives	BSD-2-Clause
+bsdcpio	Archives	BSD-2-Clause
+bsdunzip	Archives	BSD-2-Clause
+zlib	Libraries	Zlib
+libffi	Libraries	MIT
+expat	Libraries	MIT
+libpng	Libraries	libpng-2.0
+libjpeg-turbo	Libraries	IJG and BSD-3-Clause
+freetype	Libraries	FTL
+fontconfig	Libraries	MIT
+harfbuzz	Libraries	MIT
+libwebp	Libraries	BSD-3-Clause
+libogg	Libraries	BSD-3-Clause
+libvorbis	Libraries	BSD-3-Clause
+opus	Libraries	BSD-3-Clause
+flac	Libraries	BSD-3-Clause
+mpg123	Libraries	LGPL-2.1
+dav1d	Libraries	BSD-2-Clause
+fribidi	Libraries	LGPL-2.1-or-later
+libass	Libraries	ISC
+libebml	Libraries	LGPL-2.1-or-later
+libmatroska	Libraries	LGPL-2.1-or-later
+libxml2	Libraries	MIT
+liblua	Libraries	MIT
+libdvbpsi	Libraries	LGPL-2.1-or-later
+libsamplerate	Libraries	BSD-2-Clause
+taglib	Libraries	LGPL-2.1 or MPL-1.1
+ffmpeg	Libraries	LGPL-2.1-or-later
+pkgconf	Developer tools	ISC
+python3	Developer tools	PSF-2.0
+openssl	Libraries	Apache-2.0
+erlang	Developer tools	Apache-2.0
+elixir	Developer tools	Apache-2.0
+postgresql-client	Databases	PostgreSQL
+postgresql	Databases	PostgreSQL
+traceroute	Network	0BSD
+netcat	Network	BSD-3-Clause AND BSD-2-Clause
+drill	Network	BSD-3-Clause
+iperf3	Network	BSD-3-Clause AND MIT
+curl	Network	curl AND MPL-2.0
+git	Developer tools	GPL-2.0-only

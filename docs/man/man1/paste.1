@@ -1,0 +1,35 @@
+.Dd December 9, 2026
+.Dt PASTE 1
+.Os
+.Sh NAME
+.Nm paste
+.Nd merge lines of files
+.Sh SYNOPSIS
+.Nm
+.Op Fl s
+.Op Fl d Ar list
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+joins the first lines of all the files into one line, then the second lines,
+and so on, separated by tabs.
+A
+.Ar file
+of
+.Sq -
+is the standard input.
+.Bl -tag -width Ds
+.It Fl d Ar list
+Separate with the characters of
+.Ar list
+in turn instead of a tab.
+.It Fl s
+Join all the lines of each file into one line instead.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ ls | paste -s -d, -
+.Sh SEE ALSO
+.Xr cut 1 ,
+.Xr join 1

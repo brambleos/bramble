@@ -1,0 +1,19 @@
+.Dd December 9, 2026
+.Dt REV 1
+.Os
+.Sh NAME
+.Nm rev
+.Nd reverse each line
+.Sh SYNOPSIS
+.Nm
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints every line of each
+.Ar file ,
+or of the standard input, with its bytes in reverse order.
+Characters outside ASCII come out garbled, because the reversal is by byte.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr tac 1

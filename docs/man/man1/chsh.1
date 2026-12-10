@@ -1,0 +1,54 @@
+.Dd December 9, 2026
+.Dt CHSH 1
+.Os
+.Sh NAME
+.Nm chsh
+.Nd show or change the login shell
+.Sh SYNOPSIS
+.Nm
+.Op Fl s Ar shell
+.Op Ar user
+.Sh DESCRIPTION
+Without
+.Fl s ,
+.Nm
+prints the login shell of
+.Ar user ,
+or your own, and the shells there are to choose from.
+With
+.Fl s
+it makes
+.Ar shell
+the login shell; it has to be one of the paths in
+.Pa /etc/shells .
+.Pp
+You are asked for your password before your own shell changes.
+Root may name another
+.Ar user
+and change their shell without one.
+.Pp
+The login shell is what each new Terminal window and SSH login starts.
+It is
+.Pa /bin/zsh
+for every account until it is changed.
+.Pa /bin/sh
+is zsh as well, emulating the POSIX shell.
+If the shell cannot be started, the shell built into the kernel runs instead;
+the serial console always uses that one.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/shells
+the shells that may be chosen
+.It Pa bramble/accounts
+on the SD card: the accounts and their shells.
+Without a writable card, the change lasts until the next restart.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if nothing was changed, 2 for a usage error.
+.Sh EXAMPLES
+.Dl $ chsh
+.Dl $ chsh -s /bin/sh
+.Sh SEE ALSO
+.Xr passwd 1 ,
+.Xr sh 1 ,
+.Xr zsh 1

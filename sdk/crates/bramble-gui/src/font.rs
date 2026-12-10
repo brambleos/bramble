@@ -571,7 +571,9 @@ pub fn blend(dst: u32, src: u32) -> u32 {
         let v = (src >> s) & 0xFF;
         ((v * a + d * ia + 127) / 255) & 0xFF
     };
-    0xFF00_0000 | f(16) << 16 | f(8) << 8 | f(0)
+    let da = dst >> 24;
+    let alpha = if da == 0 { 255 } else { a + (da * ia + 127) / 255 };
+    alpha << 24 | f(16) << 16 | f(8) << 8 | f(0)
 }
 
 pub fn with_alpha(c: u32, a: u32) -> u32 {

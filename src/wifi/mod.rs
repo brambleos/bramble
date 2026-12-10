@@ -43,7 +43,7 @@ pub struct Bss {
     pub security: Security,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Status {
     pub chip: &'static str,
     pub firmware: String,

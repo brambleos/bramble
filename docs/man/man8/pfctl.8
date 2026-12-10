@@ -1,0 +1,139 @@
+.Dd December 9, 2026
+.Dt PFCTL 8
+.Os
+.Sh NAME
+.Nm pfctl
+.Nd control the packet filter
+.Sh SYNOPSIS
+.Nm
+.Op Fl denvz
+.Op Fl a Ar anchor
+.Op Fl F Ar modifier
+.Op Fl f Ar file
+.Op Fl s Ar modifier
+.Sh DESCRIPTION
+.Nm
+turns Bramble's packet filter on and off, loads its rules and shows its
+rules, states and counters.
+The filter checks every IPv4 and IPv6 packet that comes in on or goes out of
+a network interface, with rules written in the language of
+.Xr pf.conf 5 .
+It is off until switched on.
+.Pp
+Whatever the rules say, DHCP, DHCPv6, neighbour discovery, router
+advertisements and multicast listener messages always pass, and a packet that
+belongs to a connection the filter is tracking passes before any rule is
+read.
+The console and local sockets never reach the filter.
+.Pp
+Only root can use
+.Nm .
+The options are done in this order:
+.Fl F ,
+.Fl f ,
+.Fl e
+or
+.Fl d ,
+.Fl z ,
+then
+.Fl s .
+.Bl -tag -width Ds
+.It Fl a Ar anchor
+Load, show or flush the rules of
+.Ar anchor
+instead of the main rules.
+The firewall in System Settings keeps its rules in the anchor
+.Cm com.bramble.firewall .
+.It Fl d
+Turn the filter off.
+This is kept on the SD card, so it stays off after a restart.
+.It Fl e
+Turn the filter on, also after a restart.
+Connections that are already open are tracked, so they carry on.
+.It Fl F Ar modifier
+Flush
+.Cm rules ,
+.Cm states ,
+.Cm info
+(the counters) or
+.Cm all .
+.It Fl f Ar file
+Load the rules in
+.Ar file ,
+or from the standard input when it is
+.Sq - .
+The rules replace the ones in use only if all of them are correct; states
+are kept.
+Loading
+.Pa /etc/pf.conf
+also saves it to the SD card, as the rules for the next start.
+.It Fl n
+Only check the rules given with
+.Fl f ;
+change nothing.
+.It Fl s Ar modifier
+Show
+.Cm rules ,
+.Cm states ,
+.Cm info
+(counters),
+.Cm timeouts ,
+.Cm memory
+(the state limit),
+.Cm Anchors
+or
+.Cm all .
+A modifier can be cut short, as in
+.Fl sr ,
+.Fl ss
+and
+.Fl si .
+.It Fl v
+Show more: with
+.Fl s Cm rules ,
+each rule's evaluations, packets, bytes and states; given twice, the rule
+numbers too.
+With
+.Fl s Cm states ,
+each state's age, time left, packets, bytes and rule.
+.It Fl z
+Clear the counters.
+.El
+.Pp
+Rules with
+.Cm log
+write a line for each packet they match to the kernel log, which
+.Xr dmesg 8
+shows and
+.Pa /var/log/system.log
+keeps, at most 20 lines a second:
+.Pp
+.Dl pf: rule 3/0(match): block in on eth0: 10.0.2.2.51034 > 10.0.2.15.23: tcp S
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/pf.conf
+the rules loaded at every start.
+.It Pa bramble/pf.conf
+the copy kept on the SD card.
+.It Pa bramble/firewall.conf
+whether the filter is on, and the System Settings choices.
+.El
+.Sh EXIT STATUS
+0 on success; 1 for a bad option, a bad rules file, or turning on a filter
+that is already on (or off one that is off).
+.Sh EXAMPLES
+.Dl # pfctl -e
+.Dl # pfctl -f /etc/pf.conf
+.Dl # pfctl -nf /root/test.conf
+.Dl # pfctl -vsr
+.Dl # pfctl -ss
+.Dl # pfctl -si
+.Dl # pfctl -a com.bramble.firewall -sr
+.Sh SEE ALSO
+.Xr pf.conf 5 ,
+.Xr dmesg 8 ,
+.Xr socketfilterfw 8
+.Sh BUGS
+Tables, translation (nat and rdr), queues, scrub, os fingerprints, user and
+group matches, route options and nested anchors are not supported.
+TCP states follow the connection's flags but do not check sequence numbers.

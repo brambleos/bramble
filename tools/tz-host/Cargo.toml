@@ -1,0 +1,7 @@
+[package]
+name = "tz-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bramble-tz = { path = "../../sdk/crates/bramble-tz", features = ["std"] }

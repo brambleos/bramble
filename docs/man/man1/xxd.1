@@ -1,0 +1,35 @@
+.Dd December 9, 2026
+.Dt XXD 1
+.Os
+.Sh NAME
+.Nm xxd
+.Nd make a hex dump of a file
+.Sh SYNOPSIS
+.Nm
+.Op Fl l Ar length
+.Op Fl s Ar offset
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints each
+.Ar file ,
+or the standard input, as lines of an offset, 16 bytes in hexadecimal grouped
+in pairs, and the same bytes as text with
+.Sq \&.
+for those that cannot be shown.
+It does not turn a dump back into a file.
+.Bl -tag -width Ds
+.It Fl l Ar length
+Stop after
+.Ar length
+bytes.
+.It Fl s Ar offset
+Start at byte
+.Ar offset ,
+a decimal number.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr od 1

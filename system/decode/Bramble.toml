@@ -1,0 +1,4 @@
+name = "decode"
+title = "Picture decoder"
+version = "1.0.0"
+launchpad = false

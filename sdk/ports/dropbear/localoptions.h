@@ -1,0 +1,10 @@
+#define DSS_PRIV_FILENAME "/root/.dropbear/dropbear_dss_host_key"
+#define RSA_PRIV_FILENAME "/root/.dropbear/dropbear_rsa_host_key"
+#define ECDSA_PRIV_FILENAME "/root/.dropbear/dropbear_ecdsa_host_key"
+#define ED25519_PRIV_FILENAME "/root/.dropbear/dropbear_ed25519_host_key"
+#define DROPBEAR_PIDFILE "/root/.dropbear/dropbear.pid"
+#define DROPBEAR_REEXEC 0
+#define DROPBEAR_SFTPSERVER 0
+#define DEFAULT_PATH "/usr/bin:/bin:/Packages:/Applications"
+#define DEFAULT_ROOT_PATH "/usr/bin:/bin:/Packages:/Applications"
+#define DROPBEAR_PATH_SSH_PROGRAM "/Applications/dbclient.app"

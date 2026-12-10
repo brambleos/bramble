@@ -1,0 +1,22 @@
+.Dd December 9, 2026
+.Dt FACTOR 1
+.Os
+.Sh NAME
+.Nm factor
+.Nd print the prime factors of numbers
+.Sh SYNOPSIS
+.Nm
+.Ar number ...
+.Sh DESCRIPTION
+For each positive whole
+.Ar number
+up to 18446744073709551615,
+.Nm
+prints the number, a colon and its prime factors in order.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ factor 360
+.Dl 360: 2 2 2 3 3 5
+.Sh SEE ALSO
+.Xr expr 1

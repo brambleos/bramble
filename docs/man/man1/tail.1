@@ -1,0 +1,54 @@
+.Dd December 9, 2026
+.Dt TAIL 1
+.Os
+.Sh NAME
+.Nm tail
+.Nd print the last lines
+.Sh SYNOPSIS
+.Nm
+.Op Fl qv
+.Op Fl n Oo Cm + Oc Ns Ar count | Fl c Oo Cm + Oc Ns Ar bytes | Fl Ns Ar count
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the last 10 lines of each
+.Ar file ,
+or of the standard input.
+A count may end in
+.Cm k
+(times 1024) or
+.Cm M
+(times 1048576).
+.Bl -tag -width Ds
+.It Fl n Ar count , Fl Ns Ar count
+Print the last
+.Ar count
+lines; with a leading
+.Sq + ,
+everything from line
+.Ar count
+on.
+.It Fl c Ar bytes
+Count bytes instead of lines, the same way.
+.It Fl q
+Never print headers.
+.It Fl v
+Always print headers.
+.El
+.Pp
+With more than one
+.Ar file ,
+each is headed by
+.Dq ==> name <== .
+There is no
+.Fl f ;
+.Nm
+reads each file once.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ dmesg | tail -20
+.Dl $ tail -n +2 table.csv
+.Sh SEE ALSO
+.Xr head 1 ,
+.Xr less 1

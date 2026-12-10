@@ -1,0 +1,21 @@
+.Dd December 9, 2026
+.Dt FILE 1
+.Os
+.Sh NAME
+.Nm file
+.Nd determine file types
+.Sh SYNOPSIS
+.Nm
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+looks at the start of each
+.Ar file
+and prints what it holds: a directory, empty, PNG, JPEG or GIF image data,
+a PDF document, an ELF 64-bit executable, gzip compressed data, Zip archive
+data, ASCII text, Unicode text in UTF-8, or data.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr stat 1

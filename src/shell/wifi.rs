@@ -10,19 +10,19 @@ pub fn wifi(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> 
     let result = match (args.first().map(String::as_str), args.len()) {
         (None | Some("status"), 0 | 1) => status(ctx, out),
         (Some("scan"), 1) => scan(ctx, out),
-        (Some("connect"), 2 | 3) => connect(ctx, &args[1], args.get(2).map(String::as_str), out),
-        (Some("disconnect"), 1) => wifi::disconnect().map(|_| 0),
+        (Some("connect"), 2 | 3) => admin(ctx).and_then(|()| connect(ctx, &args[1], args.get(2).map(String::as_str), out)),
+        (Some("disconnect"), 1) => admin(ctx).and_then(|()| wifi::disconnect().map(|_| 0)),
         (Some("known"), 1) => {
             let list = wifi::known();
             let text = if list.is_empty() { String::from("no remembered networks\n") } else { list.join("\n") + "\n" };
             ctx.emit(out, text.as_bytes());
             Ok(0)
         }
-        (Some("forget"), 2) => match wifi::forget(&args[1]) {
+        (Some("forget"), 2) => admin(ctx).and_then(|()| match wifi::forget(&args[1]) {
             Ok(true) => Ok(0),
             Ok(false) => Err(format!("{} is not a remembered network", args[1])),
             Err(e) => Err(e),
-        },
+        }),
         _ => {
             usage_error("wifi", "expected status, scan, connect SSID [PASSWORD], disconnect, known or forget SSID");
             return 2;
@@ -35,6 +35,10 @@ pub fn wifi(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> 
             ctx.end(1)
         }
     }
+}
+
+fn admin(ctx: &Ctx) -> Result<(), String> {
+    if ctx.user.is_admin() { Ok(()) } else { Err(String::from("only an administrator can change network settings")) }
 }
 
 fn status(ctx: &mut Ctx, out: &mut Out) -> Result<i32, String> {

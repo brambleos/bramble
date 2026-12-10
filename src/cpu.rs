@@ -20,6 +20,35 @@ macro_rules! set_sysreg {
 pub(crate) use set_sysreg;
 pub(crate) use sysreg;
 
+/// What the core calls itself in MIDR_EL1. Only the parts Bramble can boot on are named.
+pub fn model() -> &'static str {
+    match part() {
+        Some(0xd03) => "ARM Cortex-A53",
+        Some(0xd04) => "ARM Cortex-A35",
+        Some(0xd05) => "ARM Cortex-A55",
+        Some(0xd07) => "ARM Cortex-A57",
+        Some(0xd08) => "ARM Cortex-A72",
+        Some(0xd09) => "ARM Cortex-A73",
+        Some(0xd0a) => "ARM Cortex-A75",
+        Some(0xd0b) => "ARM Cortex-A76",
+        Some(0xd0c) => "ARM Neoverse N1",
+        Some(0xd0d) => "ARM Cortex-A77",
+        _ => "ARM core",
+    }
+}
+
+/// The MIDR_EL1 part number, or None when the implementer is not Arm Ltd.
+pub fn part() -> Option<u32> {
+    let m = sysreg!(midr_el1);
+    (m >> 24 & 0xff == 0x41).then_some((m >> 4 & 0xfff) as u32)
+}
+
+/// The MIDR_EL1 variant and revision, so a core stepping can be reported.
+pub fn stepping() -> Option<(u32, u32)> {
+    let m = sysreg!(midr_el1);
+    (m >> 24 & 0xff == 0x41).then_some(((m >> 20 & 0xf) as u32, (m & 0xf) as u32))
+}
+
 pub fn hwcap() -> (u64, u64) {
     let pfr0 = sysreg!(id_aa64pfr0_el1);
     let isar0 = sysreg!(id_aa64isar0_el1);
@@ -77,6 +106,11 @@ pub fn wfi() {
 #[inline(always)]
 pub fn wfe() {
     unsafe { asm!("wfe", options(nostack, preserves_flags)) };
+}
+
+#[inline(always)]
+pub fn sevl() {
+    unsafe { asm!("sevl", options(nostack, preserves_flags)) };
 }
 
 #[inline(always)]

@@ -1,0 +1,28 @@
+.Dd December 9, 2026
+.Dt WHICH 1
+.Os
+.Sh NAME
+.Nm which
+.Nd show where a command is
+.Sh SYNOPSIS
+.Nm
+.Ar name ...
+.Sh DESCRIPTION
+For each
+.Ar name
+that is a command built into the shell,
+.Nm
+prints its path in
+.Pa /bin .
+Apps in
+.Pa /Applications
+and
+.Pa /Packages
+are not looked up.
+.Sh EXIT STATUS
+0, or 1 if any
+.Ar name
+is not a built-in command.
+.Sh SEE ALSO
+.Xr sh 1 ,
+.Xr type 1

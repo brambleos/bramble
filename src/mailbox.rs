@@ -19,13 +19,16 @@ const TIMEOUT_US: u64 = 1_000_000;
 const WORDS: usize = 64;
 
 pub const TAG_BOARD_REVISION: u32 = 0x0001_0002;
+const TAG_BOARD_MAC: u32 = 0x0001_0003;
+const TAG_BOARD_SERIAL: u32 = 0x0001_0004;
 pub const TAG_ARM_MEMORY: u32 = 0x0001_0005;
 pub const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
+pub const TAG_GET_EDID_BLOCK: u32 = 0x0003_0020;
 pub const TAG_ALLOCATE_BUFFER: u32 = 0x0004_0001;
 pub const TAG_GET_DISPLAY_SIZE: u32 = 0x0004_0003;
 pub const TAG_GET_PITCH: u32 = 0x0004_0008;
 const TAG_GET_THROTTLED: u32 = 0x0003_0046;
-#[cfg(feature = "pi5")]
+#[cfg(not(feature = "virt"))]
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
 pub const TAG_SET_PHYSICAL_SIZE: u32 = 0x0004_8003;
 pub const TAG_SET_VIRTUAL_SIZE: u32 = 0x0004_8004;
@@ -35,6 +38,18 @@ pub const TAG_SET_VIRTUAL_OFFSET: u32 = 0x0004_8009;
 #[cfg(feature = "pi3")]
 pub const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
 pub const TAG_NOTIFY_XHCI_RESET: u32 = 0x0003_0058;
+#[cfg(not(feature = "virt"))]
+const TAG_GET_COMMAND_LINE: u32 = 0x0005_0001;
+#[cfg(not(feature = "virt"))]
+const COMMAND_LINE_WORDS: usize = 512;
+#[cfg(any(feature = "pi3", feature = "pi4"))]
+pub const TAG_VCHIQ_INIT: u32 = 0x0004_8010;
+#[cfg(feature = "pi3")]
+const TAG_ENABLE_QPU: u32 = 0x0003_0012;
+#[cfg(not(any(feature = "qemu", feature = "virt")))]
+const TAG_GET_REBOOT_FLAGS: u32 = 0x0003_0064;
+#[cfg(not(any(feature = "qemu", feature = "virt")))]
+const TAG_SET_REBOOT_FLAGS: u32 = 0x0003_8064;
 
 #[cfg(feature = "pi3")]
 pub const POWER_USB: u32 = 3;
@@ -101,6 +116,12 @@ impl Request {
         }
         Some(unsafe { read_volatile(addr_of!(self.buf.0[at + 3 + index])) })
     }
+
+    #[cfg(any(feature = "pi3", feature = "pi4"))]
+    pub fn answered(&self, at: usize) -> Option<u32> {
+        let code = unsafe { read_volatile(addr_of!(self.buf.0[at + 2])) };
+        (code & TAG_RESPONSE != 0).then_some(code & !TAG_RESPONSE)
+    }
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool) -> Result<(), Error> {
@@ -121,12 +142,18 @@ fn call(_buf: &mut Buffer) -> Result<(), Error> {
 
 #[cfg(not(feature = "virt"))]
 fn call(buf: &mut Buffer) -> Result<(), Error> {
-    let addr = buf as *mut Buffer as usize;
-    if addr > u32::MAX as usize {
+    call_words(&mut buf.0)
+}
+
+#[cfg(not(feature = "virt"))]
+fn call_words(buf: &mut [u32]) -> Result<(), Error> {
+    let addr = buf.as_mut_ptr() as usize;
+    if addr > u32::MAX as usize || !addr.is_multiple_of(64) {
         return Err(Error::BadAddress);
     }
+    let len = size_of_val(buf);
     let word = addr as u32 | PROPERTY_CHANNEL;
-    cache::clean_invalidate(addr, size_of::<Buffer>());
+    cache::clean_invalidate(addr, len);
     wait_until(|| MBOX.read(WRITE_STATUS) & FULL == 0)?;
     MBOX.write(WRITE, word);
     loop {
@@ -135,8 +162,15 @@ fn call(buf: &mut Buffer) -> Result<(), Error> {
             break;
         }
     }
-    cache::clean_invalidate(addr, size_of::<Buffer>());
-    if unsafe { read_volatile(addr_of!(buf.0[1])) } == RESPONSE_OK { Ok(()) } else { Err(Error::Rejected) }
+    cache::clean_invalidate(addr, len);
+    if unsafe { read_volatile(addr_of!(buf[1])) } == RESPONSE_OK { Ok(()) } else { Err(Error::Rejected) }
+}
+
+#[cfg(any(feature = "pi3", feature = "pi4"))]
+pub fn post(channel: u32, data: u32) -> Result<(), Error> {
+    wait_until(|| MBOX.read(WRITE_STATUS) & FULL == 0)?;
+    MBOX.write(WRITE, (data & !0xF) | (channel & 0xF));
+    Ok(())
 }
 
 fn single(id: u32, values: &[u32], response_words: usize) -> Option<[u32; 2]> {
@@ -150,17 +184,73 @@ pub fn board_revision() -> Option<u32> {
     single(TAG_BOARD_REVISION, &[], 1).map(|v| v[0])
 }
 
+pub fn board_mac() -> Option<[u8; 6]> {
+    single(TAG_BOARD_MAC, &[], 2).map(|v| crate::net::hwaddr::from_words(v[0], v[1])).filter(crate::net::hwaddr::usable)
+}
+
+pub fn board_serial() -> Option<u64> {
+    single(TAG_BOARD_SERIAL, &[], 2).map(|v| (v[1] as u64) << 32 | v[0] as u64).filter(|&s| s != 0)
+}
+
 pub fn arm_memory() -> Option<(u32, u32)> {
     single(TAG_ARM_MEMORY, &[], 2).map(|v| (v[0], v[1]))
+}
+
+pub fn edid_block(block: u32) -> Option<[u8; 128]> {
+    let mut request = Request::new();
+    let at = request.tag(TAG_GET_EDID_BLOCK, &[block], 34);
+    request.send().ok()?;
+    if request.value(at, 0)? != block || request.value(at, 1)? != 0 {
+        return None;
+    }
+    let mut out = [0u8; 128];
+    for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *chunk = request.value(at, 2 + i)?.to_le_bytes();
+    }
+    Some(out)
+}
+
+#[cfg(not(feature = "virt"))]
+#[repr(C, align(64))]
+struct Long([u32; COMMAND_LINE_WORDS]);
+
+#[cfg(not(feature = "virt"))]
+static COMMAND_LINE: crate::sync::SpinLock<Long> = crate::sync::SpinLock::new(Long([0; COMMAND_LINE_WORDS]));
+
+#[cfg(not(feature = "virt"))]
+pub fn command_line(out: &mut [u8]) -> Option<usize> {
+    let mut buf = COMMAND_LINE.lock();
+    let room = (COMMAND_LINE_WORDS - 6) * 4;
+    buf.0.fill(0);
+    buf.0[0] = (COMMAND_LINE_WORDS * 4) as u32;
+    buf.0[2] = TAG_GET_COMMAND_LINE;
+    buf.0[3] = room as u32;
+    call_words(&mut buf.0).ok()?;
+    let code = unsafe { read_volatile(addr_of!(buf.0[4])) };
+    if code & TAG_RESPONSE == 0 {
+        return None;
+    }
+    let n = ((code & !TAG_RESPONSE) as usize).min(room).min(out.len());
+    for (i, b) in out[..n].iter_mut().enumerate() {
+        *b = (unsafe { read_volatile(addr_of!(buf.0[5 + i / 4])) } >> (8 * (i % 4))) as u8;
+    }
+    Some(n)
 }
 
 pub fn clock_rate(clock: u32) -> Option<u32> {
     single(TAG_GET_CLOCK_RATE, &[clock], 2).map(|v| v[1]).filter(|&hz| hz != 0)
 }
 
-#[cfg(feature = "pi5")]
+/// The SoC temperature in milli-degrees Celsius, as the firmware measures it. Every Raspberry Pi
+/// firmware answers this, but only since the Pi 3, so it is None rather than wrong elsewhere.
+#[cfg(not(feature = "virt"))]
 pub fn temperature() -> Option<u32> {
     single(TAG_GET_TEMPERATURE, &[0], 2).map(|v| v[1]).filter(|&t| t > 0 && t < 150_000)
+}
+
+#[cfg(feature = "virt")]
+pub fn temperature() -> Option<u32> {
+    None
 }
 
 pub fn throttled() -> Option<u32> {
@@ -217,7 +307,22 @@ pub fn power_on(device: u32) -> Result<(), PowerFault> {
     }
 }
 
+#[cfg(feature = "pi3")]
+pub fn enable_qpu(on: bool) -> bool {
+    single(TAG_ENABLE_QPU, &[on as u32], 1).is_some_and(|v| v[0] == 0)
+}
+
 #[allow(dead_code)]
 pub fn notify_xhci_reset(pci_address: u32) -> bool {
     single(TAG_NOTIFY_XHCI_RESET, &[pci_address], 1).is_some()
+}
+
+#[cfg(not(any(feature = "qemu", feature = "virt")))]
+pub fn set_reboot_flags(flags: u32) -> Option<u32> {
+    single(TAG_SET_REBOOT_FLAGS, &[flags], 1).map(|v| v[0])
+}
+
+#[cfg(not(any(feature = "qemu", feature = "virt")))]
+pub fn reboot_flags() -> Option<u32> {
+    single(TAG_GET_REBOOT_FLAGS, &[0], 1).map(|v| v[0])
 }

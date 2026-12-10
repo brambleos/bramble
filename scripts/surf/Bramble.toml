@@ -1,0 +1,5 @@
+name = "surftest"
+title = "Surface Test"
+version = "1.0.0"
+permissions = ["window"]
+launchpad = false

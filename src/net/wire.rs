@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use super::Ip;
+use super::{Ip, Ip6};
 
 pub fn be16(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
@@ -46,13 +46,61 @@ pub fn transport_checksum(src: Ip, dst: Ip, proto: u8, segment: &[u8]) -> u16 {
     fold(sum(segment, pseudo(src, dst, proto, segment.len())))
 }
 
+pub fn pseudo6(src: &Ip6, dst: &Ip6, proto: u8, len: usize) -> u32 {
+    let mut acc = sum(src, 0);
+    acc = sum(dst, acc);
+    acc + (len >> 16) as u32 + (len & 0xFFFF) as u32 + proto as u32
+}
+
+pub fn checksum6(src: &Ip6, dst: &Ip6, proto: u8, data: &[u8]) -> u16 {
+    fold(sum(data, pseudo6(src, dst, proto, data.len())))
+}
+
+pub fn seg_checksum(src: &Ip6, dst: &Ip6, proto: u8, data: &[u8]) -> u16 {
+    match (super::ipv6::v4(src), super::ipv6::v4(dst)) {
+        (Some(s), Some(d)) => transport_checksum(s, d, proto, data),
+        _ => checksum6(src, dst, proto, data),
+    }
+}
+
+pub fn ipv6(src: &Ip6, dst: &Ip6, next: u8, hops: u8, payload: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(40 + payload.len());
+    p.extend_from_slice(&[0x60, 0, 0, 0]);
+    p.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    p.extend_from_slice(&[next, hops]);
+    p.extend_from_slice(src);
+    p.extend_from_slice(dst);
+    p.extend_from_slice(payload);
+    p
+}
+
+pub fn udp6(src: &Ip6, dst: &Ip6, sport: u16, dport: u16, data: &[u8]) -> Vec<u8> {
+    let len = 8 + data.len();
+    let mut u = Vec::with_capacity(len);
+    u.extend_from_slice(&sport.to_be_bytes());
+    u.extend_from_slice(&dport.to_be_bytes());
+    u.extend_from_slice(&(len as u16).to_be_bytes());
+    u.extend_from_slice(&[0, 0]);
+    u.extend_from_slice(data);
+    let c = match checksum6(src, dst, 17, &u) {
+        0 => 0xFFFF,
+        c => c,
+    };
+    u[6..8].copy_from_slice(&c.to_be_bytes());
+    u
+}
+
 pub fn ipv4(src: Ip, dst: Ip, proto: u8, id: u16, payload: &[u8]) -> Vec<u8> {
+    ipv4_ttl(src, dst, proto, id, 64, payload)
+}
+
+pub fn ipv4_ttl(src: Ip, dst: Ip, proto: u8, id: u16, ttl: u8, payload: &[u8]) -> Vec<u8> {
     let total = 20 + payload.len();
     let mut p = Vec::with_capacity(total);
     p.extend_from_slice(&[0x45, 0]);
     p.extend_from_slice(&(total as u16).to_be_bytes());
     p.extend_from_slice(&id.to_be_bytes());
-    p.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]);
+    p.extend_from_slice(&[0x40, 0, ttl, proto, 0, 0]);
     p.extend_from_slice(&src);
     p.extend_from_slice(&dst);
     let c = checksum(&p[..20]);
@@ -75,6 +123,14 @@ pub fn udp(src: Ip, dst: Ip, sport: u16, dport: u16, data: &[u8]) -> Vec<u8> {
     };
     u[6..8].copy_from_slice(&c.to_be_bytes());
     u
+}
+
+pub fn multicast(ip: Ip) -> bool {
+    ip[0] & 0xF0 == 0xE0
+}
+
+pub fn multicast_mac(ip: Ip) -> [u8; 6] {
+    [0x01, 0x00, 0x5E, ip[1] & 0x7F, ip[2], ip[3]]
 }
 
 pub fn in_subnet(a: Ip, b: Ip, prefix: u8) -> bool {

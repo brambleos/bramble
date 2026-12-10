@@ -1,0 +1,29 @@
+.Dd December 9, 2026
+.Dt NUMFMT 1
+.Os
+.Sh NAME
+.Nm numfmt
+.Nd convert numbers to binary units
+.Sh SYNOPSIS
+.Nm
+.Fl -to Ns = Ns Cm iec
+.Op Ar number ...
+.Sh DESCRIPTION
+.Nm
+prints each
+.Ar number ,
+or each line of the standard input, in powers of 1024 with the suffixes K, M,
+G, T, P and E, as in
+.Ql 1.5K
+or
+.Ql 20M .
+.Fl -to Ns = Ns Cm iec
+is required; there are no other conversions.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ numfmt --to=iec 1048576
+.Dl 1.0M
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr du 1

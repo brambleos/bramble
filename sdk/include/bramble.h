@@ -61,6 +61,56 @@ static inline int bw_present(int id, const uint32_t *px, int w, int h) {
     return (int)bramble_syscall6(1026, (long)id, (long)px, w, h, w, 0);
 }
 
+#define BW_SURFACE_BUFFERS 2
+
+struct bw_surface {
+    int window;
+    int width, height, stride;
+    uint32_t *base;
+    unsigned long size;
+    int back;
+};
+
+static inline uint32_t *bw_surface_pixels(const struct bw_surface *s) {
+    return (uint32_t *)((char *)s->base + s->size * (unsigned long)s->back);
+}
+
+static inline void bw_surface_close(struct bw_surface *s) {
+    if (s->base)
+        bramble_syscall6(215, (long)s->base, (long)(s->size * BW_SURFACE_BUFFERS), 0, 0, 0, 0);
+    memset(s, 0, sizeof *s);
+}
+
+static inline int bw_surface_open(struct bw_surface *s, int window, int w, int h, int stride) {
+    long at;
+    if (stride < w)
+        stride = w;
+    at = bramble_syscall6(1047, window, w, h, stride, 0, 0);
+    if (at < 0 && at > -4096)
+        return (int)at;
+    bw_surface_close(s);
+    s->window = window;
+    s->width = w;
+    s->height = h;
+    s->stride = stride;
+    s->base = (uint32_t *)at;
+    s->size = ((unsigned long)stride * (unsigned long)h * 4 + 4095) & ~4095UL;
+    s->back = 0;
+    return 0;
+}
+
+static inline int bw_surface_present(struct bw_surface *s, int x, int y, int w, int h) {
+    uint32_t r[4] = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+    long next;
+    if (!s->base)
+        return -22;
+    next = bramble_syscall6(1048, s->window, s->back, s->width, s->height, w > 0 && h > 0 ? (long)r : 0, 0);
+    if (next < 0)
+        return (int)next;
+    s->back = (int)next;
+    return 0;
+}
+
 static inline int bw_next(struct bw_event *e, long timeout_ms) {
     long r = bramble_syscall6(1027, (long)e, timeout_ms, 0, 0, 0, 0);
     return r > 0 ? 1 : 0;

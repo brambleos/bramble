@@ -1,0 +1,68 @@
+.Dd December 9, 2026
+.Dt TR 1
+.Os
+.Sh NAME
+.Nm tr
+.Nd translate, squeeze or delete characters
+.Sh SYNOPSIS
+.Nm
+.Op Fl s
+.Ar set1 set2
+.Nm
+.Fl d
+.Op Fl s
+.Ar set1
+.Op Ar set2
+.Nm
+.Fl s
+.Ar set1
+.Sh DESCRIPTION
+.Nm
+copies the standard input to the standard output, changing bytes as it goes.
+Each byte in
+.Ar set1
+becomes the byte at the same place in
+.Ar set2 ;
+when
+.Ar set2
+is shorter its last byte is repeated.
+.Pp
+Sets may hold ranges such as
+.Ql a-z ,
+the classes
+.Ql [:lower:] ,
+.Ql [:upper:] ,
+.Ql [:digit:] ,
+.Ql [:alpha:] ,
+.Ql [:alnum:] ,
+.Ql [:space:] ,
+.Ql [:blank:] ,
+.Ql [:punct:]
+and
+.Ql [:xdigit:] ,
+and the escapes
+.Ql \en ,
+.Ql \et ,
+.Ql \er ,
+.Ql \e\e
+and octal
+.Ql \e Ns Ar nnn .
+.Bl -tag -width Ds
+.It Fl d , Fl -delete
+Delete the bytes in
+.Ar set1 .
+.It Fl s , Fl -squeeze-repeats
+Squeeze each run of a repeated byte from the last set given to one.
+.El
+.Pp
+.Nm
+takes no file operands; use
+.Ql <
+or a pipe.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ echo hello | tr a-z A-Z
+.Dl $ tr -d '\er' < dos.txt > unix.txt
+.Sh SEE ALSO
+.Xr sed 1

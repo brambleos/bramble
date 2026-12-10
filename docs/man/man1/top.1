@@ -1,0 +1,56 @@
+.Dd December 9, 2026
+.Dt TOP 1
+.Os
+.Sh NAME
+.Nm top
+.Nd show processes and CPU use, live
+.Sh SYNOPSIS
+.Nm
+.Op Fl 1b
+.Op Fl d Ar seconds
+.Op Fl n Ar count
+.Op Fl u Ar user
+.Sh DESCRIPTION
+.Nm
+shows the running time, load, CPU and memory use, and the busiest processes,
+updated every 3 seconds until
+.Sq q
+or Ctrl-C.
+.Bl -tag -width Ds
+.It Fl 1
+Show each CPU core on its own line.
+.It Fl b
+Batch mode: print a report at every update instead of drawing the screen.
+This is also what happens when the output is a pipe.
+.It Fl d Ar seconds
+Update every
+.Ar seconds .
+.It Fl n Ar count
+Stop after
+.Ar count
+updates.
+.It Fl u Ar user
+Show only the processes of
+.Ar user .
+.El
+.Pp
+While it runs:
+.Bl -tag -width Ds -compact
+.It Cm P , M , T , N
+Sort by CPU use, memory, CPU time or process id.
+.It Cm 1
+Show or hide each CPU core.
+.It Space
+Update now.
+.It Cm q
+Quit.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ top -b -n 1 | head -20
+.Sh SEE ALSO
+.Xr free 1 ,
+.Xr htop 1 ,
+.Xr ps 1 ,
+.Xr uptime 1

@@ -1,0 +1,46 @@
+.Dd December 9, 2026
+.Dt OPEN 1
+.Os
+.Sh NAME
+.Nm open
+.Nd connect to a network share and print where it is mounted
+.Sh SYNOPSIS
+.Nm
+.Sm off
+.Cm smb:// Op Ar user Cm @
+.Ar server
+.Op / Ar share
+.Sm on
+.Nm
+.Sm off
+.Cm nfs:// Ar server No / Ar path
+.Sm on
+.Sh DESCRIPTION
+.Nm
+mounts the share in
+.Pa /Volumes ,
+as Connect to Server in Files does, and prints the mount point.
+If the share is already mounted it only prints where.
+An SMB address without a
+.Ar share
+lists the server's shares instead.
+.Pp
+When an SMB server wants a password that is not in your keychain,
+.Nm
+asks for it and then asks whether to remember it.
+Only
+.Ql smb:// ,
+.Ql cifs://
+and
+.Ql nfs://
+addresses can be opened from the shell.
+.Sh EXIT STATUS
+0 on success, 1 if the share could not be mounted, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ cd $(open smb://alice@nas.local/Photos)
+.Sh SEE ALSO
+.Xr keychain 1 ,
+.Xr smbutil 1 ,
+.Xr mount_nfs 8 ,
+.Xr mount_smbfs 8 ,
+.Xr umount 8

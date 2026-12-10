@@ -1,0 +1,61 @@
+.Dd December 9, 2026
+.Dt FIND 1
+.Os
+.Sh NAME
+.Nm find
+.Nd search for files
+.Sh SYNOPSIS
+.Nm
+.Op Ar path ...
+.Op Ar expression
+.Sh DESCRIPTION
+.Nm
+walks each
+.Ar path ,
+or the working directory, and prints every file and directory that matches all
+of the tests in
+.Ar expression .
+Symbolic links are not followed.
+.Bl -tag -width Ds
+.It Fl name Ar pattern
+The last part of the name matches the shell
+.Ar pattern ,
+with
+.Sq * ,
+.Sq \&?
+and
+.Sq [...] .
+.It Fl iname Ar pattern
+The same, ignoring case.
+.It Fl type Cm f | d | l
+A regular file, a directory or a symbolic link.
+.It Fl maxdepth Ar n
+Descend at most
+.Ar n
+levels below each
+.Ar path .
+.It Fl mindepth Ar n
+Do not print anything less than
+.Ar n
+levels down.
+.It Cm \&! Ar test , Fl not Ar test
+Negate the next
+.Fl name
+or
+.Fl iname .
+.It Fl print
+Accepted; printing is what
+.Nm
+does.
+.El
+.Pp
+Quote patterns so the shell does not expand them first.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ find ~ -name '*.txt' -type f
+.Dl $ find /Volumes/USB -maxdepth 1 ! -name '.*'
+.Sh SEE ALSO
+.Xr grep 1 ,
+.Xr ls 1 ,
+.Xr tree 1

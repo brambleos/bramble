@@ -1,0 +1,64 @@
+.Dd December 9, 2026
+.Dt WIFI 8
+.Os
+.Sh NAME
+.Nm wifi
+.Nd show, scan for, join and forget Wi-Fi networks
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm scan
+.Nm
+.Cm connect
+.Ar ssid
+.Op Ar password
+.Nm
+.Cm disconnect | known
+.Nm
+.Cm forget
+.Ar ssid
+.Sh DESCRIPTION
+.Nm
+controls the Raspberry Pi's built-in Wi-Fi.
+.Bl -tag -width Ds
+.It Cm status
+Print whether Wi-Fi is connected, the signal strength, the chip, its MAC
+address and firmware.
+This is the default.
+.It Cm scan
+List the networks in range with their signal, channel and security.
+.It Cm connect Ar ssid Op Ar password
+Join a network and wait until it is joined.
+A password has 8 to 63 characters, or is 64 hex digits; an open network needs
+none.
+WPA and WPA2 personal are supported; WEP and WPA3-only networks are not.
+Ctrl-C gives up.
+.It Cm disconnect
+Leave the network.
+.It Cm known
+List the remembered networks.
+.It Cm forget Ar ssid
+Stop remembering a network.
+.El
+.Pp
+Only root may connect, disconnect or forget.
+.Pp
+Networks that were joined are remembered, with a key made from the password
+rather than the password itself, and Bramble joins the strongest one in range
+when it starts.
+Once joined, the address comes from DHCP or from
+.Xr ifconfig 8 .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/networks.conf
+on the SD card: the remembered networks.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a usage error.
+.Sh EXAMPLES
+.Dl $ wifi scan
+.Dl $ wifi connect HomeNet 'correct horse battery'
+.Sh SEE ALSO
+.Xr ifconfig 8 ,
+.Xr ip 8

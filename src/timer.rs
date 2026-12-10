@@ -71,6 +71,7 @@ pub fn on_irq() {
     let period = PERIOD.load(Ordering::Relaxed);
     if period == 0 {
         unsafe { set_sysreg!(cntp_ctl_el0, 0) };
+        cpu::sevl();
         return;
     }
     let t = now();

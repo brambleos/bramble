@@ -1,0 +1,88 @@
+.Dd December 9, 2026
+.Dt SOCKETFILTERFW 8
+.Os
+.Sh NAME
+.Nm socketfilterfw
+.Nd show or change the firewall settings
+.Sh SYNOPSIS
+.Nm
+.Fl -getglobalstate | -getblockall | -getstealthmode | -listapps
+.Nm
+.Fl -setglobalstate | -setblockall | -setstealthmode
+.Cm on | off
+.Nm
+.Fl -add | -remove | -blockapp | -unblockapp | -getappblocked
+.Ar service
+.Sh DESCRIPTION
+.Nm
+shows and changes the same settings as System Settings \(-> Network \(->
+Firewall.
+The firewall is off until switched on.
+When on, it blocks incoming connections except to the services allowed in
+its list, which holds Remote Login (SSH) at first.
+Replies to connections this computer makes always get through, and so do
+DHCP, DHCPv6, neighbour discovery, router advertisements, Bonjour and,
+unless stealth mode is on, ping.
+.Pp
+A
+.Ar service
+is
+.Cm sshd ,
+which follows the port
+.Xr sshd 8
+uses, or a port with
+.Cm /tcp
+or
+.Cm /udp ,
+such as
+.Cm 8080/tcp
+.Pq TCP when neither is given .
+.Bl -tag -width Ds
+.It Fl -getglobalstate
+Say whether the firewall is on.
+.It Fl -setglobalstate Cm on | off
+Turn the firewall on or off.
+.It Fl -getblockall , Fl -setblockall Cm on | off
+Block all incoming connections, even to the services in the list.
+.It Fl -getstealthmode , Fl -setstealthmode Cm on | off
+In stealth mode this computer does not answer ping, or connection attempts
+to ports that nothing listens on, even allowed ones; blocked packets are
+dropped without a reply.
+Without it, a blocked TCP connection gets a reset and a blocked UDP packet an
+ICMP port unreachable message.
+.It Fl -listapps
+List the services and whether each may take incoming connections.
+.It Fl -add Ar service
+Add a service to the list, allowed.
+.It Fl -remove Ar service
+Take a service off the list.
+.It Fl -blockapp Ar service , Fl -unblockapp Ar service
+Block or allow incoming connections to a service in the list.
+.It Fl -getappblocked Ar service
+Say whether incoming connections to a service are blocked.
+.El
+.Pp
+Anyone can read the settings; only root can change them.
+They are kept in
+.Pa bramble/firewall.conf
+on the SD card.
+.Pp
+The firewall is the packet filter that
+.Xr pfctl 8
+controls: turning one on or off turns the other, and the settings become the
+rules of the anchor
+.Cm com.bramble.firewall ,
+which
+.Pa /etc/pf.conf
+calls.
+.Sh EXIT STATUS
+0 on success, 1 on failure.
+.Sh EXAMPLES
+.Dl # socketfilterfw --setglobalstate on
+.Dl # socketfilterfw --add 8080/tcp
+.Dl # socketfilterfw --setstealthmode on
+.Dl $ socketfilterfw --listapps
+.Sh SEE ALSO
+.Xr pf.conf 5 ,
+.Xr pfctl 8 ,
+.Xr sshd 8

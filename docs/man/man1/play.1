@@ -1,0 +1,32 @@
+.Dd December 9, 2026
+.Dt PLAY 1
+.Os
+.Sh NAME
+.Nm play ,
+.Nm afplay ,
+.Nm aplay
+.Nd play WAV sound files
+.Sh SYNOPSIS
+.Nm play
+.Op Fl q
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+plays each WAV
+.Ar file
+in turn on the sound output, printing its rate, channels, sample format and
+length first.
+Files with more than two channels play their first two.
+Ctrl-C stops.
+.Nm afplay
+and
+.Nm aplay
+are the same command.
+.Bl -tag -width Ds
+.It Fl q
+Do not print anything.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if a file could not be read or played, 130 if stopped.
+.Sh SEE ALSO
+.Xr sound 1

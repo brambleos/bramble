@@ -1,0 +1,192 @@
+.Dd December 9, 2026
+.Dt LAUNCHD.PLIST 5
+.Os
+.Sh NAME
+.Nm launchd.plist
+.Nd how a launchd job is described
+.Sh SYNOPSIS
+.Pa /System/Library/LaunchDaemons/ Ns Ar label Ns .plist
+.Pa /Library/LaunchDaemons/ Ns Ar label Ns .plist
+.Pa ~/Library/LaunchAgents/ Ns Ar label Ns .plist
+.Sh DESCRIPTION
+A job for
+.Xr launchd 8
+is a property list holding one dictionary, in XML or in the binary
+.Ql bplist00
+form; see
+.Xr plutil 1 .
+These keys are understood:
+.Bl -tag -width Ds
+.It Cm Label No (string)
+The job's name, unique in its domain, without
+.Sq /
+or spaces.
+Needed.
+.It Cm Program No (string)
+The program to run.
+An agent whose program is an app with windows, such as
+.Pa /System/Applications/calendar.app ,
+opens it on its user's desktop.
+.It Cm ProgramArguments No (array of strings)
+The program's arguments, the first being its name.
+Without
+.Cm Program
+the first is also the program.
+One of the two is needed.
+.It Cm RunAtLoad No (boolean)
+Start the job when it is loaded.
+.It Cm KeepAlive No (boolean or dictionary)
+.Cm true
+starts the job again whenever it ends.
+A dictionary with
+.Cm SuccessfulExit
+starts it again only when it exits 0
+.Pq Cm true
+or only when it does not
+.Pq Cm false ;
+with
+.Cm Crashed ,
+when it crashes, ending on SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT or
+SIGFPE
+.Pq Cm true ,
+or when it does not
+.Pq Cm false .
+A job with
+.Cm KeepAlive
+set to
+.Cm true
+or with
+.Cm SuccessfulExit
+also starts when it is loaded.
+.It Cm StartInterval No (integer)
+Start the job every so many seconds.
+.It Cm StartCalendarInterval No (dictionary or array of dictionaries)
+Start the job when the clock matches, as cron would, using any of
+.Cm Minute ,
+.Cm Hour ,
+.Cm Day ,
+.Cm Weekday
+(0 and 7 being Sunday) and
+.Cm Month .
+A key left out matches every value.
+Times are local, in the time zone set with
+.Xr systemsetup 8
+or System Settings.
+A time skipped when clocks go forward starts the job at the change; a time
+repeated when they go back starts it once, unless
+.Cm Hour
+is left out.
+.It Cm StandardInPath , StandardOutPath , StandardErrorPath No (string)
+Files for the standard input, output and error.
+Output is added to the end of the file.
+Output with no file goes to the system log.
+.It Cm WorkingDirectory No (string)
+The folder to start in, otherwise
+.Pa / .
+.It Cm EnvironmentVariables No (dictionary of strings)
+Added to the job's environment, which otherwise holds
+.Ev PATH ,
+.Ev HOME ,
+.Ev USER ,
+.Ev LOGNAME ,
+.Ev SHELL ,
+.Ev TMPDIR
+and
+.Ev XPC_SERVICE_NAME .
+.It Cm UserName , GroupName No (string)
+The user and group a daemon runs as, otherwise root.
+Agents always run as their user.
+.It Cm Umask No (integer or octal string)
+The job's file mode mask.
+.It Cm Disabled No (boolean)
+Do not load the job unless it is switched on with
+.Cm launchctl enable
+or loaded with
+.Cm launchctl load -F .
+.It Cm ThrottleInterval No (integer)
+Start the job again no sooner than this many seconds after its last start;
+10 unless set.
+.It Cm ExitTimeOut No (integer)
+Seconds between SIGTERM and SIGKILL when the job is stopped; 20 unless set.
+.It Cm DependsOn No (string or array of strings)
+Labels of jobs this job needs.
+Jobs loaded together start in that order, and at shutdown a job is stopped
+only once every job that names it has stopped.
+An agent may name a daemon, as
+.Cm system/ Ns Ar label
+or by its label alone.
+.It Cm LimitLoadToSessionType No (string or array of strings)
+For agents,
+.Cm Aqua
+alone means the agent opens windows: it waits for its user to log in to the
+desktop and is stopped when the user leaves it, while the user's other agents
+keep running for SSH and console logins.
+Other values, such as
+.Cm Background ,
+let the agent run for any login.
+.It Cm KeepAlive No (dictionary)
+.Cm OtherJobEnabled ,
+a dictionary of labels, is read as
+.Cm DependsOn
+for every label set to
+.Cm true .
+.El
+.Pp
+Other keys are ignored.
+.Sh EXAMPLES
+A daemon that runs a program at boot and keeps it running:
+.Bd -literal -offset indent
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.example.watch</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Packages/watch.app</string>
+        <string>--quiet</string>
+    </array>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/watch.log</string>
+</dict>
+</plist>
+.Ed
+.Pp
+Put it in
+.Pa /Library/LaunchDaemons
+and load it with
+.Dl # launchctl load -w /Library/LaunchDaemons/org.example.watch.plist
+.Pp
+A login item, as
+.Sy System Settings
+makes it in
+.Pa ~/Library/LaunchAgents
+when an app is added under
+.Sy Users & Groups , Login Items :
+.Bd -literal -offset indent
+<dict>
+    <key>Label</key>
+    <string>com.bramble.loginitem.calendar</string>
+    <key>Program</key>
+    <string>/System/Applications/calendar.app</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+.Ed
+.Sh SEE ALSO
+.Xr launchctl 1 ,
+.Xr log 1 ,
+.Xr plutil 1 ,
+.Xr launchd 8
+.Sh CAVEATS
+A job whose program is
+.Pa /bin/sh
+runs inside the kernel's shell; see
+.Xr launchd 8 .
+A daemon cannot open an app with windows; such a job is refused.

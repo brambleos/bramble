@@ -1,0 +1,24 @@
+.Dd December 9, 2026
+.Dt DIRNAME 1
+.Os
+.Sh NAME
+.Nm dirname
+.Nd strip the last part of a path
+.Sh SYNOPSIS
+.Nm
+.Ar name ...
+.Sh DESCRIPTION
+For each
+.Ar name ,
+.Nm
+prints everything before the last slash, without trailing slashes.
+A name with no slash gives
+.Pa \&. ,
+and a name directly under the root gives
+.Pa / .
+.Sh EXAMPLES
+.Dl $ dirname /usr/share/man/man1/ls.1
+.Dl /usr/share/man/man1
+.Sh SEE ALSO
+.Xr basename 1 ,
+.Xr realpath 1

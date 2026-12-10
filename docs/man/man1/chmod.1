@@ -1,0 +1,49 @@
+.Dd December 9, 2026
+.Dt CHMOD 1
+.Os
+.Sh NAME
+.Nm chmod
+.Nd change file modes
+.Sh SYNOPSIS
+.Nm
+.Op Fl R
+.Ar mode
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+sets the permission bits of each
+.Ar file .
+Only the owner and root may change them.
+A
+.Ar mode
+is an octal number such as
+.Ql 755 ,
+or a comma-separated list of clauses such as
+.Ql u+x
+or
+.Ql go-w,o=r :
+who
+.Pq Cm u , g , o , a ;
+an operator
+.Pq Cm + , - , = ;
+and permissions
+.Pq Cm r , w , x , X , s , t .
+.Cm X
+means execute only for directories and files that are already executable.
+With no
+.Sq who ,
+all three are meant.
+.Bl -tag -width Ds
+.It Fl R
+Change directories and everything in them.
+.El
+.Pp
+FAT and exFAT drives do not keep permissions.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ chmod 600 ~/.ssh/authorized_keys
+.Dl $ chmod -R go-rwx ~/private
+.Sh SEE ALSO
+.Xr ls 1 ,
+.Xr stat 1

@@ -332,7 +332,7 @@ user_exit:
     stack_bit = const STACK_BIT,
 );
 
-const STACK_BIT: u32 = 16;
+const STACK_BIT: u32 = 18;
 
 const KINDS: [&str; 16] = [
     "sync (EL1, SP0)",

@@ -1,0 +1,38 @@
+.Dd December 9, 2026
+.Dt COLUMN 1
+.Os
+.Sh NAME
+.Nm column
+.Nd columnate a list
+.Sh SYNOPSIS
+.Nm
+.Op Fl t
+.Op Fl s Ar seps
+.Op Ar file ...
+.Sh DESCRIPTION
+With
+.Fl t ,
+.Nm
+splits each line of each
+.Ar file ,
+or of the standard input, into fields and lines the fields up in columns two
+spaces apart.
+Without
+.Fl t
+the input is copied unchanged.
+.Bl -tag -width Ds
+.It Fl t
+Make a table.
+.It Fl s Ar seps
+Split fields at any character of
+.Ar seps
+instead of spaces and tabs.
+Runs of separators count as one.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ column -t -s: /etc/passwd
+.Sh SEE ALSO
+.Xr cut 1 ,
+.Xr paste 1

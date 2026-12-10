@@ -1,0 +1,53 @@
+.Dd December 9, 2026
+.Dt SMBUTIL 1
+.Os
+.Sh NAME
+.Nm smbutil
+.Nd list the shares of an SMB server, or the shares in use
+.Sh SYNOPSIS
+.Nm
+.Cm view
+.Op Fl AgN
+.Sm off
+.No // Oo Ar user Oo : Ar password Oc @ Oc
+.Ar server Op : Ar port
+.Sm on
+.Nm
+.Cm statshares Fl a
+.Nm
+.Cm lookup
+.Ar name
+.Sh DESCRIPTION
+.Bl -tag -width Ds
+.It Cm view
+List every share on
+.Ar server
+with its type and comment.
+With a
+.Ar user
+and no
+.Ar password ,
+the keychain is used or the password is asked for.
+.Fl g
+or
+.Fl A
+logs in as a guest;
+.Fl N
+does not ask for a password.
+.It Cm statshares
+List the network shares mounted now, with their kind, whether the server can be
+reached, the login and the server.
+.It Cm lookup
+Print the IPv4 address of
+.Ar name ,
+using multicast DNS for names ending in
+.Ql .local .
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ smbutil view //alice@nas.local
+.Sh SEE ALSO
+.Xr keychain 1 ,
+.Xr open 1 ,
+.Xr mount_smbfs 8

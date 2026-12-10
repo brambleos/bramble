@@ -4,7 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::commands::{Ctx, Out, opts, usage_error, write_file};
-use crate::net::{self, Error, Info, Ip, Tcp, dns, show};
+use crate::net::{self, Error, Info, Ip, Ip6, Tcp, dns, ipv6, show, show_any};
 use crate::{print, println, timer};
 
 const CONNECT_US: u64 = 15_000_000;
@@ -15,6 +15,7 @@ const FILE_MAX: usize = 64 << 20;
 const CHUNK: usize = 16 << 10;
 const PING_LINGER_US: u64 = 2_000_000;
 const PING_MAX: usize = 1472;
+const PING6_MAX: usize = 1452;
 
 type Fail = (i32, String);
 
@@ -48,26 +49,52 @@ fn broadcast(ip: Ip, prefix: u8) -> Ip {
     (u32::from_be_bytes(ip) | !mask(prefix)).to_be_bytes()
 }
 
-fn pick(cmd: &str, names: &[String]) -> Option<Vec<Info>> {
-    let all = net::interfaces();
-    if all.is_empty() {
-        println!("{cmd}: no network devices");
-        return None;
+fn left(s: Option<u64>) -> String {
+    s.map_or_else(|| String::from("forever"), |n| format!("{n}sec"))
+}
+
+fn scopeid(a: &Ip6) -> &'static str {
+    match ipv6::scope_name(a) {
+        "link" => "0x20<link>",
+        "site" => "0x40<site>",
+        "host" => "0x10<host>",
+        _ => "0x0<global>",
     }
-    if let Some(n) = names.iter().find(|n| !all.iter().any(|f| f.name == **n)) {
+}
+
+fn v6_first(f: &Info) -> Vec<&net::Addr6> {
+    let mut v: Vec<&net::Addr6> = f.addrs6.iter().collect();
+    v.sort_by_key(|a| ipv6::link_local(&a.ip));
+    v
+}
+
+fn pick(cmd: &str, names: &[String]) -> Option<(Vec<Info>, bool)> {
+    let all = net::interfaces();
+    if let Some(n) = names.iter().find(|n| *n != "lo" && !all.iter().any(|f| f.name == **n)) {
         println!("{cmd}: {n}: device not found");
         return None;
     }
-    Some(all.into_iter().filter(|f| names.is_empty() || names.contains(&f.name)).collect())
+    let lo = names.is_empty() || names.iter().any(|n| n == "lo");
+    Some((all.into_iter().filter(|f| names.is_empty() || names.contains(&f.name)).collect(), lo))
+}
+
+fn loopback_ip(n: usize, kind: u8, v4: bool, v6: bool) -> String {
+    let mut s = format!("{n}: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 state UNKNOWN\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n");
+    if kind == 0 && v4 {
+        s += "    inet 127.0.0.1/8 scope host lo\n       valid_lft forever\n";
+    }
+    if kind == 0 && v6 {
+        s += "    inet6 ::1/128 scope host\n       valid_lft forever preferred_lft forever\n";
+    }
+    s
 }
 
 pub fn ifconfig(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
     let Some(o) = opts("ifconfig", a, "a", "") else { return 1 };
     if o.ops.len() > 1 {
-        println!("ifconfig: changing settings is not supported; addresses come from DHCP");
-        return 1;
+        return set_address(ctx, &o.ops, out);
     }
-    let Some(list) = pick("ifconfig", &o.ops) else { return 1 };
+    let Some((list, lo)) = pick("ifconfig", &o.ops) else { return 1 };
     let mut s = String::new();
     for f in list {
         let flags = if f.up { "UP,BROADCAST,RUNNING" } else { "BROADCAST" };
@@ -75,16 +102,115 @@ pub fn ifconfig(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Ou
         if let Some((ip, p)) = f.addr {
             s += &format!("        inet {}  netmask {}  broadcast {}\n", show(ip), show(mask(p).to_be_bytes()), show(broadcast(ip, p)));
         }
+        for a in v6_first(&f) {
+            let state = if a.state == ipv6::State::Preferred { String::new() } else { format!("  {}", a.state.name()) };
+            s += &format!("        inet6 {}  prefixlen {}  scopeid {}{state}\n", ipv6::show(a.ip), a.prefix, scopeid(&a.ip));
+        }
+        match &f.manual {
+            Some(m) => {
+                s += "        config manual";
+                if let Some(g) = m.gateway {
+                    s += &format!("  gateway {}", show(g));
+                }
+                if !m.dns.is_empty() {
+                    s += &format!("  dns {}", m.dns.iter().map(|d| show(*d)).collect::<Vec<_>>().join(","));
+                }
+                s += "\n";
+            }
+            None => s += &format!("        config dhcp ({})\n", f.dhcp),
+        }
         s += &format!("        ether {}\n", mac(f.mac));
+        if let Some(l) = &f.speed {
+            s += &format!("        media {}\n", net::link_text(l));
+        }
         s += &format!("        RX packets {}  bytes {}\n", f.stats.rx_packets, f.stats.rx_bytes);
         s += &format!("        TX packets {}  bytes {}  dropped {}\n\n", f.stats.tx_packets, f.stats.tx_bytes, f.stats.dropped);
+    }
+    if lo {
+        s += "lo: flags=<UP,LOOPBACK,RUNNING>  mtu 65536\n        inet 127.0.0.1  netmask 255.0.0.0\n        inet6 ::1  prefixlen 128  scopeid 0x10<host>\n        loop (Local Loopback)\n\n";
     }
     ctx.emit(out, s.as_bytes());
     ctx.end(0)
 }
 
+fn set_address(ctx: &mut Ctx, ops: &[String], out: &mut Out) -> i32 {
+    let name = ops[0].as_str();
+    if !ctx.user.is_admin() {
+        println!("ifconfig: only an administrator can change network settings");
+        return 1;
+    }
+    if !net::valid_name(name) {
+        println!("ifconfig: {name}: not a network device name");
+        return 1;
+    }
+    let manual = if ops.len() == 2 && ops[1] == "dhcp" {
+        None
+    } else {
+        let Some((ip, mut prefix)) = net::parse_cidr(&ops[1]) else {
+            println!("ifconfig: {}: not an IPv4 address (like 192.168.1.50/24)", ops[1]);
+            return 1;
+        };
+        let (mut gateway, mut dns) = (None, Vec::new());
+        let mut rest = ops[2..].iter();
+        while let Some(key) = rest.next() {
+            let Some(value) = rest.next() else {
+                println!("ifconfig: {key} needs a value");
+                return 1;
+            };
+            match key.as_str() {
+                "netmask" | "mask" => match net::parse_ip(value).and_then(net::mask_prefix) {
+                    Some(p) => prefix = p,
+                    None => {
+                        println!("ifconfig: {value}: not a subnet mask (like 255.255.255.0)");
+                        return 1;
+                    }
+                },
+                "gateway" | "gw" | "router" => match net::parse_ip(value) {
+                    Some(g) => gateway = Some(g),
+                    None => {
+                        println!("ifconfig: {value}: not an IPv4 address");
+                        return 1;
+                    }
+                },
+                "dns" | "nameserver" => {
+                    for d in value.split(',').filter(|d| !d.is_empty()) {
+                        match net::parse_ip(d) {
+                            Some(ip) => dns.push(ip),
+                            None => {
+                                println!("ifconfig: {d}: not an IPv4 address");
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    usage_error("ifconfig", "expected netmask, gateway or dns after the address");
+                    return 1;
+                }
+            }
+        }
+        Some(net::Manual { ip, prefix, gateway, dns })
+    };
+    let text = match &manual {
+        Some(m) => format!("{name}: fixed address {}/{}{}{}", show(m.ip), m.prefix, m.gateway.map_or(String::new(), |g| format!(" via {}", show(g))), if m.dns.is_empty() { String::new() } else { format!(", DNS {}", m.dns.iter().map(|d| show(*d)).collect::<Vec<_>>().join(", ")) }),
+        None => format!("{name}: using DHCP"),
+    };
+    match net::configure(name, manual, true) {
+        Ok(saved) => {
+            let tail = if saved { "saved for the next start" } else { "not saved: no writable SD card" };
+            ctx.emit(out, format!("{text}; {tail}\n").as_bytes());
+            ctx.end(0)
+        }
+        Err(e) => {
+            println!("ifconfig: {e}");
+            1
+        }
+    }
+}
+
 pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
-    let Some(o) = opts("ip", a, "4", "") else { return 1 };
+    let Some(o) = opts("ip", a, "46", "") else { return 1 };
+    let (v4, v6) = (!o.has('6'), !o.has('4'));
     let what = o.ops.first().map_or("", String::as_str);
     let rest = o.ops.get(1..).unwrap_or(&[]);
     let names: Vec<String> = match rest {
@@ -93,7 +219,7 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
         [s, d, n] if matches!(s.as_str(), "show" | "list" | "ls") && d == "dev" => alloc::vec![n.clone()],
         [d, n] if d == "dev" => alloc::vec![n.clone()],
         _ => {
-            println!("ip: only 'show' is supported; addresses come from DHCP");
+            println!("ip: only 'show' is supported; use ifconfig DEVICE ADDRESS/PREFIX or ifconfig DEVICE dhcp to change an address");
             return 1;
         }
     };
@@ -106,12 +232,27 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
             return 1;
         }
     };
-    let Some(list) = pick("ip", &names) else { return 1 };
+    let Some((list, lo)) = pick("ip", &names) else { return 1 };
     let mut s = String::new();
+    if lo && kind != 2 {
+        s += &loopback_ip(1, kind, v4, v6);
+    }
     for (i, f) in list.iter().enumerate() {
+        if kind == 2 && o.has('6') {
+            for (p, len, until) in &f.prefixes6 {
+                s += &format!("{}/{len} dev {} proto ra expires {}\n", ipv6::show(*p), f.name, left(*until));
+            }
+            if f.addrs6.iter().any(|a| ipv6::link_local(&a.ip) && a.state.usable()) {
+                s += &format!("fe80::/64 dev {} proto kernel\n", f.name);
+            }
+            for (r, until) in &f.routers6 {
+                s += &format!("default via {} dev {} proto ra expires {}\n", ipv6::show(*r), f.name, left(*until));
+            }
+            continue;
+        }
         if kind == 2 {
             if let (Some(gw), Some((ip, _))) = (f.gateway, f.addr) {
-                s += &format!("default via {} dev {} proto dhcp src {}\n", show(gw), f.name, show(ip));
+                s += &format!("default via {} dev {} proto {} src {}\n", show(gw), f.name, if f.manual.is_some() { "static" } else { "dhcp" }, show(ip));
             }
             if let Some((ip, p)) = f.addr {
                 s += &format!("{}/{p} dev {} proto kernel scope link src {}\n", show(net_of(ip, p)), f.name, show(ip));
@@ -119,14 +260,14 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
             continue;
         }
         let (flags, state) = if f.up { ("BROADCAST,UP,LOWER_UP", "UP") } else { ("BROADCAST,NO-CARRIER", "DOWN") };
-        s += &format!("{}: {}: <{flags}> mtu 1500 state {state}\n", i + 1, f.name);
+        s += &format!("{}: {}: <{flags}> mtu 1500 state {state}\n", i + 1 + lo as usize, f.name);
         s += &format!("    link/ether {} brd ff:ff:ff:ff:ff:ff\n", mac(f.mac));
         if kind == 1 {
             continue;
         }
-        match f.addr {
+        match f.addr.filter(|_| v4) {
             Some((ip, p)) => {
-                s += &format!("    inet {}/{p} brd {} scope global dynamic {}\n", show(ip), show(broadcast(ip, p)), f.name);
+                s += &format!("    inet {}/{p} brd {} scope global {}{}\n", show(ip), show(broadcast(ip, p)), if f.manual.is_some() { "" } else { "dynamic " }, f.name);
                 match f.lease_left_s {
                     Some(left) => s += &format!("       valid_lft {left}sec\n"),
                     None => s += "       valid_lft forever\n",
@@ -135,16 +276,45 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
                     s += &format!("       dns {}\n", f.dns.iter().map(|d| show(*d)).collect::<Vec<_>>().join(" "));
                 }
             }
-            None if f.up => s += &format!("    dhcp: {}\n", f.dhcp),
+            None if f.up && v4 => s += &format!("    dhcp: {}\n", f.dhcp),
             None => {}
+        }
+        for a in v6_first(f).into_iter().filter(|_| v6) {
+            let mut flags = String::new();
+            if a.auto {
+                flags += " dynamic";
+            }
+            if a.state != ipv6::State::Preferred {
+                flags += " ";
+                flags += a.state.name();
+            }
+            s += &format!("    inet6 {}/{} scope {}{flags}\n", ipv6::show(a.ip), a.prefix, ipv6::scope_name(&a.ip));
+            s += &format!("       valid_lft {} preferred_lft {}\n", left(a.valid_s), left(a.preferred_s));
+        }
+        if v6 && !f.dns6.is_empty() {
+            s += &format!("       dns6 {}\n", f.dns6.iter().map(|d| ipv6::show(*d)).collect::<Vec<_>>().join(" "));
         }
     }
     ctx.emit(out, s.as_bytes());
     ctx.end(0)
 }
 
-fn lookup(ctx: &mut Ctx, cmd: &str, host: &str) -> Option<Ip> {
-    match dns::resolve(host, &mut |t| wait(ctx, t)) {
+fn find(ctx: &mut Ctx, host: &str, family: u8) -> Result<(Ip6, u32), Error> {
+    if let Some((ip, scope)) = net::parse_any(host) {
+        return match (family, ipv6::v4(&ip).is_some()) {
+            (4, false) | (6, true) => Err(Error::NotFound),
+            _ => Ok((ip, scope)),
+        };
+    }
+    let first = if family == 6 { dns::AAAA } else { dns::A };
+    match dns::lookup(host, first, &mut |t| wait(ctx, t)) {
+        Err(Error::NotFound) if family == 0 => dns::lookup(host, dns::AAAA, &mut |t| wait(ctx, t)).map(|ip| (ip, 0)),
+        r => r.map(|ip| (ip, 0)),
+    }
+}
+
+fn lookup(ctx: &mut Ctx, cmd: &str, host: &str, family: u8) -> Option<(Ip6, u32)> {
+    match find(ctx, host, family) {
         Ok(ip) => Some(ip),
         Err(Error::Interrupted) => None,
         Err(e) => {
@@ -154,8 +324,15 @@ fn lookup(ctx: &mut Ctx, cmd: &str, host: &str) -> Option<Ip> {
     }
 }
 
+pub fn ping6(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
+    let mut args = alloc::vec![String::from("-6")];
+    args.extend_from_slice(a);
+    ping(ctx, &args, input, out)
+}
+
 pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
-    let Some(o) = opts("ping", a, "", "cs") else { return 1 };
+    let Some(o) = opts("ping", a, "46", "cs") else { return 1 };
+    let family = if o.has('6') { 6 } else if o.has('4') { 4 } else { 0 };
     let count = match o.get('c').map(str::parse::<u32>) {
         None => None,
         Some(Ok(n)) if n > 0 => Some(n),
@@ -176,8 +353,14 @@ pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
         usage_error("ping", "expected one host");
         return 1;
     };
-    let Some(ip) = lookup(ctx, "ping", host) else { return ctx.end(2) };
-    if !ctx.emit(out, format!("PING {host} ({}) {size}({}) bytes of data.\n", show(ip), size + 28).as_bytes()) {
+    let Some((ip, scope)) = lookup(ctx, "ping", host, family) else { return ctx.end(2) };
+    let v4 = ipv6::v4(&ip).is_some();
+    if !v4 && size > PING6_MAX {
+        usage_error("ping", &format!("packet size must be 0 to {PING6_MAX} over IPv6"));
+        return 1;
+    }
+    let header = if v4 { 28 } else { 48 };
+    if !ctx.emit(out, format!("PING {host} ({}) {size}({}) bytes of data.\n", show_any(ip), size + header).as_bytes()) {
         return ctx.end(1);
     }
     let id = net::random() as u16;
@@ -193,7 +376,7 @@ pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
         let more = count.is_none_or(|c| tx < c);
         if more && now >= next {
             seq = seq.wrapping_add(1);
-            if let Err(e) = net::ping(ip, id, seq, size) {
+            if let Err(e) = net::ping6(ip, scope, id, seq, size) {
                 println!("ping: {}", e.text());
             }
             tx += 1;
@@ -209,7 +392,7 @@ pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
             sent.remove(k);
             rx += 1;
             (lo, hi, sum) = (lo.min(us), hi.max(us), sum + us);
-            let line = format!("{} bytes from {}: icmp_seq={} ttl={} time={}.{:03} ms\n", e.len, show(e.from), e.seq, e.ttl, us / 1000, us % 1000);
+            let line = format!("{} bytes from {}: icmp_seq={} ttl={} time={}.{:03} ms\n", e.len, show_any(e.from), e.seq, e.ttl, us / 1000, us % 1000);
             ctx.emit(out, line.as_bytes());
         }
         let more = count.is_none_or(|c| tx < c);
@@ -234,18 +417,46 @@ pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
 }
 
 pub fn host(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
-    let Some(o) = opts("host", a, "", "") else { return 1 };
+    let Some(o) = opts("host", a, "", "t") else { return 1 };
     let [name] = o.ops.as_slice() else {
         usage_error("host", "expected one name");
         return 1;
     };
-    if net::parse_ip(name).is_some() {
+    let kinds: &[u16] = match o.get('t').map(str::to_ascii_uppercase).as_deref() {
+        None => &[dns::A, dns::AAAA],
+        Some("A") => &[dns::A],
+        Some("AAAA") => &[dns::AAAA],
+        Some(t) => {
+            usage_error("host", &format!("record type {t} is not supported (use A or AAAA)"));
+            return 1;
+        }
+    };
+    if net::parse_any(name).is_some() {
         println!("host: reverse lookups are not supported yet");
         return 1;
     }
-    match dns::resolve(name, &mut |t| wait(ctx, t)) {
-        Ok(ip) => {
-            ctx.emit(out, format!("{name} has address {}\n", show(ip)).as_bytes());
+    let mut found = String::new();
+    let mut first = None;
+    for &kind in kinds {
+        match dns::lookup(name, kind, &mut |t| wait(ctx, t)) {
+            Ok(ip) if kind == dns::A => found += &format!("{name} has address {}\n", show_any(ip)),
+            Ok(ip) => found += &format!("{name} has IPv6 address {}\n", ipv6::show(ip)),
+            Err(Error::NotFound) => {
+                first.get_or_insert(Error::NotFound);
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+                break;
+            }
+        }
+    }
+    if first == Some(Error::Interrupted) {
+        return ctx.end(1);
+    }
+    let result = if found.is_empty() { Err(first.unwrap_or(Error::NotFound)) } else { Ok(found) };
+    match result {
+        Ok(text) => {
+            ctx.emit(out, text.as_bytes());
             ctx.end(0)
         }
         Err(Error::Interrupted) => ctx.end(1),
@@ -272,11 +483,16 @@ struct Url {
 }
 
 impl Url {
-    fn text(&self) -> String {
+    fn authority(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         match self.port {
-            80 => format!("http://{}{}", self.host, self.path),
-            p => format!("http://{}:{p}{}", self.host, self.path),
+            80 => host,
+            p => format!("{host}:{p}"),
         }
+    }
+
+    fn text(&self) -> String {
+        format!("http://{}{}", self.authority(), self.path)
     }
 }
 
@@ -301,12 +517,24 @@ fn parse_url(s: &str) -> Result<Url, Fail> {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.contains('@') || authority.starts_with('[') {
+    if authority.contains('@') {
         return Err(bad_url(s));
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| bad_url(s))?),
-        None => (authority, 80),
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (h, after) = rest.split_once(']').ok_or_else(|| bad_url(s))?;
+            if net::parse_any(h).is_none_or(|(ip, _)| ipv6::v4(&ip).is_some()) {
+                return Err(bad_url(s));
+            }
+            match after {
+                "" => (h, 80),
+                p => (h, p.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).ok_or_else(|| bad_url(s))?),
+            }
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| bad_url(s))?),
+            None => (authority, 80),
+        },
     };
     if host.is_empty() || path.bytes().any(|b| b <= b' ') {
         return Err(bad_url(s));
@@ -405,18 +633,18 @@ fn read_head(ctx: &mut Ctx, conn: &Tcp, url: &Url) -> Result<(Head, Vec<u8>), Fa
     }
 }
 
-fn open(ctx: &mut Ctx, start: &str, agent: &str, verbose: bool) -> Result<(Tcp, Head, Vec<u8>), Fail> {
+fn open(ctx: &mut Ctx, start: &str, agent: &str, verbose: bool, follow: bool) -> Result<(Tcp, Head, Vec<u8>), Fail> {
     let mut url = parse_url(start)?;
     for _ in 0..=REDIRECTS {
-        let ip = match dns::resolve(&url.host, &mut |t| wait(ctx, t)) {
-            Ok(ip) => ip,
+        let (ip, scope) = match find(ctx, &url.host, 0) {
+            Ok(a) => a,
             Err(Error::Interrupted) => return Err((130, String::new())),
             Err(e) => return Err((6, format!("could not resolve host {}: {}", url.host, e.text()))),
         };
         if verbose {
-            print!("Connecting to {} ({}):{}... ", url.host, show(ip), url.port);
+            print!("Connecting to {} ({}):{}... ", url.host, show_any(ip), url.port);
         }
-        let conn = match Tcp::connect(ip, url.port, CONNECT_US, &mut |t| wait(ctx, t)) {
+        let conn = match Tcp::connect6(ip, scope, url.port, CONNECT_US, &mut |t| wait(ctx, t)) {
             Ok(c) => c,
             Err(Error::Interrupted) => return Err((130, String::new())),
             Err(e) => {
@@ -429,14 +657,14 @@ fn open(ctx: &mut Ctx, start: &str, agent: &str, verbose: bool) -> Result<(Tcp, 
         if verbose {
             println!("connected.");
         }
-        let host = if url.port == 80 { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
+        let host = url.authority();
         let req = format!("GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nAccept: */*\r\nConnection: close\r\n\r\n", url.path);
         conn.write_all(req.as_bytes(), IO_US, &mut |t| wait(ctx, t)).map_err(io_fail)?;
         let (head, rest) = read_head(ctx, &conn, &url)?;
         if verbose {
             println!("HTTP request sent, awaiting response... {} {}", head.status, head.reason);
         }
-        if let (301 | 302 | 303 | 307 | 308, Some(loc)) = (head.status, &head.location) {
+        if let (301 | 302 | 303 | 307 | 308, Some(loc), true) = (head.status, &head.location, follow) {
             url = join(&url, loc)?;
             if verbose {
                 println!("Location: {} [following]", url.text());
@@ -568,7 +796,11 @@ fn body(ctx: &mut Ctx, conn: &Tcp, head: &Head, mut data: Vec<u8>, sink: Sink) -
 }
 
 pub fn fetch(ctx: &mut Ctx, url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let (conn, head, rest) = open(ctx, url, "pkg/1 (Bramble)", false).map_err(|(code, msg)| if code == 130 { String::from("interrupted") } else { msg })?;
+    fetch_seen(ctx, url, max, &mut |_| {})
+}
+
+pub fn fetch_seen(ctx: &mut Ctx, url: &str, max: usize, seen: &mut dyn FnMut(usize)) -> Result<Vec<u8>, String> {
+    let (conn, head, rest) = open(ctx, url, "pkg/1 (Bramble)", false, true).map_err(|(code, msg)| if code == 130 { String::from("interrupted") } else { msg })?;
     if !(200..300).contains(&head.status) {
         return Err(format!("{} answered {} {}", head.url.text(), head.status, head.reason));
     }
@@ -581,11 +813,38 @@ pub fn fetch(ctx: &mut Ctx, url: &str, max: usize) -> Result<Vec<u8>, String> {
             return Err((23, String::from("the download is larger than expected")));
         }
         data.extend_from_slice(d);
+        seen(data.len());
         Ok(())
     });
     drop(conn);
     match result {
         Ok(_) => Ok(data),
+        Err((130, _)) => Err(String::from("interrupted")),
+        Err((_, msg)) => Err(msg),
+    }
+}
+
+pub type Feed<'a> = &'a mut dyn FnMut(&mut Ctx, &[u8]) -> Result<(), String>;
+
+pub fn fetch_into(ctx: &mut Ctx, url: &str, max: u64, sink: Feed) -> Result<u64, String> {
+    let (conn, head, rest) = open(ctx, url, "softwareupdate/1 (Bramble)", false, true).map_err(|(code, msg)| if code == 130 { String::from("interrupted") } else { msg })?;
+    if !(200..300).contains(&head.status) {
+        return Err(format!("{} answered {} {}", head.url.text(), head.status, head.reason));
+    }
+    if head.length.is_some_and(|n| n > max) {
+        return Err(format!("{} is larger than expected", head.url.text()));
+    }
+    let mut got = 0u64;
+    let result = body(ctx, &conn, &head, rest, &mut |ctx, d| {
+        got += d.len() as u64;
+        if got > max {
+            return Err((23, String::from("the download is larger than expected")));
+        }
+        sink(ctx, d).map_err(|m| (23, m))
+    });
+    drop(conn);
+    match result {
+        Ok(n) => Ok(n),
         Err((130, _)) => Err(String::from("interrupted")),
         Err((_, msg)) => Err(msg),
     }
@@ -625,7 +884,7 @@ pub fn wget(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
     };
     let verbose = !o.has('q');
     let start = timer::now();
-    let (conn, head, rest) = match open(ctx, url, "Wget/1.21 (Bramble)", verbose) {
+    let (conn, head, rest) = match open(ctx, url, "Wget/1.21 (Bramble)", verbose, true) {
         Ok(v) => v,
         Err((code, msg)) => {
             if !msg.is_empty() {
@@ -677,13 +936,14 @@ pub fn curl(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
         usage_error("curl", "expected one URL");
         return 2;
     };
+    let quiet = o.has('s') && !o.has('S');
     let fail = |ctx: &mut Ctx, (code, msg): Fail| {
-        if !msg.is_empty() {
+        if !msg.is_empty() && !quiet {
             println!("curl: ({code}) {msg}");
         }
         ctx.end(code)
     };
-    let (conn, head, rest) = match open(ctx, url, "curl/8.5 (Bramble)", false) {
+    let (conn, head, rest) = match open(ctx, url, "curl/8.5 (Bramble)", false, o.has('L')) {
         Ok(v) => v,
         Err(f) => return fail(ctx, f),
     };
@@ -715,6 +975,10 @@ pub fn timesync(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Ou
             return 1;
         }
     };
+    if !ctx.user.is_admin() {
+        println!("timesync: cannot set date: Operation not permitted");
+        return 1;
+    }
     match net::sntp::sync(&server, &mut |t| wait(ctx, t)) {
         Ok((t, shift, ip)) => {
             let c = crate::clock::civil(t);

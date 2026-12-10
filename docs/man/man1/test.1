@@ -1,0 +1,107 @@
+.Dd December 9, 2026
+.Dt TEST 1
+.Os
+.Sh NAME
+.Nm test ,
+.Nm \&[
+.Nd check files and compare values
+.Sh SYNOPSIS
+.Nm test
+.Ar expression
+.Nm \&[
+.Ar expression
+.Cm \&]
+.Sh DESCRIPTION
+.Nm
+evaluates
+.Ar expression
+and exits 0 if it is true and 1 if it is false.
+The
+.Nm \&[
+form is the same, with a closing
+.Cm \&]
+as its last argument.
+An empty expression is false, and a single string is true unless it is empty.
+.Pp
+File tests, true when
+.Ar file
+exists and:
+.Bl -tag -width "-L file" -compact
+.It Fl e Ar file
+exists at all
+.It Fl f Ar file
+is a regular file
+.It Fl d Ar file
+is a directory
+.It Fl L Ar file
+is a symbolic link (also
+.Fl h )
+.It Fl p Ar file
+is a named pipe
+.It Fl S Ar file
+is a socket
+.It Fl c Ar file
+is a device such as
+.Pa /dev/null
+.It Fl s Ar file
+is not a directory and is not empty
+.It Fl r Ar file
+is readable by the user
+.It Fl w Ar file
+is writable by the user
+.It Fl x Ar file
+is executable (or searchable) by the user
+.El
+.Pp
+String and number tests:
+.Bl -tag -width "s1 -eq n2" -compact
+.It Fl z Ar s
+.Ar s
+is empty
+.It Fl n Ar s
+.Ar s
+is not empty
+.It Ar s1 Cm = Ar s2
+the strings are equal (also
+.Cm == )
+.It Ar s1 Cm != Ar s2
+the strings differ
+.It Ar s1 Cm < Ar s2
+.Ar s1
+sorts before
+.Ar s2
+.It Ar s1 Cm > Ar s2
+.Ar s1
+sorts after
+.Ar s2
+.It Ar n1 Fl eq Ar n2
+the integers are equal; likewise
+.Fl ne , lt , le , gt
+and
+.Fl ge
+.El
+.Pp
+.Cm \&!
+negates the term after it,
+.Cm \&( No and Cm \&)
+group a term,
+.Fl a
+joins terms with
+.Sq and
+and
+.Fl o
+with
+.Sq or ;
+.Fl a
+binds more tightly.
+.Sh EXIT STATUS
+0 when the expression is true, 1 when it is false and 2 when it cannot be
+understood, for example a missing
+.Cm \&]
+or a number that is not an integer.
+.Sh EXAMPLES
+.Dl $ test -d /Volumes/USB && echo plugged in
+.Dl $ [ \(dq$USER\(dq = root ] || echo not root
+.Sh SEE ALSO
+.Xr expr 1 ,
+.Xr sh 1

@@ -1,0 +1,62 @@
+.Dd December 9, 2026
+.Dt SUDO 8
+.Os
+.Sh NAME
+.Nm sudo
+.Nd run a command as root with your own password
+.Sh SYNOPSIS
+.Nm
+.Op Fl k
+.Op Fl u Ar user
+.Ar command
+.Op Ar argument ...
+.Nm
+.Fl v | Fl l | Fl k
+.Sh DESCRIPTION
+.Nm
+asks for your own password and runs
+.Ar command ,
+a built-in command or an app, as root or as
+.Ar user .
+You must be root or in the admin group; see
+.Xr usermod 8 .
+After a correct password,
+.Nm
+does not ask again in the same shell for five minutes.
+After three wrong passwords it gives up.
+.Pp
+The command sees
+.Ev USER ,
+.Ev LOGNAME
+and
+.Ev HOME
+of the user it runs as, and
+.Ev SUDO_USER ,
+.Ev SUDO_UID
+and
+.Ev SUDO_GID
+of the user who ran
+.Nm .
+.Bl -tag -width Ds
+.It Fl u Ar user
+Run the command as
+.Ar user
+instead of root.
+.It Fl k
+Forget the password first, so it is asked for again.
+.It Fl v
+Ask for the password without running anything.
+.It Fl l
+Say whether you may use
+.Nm .
+.El
+.Sh EXIT STATUS
+The status of
+.Ar command ,
+or 1 if it was not run.
+.Sh EXAMPLES
+.Dl $ sudo pkg install git
+.Dl $ sudo -u alice ls /home/alice
+.Sh SEE ALSO
+.Xr passwd 1 ,
+.Xr usermod 8

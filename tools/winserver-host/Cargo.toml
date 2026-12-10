@@ -1,0 +1,14 @@
+[package]
+name = "winserver-host"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+qemu = []
+gpu-sim = []
+
+[dependencies]
+bramble-draw = { path = "../../sdk/crates/bramble-draw" }

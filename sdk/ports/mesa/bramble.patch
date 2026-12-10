@@ -1,0 +1,63 @@
+--- a/src/egl/main/egldisplay.c
++++ b/src/egl/main/egldisplay.c
+@@ -84,6 +84,7 @@
+    {_EGL_PLATFORM_SURFACELESS, "surfaceless"},
+    {_EGL_PLATFORM_DEVICE, "device"},
+    {_EGL_PLATFORM_WINDOWS, "windows"},
++   {_EGL_PLATFORM_BRAMBLE, "bramble"},
+ };
+ 
+ /**
+--- a/src/egl/main/egldisplay.h
++++ b/src/egl/main/egldisplay.h
+@@ -55,6 +55,7 @@
+    _EGL_PLATFORM_SURFACELESS,
+    _EGL_PLATFORM_DEVICE,
+    _EGL_PLATFORM_WINDOWS,
++   _EGL_PLATFORM_BRAMBLE,
+ 
+    _EGL_NUM_PLATFORMS,
+    _EGL_INVALID_PLATFORM = -1
+--- a/src/gallium/drivers/softpipe/sp_context.c
++++ b/src/gallium/drivers/softpipe/sp_context.c
+@@ -186,7 +186,7 @@
+ {
+    struct softpipe_screen *sp_screen = softpipe_screen(screen);
+    struct softpipe_context *softpipe = CALLOC_STRUCT(softpipe_context);
+-   uint i, sh;
++   uint i;
+ 
+    util_init_math();
+ 
+@@ -239,15 +239,6 @@
+    for (i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
+       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
+    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
+-
+-   /* Allocate texture caches */
+-   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+-         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
+-         if (!softpipe->tex_cache[sh][i])
+-            goto fail;
+-      }
+-   }
+ 
+    softpipe->fs_machine = tgsi_exec_machine_create(MESA_SHADER_FRAGMENT);
+ 
+--- a/src/gallium/drivers/softpipe/sp_state_sampler.c
++++ b/src/gallium/drivers/softpipe/sp_state_sampler.c
+@@ -111,6 +111,13 @@
+ 
+    draw_flush(softpipe->draw);
+ 
++   for (i = 0; i < start + num + unbind_num_trailing_slots; i++) {
++      if (!softpipe->tex_cache[shader][i])
++         softpipe->tex_cache[shader][i] = sp_create_tex_tile_cache(pipe);
++      if (!softpipe->tex_cache[shader][i])
++         return;
++   }
++
+    /* set the new sampler views */
+    for (i = 0; i < num; i++) {
+       struct sp_sampler_view *sp_sviewsrc;

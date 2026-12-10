@@ -1,0 +1,4 @@
+name = "wstest"
+title = "Window Server Test"
+version = "1.0.0"
+launchpad = false

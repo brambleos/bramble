@@ -10,6 +10,7 @@ pub enum PartKind {
     Fat,
     Exfat,
     Ntfs,
+    Ext,
     Linux,
     Efi,
     Other,
@@ -96,7 +97,7 @@ fn volume(b: &[u8]) -> Option<PartKind> {
 fn sniff(dev: &block::Handle, start: u64, or: PartKind) -> PartKind {
     let mut b = vec![0u8; dev.info.block_size];
     match dev.read(start, &mut b) {
-        Ok(()) => volume(&b).unwrap_or(or),
+        Ok(()) => volume(&b).unwrap_or_else(|| if super::ext4::sniff(dev, start) { PartKind::Ext } else { or }),
         Err(_) => or,
     }
 }
@@ -105,7 +106,7 @@ fn mbr_kind(dev: &block::Handle, t: u8, start: u64) -> PartKind {
     match t {
         0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E | 0x11 | 0x14 | 0x16 | 0x1B | 0x1C | 0x1E => sniff(dev, start, PartKind::Fat),
         0x07 | 0x17 => sniff(dev, start, PartKind::Ntfs),
-        0x83 => PartKind::Linux,
+        0x83 => sniff(dev, start, PartKind::Linux),
         0xEF => PartKind::Efi,
         _ => PartKind::Other,
     }
@@ -146,7 +147,13 @@ pub fn scan(dev: &block::Handle) -> Vec<Partition> {
             out.push(Partition { index: 0, start: 0, blocks: n, kind, name: None });
             return out;
         }
-        return gpt(dev).unwrap_or_default();
+        if let Some(v) = gpt(dev) {
+            return v;
+        }
+        if super::ext4::sniff(dev, 0) {
+            out.push(Partition { index: 0, start: 0, blocks: n, kind: PartKind::Ext, name: None });
+        }
+        return out;
     }
     if ents.iter().any(|e| e.1 == 0xEE)
         && let Some(v) = gpt(dev)
@@ -247,7 +254,7 @@ fn array(dev: &block::Handle, h: &Header) -> Option<Vec<Partition>> {
         } else if t == BASIC {
             sniff(dev, first, PartKind::Other)
         } else if LINUX.contains(&t) {
-            PartKind::Linux
+            sniff(dev, first, PartKind::Linux)
         } else {
             PartKind::Other
         };

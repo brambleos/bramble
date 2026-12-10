@@ -1,0 +1,6 @@
+name = "wayland"
+title = "Wayland"
+version = "1.0.0"
+permissions = ["window"]
+launchpad = false
+removable = false

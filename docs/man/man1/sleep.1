@@ -1,0 +1,28 @@
+.Dd December 9, 2026
+.Dt SLEEP 1
+.Os
+.Sh NAME
+.Nm sleep
+.Nd wait for a time
+.Sh SYNOPSIS
+.Nm
+.Ar number Ns Oo Cm smhd Oc ...
+.Sh DESCRIPTION
+.Nm
+waits for the sum of its arguments.
+Each is a number of seconds, which may have a fraction, optionally followed by
+.Cm s ,
+.Cm m
+for minutes,
+.Cm h
+for hours or
+.Cm d
+for days.
+Ctrl-C ends the wait early with status 130.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ sleep 1.5
+.Dl $ sleep 1m 30s
+.Sh SEE ALSO
+.Xr date 1

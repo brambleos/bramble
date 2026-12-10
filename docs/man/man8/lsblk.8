@@ -1,0 +1,21 @@
+.Dd December 9, 2026
+.Dt LSBLK 8
+.Os
+.Sh NAME
+.Nm lsblk
+.Nd list block devices such as USB sticks
+.Sh SYNOPSIS
+.Nm
+.Op Fl b
+.Sh DESCRIPTION
+.Nm
+lists the block devices Bramble has found, such as the SD card and USB drives,
+with their size, whether they are read-only or removable, and their model.
+.Bl -tag -width Ds
+.It Fl b
+Print sizes in bytes.
+.El
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr lsusb 8 ,
+.Xr mount 8

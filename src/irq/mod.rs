@@ -16,6 +16,11 @@ use crate::{timer, uart};
 pub enum Source {
     Timer,
     Uart,
+    Wake,
+    #[cfg(feature = "pi3")]
+    Bluetooth,
+    #[cfg(not(feature = "virt"))]
+    V3d,
 }
 
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
@@ -32,14 +37,29 @@ pub fn enable(source: Source) {
     controller::enable(source);
 }
 
+pub fn wake_main() {
+    controller::wake_main();
+}
+
+#[cfg(any(feature = "pi4", feature = "pi5"))]
+pub fn disable(source: Source) {
+    controller::disable(source);
+}
+
 pub fn handle() {
     controller::handle(|source| match source {
         Some(Source::Timer) => timer::on_irq(),
         Some(Source::Uart) => uart::on_irq(),
+        Some(Source::Wake) => {}
+        #[cfg(feature = "pi3")]
+        Some(Source::Bluetooth) => crate::bluetooth::on_irq(),
+        #[cfg(not(feature = "virt"))]
+        Some(Source::V3d) => crate::v3d::on_irq(),
         None => {
             SPURIOUS.fetch_add(1, Ordering::Relaxed);
         }
     });
+    crate::cpu::sevl();
 }
 
 #[allow(dead_code)]

@@ -1,0 +1,63 @@
+.Dd December 9, 2026
+.Dt SOUND 1
+.Os
+.Sh NAME
+.Nm sound
+.Nd show or change the sound output, volume and alert sound
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm volume
+.Op Oo Cm + | - Oc Ns Ar n
+.Nm
+.Cm mute | unmute
+.Nm
+.Cm output
+.Op Ar name | number | Cm auto
+.Nm
+.Cm alert
+.Op Ar name | number
+.Nm
+.Cm startup on | off
+.Nm
+.Cm test
+.Op Ar hz
+.Op Ar seconds
+.Op Cm left | right
+.Sh DESCRIPTION
+.Nm
+controls the same settings as the Sound pane of System Settings.
+.Bl -tag -width Ds
+.It Cm status
+Print the volume, the output in use and the others available, the alert and
+startup sounds, and how many sounds are playing.
+This is the default.
+.It Cm volume Op Oo Cm + | - Oc Ns Ar n
+Print the volume, set it to
+.Ar n
+percent, or raise or lower it by
+.Ar n .
+.It Cm mute , Cm unmute
+Silence the sound, or bring it back.
+.It Cm output Op Ar name | number | Cm auto
+List the outputs, such as HDMI or headphones, with the one in use starred;
+or choose one by name or number, or let Bramble choose.
+.It Cm alert Op Ar name | number
+Play the alert sound, or choose and play another.
+.It Cm startup on | off
+Play a sound when Bramble starts, or not.
+.It Cm test Op Ar hz Op Ar seconds Op Cm left | right
+Play a tone of
+.Ar hz
+(20 to 20000, 440 by default) for
+.Ar seconds
+(up to 30, 1 by default), on both sides or one.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ sound volume +10
+.Dl $ sound test 1000 2 left
+.Sh SEE ALSO
+.Xr play 1

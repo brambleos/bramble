@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt REALPATH 1
+.Os
+.Sh NAME
+.Nm realpath
+.Nd print the resolved path of each argument
+.Sh SYNOPSIS
+.Nm
+.Op Fl ms
+.Ar path ...
+.Sh DESCRIPTION
+.Nm
+prints the absolute path of each
+.Ar path ,
+with symbolic links followed and
+.Pa \&.
+and
+.Pa ..
+removed.
+.Bl -tag -width Ds
+.It Fl m
+Do not require the path to exist.
+.It Fl s
+Do not follow symbolic links; only tidy the path.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr pwd 1 ,
+.Xr readlink 1

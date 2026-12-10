@@ -7,11 +7,20 @@ use core::cell::{RefCell, RefMut};
 use super::app::{self as host, State, Usage, AWAY_US, HOME_US, MOVE_US, SLICE_US};
 use super::commands::{self, Ctx, Out};
 use super::files;
+use super::turn::{Shell, Turn};
+use super::{dev, Session};
 use crate::process::{self, Kind};
 use crate::syscall::{self, Call, EFAULT, EINVAL};
-use crate::task::{Start, Task, Trap};
+use crate::task::{self, Start, Task, Trap};
 use crate::vfs;
-use crate::{app, println, smp, syscall as calls, timer};
+use crate::{accounts, app, console, println, smp, syscall as calls, timer};
+
+mod coredump;
+mod sigwait;
+mod trace;
+
+use trace::Debug;
+pub(super) use trace::{auxv, ulimit};
 
 const SIGINT: u32 = 2;
 const SIGKILL: u32 = 9;
@@ -30,6 +39,7 @@ const NSIG: u32 = 64;
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
 const SA_SIGINFO: u64 = 4;
+const SA_NOCLDSTOP: u64 = 1;
 const SA_NOCLDWAIT: u64 = 2;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_RESTART: u64 = 0x1000_0000;
@@ -37,6 +47,22 @@ const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 const SI_USER: i32 = 0;
 const SI_KERNEL: i32 = 0x80;
+const SI_TKILL: i32 = -6;
+const SI_TIMER: i32 = -2;
+const SI_MESGQ: i32 = -3;
+const ITIMERSPEC: u64 = 32;
+const TIMERS_MAX: usize = 32;
+const CLD_EXITED: i32 = 1;
+const CLD_KILLED: i32 = 2;
+const CLD_DUMPED: i32 = 3;
+const CLD_STOPPED: i32 = 5;
+const CLD_CONTINUED: i32 = 6;
+const CONTINUED: i32 = 0xffff;
+pub(super) const SIGINFO: usize = 128;
+const SIGALRM: u32 = 14;
+const SIGVTALRM: u32 = 26;
+const SIGPROF: u32 = 27;
+const ITIMERVAL: u64 = 32;
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_FILES: u64 = 0x400;
@@ -49,6 +75,14 @@ const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 
 const WNOHANG: u64 = 1;
+const WAIT_STOPPED: u64 = 2;
+const WAIT_EXITED: u64 = 4;
+const WAIT_CONTINUED: u64 = 8;
+const WAIT_NOWAIT: u64 = 0x0100_0000;
+const P_ALL: u64 = 0;
+const P_PID: u64 = 1;
+const P_PGID: u64 = 2;
+const RLIMIT_CORE: u64 = 4;
 const WAIT_FLAGS: u64 = 1 | 2 | 8 | 0x4000_0000 | 0x8000_0000;
 const RUSAGE: usize = 144;
 
@@ -61,6 +95,8 @@ const FPSIMD_SIZE: u32 = 528;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const TIOCGSID: u64 = 0x5429;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCNOTTY: u64 = 0x5422;
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
@@ -74,21 +110,65 @@ const NEVER: u64 = u64::MAX;
 
 const RETRY_US: u64 = 10_000;
 const IDLE_US: u64 = 1_000;
-const MEMBERS_MAX: usize = 64;
+const MEMBERS_MAX: usize = 1024;
 const ARGS_MAX: usize = 4096;
 const ARG_BYTES: usize = 256 << 10;
 const PAGE: u64 = 4096;
 const ENOEXEC: i64 = -8;
 const E2BIG: i64 = -7;
-
+const EAGAIN: i64 = -11;
+const SHELL_DEPTH: usize = 3;
+const TERMINAL: u32 = app::PERM_HOME | app::PERM_DRIVES | app::PERM_NETWORK | app::PERM_ACCOUNTS | app::PERM_SHELL;
 #[derive(Clone, Copy, PartialEq)]
 enum Park {
     Run,
     Retry(u64, u64),
     Sleep(u64),
     Vfork(u32),
-    Futex(u64, u64),
+    Futex(u64, u64, u64),
     Gone,
+    Shell(u64),
+    Busy,
+    Traced,
+}
+
+pub(super) enum Fd {
+    Open(Rc<RefCell<files::Desc>>),
+    Dup(usize),
+    Close,
+}
+
+pub(super) enum Image {
+    App(Box<host::Loaded>),
+    Shell { once: Option<String>, env: Vec<(String, String)>, interactive: bool },
+}
+
+struct Exec {
+    pid: u32,
+    image: Image,
+    fds: Vec<(usize, Fd)>,
+    cwd: String,
+}
+
+struct Execs(Vec<Exec>);
+
+unsafe impl Send for Execs {}
+
+static EXECS: crate::sync::SpinLock<Execs> = crate::sync::SpinLock::new(Execs(Vec::new()));
+static SHELLS: crate::sync::SpinLock<Vec<u32>> = crate::sync::SpinLock::new(Vec::new());
+
+pub(super) fn in_shell(pid: u32) -> bool {
+    SHELLS.lock().contains(&pid)
+}
+
+pub(super) fn exec(pid: u32, image: Image, fds: Vec<(usize, Fd)>, cwd: String) {
+    EXECS.lock().0.push(Exec { pid, image, fds, cwd });
+}
+
+fn take_exec(pid: u32) -> Option<Exec> {
+    let mut list = EXECS.lock();
+    let at = list.0.iter().position(|e| e.pid == pid)?;
+    Some(list.0.remove(at))
 }
 
 struct Member {
@@ -101,16 +181,114 @@ struct Member {
     task: Option<Box<Task>>,
     table: Option<Rc<RefCell<files::Table>>>,
     retry: Option<u64>,
+    rewound: Option<u64>,
     state: State,
     status: Option<i32>,
     park: Park,
     pending: u64,
+    suspend: Option<[u8; 8]>,
+    info: Vec<(u32, Info)>,
     on_core: Option<usize>,
     away: bool,
     usage: Usage,
+    shell: Option<Box<Shell>>,
+    timers: Timers,
+    debug: Debug,
+    stopped: bool,
+    report: Option<i32>,
+}
+
+#[derive(Default)]
+struct Timers {
+    itimer: [Option<(u64, u64)>; 3],
+    posix: Vec<Posix>,
+}
+
+#[derive(Clone, Copy)]
+struct Posix {
+    id: i32,
+    clock: u64,
+    sig: u32,
+    tid: Option<u32>,
+    value: u64,
+    at: Option<u64>,
+    every: u64,
+    overrun: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Info {
+    code: i32,
+    pid: u32,
+    uid: u32,
+    status: i32,
+    addr: u64,
+    value: u64,
+}
+
+fn signalfd_info(sig: u32, info: &Info) -> [u8; SIGINFO] {
+    let mut b = [0u8; SIGINFO];
+    let (who, by) = if info.code == SI_TIMER { (24, 32) } else { (12, 16) };
+    b[0..4].copy_from_slice(&sig.to_le_bytes());
+    b[8..12].copy_from_slice(&info.code.to_le_bytes());
+    b[who..who + 4].copy_from_slice(&info.pid.to_le_bytes());
+    b[by..by + 4].copy_from_slice(&info.uid.to_le_bytes());
+    b[40..44].copy_from_slice(&info.status.to_le_bytes());
+    b[44..48].copy_from_slice(&(info.value as i32).to_le_bytes());
+    b[48..56].copy_from_slice(&info.value.to_le_bytes());
+    b[72..80].copy_from_slice(&info.addr.to_le_bytes());
+    b
+}
+
+fn siginfo(sig: u32, info: &Info) -> [u8; SIGINFO] {
+    let mut b = [0u8; SIGINFO];
+    b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    b[8..12].copy_from_slice(&info.code.to_le_bytes());
+    if info.addr != 0 {
+        b[16..24].copy_from_slice(&info.addr.to_le_bytes());
+    } else if info.code == SI_TIMER || info.code == SI_MESGQ {
+        b[16..20].copy_from_slice(&info.pid.to_le_bytes());
+        b[20..24].copy_from_slice(&info.uid.to_le_bytes());
+        b[24..32].copy_from_slice(&info.value.to_le_bytes());
+    } else {
+        b[16..20].copy_from_slice(&info.pid.to_le_bytes());
+        b[20..24].copy_from_slice(&info.uid.to_le_bytes());
+        b[24..28].copy_from_slice(&info.status.to_le_bytes());
+    }
+    b
+}
+
+pub(super) fn sent_info(sig: u32, code: i32, pid: u32, uid: u32) -> [u8; SIGINFO] {
+    siginfo(sig, &Info { code, pid, uid, ..Info::default() })
+}
+
+fn cld(status: i32) -> (i32, i32) {
+    if status & 0x7f == 0 {
+        (CLD_EXITED, (status >> 8) & 0xff)
+    } else if status & 0x80 != 0 {
+        (CLD_DUMPED, status & 0x7f)
+    } else {
+        (CLD_KILLED, status & 0x7f)
+    }
+}
+
+pub(super) fn child_info(pid: u32, uid: u32, status: i32) -> [u8; SIGINFO] {
+    let (code, value) = match status {
+        CONTINUED => (CLD_CONTINUED, SIGCONT as i32),
+        s if s & 0xff == 0x7f => (CLD_STOPPED, (s >> 8) & 0xff),
+        s => cld(s),
+    };
+    siginfo(SIGCHLD, &Info { code, pid, uid, status: value, ..Info::default() })
 }
 
 impl Member {
+    fn take_info(&mut self, sig: u32) -> Info {
+        match self.info.iter().position(|(s, _)| *s == sig) {
+            Some(at) => self.info.swap_remove(at).1,
+            None => Info { code: SI_USER, ..Info::default() },
+        }
+    }
+
     fn alive(&self) -> bool {
         self.status.is_none()
     }
@@ -135,6 +313,14 @@ impl Member {
         self.pending & !self.blocked() != 0
     }
 
+    fn restarting(&mut self) -> bool {
+        match self.park {
+            Park::Retry(..) => true,
+            Park::Run => self.rewound.is_some_and(|at| self.task.as_mut().is_some_and(|t| t.regs().pc == at)),
+            _ => false,
+        }
+    }
+
     fn action(&self, sig: u32) -> [u8; 32] {
         self.state.sigactions.iter().find(|(s, _)| *s == sig as u64).map_or([0; 32], |(_, a)| *a)
     }
@@ -146,7 +332,7 @@ enum Done {
     Keep,
 }
 
-fn bit(sig: u32) -> u64 {
+pub(super) fn bit(sig: u32) -> u64 {
     1u64 << (sig - 1)
 }
 
@@ -154,15 +340,96 @@ fn word(a: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a[at..at + 8].try_into().unwrap())
 }
 
-fn ignored_by_default(sig: u32) -> bool {
+pub(super) fn ignored_by_default(sig: u32) -> bool {
     matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
 }
+
+pub(super) fn push_frame(task: &mut Task, state: &mut host::State, sig: u32, info: &[u8; SIGINFO], saved: [u8; 8]) -> Option<bool> {
+    let act = state.sigactions.iter().find(|(s, _)| *s == sig as u64).map_or([0; 32], |(_, a)| *a);
+    let (handler, flags) = (word(&act, 0), word(&act, 8));
+    let regs = task.regs().clone();
+    let frame = (regs.sp.wrapping_sub(FRAME)) & !15;
+    let mut b = alloc::vec![0u8; FRAME as usize];
+    b[..SIGINFO].copy_from_slice(info);
+    let u = UCONTEXT as usize;
+    b[u + 40..u + 48].copy_from_slice(&saved);
+    let mc = MCONTEXT as usize;
+    b[mc..mc + 8].copy_from_slice(&regs.far.to_le_bytes());
+    for (k, x) in regs.x.iter().enumerate() {
+        b[mc + 8 + k * 8..mc + 16 + k * 8].copy_from_slice(&x.to_le_bytes());
+    }
+    b[mc + 256..mc + 264].copy_from_slice(&regs.sp.to_le_bytes());
+    b[mc + 264..mc + 272].copy_from_slice(&regs.pc.to_le_bytes());
+    b[mc + 272..mc + 280].copy_from_slice(&regs.spsr.to_le_bytes());
+    let fp = mc + 288;
+    b[fp..fp + 4].copy_from_slice(&FPSIMD_MAGIC.to_le_bytes());
+    b[fp + 4..fp + 8].copy_from_slice(&FPSIMD_SIZE.to_le_bytes());
+    b[fp + 8..fp + 12].copy_from_slice(&(regs.fpsr as u32).to_le_bytes());
+    b[fp + 12..fp + 16].copy_from_slice(&(regs.fpcr as u32).to_le_bytes());
+    for (k, q) in regs.q.iter().enumerate() {
+        b[fp + 16 + k * 16..fp + 32 + k * 16].copy_from_slice(&q.to_le_bytes());
+    }
+    if frame < PAGE || !task.write(frame, &b) {
+        return None;
+    }
+    let r = task.regs();
+    r.x[0] = sig as u64;
+    r.x[1] = frame;
+    r.x[2] = frame + UCONTEXT;
+    r.sp = frame;
+    r.pc = handler;
+    r.x[30] = if flags & SA_RESTORER != 0 { word(&act, 16) } else { 0 };
+    let mut mask = u64::from_le_bytes(state.sigmask) | word(&act, 24);
+    if flags & SA_NODEFER == 0 {
+        mask |= bit(sig);
+    }
+    state.sigmask = mask.to_le_bytes();
+    if flags & SA_RESETHAND != 0
+        && let Some((_, a)) = state.sigactions.iter_mut().find(|(s, _)| *s == sig as u64)
+    {
+        a[..8].copy_from_slice(&SIG_DFL.to_le_bytes());
+        a[8..16].copy_from_slice(&(flags & !SA_SIGINFO).to_le_bytes());
+        return Some(true);
+    }
+    Some(false)
+}
+
+pub(super) fn pop_frame(task: &mut Task, state: &mut host::State) -> bool {
+    let frame = task.regs().sp;
+    let Some(b) = task.read(frame, FRAME) else { return false };
+    let mc = MCONTEXT as usize;
+    let u = UCONTEXT as usize;
+    let r = task.regs();
+    for (k, x) in r.x.iter_mut().enumerate() {
+        *x = word(&b, mc + 8 + k * 8);
+    }
+    r.sp = word(&b, mc + 256);
+    r.pc = word(&b, mc + 264);
+    r.spsr = word(&b, mc + 272);
+    let fp = mc + 288;
+    if u32::from_le_bytes(b[fp..fp + 4].try_into().unwrap()) == FPSIMD_MAGIC {
+        r.fpsr = u32::from_le_bytes(b[fp + 8..fp + 12].try_into().unwrap()) as u64;
+        r.fpcr = u32::from_le_bytes(b[fp + 12..fp + 16].try_into().unwrap()) as u64;
+        for (k, q) in r.q.iter_mut().enumerate() {
+            *q = u128::from_le_bytes(b[fp + 16 + k * 16..fp + 32 + k * 16].try_into().unwrap());
+        }
+    }
+    let mask = word(&b, u + 40) & !(bit(SIGKILL) | bit(SIGSTOP));
+    state.sigmask = mask.to_le_bytes();
+    true
+}
+
+fn stops(sig: u32) -> bool {
+    matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+const STOPS: u64 = 1 << (SIGSTOP - 1) | 1 << (SIGTSTP - 1) | 1 << (SIGTTIN - 1) | 1 << (SIGTTOU - 1);
 
 fn exit_code(status: i32) -> i32 {
     if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) }
 }
 
-pub(super) fn run(ctx: &mut Ctx, task: Task, name: &str, out: &mut Out, permissions: u32, pid: u32) -> i32 {
+fn new_group(ctx: &mut Ctx, task: Task, name: &str, permissions: u32, pid: u32) -> Group {
     let root = Member {
         pid,
         tgid: pid,
@@ -173,21 +440,291 @@ pub(super) fn run(ctx: &mut Ctx, task: Task, name: &str, out: &mut Out, permissi
         task: Some(Box::new(task)),
         table: Some(Rc::new(RefCell::new(files::Table::new(ctx, permissions)))),
         retry: None,
+        rewound: None,
         state: State::default(),
         status: None,
         park: Park::Run,
         pending: 0,
+        suspend: None,
+        info: Vec::new(),
         on_core: None,
         away: false,
         usage: Usage { away: 0, local: 0, at: timer::now() },
+        shell: None,
+        timers: Timers::default(),
+        debug: Debug::new(ctx.pid),
+        stopped: false,
+        report: None,
     };
-    let mut g = Group { members: alloc::vec![root], root: pid, fg: pid, next: 0, changed: false, unknown: Vec::new() };
-    let status = g.drive(ctx, out);
+    process::set_group(pid, pid, ctx.pid);
+    Group { members: alloc::vec![root], root: pid, fg: pid, next: 0, changed: false, unknown: Vec::new(), poll_at: 0, background: false, stages: alloc::vec![pid], capture: None, seen_posts: 0 }
+}
+
+pub(super) struct Stage {
+    pub(super) loaded: host::Loaded,
+    pub(super) pid: u32,
+    pub(super) stdio: files::Stdio,
+    pub(super) last: bool,
+}
+
+pub(super) fn run_stages(ctx: &mut Ctx, stages: Vec<Stage>, capture: Option<Rc<RefCell<files::Desc>>>) -> (i32, Vec<u8>) {
+    let pgid = stages[0].pid;
+    let pids: Vec<u32> = stages.iter().map(|s| s.pid).collect();
+    let mut members = Vec::new();
+    for s in stages {
+        let mut table = files::Table::new(ctx, s.loaded.permissions);
+        table.exe = s.loaded.exe;
+        for fd in 0..files::FD_MAX.min(16) {
+            table.put(fd, s.stdio.get(fd as usize).cloned().flatten());
+        }
+        process::set_group(s.pid, pgid, ctx.pid);
+        members.push(Member {
+            pid: s.pid,
+            tgid: s.pid,
+            ppid: ctx.pid,
+            pgid,
+            sid: ctx.pid,
+            name: s.loaded.name,
+            task: Some(Box::new(s.loaded.task)),
+            table: Some(Rc::new(RefCell::new(table))),
+            retry: None,
+            rewound: None,
+            state: State::default(),
+            status: None,
+            park: Park::Run,
+            pending: 0,
+            suspend: None,
+            info: Vec::new(),
+            on_core: None,
+            away: false,
+            usage: Usage { away: 0, local: 0, at: timer::now() },
+            shell: None,
+            timers: Timers::default(),
+            debug: Debug::new(ctx.pid),
+            stopped: false,
+            report: None,
+        });
+    }
+    let mut g = Group {
+        members,
+        root: pgid,
+        fg: pgid,
+        next: 0,
+        changed: true,
+        unknown: Vec::new(),
+        poll_at: 0,
+        background: false,
+        stages: pids,
+        capture: capture.map(|c| (c, Vec::new())),
+        seen_posts: 0,
+    };
+    let mut out = Out::Console;
+    let status = g.drive(ctx, &mut out);
+    g.drain();
+    let data = g.capture.take().map(|(_, d)| d).unwrap_or_default();
+    for bg in g.daemons(ctx.pid) {
+        super::service::daemon(ctx, bg);
+    }
     g.finish();
+    process::end(pgid);
     if status == 128 + SIGINT as i32 {
         ctx.interrupted = true;
     }
-    status
+    (status, data)
+}
+
+pub struct Background {
+    group: Group,
+}
+
+impl Background {
+    pub(super) fn new(ctx: &mut Ctx, task: Task, name: &str, permissions: u32, pid: u32) -> Self {
+        let mut group = new_group(ctx, task, name, permissions, pid);
+        group.background = true;
+        group.changed = true;
+        Self { group }
+    }
+
+    pub(super) fn shell(ctx: &mut Ctx, account: accounts::Account, pty: dev::PtyEnd, pid: u32, dir: Option<String>) -> Option<Self> {
+        let slot = console::claim_desktop_terminal()?;
+        pty.set_kernel(true);
+        let mut table = files::Table::new(ctx, TERMINAL);
+        table.attach_pty(pty);
+        let outer = console::to_terminal(slot);
+        let mut session = Session::terminal(ctx.info, account, pid);
+        if let Some(d) = dir {
+            session.start_in(&d);
+        }
+        console::restore_sink(outer);
+        let table = Rc::new(RefCell::new(table));
+        let member = Member {
+            pid,
+            tgid: pid,
+            ppid: 1,
+            pgid: pid,
+            sid: pid,
+            name: String::from("sh"),
+            task: None,
+            table: Some(table.clone()),
+            retry: None,
+            rewound: None,
+            state: State::default(),
+            status: None,
+            park: Park::Shell(u64::MAX),
+            pending: 0,
+            suspend: None,
+            info: Vec::new(),
+            on_core: None,
+            away: false,
+            usage: Usage { away: 0, local: 0, at: timer::now() },
+            shell: Some(Box::new(Shell::new(session, slot, table, pid, None, false, None))),
+            timers: Timers::default(),
+            debug: Debug::new(pid),
+            stopped: false,
+            report: None,
+        };
+        process::set_group(pid, pid, pid);
+        let group = Group {
+            members: alloc::vec![member],
+            root: pid,
+            fg: pid,
+            next: 0,
+            changed: true,
+            unknown: Vec::new(),
+            poll_at: 0,
+            background: true,
+            stages: alloc::vec![pid],
+            capture: None,
+            seen_posts: 0,
+        };
+        Some(Self { group })
+    }
+
+    pub(super) fn login(ctx: &mut Ctx, account: accounts::Account, pty: dev::PtyEnd, pid: u32, dir: Option<String>) -> Result<Self, dev::PtyEnd> {
+        let shell = accounts::shell(account.uid);
+        let base = String::from(shell.rsplit('/').next().unwrap_or(&shell));
+        let path = match base.as_str() {
+            "sh" | "zsh" if host::zsh() => String::from(host::ZSH),
+            "sh" | "zsh" => return Err(pty),
+            _ => shell.clone(),
+        };
+        let Ok(file) = commands::read_program(ctx, &path) else { return Err(pty) };
+        let Ok(parsed) = app::open(&file, app::PERM_PROGRAM) else { return Err(pty) };
+        if parsed.permissions & app::PERM_WINDOW != 0 {
+            return Err(pty);
+        }
+        let exists = |p: &str| vfs::with(|fs| fs.resolve(vfs::ROOT, p).is_ok()).unwrap_or(false);
+        let cwd = dir.filter(|d| exists(d)).unwrap_or_else(|| String::from(if exists(account.home) { account.home } else { "/" }));
+        let tz = crate::tz::env_value();
+        let pairs = [
+            ("HOME", account.home),
+            ("USER", account.name),
+            ("LOGNAME", account.name),
+            ("SHELL", shell.as_str()),
+            ("PATH", "/usr/bin:/bin:/Packages:/Applications"),
+            ("TERM", "xterm-256color"),
+            ("LANG", "C.UTF-8"),
+            ("TZ", tz.as_str()),
+            ("PWD", cwd.as_str()),
+        ];
+        let env: Vec<String> = pairs.iter().map(|(k, v)| alloc::format!("{k}={v}")).collect();
+        let argv = [alloc::format!("-{base}")];
+        let mut random = [0u8; 16];
+        calls::getrandom(&mut random);
+        let start = Start { argv: &argv, env: &env, path: &path, uid: account.uid, gid: account.gid, secure: false };
+        let Ok(task) = Task::load(&parsed, &file, &start, random, host::memory_limit(ctx)) else { return Err(pty) };
+        pty.set_control(Some(pid), Some(pid));
+        pty.set_mirror();
+        let mut table = files::Table::new(ctx, TERMINAL);
+        table.attach_pty(pty);
+        table.cwd = cwd;
+        table.exe = path.clone();
+        let member = Member {
+            pid,
+            tgid: pid,
+            ppid: 1,
+            pgid: pid,
+            sid: pid,
+            name: base.clone(),
+            task: Some(Box::new(task)),
+            table: Some(Rc::new(RefCell::new(table))),
+            retry: None,
+            rewound: None,
+            state: State::default(),
+            status: None,
+            park: Park::Run,
+            pending: 0,
+            suspend: None,
+            info: Vec::new(),
+            on_core: None,
+            away: false,
+            usage: Usage { away: 0, local: 0, at: timer::now() },
+            shell: None,
+            timers: Timers::default(),
+            stopped: false,
+            report: None,
+            debug: Debug::new(pid),
+        };
+        process::set_group(pid, pid, pid);
+        process::rename(pid, &base);
+        let group = Group {
+            members: alloc::vec![member],
+            root: pid,
+            fg: pid,
+            next: 0,
+            changed: true,
+            unknown: Vec::new(),
+            poll_at: 0,
+            background: true,
+            stages: alloc::vec![pid],
+            capture: None,
+            seen_posts: 0,
+        };
+        Ok(Self { group })
+    }
+
+    pub(super) fn step(&mut self, ctx: &mut Ctx, until: u64) -> Option<i32> {
+        let mut out = Out::Console;
+        loop {
+            if let Some(status) = self.group.members[0].status {
+                return Some(exit_code(status));
+            }
+            if !self.group.step(ctx, &mut out, true) || timer::now() >= until {
+                return None;
+            }
+        }
+    }
+
+    pub(super) fn wake(&self) -> u64 {
+        let g = &self.group;
+        let mut at = g.poll_at;
+        for m in g.members.iter().filter(|m| m.alive() && !m.stopped) {
+            let t = match m.park {
+                _ if m.on_core.is_some() => g.poll_at,
+                Park::Run => 0,
+                Park::Futex(key, _, seen) if super::shm::futex_moved(key, seen) => 0,
+                Park::Retry(_, t) | Park::Sleep(t) | Park::Futex(_, t, _) => t,
+                Park::Shell(_) => m.shell.as_ref().map_or(NEVER, |s| s.wake()),
+                _ => continue,
+            };
+            at = at.min(t);
+        }
+        at
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.group.root
+    }
+
+    pub(super) fn name(&self) -> &str {
+        host::comm(&self.group.members[0].name)
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.group.finish();
+    }
 }
 
 struct Group {
@@ -197,6 +734,11 @@ struct Group {
     next: usize,
     changed: bool,
     unknown: Vec<u64>,
+    poll_at: u64,
+    background: bool,
+    stages: Vec<u32>,
+    capture: Option<(Rc<RefCell<files::Desc>>, Vec<u8>)>,
+    seen_posts: u64,
 }
 
 impl Group {
@@ -209,81 +751,318 @@ impl Group {
     }
 
     fn drive(&mut self, ctx: &mut Ctx, out: &mut Out) -> i32 {
-        let mut poll_at = 0;
         loop {
-            if let Some(status) = self.members[0].status {
-                return exit_code(status);
+            let done = self.stages.iter().all(|&p| self.find(p).is_none_or(|k| !self.members[k].alive()));
+            if done {
+                let last = self.stages.last().copied().unwrap_or(self.root);
+                return self.find(last).and_then(|k| self.members[k].status).map_or(0, exit_code);
             }
-            if timer::now() >= poll_at {
-                for m in self.members.iter_mut().filter(|m| m.alive()) {
-                    if let Some(t) = &m.task {
-                        m.usage.report(m.tgid, t, m.on_core);
-                    }
-                }
-                ctx.poll();
-                vfs::poll();
-                poll_at = timer::deadline_us(SLICE_US);
-            }
-            if ctx.interrupted {
-                ctx.interrupted = false;
-                self.signal_pgid(self.fg, SIGINT);
-            }
-            if self.collect(ctx, out) {
-                poll_at = 0;
-            }
-            if self.changed {
-                self.changed = false;
-                let group = self.live() > 1;
-                for m in self.members.iter() {
-                    if let Some(t) = &m.table {
-                        t.borrow_mut().group = group;
-                    }
-                }
-            }
-            let Some(i) = self.pick() else {
-                if self.members.iter().any(|m| m.on_core.is_some()) {
-                    smp::rest(poll_at);
-                } else {
-                    let wake = self.members.iter().filter(|m| m.alive()).filter_map(|m| match m.park {
-                        Park::Retry(_, t) | Park::Sleep(t) | Park::Futex(_, t) => Some(t),
-                        _ => None,
-                    });
-                    let wake = wake.fold(poll_at, u64::min);
-                    let seen = files::events();
-                    while !ctx.interrupted && timer::now() < wake {
-                        ctx.poll();
-                        if files::events() != seen {
-                            break;
-                        }
-                        smp::rest(wake.min(timer::deadline_us(IDLE_US)));
-                    }
-                }
-                continue;
-            };
-            if !self.prepare(i) {
-                continue;
-            }
-            let m = &mut self.members[i];
-            if m.away && smp::runners() > 0 {
-                let task = m.task.as_mut().unwrap();
-                m.on_core = smp::post(task, timer::deadline_us(AWAY_US));
-                if m.on_core.is_some() {
-                    continue;
-                }
-            }
-            timer::wake_at(poll_at);
-            let before = timer::now();
-            let trap = m.task.as_mut().unwrap().resume();
-            let ran = timer::now() - before;
-            m.usage.local += ran;
-            if ran >= timer::us_to_ticks(MOVE_US) {
-                m.away = true;
-            }
-            if matches!(trap, Trap::Irq) {
-                poll_at = 0;
-            }
-            self.after(ctx, out, i, trap);
+            self.step(ctx, out, false);
         }
+    }
+
+    fn drain(&mut self) {
+        let Some((reader, data)) = &mut self.capture else { return };
+        if !matches!(*reader.borrow(), files::Desc::Pipe(_)) {
+            return;
+        }
+        loop {
+            let room = commands::OUT_MAX.saturating_sub(data.len());
+            if room == 0 {
+                println!("sh: output over {} MiB was cut short", commands::OUT_MAX >> 20);
+                *reader = files::shared(files::Desc::Terminal);
+                return;
+            }
+            match files::take_input(reader, room.min(files::PIPE_SIZE)) {
+                files::Got::Data(d) => data.extend_from_slice(&d),
+                _ => return,
+            }
+        }
+    }
+
+    fn step(&mut self, ctx: &mut Ctx, out: &mut Out, nested: bool) -> bool {
+        self.drain();
+        self.take_posts();
+        self.fire_timers();
+        if timer::now() >= self.poll_at {
+            for m in self.members.iter_mut().filter(|m| m.alive()) {
+                if let Some(t) = &m.task {
+                    m.usage.report(m.tgid, t, m.on_core);
+                }
+            }
+            ctx.poll();
+            vfs::poll();
+            self.tty_signals();
+            self.poll_at = timer::deadline_us(SLICE_US);
+        }
+        if ctx.interrupted {
+            ctx.interrupted = false;
+            self.signal_pgid(self.fg, SIGINT);
+        }
+        if self.collect(ctx, out) {
+            self.poll_at = 0;
+        }
+        if self.changed {
+            self.changed = false;
+            let group = self.live() > 1 || self.background;
+            for m in self.members.iter() {
+                if let Some(t) = &m.table {
+                    t.borrow_mut().group = group;
+                }
+            }
+        }
+        let Some(i) = self.pick(nested) else {
+            if nested {
+                return false;
+            }
+            if self.members.iter().any(|m| m.on_core.is_some()) {
+                smp::rest(self.poll_at);
+            } else {
+                let wake = self.members.iter().filter(|m| m.alive() && !m.stopped).filter_map(|m| match m.park {
+                    Park::Retry(_, t) | Park::Sleep(t) | Park::Futex(_, t, _) => Some(t),
+                    Park::Shell(_) => m.shell.as_ref().map(|s| s.wake()),
+                    _ => None,
+                });
+                let wake = wake.fold(self.poll_at, u64::min);
+                let seen = (files::events(), smp::finished());
+                while !ctx.interrupted && timer::now() < wake {
+                    ctx.poll();
+                    if (files::events(), smp::finished()) != seen {
+                        break;
+                    }
+                    smp::rest(wake.min(timer::deadline_us(IDLE_US)));
+                }
+            }
+            return false;
+        };
+        if matches!(self.members[i].park, Park::Shell(_)) {
+            self.run_shell(ctx, i);
+            return true;
+        }
+        if !self.prepare(i) {
+            return true;
+        }
+        let poll_at = self.poll_at;
+        let mask = super::cores::effective(self.members[i].task.as_ref().unwrap().affinity(), smp::usable());
+        let post = self.members[i].away || mask & 1 == 0 || self.spread(i);
+        let mine = self.cores_in_use();
+        let m = &mut self.members[i];
+        if post && mask & smp::runner_mask() != 0 {
+            let task = m.task.as_mut().unwrap();
+            m.on_core = smp::post(task, timer::deadline_us(AWAY_US));
+            if m.on_core.is_some() {
+                return true;
+            }
+        }
+        if mask & 1 == 0 {
+            return true;
+        }
+        let before = timer::now();
+        let (trap, cut) = smp::run_local(m.task.as_mut().unwrap(), poll_at, mine);
+        let ran = timer::now() - before;
+        m.usage.local += ran;
+        if ran >= timer::us_to_ticks(MOVE_US) {
+            m.away = true;
+        }
+        if matches!(trap, Trap::Irq) && !cut {
+            self.poll_at = 0;
+        }
+        self.after(ctx, out, i, trap);
+        true
+    }
+
+    fn spread(&self, i: usize) -> bool {
+        let tgid = self.members[i].tgid;
+        self.members.iter().enumerate().any(|(k, o)| k != i && o.tgid == tgid && o.task.is_some() && !o.stopped && (o.on_core.is_some() || o.park == Park::Run))
+    }
+
+    fn cores_in_use(&self) -> u64 {
+        self.members.iter().filter_map(|m| m.on_core).fold(0, |mask, c| mask | 1 << c)
+    }
+
+    fn placeable(m: &Member) -> bool {
+        m.task.as_ref().is_none_or(|t| {
+            let mask = super::cores::effective(t.affinity(), smp::usable());
+            mask & 1 != 0 || smp::free(mask)
+        })
+    }
+
+    fn affinity(&mut self, i: usize, call: Call, pid: u32, len: u64, at: u64) -> i64 {
+        let usable = smp::usable();
+        let Some(k) = self.members.iter().position(|m| m.pid == pid && m.alive() && m.task.is_some()) else {
+            return if process::exists(pid) { syscall::EPERM } else { syscall::ESRCH };
+        };
+        if matches!(call, Call::SchedSetaffinity) {
+            match super::cores::read(self.members[i].task.as_ref().unwrap(), len, at, usable) {
+                Ok(mask) => {
+                    self.members[k].task.as_mut().unwrap().set_affinity(mask);
+                    0
+                }
+                Err(e) => e,
+            }
+        } else {
+            let mask = self.members[k].task.as_ref().unwrap().affinity();
+            super::cores::write(self.members[i].task.as_mut().unwrap(), mask, len, at, usable)
+        }
+    }
+
+    fn tty_signals(&mut self) {
+        let raised = dev::take_signals(|pgid| self.members.iter().any(|m| m.alive() && m.pgid == pgid));
+        for (pgid, sig) in raised {
+            self.signal_pgid(pgid, sig);
+        }
+    }
+
+    fn run_shell(&mut self, ctx: &mut Ctx, i: usize) {
+        let pid = self.members[i].pid;
+        if self.members[i].stopped {
+            self.terminate(pid, SIGKILL as i32);
+            return;
+        }
+        while self.members[i].pending != 0 {
+            let m = &mut self.members[i];
+            let sig = m.pending.trailing_zeros() + 1;
+            m.pending &= !bit(sig);
+            m.take_info(sig);
+            if !ignored_by_default(sig) {
+                self.terminate(pid, sig as i32);
+                return;
+            }
+            if stops(sig) && self.stop(i, sig) {
+                if let Some(sh) = self.members[i].shell.as_mut() {
+                    sh.pause();
+                }
+                return;
+            }
+        }
+        let m = &mut self.members[i];
+        let Some(sh) = m.shell.as_mut() else { return };
+        m.park = Park::Busy;
+        let seen = files::events();
+        SHELLS.lock().push(pid);
+        let turn = sh.resume();
+        SHELLS.lock().retain(|&p| p != pid);
+        let exec = if turn.is_some() { take_exec(pid) } else { None };
+        let Some(k) = self.find(pid).filter(|&k| self.members[k].alive()) else { return };
+        let m = &mut self.members[k];
+        if m.shell.as_ref().is_some_and(|s| s.take_stop()) {
+            raise(m, SIGTSTP);
+        }
+        match turn {
+            None => m.park = Park::Shell(seen),
+            Some(Turn::Exit(_)) if let Some(e) = exec
+                && let Some(sh) = m.shell.take() =>
+            {
+                self.replace_shell(ctx, k, sh, e)
+            }
+            Some(Turn::Exit(status)) => {
+                m.shell = None;
+                self.terminate(pid, status);
+            }
+            Some(Turn::Action(action)) => {
+                super::request_action(&action);
+                m.shell = None;
+                self.terminate(pid, 0);
+            }
+        }
+    }
+
+    fn replace_shell(&mut self, ctx: &Ctx, k: usize, sh: Box<Shell>, e: Exec) {
+        let m = &mut self.members[k];
+        {
+            let mut t = m.table();
+            for (fd, f) in e.fds {
+                let d = match f {
+                    Fd::Open(d) => Some(d),
+                    Fd::Dup(from) => t.desc(from as u64),
+                    Fd::Close => None,
+                };
+                t.put(fd as u64, d);
+            }
+            t.cwd = e.cwd.clone();
+        }
+        let loaded = match e.image {
+            Image::App(loaded) => *loaded,
+            Image::Shell { once, env, interactive } => {
+                let (pid, tgid) = (m.pid, m.tgid);
+                let Some(account) = accounts::by_uid(m.table().uid()) else {
+                    drop(sh);
+                    self.terminate(pid, 127 << 8);
+                    return;
+                };
+                let (slot, job, cooked) = (*sh).reuse();
+                let outer = console::to_terminal(slot);
+                let mut session = Session::remote(ctx.info, account, &env, interactive, tgid, false);
+                session.start_in(&e.cwd);
+                console::restore_sink(outer);
+                let table = m.table.clone().unwrap();
+                m.shell = Some(Box::new(Shell::new(session, slot, table, pid, once, job, cooked)));
+                m.park = Park::Shell(u64::MAX);
+                return;
+            }
+        };
+        drop(sh);
+        {
+            let mut t = m.table();
+            t.exec(loaded.permissions);
+            t.exe = loaded.exe;
+            if let Some(d) = t.desc(0)
+                && let files::Desc::Pty(p) = &*d.borrow()
+            {
+                p.set_kernel(false);
+            }
+        }
+        m.task = Some(Box::new(loaded.task));
+        m.state.admin.exec();
+        m.name = loaded.name;
+        m.away = false;
+        m.park = Park::Run;
+        process::rename(m.pid, host::comm(&m.name.clone()));
+        self.changed = true;
+    }
+
+    fn become_shell(&mut self, ctx: &mut Ctx, i: usize, once: Option<String>, env: &[String], login: bool) -> Done {
+        let (uid, interactive) = (self.members[i].table().uid(), once.is_none());
+        let Some(account) = accounts::by_uid(uid) else { return Done::Value(syscall::EACCES) };
+        let Some(slot) = console::claim_terminal() else { return Done::Value(EAGAIN) };
+        let pairs: Vec<(String, String)> = env.iter().filter_map(|e| e.split_once('=')).map(|(k, v)| (String::from(k), String::from(v))).collect();
+        let (pid, tgid) = (self.members[i].pid, self.members[i].tgid);
+        self.drop_threads(tgid, pid);
+        let i = self.become_leader(pid);
+        let outer = console::to_terminal(slot);
+        let mut session = Session::remote(ctx.info, account, &pairs, interactive, tgid, login);
+        let cwd = self.members[i].table().cwd.clone();
+        session.start_in(&cwd);
+        console::restore_sink(outer);
+        let m = &mut self.members[i];
+        if let Some(t) = &m.task {
+            m.usage.report(m.pid, t, None);
+        }
+        m.task = None;
+        m.debug.trace = None;
+        let own = m.table().fork();
+        m.table = Some(Rc::new(RefCell::new(own)));
+        let permissions = m.table().permissions;
+        m.table().exec(permissions);
+        let mut cooked = None;
+        if let Some(d) = m.table().desc(0)
+            && let files::Desc::Pty(p) = &*d.borrow()
+            && !p.kernel()
+        {
+            p.set_kernel(true);
+            cooked = Some(d.clone());
+        }
+        m.state.sigactions.retain(|(_, a)| word(a, 0) == SIG_IGN);
+        m.name = String::from("sh");
+        m.away = false;
+        let job = once.is_some();
+        let table = m.table.clone().unwrap();
+        m.shell = Some(Box::new(Shell::new(session, slot, table, pid, once, job, cooked)));
+        m.park = Park::Shell(u64::MAX);
+        process::rename(pid, "sh");
+        self.changed = true;
+        self.release_vfork(pid);
+        Done::Keep
     }
 
     fn collect(&mut self, ctx: &mut Ctx, out: &mut Out) -> bool {
@@ -308,13 +1087,14 @@ impl Group {
         expired
     }
 
-    fn pick(&mut self) -> Option<usize> {
+    fn pick(&mut self, nested: bool) -> Option<usize> {
         let n = self.members.len();
         let mut clock = None;
+        let deep = nested && self.members.iter().filter(|m| m.park == Park::Busy).count() >= SHELL_DEPTH;
         for k in 0..n {
             let i = (self.next + k) % n;
             let m = &self.members[i];
-            if !m.alive() || m.on_core.is_some() {
+            if !m.alive() || m.on_core.is_some() || (m.stopped && m.pending & bit(SIGKILL) == 0) {
                 continue;
             }
             let ready = match m.park {
@@ -324,12 +1104,14 @@ impl Group {
                     let (now, ev) = *clock.get_or_insert_with(|| (timer::now(), files::events()));
                     match park {
                         Park::Retry(seen, until) => seen != ev || now >= until || m.deliverable(),
-                        Park::Sleep(until) | Park::Futex(_, until) => now >= until || m.deliverable(),
+                        Park::Sleep(until) => now >= until || m.deliverable(),
+                        Park::Futex(key, until, seen) => now >= until || m.deliverable() || super::shm::futex_moved(key, seen),
+                        Park::Shell(seen) => !deep && (seen != ev || m.pending != 0 || m.shell.as_ref().is_some_and(|s| s.ready(now))),
                         _ => false,
                     }
                 }
             };
-            if ready {
+            if ready && Self::placeable(m) {
                 self.next = (i + 1) % n;
                 return Some(i);
             }
@@ -338,31 +1120,77 @@ impl Group {
     }
 
     fn prepare(&mut self, i: usize) -> bool {
+        let reapable = self.members[i].restarting() && self.reapable(i);
+        let pid = self.members[i].pid;
+        if self.members[i].stopped {
+            self.terminate(pid, SIGKILL as i32);
+            return false;
+        }
+        loop {
+            let m = &mut self.members[i];
+            let next = (m.pending & !m.blocked()).trailing_zeros() + 1;
+            if !m.deliverable() || word(&m.action(next), 0) != SIG_DFL || !ignored_by_default(next) {
+                break;
+            }
+            m.pending &= !bit(next);
+            m.take_info(next);
+            if stops(next) && self.stop(i, next) {
+                return false;
+            }
+        }
         let m = &mut self.members[i];
         let interrupted = m.deliverable();
         let next = (m.pending & !m.blocked()).trailing_zeros() + 1;
+        let (was, pc) = (m.park, m.task.as_mut().map_or(0, |t| t.regs().pc));
+        let restarting = m.restarting();
         match m.park {
-            Park::Retry(..) if interrupted => {
+            _ if interrupted && restarting => {
                 m.retry = None;
-                if word(&m.action(next), 8) & SA_RESTART == 0 {
+                let waiting = matches!(syscall::call(m.task.as_mut().unwrap().regs().x[8]), Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2 | Call::RtSigsuspend));
+                let handler = word(&m.action(next), 0);
+                let unseen = handler == SIG_IGN || (handler == SIG_DFL && ignored_by_default(next));
+                if !reapable && !unseen && (waiting || word(&m.action(next), 8) & SA_RESTART == 0) {
                     let t = m.task.as_mut().unwrap();
                     t.regs().pc += 4;
                     t.regs().x[0] = syscall::EINTR as u64;
                 }
             }
             Park::Sleep(until) if interrupted && timer::now() < until => m.task.as_mut().unwrap().regs().x[0] = syscall::EINTR as u64,
-            Park::Futex(..) => m.task.as_mut().unwrap().regs().x[0] = if interrupted { syscall::EINTR } else { ETIMEDOUT } as u64,
+            Park::Futex(key, _, seen) => {
+                m.task.as_mut().unwrap().regs().x[0] = if super::shm::futex_moved(key, seen) {
+                    0
+                } else if interrupted {
+                    syscall::EINTR as u64
+                } else {
+                    ETIMEDOUT as u64
+                }
+            }
             _ => {}
         }
         m.park = Park::Run;
+        if self.trace_woke(i, was, pc, interrupted) {
+            return false;
+        }
+        let m = &mut self.members[i];
         if !interrupted {
             return true;
         }
         m.pending &= !bit(next);
-        self.deliver(i, next, SI_USER)
+        let info = m.take_info(next);
+        if self.trace_signal(i, next, info) {
+            return false;
+        }
+        let going = self.deliver(i, next, info);
+        if going
+            && let Some(m) = self.members.get_mut(i)
+            && let Some(old) = m.suspend.take()
+        {
+            m.state.sigmask = old;
+        }
+        going
     }
 
-    fn deliver(&mut self, i: usize, sig: u32, code: i32) -> bool {
+    fn deliver(&mut self, i: usize, sig: u32, info: Info) -> bool {
         let m = &mut self.members[i];
         let act = m.action(sig);
         let handler = word(&act, 0);
@@ -377,56 +1205,20 @@ impl Group {
         if handler == SIG_IGN {
             return true;
         }
-        let flags = word(&act, 8);
-        let task = m.task.as_mut().unwrap();
-        let regs = task.regs().clone();
-        let frame = (regs.sp.wrapping_sub(FRAME)) & !15;
-        let mut b = alloc::vec![0u8; FRAME as usize];
-        b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
-        b[8..12].copy_from_slice(&code.to_le_bytes());
-        let u = UCONTEXT as usize;
-        b[u + 40..u + 48].copy_from_slice(&m.state.sigmask);
-        let mc = MCONTEXT as usize;
-        b[mc..mc + 8].copy_from_slice(&regs.far.to_le_bytes());
-        for (k, x) in regs.x.iter().enumerate() {
-            b[mc + 8 + k * 8..mc + 16 + k * 8].copy_from_slice(&x.to_le_bytes());
+        let saved = m.suspend.take().unwrap_or(m.state.sigmask);
+        match push_frame(m.task.as_mut().unwrap(), &mut m.state, sig, &siginfo(sig, &info), saved) {
+            None => {
+                let pid = m.pid;
+                self.terminate(pid, SIGSEGV as i32);
+                false
+            }
+            Some(reset) => {
+                if reset {
+                    self.share_state(i);
+                }
+                true
+            }
         }
-        b[mc + 256..mc + 264].copy_from_slice(&regs.sp.to_le_bytes());
-        b[mc + 264..mc + 272].copy_from_slice(&regs.pc.to_le_bytes());
-        b[mc + 272..mc + 280].copy_from_slice(&regs.spsr.to_le_bytes());
-        let fp = mc + 288;
-        b[fp..fp + 4].copy_from_slice(&FPSIMD_MAGIC.to_le_bytes());
-        b[fp + 4..fp + 8].copy_from_slice(&FPSIMD_SIZE.to_le_bytes());
-        b[fp + 8..fp + 12].copy_from_slice(&(regs.fpsr as u32).to_le_bytes());
-        b[fp + 12..fp + 16].copy_from_slice(&(regs.fpcr as u32).to_le_bytes());
-        for (k, q) in regs.q.iter().enumerate() {
-            b[fp + 16 + k * 16..fp + 32 + k * 16].copy_from_slice(&q.to_le_bytes());
-        }
-        if frame < PAGE || !task.write(frame, &b) {
-            let pid = m.pid;
-            self.terminate(pid, SIGSEGV as i32);
-            return false;
-        }
-        let r = task.regs();
-        r.x[0] = sig as u64;
-        r.x[1] = frame;
-        r.x[2] = frame + UCONTEXT;
-        r.sp = frame;
-        r.pc = handler;
-        r.x[30] = if flags & SA_RESTORER != 0 { word(&act, 16) } else { 0 };
-        let mut mask = u64::from_le_bytes(m.state.sigmask) | word(&act, 24);
-        if flags & SA_NODEFER == 0 {
-            mask |= bit(sig);
-        }
-        m.state.sigmask = mask.to_le_bytes();
-        if flags & SA_RESETHAND != 0
-            && let Some((_, a)) = m.state.sigactions.iter_mut().find(|(s, _)| *s == sig as u64)
-        {
-            a[..8].copy_from_slice(&SIG_DFL.to_le_bytes());
-            a[8..16].copy_from_slice(&(flags & !SA_SIGINFO).to_le_bytes());
-            self.share_state(i);
-        }
-        true
     }
 
     fn share_state(&mut self, i: usize) {
@@ -440,41 +1232,246 @@ impl Group {
 
     fn sigreturn(&mut self, i: usize) -> Done {
         let m = &mut self.members[i];
-        let task = m.task.as_mut().unwrap();
-        let frame = task.regs().sp;
-        let Some(b) = task.read(frame, FRAME) else {
+        if !pop_frame(m.task.as_mut().unwrap(), &mut m.state) {
             let pid = m.pid;
             self.terminate(pid, SIGSEGV as i32);
-            return Done::Keep;
-        };
-        let mc = MCONTEXT as usize;
-        let u = UCONTEXT as usize;
-        let r = task.regs();
-        for (k, x) in r.x.iter_mut().enumerate() {
-            *x = word(&b, mc + 8 + k * 8);
         }
-        r.sp = word(&b, mc + 256);
-        r.pc = word(&b, mc + 264);
-        r.spsr = word(&b, mc + 272);
-        let fp = mc + 288;
-        if u32::from_le_bytes(b[fp..fp + 4].try_into().unwrap()) == FPSIMD_MAGIC {
-            r.fpsr = u32::from_le_bytes(b[fp + 8..fp + 12].try_into().unwrap()) as u64;
-            r.fpcr = u32::from_le_bytes(b[fp + 12..fp + 16].try_into().unwrap()) as u64;
-            for (k, q) in r.q.iter_mut().enumerate() {
-                *q = u128::from_le_bytes(b[fp + 16 + k * 16..fp + 32 + k * 16].try_into().unwrap());
-            }
-        }
-        let mask = word(&b, u + 40) & !(bit(SIGKILL) | bit(SIGSTOP));
-        m.state.sigmask = mask.to_le_bytes();
         Done::Keep
     }
 
     fn signal(&mut self, pid: u32, sig: u32) {
+        self.signal_info(pid, sig, Info { code: SI_KERNEL, ..Info::default() });
+    }
+
+    fn signal_info(&mut self, pid: u32, sig: u32, info: Info) {
         let Some(i) = self.find(pid) else { return };
         let tgid = self.members[i].tgid;
+        self.sent(tgid, sig);
         let at = self.members.iter().position(|m| m.tgid == tgid && m.running() && m.blocked() & bit(sig) == 0);
         let at = at.or_else(|| self.members.iter().position(|m| m.tgid == tgid && m.running())).unwrap_or(i);
-        raise(&mut self.members[at], sig);
+        raise_info(&mut self.members[at], sig, info);
+    }
+
+    fn sent(&mut self, tgid: u32, sig: u32) {
+        let gone = match sig {
+            SIGCONT => STOPS,
+            s if stops(s) => bit(SIGCONT),
+            _ => return,
+        };
+        let mut woke = false;
+        for m in self.members.iter_mut().filter(|m| m.tgid == tgid) {
+            m.pending &= !gone;
+            if sig == SIGCONT && m.stopped {
+                m.stopped = false;
+                woke = true;
+            }
+        }
+        if woke {
+            self.notify(tgid, CLD_CONTINUED, SIGCONT, CONTINUED);
+        }
+    }
+
+    fn notify(&mut self, tgid: u32, code: i32, sig: u32, status: i32) {
+        let Some(i) = self.find(tgid) else { return };
+        self.members[i].report = Some(status);
+        let ppid = self.members[i].ppid;
+        let uid = self.members[i].table.as_ref().map_or(0, |t| t.borrow().ruid);
+        if let Some(p) = self.find(ppid)
+            && self.members[p].alive()
+            && word(&self.members[p].action(SIGCHLD), 8) & SA_NOCLDSTOP == 0
+        {
+            self.signal_info(ppid, SIGCHLD, Info { code, pid: tgid, uid, status: sig as i32, ..Info::default() });
+        }
+        files::wake();
+    }
+
+    fn stop(&mut self, i: usize, sig: u32) -> bool {
+        let tgid = self.members[i].tgid;
+        let ppid = self.find(tgid).map_or(0, |k| self.members[k].ppid);
+        if !self.find(ppid).is_some_and(|p| self.members[p].alive() && self.members[p].task.is_some()) {
+            return false;
+        }
+        for m in self.members.iter_mut().filter(|m| m.tgid == tgid) {
+            m.stopped = true;
+        }
+        self.notify(tgid, CLD_STOPPED, sig, ((sig as i32) << 8) | 0x7f);
+        true
+    }
+
+    fn take_posts(&mut self) {
+        let now = process::posts();
+        if now == self.seen_posts {
+            return;
+        }
+        self.seen_posts = now;
+        let leaders: Vec<u32> = self.members.iter().filter(|m| m.leader() && m.alive()).map(|m| m.pid).collect();
+        for pid in leaders {
+            let Some((bits, from, uid)) = process::take_posted(pid) else { continue };
+            for sig in 1..=NSIG {
+                if bits & bit(sig) != 0 {
+                    let info = match super::mqueue::take_note(pid, sig) {
+                        Some((from, uid, value)) => Info { code: SI_MESGQ, pid: from, uid, value, ..Info::default() },
+                        None => Info { code: SI_USER, pid: from, uid, ..Info::default() },
+                    };
+                    self.signal_info(pid, sig, info);
+                }
+            }
+        }
+    }
+
+    fn fire_timers(&mut self) {
+        let now = timer::now();
+        let mut fired = Vec::new();
+        for m in self.members.iter_mut().filter(|m| m.alive() && m.leader()) {
+            for (which, t) in m.timers.itimer.iter_mut().enumerate() {
+                let Some((at, every)) = *t else { continue };
+                if now < at {
+                    continue;
+                }
+                *t = (every > 0).then(|| (at.max(now.saturating_sub(every)) + every, every));
+                fired.push((m.pid, [SIGALRM, SIGVTALRM, SIGPROF][which]));
+            }
+        }
+        let mut posix = Vec::new();
+        for m in self.members.iter_mut().filter(|m| m.alive() && m.leader()) {
+            for p in m.timers.posix.iter_mut() {
+                let Some(at) = p.at.filter(|&at| now >= at) else { continue };
+                let missed = (now - at).checked_div(p.every).unwrap_or(0);
+                p.at = (p.every > 0).then(|| at + (missed + 1) * p.every);
+                p.overrun = missed.min(i32::MAX as u64) as i32;
+                if p.sig != 0 {
+                    posix.push((p.tid.unwrap_or(m.pid), p.sig, Info { code: SI_TIMER, pid: p.id as u32, uid: p.overrun as u32, value: p.value, ..Info::default() }));
+                }
+            }
+        }
+        for (pid, sig) in fired {
+            self.signal_info(pid, sig, Info { code: SI_KERNEL, ..Info::default() });
+        }
+        for (pid, sig, info) in posix {
+            self.signal_info(pid, sig, info);
+        }
+    }
+
+    fn posix_timer(&mut self, i: usize, call: Call, a: [u64; 4]) -> i64 {
+        let tgid = self.members[i].tgid;
+        let Some(l) = self.find(tgid) else { return syscall::ESRCH };
+        if matches!(call, Call::TimerCreate) {
+            let clock = match a[0] {
+                0 | 5 | 8 => 0,
+                1..=4 | 6 | 7 | 9 => 1,
+                _ => return EINVAL,
+            };
+            let ids: Vec<i32> = self.members[l].timers.posix.iter().map(|p| p.id).collect();
+            if ids.len() >= TIMERS_MAX {
+                return EAGAIN;
+            }
+            let id = (0..).find(|n| !ids.contains(n)).unwrap_or(0);
+            let (mut sig, mut tid, mut value) = (SIGALRM, None, id as u64);
+            if a[1] != 0 {
+                let task = self.members[i].task.as_mut().unwrap();
+                let Some(raw) = task.read(a[1], 20) else { return EFAULT };
+                value = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let signo = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+                let notify = i32::from_le_bytes(raw[12..16].try_into().unwrap());
+                let thread = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+                sig = signo as u32;
+                match notify {
+                    0 => {}
+                    1 => sig = 0,
+                    4 if self.members.iter().any(|m| m.pid == thread && m.tgid == tgid && m.alive()) => tid = Some(thread),
+                    _ => return EINVAL,
+                }
+                if notify != 1 && !(1..=64).contains(&signo) {
+                    return EINVAL;
+                }
+            }
+            let task = self.members[i].task.as_mut().unwrap();
+            if !task.write(a[2], &id.to_le_bytes()) {
+                return EFAULT;
+            }
+            self.members[l].timers.posix.push(Posix { id, clock, sig, tid, value, at: None, every: 0, overrun: 0 });
+            return 0;
+        }
+        let Some(k) = self.members[l].timers.posix.iter().position(|p| p.id as u64 == a[0] & 0xffff_ffff) else { return EINVAL };
+        let p = self.members[l].timers.posix[k];
+        let (new, old) = match call {
+            Call::TimerDelete => {
+                self.members[l].timers.posix.remove(k);
+                return 0;
+            }
+            Call::TimerGetoverrun => return p.overrun as i64,
+            Call::TimerGettime => (0, a[1]),
+            _ => (a[2], a[3]),
+        };
+        let now = timer::now();
+        let task = self.members[i].task.as_mut().unwrap();
+        if old != 0 {
+            let left = p.at.map_or(0, |at| timer::ticks_to_us(at.saturating_sub(now)).max(1));
+            let every = timer::ticks_to_us(p.every);
+            let mut b = [0u8; ITIMERSPEC as usize];
+            for (n, v) in [every / 1_000_000, every % 1_000_000 * 1000, left / 1_000_000, left % 1_000_000 * 1000].iter().enumerate() {
+                b[n * 8..n * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            if !task.write(old, &b) {
+                return EFAULT;
+            }
+        }
+        if new == 0 {
+            return 0;
+        }
+        let Some(raw) = task.read(new, ITIMERSPEC) else { return EFAULT };
+        let (Some(every), Some(value)) = (syscall::duration_us(&raw[0..16]), syscall::duration_us(&raw[16..32])) else { return EINVAL };
+        let at = if value == 0 {
+            None
+        } else if a[1] & 1 != 0 {
+            let Some(clock) = syscall::clock(p.clock) else { return EINVAL };
+            let current = syscall::duration_us(&clock).unwrap_or(0);
+            Some(if value > current { timer::deadline_us(value - current) } else { now })
+        } else {
+            Some(timer::deadline_us(value))
+        };
+        let t = &mut self.members[l].timers.posix[k];
+        t.at = at;
+        t.every = timer::us_to_ticks(every);
+        t.overrun = 0;
+        0
+    }
+
+    fn itimer(&mut self, i: usize, which: u64, new: u64, old: u64) -> i64 {
+        if which > 2 {
+            return EINVAL;
+        }
+        let tgid = self.members[i].tgid;
+        let Some(l) = self.find(tgid) else { return syscall::ESRCH };
+        let now = timer::now();
+        let us = |t: u64| timer::ticks_to_us(t);
+        let current = self.members[l].timers.itimer[which as usize];
+        let task = self.members[i].task.as_mut().unwrap();
+        if old != 0 {
+            let (left, every) = current.map_or((0, 0), |(at, every)| (us(at.saturating_sub(now)).max(1), us(every)));
+            let mut b = [0u8; ITIMERVAL as usize];
+            for (k, v) in [every / 1_000_000, every % 1_000_000, left / 1_000_000, left % 1_000_000].iter().enumerate() {
+                b[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            if current.is_none() {
+                b = [0; ITIMERVAL as usize];
+            }
+            if !task.write(old, &b) {
+                return EFAULT;
+            }
+        }
+        if new != 0 {
+            let Some(raw) = task.read(new, ITIMERVAL) else { return EFAULT };
+            let w = |k: usize| i64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap());
+            let (isec, iusec, vsec, vusec) = (w(0), w(1), w(2), w(3));
+            if isec < 0 || vsec < 0 || !(0..1_000_000).contains(&iusec) || !(0..1_000_000).contains(&vusec) {
+                return EINVAL;
+            }
+            let every = timer::us_to_ticks(isec as u64 * 1_000_000 + iusec as u64);
+            let value = vsec as u64 * 1_000_000 + vusec as u64;
+            self.members[l].timers.itimer[which as usize] = (value > 0).then(|| (timer::deadline_us(value), every));
+        }
+        0
     }
 
     fn signal_pgid(&mut self, pgid: u32, sig: u32) {
@@ -531,8 +1528,11 @@ impl Group {
         }
         let task = self.members[i].task.as_mut().unwrap();
         let at = task.tid_address();
-        if at != 0 && task.write(at, &0u32.to_le_bytes()) {
-            self.futex_wake(i, at, 1);
+        if at != 0
+            && task.write(at, &0u32.to_le_bytes())
+            && let Some(key) = task.futex_key(at)
+        {
+            self.futex_wake(i, key, 1);
         }
         if pid == tgid {
             let m = &mut self.members[i];
@@ -549,23 +1549,26 @@ impl Group {
         files::wake();
     }
 
-    fn futex_wake(&mut self, i: usize, at: u64, count: u64) -> i64 {
+    fn futex_wake(&mut self, i: usize, key: u64, count: u64) -> i64 {
         let mut woke = 0;
         for k in 0..self.members.len() {
             if woke >= count {
                 break;
             }
-            if k == i || !matches!(self.members[k].park, Park::Futex(a, _) if a == at) {
+            if k == i || !matches!(self.members[k].park, Park::Futex(a, ..) if a == key) {
                 continue;
             }
             let same = match (&self.members[k].task, &self.members[i].task) {
-                (Some(a), Some(b)) => a.shares_memory(b),
+                (Some(a), Some(b)) => key & task::SHARED_KEY != 0 || a.shares_memory(b),
                 _ => false,
             };
             if same {
                 self.members[k].park = Park::Run;
                 woke += 1;
             }
+        }
+        if woke < count {
+            super::shm::futex_post(key);
         }
         woke as i64
     }
@@ -578,6 +1581,7 @@ impl Group {
         }
         let task = self.members[i].task.as_mut().unwrap();
         let current = |task: &Task, at: u64| task.read(at, 4).map(|r| u32::from_le_bytes(r[..4].try_into().unwrap()) as u64);
+        let Some(key) = task.futex_key(at) else { return Done::Value(EFAULT) };
         match cmd {
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 if cmd == FUTEX_WAIT_BITSET && extra as u32 == 0 {
@@ -601,10 +1605,10 @@ impl Group {
                     }
                 };
                 task.regs().x[0] = 0;
-                self.members[i].park = Park::Futex(at, until);
+                self.members[i].park = Park::Futex(key, until, super::shm::futex_seen(key));
                 Done::Keep
             }
-            FUTEX_WAKE | FUTEX_WAKE_BITSET => Done::Value(self.futex_wake(i, at, value)),
+            FUTEX_WAKE | FUTEX_WAKE_BITSET => Done::Value(self.futex_wake(i, key, value)),
             FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
                 if cmd == FUTEX_CMP_REQUEUE {
                     let Some(now) = current(task, at) else { return Done::Value(EFAULT) };
@@ -612,20 +1616,22 @@ impl Group {
                         return Done::Value(syscall::EAGAIN);
                     }
                 }
-                let woke = self.futex_wake(i, at, value);
+                let Some(target) = task.futex_key(other) else { return Done::Value(EFAULT) };
+                let woke = self.futex_wake(i, key, value);
                 let mut moved = 0;
                 for k in 0..self.members.len() {
                     if moved >= timeout as i64 {
                         break;
                     }
-                    if let Park::Futex(a, until) = self.members[k].park
-                        && a == at
+                    if let Park::Futex(a, until, _) = self.members[k].park
+                        && a == key
                         && k != i
                     {
-                        self.members[k].park = Park::Futex(other, until);
+                        self.members[k].park = Park::Futex(target, until, super::shm::futex_seen(target));
                         moved += 1;
                     }
                 }
+                super::shm::futex_post(key);
                 Done::Value(if cmd == FUTEX_CMP_REQUEUE { woke + moved } else { woke })
             }
             _ => Done::Value(syscall::ENOSYS),
@@ -638,6 +1644,11 @@ impl Group {
         if !self.members[i].alive() {
             return;
         }
+        self.recall(tgid);
+        if self.trace_leaving(i, status) {
+            return;
+        }
+        let status = self.dump_core(i, status);
         self.drop_threads(tgid, 0);
         let pid = tgid;
         let Some(i) = self.find(pid) else { return };
@@ -645,32 +1656,44 @@ impl Group {
         if let Some(t) = &m.task {
             m.usage.report(m.pid, t, None);
         }
+        let uid = m.table.as_ref().map_or(0, |t| t.borrow().ruid);
         m.status = Some(status);
         m.park = Park::Run;
         m.task = None;
         m.table = None;
+        m.timers = Timers::default();
+        m.shell = None;
+        m.stopped = false;
+        m.report = None;
         let ppid = m.ppid;
         process::zombie(pid);
         self.changed = true;
         for c in self.members.iter_mut().filter(|c| c.ppid == pid) {
             c.ppid = self.root;
         }
-        for v in self.members.iter_mut() {
-            if v.park == Park::Vfork(pid) {
-                v.park = Park::Run;
-            }
-        }
+        self.release_vfork(pid);
+        self.trace_gone(pid, ppid, status);
         if let Some(p) = self.find(ppid)
             && self.members[p].alive()
         {
-            let act = self.members[p].action(SIGCHLD);
-            if word(&act, 0) == SIG_IGN || word(&act, 8) & SA_NOCLDWAIT != 0 {
-                self.reap(pid);
+            if !self.waits_for_children(ppid) {
+                if !self.trace_holds(pid) {
+                    self.reap(pid);
+                }
             } else {
-                self.signal(ppid, SIGCHLD);
+                let (code, value) = cld(status);
+                self.signal_info(ppid, SIGCHLD, Info { code, pid, uid, status: value, ..Info::default() });
             }
         }
+        files::drop_locks(pid as u64, None);
         files::wake();
+    }
+
+    fn waits_for_children(&self, pid: u32) -> bool {
+        self.find(pid).is_some_and(|p| {
+            let act = self.members[p].action(SIGCHLD);
+            self.members[p].alive() && word(&act, 0) != SIG_IGN && word(&act, 8) & SA_NOCLDWAIT == 0
+        })
     }
 
     fn reap(&mut self, pid: u32) {
@@ -685,6 +1708,28 @@ impl Group {
                 self.next -= 1;
             }
         }
+    }
+
+    fn daemons(&mut self, sid: u32) -> Vec<Background> {
+        let away = |m: &Member| m.alive() && m.leader() && m.sid != sid;
+        let mut out = Vec::new();
+        while let Some(top) = self.members.iter().find(|m| away(m) && !self.members.iter().any(|p| p.pid == m.ppid && away(p))).map(|m| m.pid) {
+            let mut tree = alloc::vec![top];
+            while let Some(c) = self.members.iter().find(|m| m.leader() && !tree.contains(&m.pid) && tree.contains(&m.ppid)).map(|m| m.pid) {
+                tree.push(c);
+            }
+            let (mut members, rest): (Vec<Member>, Vec<Member>) = self.members.drain(..).partition(|m| tree.contains(&m.tgid));
+            self.members = rest;
+            self.next = 0;
+            let at = members.iter().position(|m| m.pid == top).unwrap_or(0);
+            members.swap(0, at);
+            for m in members.iter_mut().filter(|m| m.tgid == top) {
+                m.ppid = 1;
+            }
+            let group = Group { members, root: top, fg: top, next: 0, changed: true, unknown: Vec::new(), poll_at: 0, background: true, stages: alloc::vec![top], capture: None, seen_posts: 0 };
+            out.push(Background { group });
+        }
+        out
     }
 
     fn finish(&mut self) {
@@ -709,14 +1754,20 @@ impl Group {
             return;
         }
         match trap {
-            Trap::Irq => {}
+            Trap::Irq => self.trace_settle(i),
+            Trap::Fault(kind) if { crate::swap::asking(self.members[i].tgid); self.members[i].task.as_mut().unwrap().resolve(kind) } => self.trace_settle(i),
             Trap::Fault(kind) => {
                 let m = &mut self.members[i];
                 let (what, signal) = host::fault(m.task.as_mut().unwrap(), kind);
+                if self.trace_fault(i, signal) {
+                    return;
+                }
+                let m = &mut self.members[i];
                 let sig = signal as u32;
                 let handler = word(&m.action(sig), 0);
                 if handler > SIG_IGN && m.blocked() & bit(sig) == 0 {
-                    self.deliver(i, sig, SI_KERNEL);
+                    let addr = m.task.as_mut().unwrap().regs().far;
+                    self.deliver(i, sig, Info { code: SI_KERNEL, addr, ..Info::default() });
                     return;
                 }
                 let pc = m.task.as_mut().unwrap().regs().pc;
@@ -724,9 +1775,14 @@ impl Group {
                 self.terminate(pid, signal);
             }
             Trap::Svc => {
+                self.members[i].rewound = None;
+                if self.trace_entry(i) {
+                    return;
+                }
                 let number = self.members[i].task.as_mut().unwrap().regs().x[8];
                 let done = match syscall::call(number) {
-                    Some(call) => self.call(ctx, out, i, call),
+                    _ if self.trace_skipped(i, number) => Done::Value(syscall::ENOSYS),
+                    Some(call) => self.call_masked(ctx, out, i, call),
                     None => {
                         let name = self.members[i].name.clone();
                         Done::Value(host::refuse(&name, number, &mut self.unknown))
@@ -740,11 +1796,15 @@ impl Group {
                 match done {
                     Done::Value(v) => m.task.as_mut().unwrap().regs().x[0] = v as u64,
                     Done::Block => {
-                        m.task.as_mut().unwrap().regs().pc -= 4;
+                        let regs = m.task.as_mut().unwrap().regs();
+                        regs.pc -= 4;
+                        m.rewound = Some(regs.pc);
                         m.park = Park::Retry(files::events(), timer::deadline_us(RETRY_US));
                     }
                     Done::Keep => {}
                 }
+                self.trace_exit(i);
+                self.trace_settle(i);
             }
         }
     }
@@ -753,6 +1813,7 @@ impl Group {
         let [a0, a1, a2, a3, a4, a5, ..] = self.members[i].task.as_mut().unwrap().regs().x;
         let pid = self.members[i].pid;
         let tgid = self.members[i].tgid;
+        process::set_current(tgid);
         match call {
             Call::Exit => {
                 self.exit_thread(i, a0);
@@ -764,6 +1825,19 @@ impl Group {
             }
             Call::GetPid => Done::Value(tgid as i64),
             Call::GetTid => Done::Value(pid as i64),
+            Call::Getrusage => {
+                let who = a0 as i64 as i32;
+                if !(-1..=1).contains(&who) {
+                    return Done::Value(syscall::EINVAL);
+                }
+                let ticks = if who == -1 { 0 } else { process::list().iter().find(|p| p.pid == tgid).map_or(0, |p| p.cpu) };
+                let us = timer::ticks_to_us(ticks);
+                let mut usage = [0u8; 144];
+                usage[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+                usage[8..16].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+                let task = self.members[i].task.as_mut().unwrap();
+                Done::Value(if task.write(a1, &usage) { 0 } else { syscall::EFAULT })
+            }
             Call::Futex => self.futex(i, a0, a1, a2, a3, a4, a5),
             Call::SetTidAddress => {
                 self.members[i].task.as_mut().unwrap().set_tid_address(a0);
@@ -771,11 +1845,20 @@ impl Group {
             }
             Call::GetPpid => Done::Value(self.members[i].ppid as i64),
             Call::Clone => Done::Value(self.clone_member(i, a0, a1, a2, a3, a4)),
+            Call::Ptrace => self.ptrace(i, a0, a1, a2, a3),
+            Call::ProcessVmReadv | Call::ProcessVmWritev => Done::Value(self.vm_rw(i, a0 as u32, (a1, a2), (a3, a4), a5, matches!(call, Call::ProcessVmWritev))),
+            Call::Prlimit64 if a1 == RLIMIT_CORE => Done::Value(self.core_limit(i, a0 as u32, a2, a3)),
+            Call::Prctl if let Some(v) = self.dumpable(i, a0, a1) => Done::Value(v),
             Call::Execve => self.execve(ctx, i, a0, a1, a2),
             Call::Wait4 => self.wait4(i, a0, a1, a2, a3),
             Call::Kill => Done::Value(self.kill(i, a0 as i64 as i32, a1)),
-            Call::Tkill => Done::Value(self.tkill(None, a0 as u32, a1)),
-            Call::Tgkill => Done::Value(self.tkill(Some(a0 as u32), a1 as u32, a2)),
+            Call::Tkill | Call::Tgkill => {
+                let ruid = self.members[i].table().ruid;
+                Done::Value(match call {
+                    Call::Tkill => self.tkill((tgid, ruid), None, a0 as u32, a1),
+                    _ => self.tkill((tgid, ruid), Some(a0 as u32), a1 as u32, a2),
+                })
+            }
             Call::Pipe2 => Done::Value(self.pipe2(i, a0, a1)),
             Call::Setpgid => Done::Value(self.setpgid(i, a0 as u32, a1 as u32)),
             Call::Getpgid => Done::Value(self.pick_id(i, a0 as u32, |m| m.pgid)),
@@ -788,12 +1871,18 @@ impl Group {
                     m.sid = tgid;
                     m.pgid = tgid;
                 }
+                process::set_group(tgid, tgid, tgid);
+                let mut t = self.members[i].table();
+                t.ctty = None;
+                t.detached = true;
+                drop(t);
+                self.changed = true;
                 Done::Value(tgid as i64)
             }
             Call::RtSigreturn => self.sigreturn(i),
-            Call::Ioctl if matches!(a1, TIOCGPGRP | TIOCSPGRP | TIOCGSID) => Done::Value(self.job_ioctl(i, a0, a1, a2)),
+            Call::Ioctl if matches!(a1 as u32 as u64, TIOCGPGRP | TIOCSPGRP | TIOCGSID | TIOCSCTTY | TIOCNOTTY) => Done::Value(self.job_ioctl(i, a0, a1 as u32 as u64, a2)),
             Call::RtSigaction if a0 == SIGKILL as u64 || a0 == SIGSTOP as u64 || a0 == 0 || a0 > NSIG as u64 => Done::Value(EINVAL),
-            Call::Nanosleep | Call::ClockNanosleep if self.live() > 1 => {
+            Call::Nanosleep | Call::ClockNanosleep if self.live() > 1 || self.background => {
                 let m = &mut self.members[i];
                 let task = m.task.as_mut().unwrap();
                 let (spec, absolute) = if matches!(call, Call::Nanosleep) { (a0, false) } else { (a2, a1 & 1 != 0) };
@@ -806,14 +1895,91 @@ impl Group {
                 Done::Keep
             }
             Call::SchedYield => Done::Value(0),
+            Call::SchedGetaffinity | Call::SchedSetaffinity if a0 as u32 != 0 => Done::Value(self.affinity(i, call, a0 as u32, a1, a2)),
+            Call::Setitimer => Done::Value(self.itimer(i, a0, a1, a2)),
+            Call::Getitimer => Done::Value(self.itimer(i, a0, 0, a1)),
+            Call::RtSigtimedwait => self.sigtimedwait(i, a0, a1, a2, a3),
+            Call::RtSigsuspend => self.sigsuspend(i, a0, a1),
+            Call::Waitid => self.waitid(i, a0, a1, a2, a3, a4),
+            Call::CloseRange => {
+                if a2 & files::CLOSE_RANGE_UNSHARE != 0 {
+                    let copy = self.members[i].table().fork();
+                    self.members[i].table = Some(Rc::new(RefCell::new(copy)));
+                }
+                let shared = self.members[i].table.clone().unwrap();
+                let mut table = shared.borrow_mut();
+                Done::Value(files::close_range(&mut table, a0 as u32 as u64, a1 as u32 as u64, a2, |id| files::drop_locks(tgid as u64, Some(id))))
+            }
+            Call::TimerCreate | Call::TimerSettime | Call::TimerGettime | Call::TimerGetoverrun | Call::TimerDelete => Done::Value(self.posix_timer(i, call, [a0, a1, a2, a3])),
+            Call::Read if super::event::signal_mask(&self.members[i].table(), a0).is_some() => self.signalfd_read(i, a0, a1, a2),
+            Call::RtSigpending => {
+                let leader = self.find(tgid).map_or(0, |k| self.members[k].pending);
+                let pending = self.members[i].pending | leader;
+                let task = self.members[i].task.as_mut().unwrap();
+                Done::Value(if a1 != 8 {
+                    EINVAL
+                } else if task.write(a0, &pending.to_le_bytes()) {
+                    0
+                } else {
+                    EFAULT
+                })
+            }
+            Call::Fcntl if matches!(a1, 5..=7 | 36..=38) => {
+                let m = &mut self.members[i];
+                let shared = m.table.clone().unwrap();
+                let mut table = shared.borrow_mut();
+                let task = m.task.as_mut().unwrap();
+                match host::fcntl(task, &mut table, tgid, a0, a1, a2) {
+                    Ok(v) if v == files::BLOCK => Done::Block,
+                    Ok(v) => Done::Value(v),
+                    Err(_) => Done::Value(syscall::EINVAL),
+                }
+            }
+            Call::Flock => {
+                let shared = self.members[i].table.clone().unwrap();
+                let table = shared.borrow();
+                match files::flock(&table, a0, tgid, a1) {
+                    v if v == files::BLOCK => Done::Block,
+                    v => Done::Value(v),
+                }
+            }
+            Call::Close => {
+                let file = self.members[i].table().get(a0).map(|f| f.id);
+                if let Some(id) = file {
+                    files::drop_locks(tgid as u64, Some(id));
+                }
+                let m = &mut self.members[i];
+                let shared = m.table.clone().unwrap();
+                let mut table = shared.borrow_mut();
+                Done::Value(files::close(&mut table, a0))
+            }
+            Call::Getpriority | Call::Setpriority if a1 != 0 && a1 as u32 != tgid && a0 == 0 => Done::Value(self.priority(i, call, a1 as u32, a2)),
+            Call::SchedSetparam | Call::SchedSetscheduler | Call::SchedGetscheduler | Call::SchedGetparam | Call::SchedRrGetInterval
+                if a0 as u32 as i32 > 0 && a0 as u32 != pid && self.find(a0 as u32).is_some() =>
+            {
+                let k = self.find(a0 as u32).unwrap();
+                let admin = super::admin::nice_admin(&self.members[i].state.admin, &self.members[i].table());
+                let mut target = self.members[k].state.admin.clone();
+                let task = self.members[i].task.as_mut().unwrap();
+                let v = super::admin::sched_on(task, &mut target, admin, call, a1, a2);
+                self.members[k].state.admin = target;
+                Done::Value(v)
+            }
             _ => {
+                super::admin::set_caller(tgid, pid);
+                let leader = self.find(tgid).map_or(0, |k| self.members[k].pending);
+                super::event::set_pending(self.members[i].pending | leader);
                 let m = &mut self.members[i];
                 let shared = m.table.clone().unwrap();
                 let mut table = shared.borrow_mut();
                 table.retry_until = m.retry.take();
                 let task = m.task.as_mut().unwrap();
+                let ids = (table.uid(), table.gid());
                 let result = host::run_call(ctx, task, out, &mut m.state, &mut table, call);
                 m.retry = table.retry_until.take();
+                if ids != (table.uid(), table.gid()) {
+                    m.debug.dumpable = false;
+                }
                 drop(table);
                 if matches!(call, Call::RtSigaction | Call::Umask) {
                     self.share_state(i);
@@ -827,7 +1993,7 @@ impl Group {
                             let name = host::path_of(task, a1).unwrap_or_default();
                             process::rename(pid, &name);
                         }
-                        if v == syscall::EPIPE && matches!(call, Call::Write | Call::Writev | Call::Pwrite64) {
+                        if v == syscall::EPIPE && matches!(call, Call::Write | Call::Writev | Call::Pwrite64 | Call::Sendfile | Call::Splice | Call::Tee | Call::Vmsplice) {
                             raise(m, SIGPIPE);
                         }
                         Done::Value(v)
@@ -836,6 +2002,14 @@ impl Group {
                         ctx.interrupted = false;
                         self.signal_pgid(self.fg, SIGINT);
                         Done::Value(syscall::EINTR)
+                    }
+                    Err(_) if matches!(call, Call::Reboot) && ctx.action.is_some() => {
+                        let all: Vec<u32> = self.members.iter().filter(|m| m.alive() && m.pid != pid).map(|m| m.pid).collect();
+                        for p in all {
+                            self.terminate(p, SIGKILL as i32);
+                        }
+                        self.terminate(pid, 0);
+                        Done::Keep
                     }
                     Err(code) => {
                         self.terminate(pid, (code & 0xff) << 8);
@@ -846,9 +2020,256 @@ impl Group {
         }
     }
 
+    fn priority(&mut self, i: usize, call: Call, who: u32, prio: u64) -> i64 {
+        let Some(k) = self.members.iter().position(|m| m.pid == who && m.leader() && m.alive()) else {
+            return match (process::exists(who), call) {
+                (false, _) => syscall::ESRCH,
+                (true, Call::Getpriority) => 20,
+                (true, _) => 0,
+            };
+        };
+        if matches!(call, Call::Getpriority) {
+            return 20 - self.members[k].state.nice as i64;
+        }
+        let table = self.members[i].table.clone().unwrap();
+        let t = table.borrow();
+        host::setpriority(&mut self.members[k].state, &t, 0, prio)
+    }
+
+    fn signalfd_read(&mut self, i: usize, fd: u64, buf: u64, len: u64) -> Done {
+        let Some((mask, nonblock)) = super::event::signal_mask(&self.members[i].table(), fd) else { return Done::Value(syscall::EBADF) };
+        if len < SIGINFO as u64 {
+            return Done::Value(EINVAL);
+        }
+        let leader = self.find(self.members[i].tgid).unwrap_or(i);
+        let mut got = 0;
+        while got + SIGINFO as u64 <= len {
+            let own = self.members[i].pending & mask;
+            let k = if own != 0 { i } else { leader };
+            let ready = self.members[k].pending & mask;
+            if ready == 0 {
+                break;
+            }
+            let sig = ready.trailing_zeros() + 1;
+            let m = &mut self.members[k];
+            m.pending &= !bit(sig);
+            let info = m.take_info(sig);
+            if !self.members[i].task.as_mut().unwrap().write(buf + got, &signalfd_info(sig, &info)) {
+                return Done::Value(if got == 0 { EFAULT } else { got as i64 });
+            }
+            got += SIGINFO as u64;
+        }
+        match got {
+            0 if nonblock => Done::Value(EAGAIN),
+            0 => Done::Block,
+            n => Done::Value(n as i64),
+        }
+    }
+
+    fn sigtimedwait(&mut self, i: usize, set: u64, info: u64, timeout: u64, size: u64) -> Done {
+        if size != 8 {
+            return Done::Value(EINVAL);
+        }
+        let m = &mut self.members[i];
+        let task = m.task.as_mut().unwrap();
+        let Some(raw) = task.read(set, 8) else { return Done::Value(EFAULT) };
+        let wanted = u64::from_le_bytes(raw[..8].try_into().unwrap()) & !(bit(SIGKILL) | bit(SIGSTOP));
+        let ready = m.pending & wanted;
+        if ready != 0 {
+            let sig = ready.trailing_zeros() + 1;
+            m.pending &= !bit(sig);
+            m.retry = None;
+            let got = m.take_info(sig);
+            let task = m.task.as_mut().unwrap();
+            if info != 0 && !task.write(info, &siginfo(sig, &got)) {
+                return Done::Value(EFAULT);
+            }
+            return Done::Value(sig as i64);
+        }
+        let until = match m.retry.take() {
+            Some(t) => t,
+            None if timeout == 0 => NEVER,
+            None => {
+                let Some(spec) = task.read(timeout, syscall::TIMESPEC) else { return Done::Value(EFAULT) };
+                let Some(us) = syscall::duration_us(&spec) else { return Done::Value(EINVAL) };
+                timer::deadline_us(us)
+            }
+        };
+        if timer::now() >= until {
+            return Done::Value(EAGAIN);
+        }
+        m.retry = Some(until);
+        Done::Block
+    }
+
+    fn sigsuspend(&mut self, i: usize, set: u64, size: u64) -> Done {
+        if size != 8 {
+            return Done::Value(EINVAL);
+        }
+        let m = &mut self.members[i];
+        let Some(raw) = m.task.as_ref().unwrap().read(set, 8) else { return Done::Value(EFAULT) };
+        let mask = u64::from_le_bytes(raw[..8].try_into().unwrap()) & !(bit(SIGKILL) | bit(SIGSTOP));
+        if m.suspend.is_none() {
+            m.suspend = Some(m.state.sigmask);
+        }
+        m.state.sigmask = mask.to_le_bytes();
+        Done::Block
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn waitid(&mut self, i: usize, kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> Done {
+        if options & !(WNOHANG | WAIT_STOPPED | WAIT_EXITED | WAIT_CONTINUED | WAIT_NOWAIT | WAIT_FLAGS) != 0 || options & (WAIT_STOPPED | WAIT_EXITED | WAIT_CONTINUED) == 0 {
+            return Done::Value(EINVAL);
+        }
+        let want = match kind {
+            P_ALL => -1,
+            P_PID if id as i32 > 0 => id as i32,
+            P_PGID if id as i32 >= 0 => -(id as i32),
+            _ => return Done::Value(EINVAL),
+        };
+        let found = match self.waitable(i, want, options) {
+            None => return Done::Value(syscall::ECHILD),
+            Some(None) if options & WNOHANG != 0 => {
+                let task = self.members[i].task.as_mut().unwrap();
+                return Done::Value(if info == 0 || task.write(info, &[0u8; SIGINFO]) { 0 } else { EFAULT });
+            }
+            Some(None) => return Done::Block,
+            Some(Some(found)) => found,
+        };
+        let (child, status, dead) = found;
+        let uid = process::list().iter().find(|p| p.pid == child).map_or(0, |p| p.uid);
+        let report = self.trace_info(child, uid, status).unwrap_or_else(|| child_info(child, uid, status));
+        let task = self.members[i].task.as_mut().unwrap();
+        if info != 0 && !task.write(info, &report) {
+            return Done::Value(EFAULT);
+        }
+        if rusage != 0 && !task.write(rusage, &[0u8; RUSAGE]) {
+            return Done::Value(EFAULT);
+        }
+        if options & WAIT_NOWAIT == 0 {
+            self.waited(child, dead);
+        }
+        Done::Value(0)
+    }
+
+    fn reapable(&mut self, i: usize) -> bool {
+        let x = self.members[i].task.as_mut().unwrap().regs().x;
+        let (want, options) = match syscall::call(x[8]) {
+            Some(Call::Wait4) => (x[0] as i64 as i32, x[2] | WAIT_EXITED),
+            Some(Call::Waitid) if x[0] == P_ALL => (-1, x[3]),
+            Some(Call::Waitid) if x[0] == P_PID => (x[1] as i32, x[3]),
+            Some(Call::Waitid) if x[0] == P_PGID => (-(x[1] as i32), x[3]),
+            _ => return false,
+        };
+        matches!(self.waitable(i, want, options), Some(Some(_)))
+    }
+
+    fn waited(&mut self, child: u32, dead: bool) {
+        if self.find(child).is_some_and(|k| self.members[k].debug.trace.as_ref().is_some_and(|t| t.report)) {
+            self.reap_waited(child);
+        } else if dead {
+            self.reap(child);
+        } else if let Some(k) = self.find(child) {
+            self.members[k].report = None;
+        }
+    }
+
+    fn waitable(&self, i: usize, want: i32, options: u64) -> Option<Option<(u32, i32, bool)>> {
+        let me = self.members[i].tgid;
+        let my_pgid = self.members[i].pgid;
+        let matches = |m: &Member| {
+            m.ppid == me
+                && m.leader()
+                && m.pid != me
+                && match want {
+                    -1 => true,
+                    0 => m.pgid == my_pgid,
+                    p if p > 0 => m.pid == p as u32,
+                    p => m.pgid == p.unsigned_abs(),
+                }
+        };
+        if let Some((pid, status)) = self.trace_report(me, my_pgid, want) {
+            return Some(Some((pid, status, false)));
+        }
+        if !self.members.iter().any(matches) && !self.traces(me, my_pgid, want) {
+            return None;
+        }
+        let told = |m: &Member| match (m.alive(), m.report) {
+            (false, _) => options & WAIT_EXITED != 0 && !m.debug.trace.as_ref().is_some_and(|t| t.unreported_exit()),
+            (true, Some(CONTINUED)) => options & WAIT_CONTINUED != 0,
+            (true, Some(_)) => options & WAIT_STOPPED != 0,
+            (true, None) => false,
+        };
+        Some(self.members.iter().find(|m| matches(m) && told(m)).map(|m| (m.pid, m.status.or(m.report).unwrap_or(0), !m.alive())))
+    }
+
+    fn pty_job(&mut self, i: usize, fd: u64, request: u64, arg: u64) -> i64 {
+        let Some(desc) = self.members[i].table().desc(fd) else { return syscall::EBADF };
+        let d = desc.borrow();
+        let files::Desc::Pty(p) = &*d else { return syscall::ENOTTY };
+        let (m_sid, m_pgid, tgid) = (self.members[i].sid, self.members[i].pgid, self.members[i].tgid);
+        let (fg, sid) = p.control();
+        match request {
+            TIOCSCTTY => {
+                if m_sid != tgid || (sid != 0 && sid != m_sid && arg != 1) {
+                    return syscall::EPERM;
+                }
+                p.set_control(Some(m_pgid), Some(m_sid));
+                let n = p.number();
+                drop(d);
+                let mut t = self.members[i].table();
+                t.ctty = Some(n);
+                t.detached = false;
+                0
+            }
+            TIOCNOTTY => {
+                let n = p.number();
+                drop(d);
+                let mut t = self.members[i].table();
+                if t.ctty != Some(n) {
+                    return syscall::ENOTTY;
+                }
+                t.ctty = None;
+                t.detached = true;
+                0
+            }
+            TIOCGPGRP | TIOCGSID => {
+                if sid == 0 {
+                    return syscall::ENOTTY;
+                }
+                let v = if request == TIOCGPGRP { fg } else { sid };
+                drop(d);
+                let task = self.members[i].task.as_mut().unwrap();
+                if task.write(arg, &v.to_le_bytes()) { 0 } else { EFAULT }
+            }
+            _ => {
+                let task = self.members[i].task.as_ref().unwrap();
+                let Some(raw) = task.read(arg, 4) else { return EFAULT };
+                let pgid = u32::from_le_bytes(raw[..4].try_into().unwrap());
+                if sid != 0 && sid != m_sid {
+                    return syscall::ENOTTY;
+                }
+                if !self.members.iter().any(|m| m.alive() && m.pgid == pgid && m.sid == m_sid) {
+                    return syscall::EPERM;
+                }
+                p.set_control(Some(pgid), None);
+                0
+            }
+        }
+    }
+
     fn job_ioctl(&mut self, i: usize, fd: u64, request: u64, arg: u64) -> i64 {
+        if self.members[i].table().pty(fd).is_some() {
+            return self.pty_job(i, fd, request, arg);
+        }
         if !self.members[i].table().is_terminal(fd) {
             return syscall::ENOTTY;
+        }
+        if matches!(request, TIOCSCTTY | TIOCNOTTY) {
+            let mut t = self.members[i].table();
+            t.detached = request == TIOCNOTTY;
+            t.ctty = None;
+            return 0;
         }
         let sid = self.members[i].sid;
         let task = self.members[i].task.as_mut().unwrap();
@@ -891,10 +2312,11 @@ impl Group {
         for m in self.members.iter_mut().filter(|m| m.tgid == target) {
             m.pgid = pgid;
         }
+        process::set_group(target, pgid, self.members[k].sid);
         0
     }
 
-    fn tkill(&mut self, tgid: Option<u32>, tid: u32, sig: u64) -> i64 {
+    fn tkill(&mut self, from: (u32, u32), tgid: Option<u32>, tid: u32, sig: u64) -> i64 {
         if sig > NSIG as u64 {
             return EINVAL;
         }
@@ -902,7 +2324,9 @@ impl Group {
             return syscall::ESRCH;
         };
         if sig != 0 {
-            raise(&mut self.members[k], sig as u32);
+            let tgid = self.members[k].tgid;
+            self.sent(tgid, sig as u32);
+            raise_info(&mut self.members[k], sig as u32, Info { code: SI_TKILL, pid: from.0, uid: from.1, ..Info::default() });
         }
         0
     }
@@ -913,27 +2337,53 @@ impl Group {
         }
         let me = self.members[i].tgid;
         let pgid = self.members[i].pgid;
-        let leaders = self.members.iter().filter(|m| m.leader() && m.alive());
-        let targets: Vec<u32> = match pid {
-            p if p > 0 => {
-                if self.find(p as u32).is_none_or(|k| !self.members[k].alive()) {
-                    return if process::exists(p as u32) { syscall::EPERM } else { syscall::ESRCH };
-                }
-                alloc::vec![p as u32]
-            }
-            0 => leaders.filter(|m| m.pgid == pgid).map(|m| m.pid).collect(),
-            -1 => leaders.filter(|m| m.pid != me).map(|m| m.pid).collect(),
-            p => leaders.filter(|m| m.pgid == p.unsigned_abs()).map(|m| m.pid).collect(),
+        let (uid, ruid) = {
+            let t = self.members[i].table();
+            (t.uid(), t.ruid)
         };
-        if targets.is_empty() {
-            return syscall::ESRCH;
-        }
+        let hits = |p: u32, g: u32| match pid {
+            q if q > 0 => p == q as u32,
+            0 => g == pgid,
+            -1 => p != me,
+            q => g == q.unsigned_abs(),
+        };
+        let local: Vec<u32> = self.members.iter().filter(|m| m.leader() && m.alive() && hits(m.pid, m.pgid)).map(|m| m.pid).collect();
+        let mut found = !local.is_empty() || self.members.iter().any(|m| m.leader() && m.pid != me && hits(m.pid, m.pgid));
+        let mut denied = false;
         if sig != 0 {
-            for t in targets {
-                self.signal(t, sig as u32);
+            let info = Info { code: SI_USER, pid: me, uid: ruid, ..Info::default() };
+            for t in local {
+                self.signal_info(t, sig as u32, info);
             }
         }
-        0
+        let mut posted = false;
+        for p in process::list() {
+            if p.pid <= 1 || p.kind == Kind::Kernel || self.find(p.pid).is_some() || !hits(p.pid, p.pgid) {
+                continue;
+            }
+            if uid != 0 && p.uid != uid && p.uid != ruid {
+                denied = true;
+                continue;
+            }
+            found = true;
+            if sig == 0 || p.zombie {
+                continue;
+            }
+            if p.kind == Kind::Window {
+                let name = self.members[i].name.clone();
+                super::procfs::signal(&name, uid, p.pid as i64, sig as i64);
+            } else {
+                posted |= process::post(p.pid, sig as u32, me, ruid);
+            }
+        }
+        if posted {
+            files::wake();
+        }
+        match (found, denied) {
+            (true, _) => 0,
+            (false, true) => syscall::EPERM,
+            (false, false) => syscall::ESRCH,
+        }
     }
 
     fn pipe2(&mut self, i: usize, at: u64, flags: u64) -> i64 {
@@ -979,7 +2429,7 @@ impl Group {
             }
         };
         let uid = parent.table().uid();
-        let pid = if thread { process::next_id() } else { process::start(parent.tgid, uid, &parent.name, Kind::App) };
+        let pid = if thread { process::next_id() } else { process::start(parent.tgid, uid, host::comm(&parent.name), Kind::App) };
         if flags & CLONE_SETTLS != 0 {
             child.set_tls(tls);
         }
@@ -1001,7 +2451,7 @@ impl Group {
         } else {
             Some(Rc::new(RefCell::new(parent.table().fork())))
         };
-        let member = Member {
+        let mut member = Member {
             pid,
             tgid: if thread { parent.tgid } else { pid },
             ppid: if thread { parent.ppid } else { parent.tgid },
@@ -1011,19 +2461,32 @@ impl Group {
             task: Some(Box::new(child)),
             table,
             retry: None,
+            rewound: None,
             state: parent.state.clone(),
             status: None,
             park: Park::Run,
             pending: 0,
+            suspend: None,
+            info: Vec::new(),
             on_core: None,
             away: false,
             usage: Usage { away: 0, local: 0, at: timer::now() },
+            shell: None,
+            timers: Timers::default(),
+            debug: parent.debug.inherit(),
+            stopped: false,
+            report: None,
         };
+        member.state.admin.fork();
+        if !thread {
+            process::set_group(pid, member.pgid, member.sid);
+        }
         if flags & CLONE_VFORK != 0 {
             parent.park = Park::Vfork(pid);
         }
         self.members.push(member);
         self.changed = true;
+        self.trace_clone(i, pid, flags);
         pid as i64
     }
 
@@ -1057,7 +2520,7 @@ impl Group {
         let Some(path) = host::path_of(task, path_at) else { return Done::Value(EFAULT) };
         let table = m.table();
         let mut total = 0;
-        let argv = match Self::strings(task, argv_at, &mut total) {
+        let mut argv = match Self::strings(task, argv_at, &mut total) {
             Ok(v) => v,
             Err(e) => return Done::Value(e),
         };
@@ -1065,57 +2528,127 @@ impl Group {
             Ok(v) => v,
             Err(e) => return Done::Value(e),
         };
-        let full = if path.starts_with('/') { path.clone() } else { commands::join(&table.cwd, &path) };
-        if !table.may(&full, false) {
-            return Done::Value(syscall::EACCES);
-        }
-        let file = match commands::read_program(ctx, &full) {
-            Ok(f) => f,
-            Err(e) => return Done::Value(files::code(e)),
+
+        // A program started from another program by name reaches us as /bin/NAME, because that is
+        // where PATH points and /bin holds a zero-byte stub for every shell command and nothing for
+        // anything else: a stub is not a program and the rest is not there, so the answer was EACCES
+        // and gzip was out of reach of any app that forks it. The table the shell consults for a bare
+        // name - /Packages, then /Applications, then /usr/bin from the devtools archive - is consulted
+        // here too, so an installed app can be reached from another installed app. `sh` and `zsh` are
+        // zsh from /usr/bin when it is there and the built-in shell when it is not.
+        let jailed = table.root != "/";
+        let mut path = path;
+        let mut hops = 0;
+        let (full, file, real) = loop {
+            let mut full = if jailed { files::real_path(&table, &path) } else if path.starts_with('/') { path.clone() } else { commands::join(&table.cwd, &path) };
+            if !jailed && (path.starts_with("/bin/") || path.starts_with("/usr/bin/")) {
+                let base = path.rsplit('/').next().unwrap_or("");
+                if base == "sh" || base == "zsh" {
+                    full = String::from(if host::zsh() { host::ZSH } else { "/bin/sh" });
+                } else if let Some(found) = super::app::find(base) {
+                    full = found;
+                }
+            }
+            if let Some(once) = shell_job(&full, &argv) {
+                if table.permissions & app::PERM_SHELL == 0 {
+                    return Done::Value(syscall::EACCES);
+                }
+                drop(table);
+                let login = host::comm(m.name.rsplit('/').next().unwrap_or(&m.name)) == "dropbear";
+                return self.become_shell(ctx, i, once, &env, login);
+            }
+            if !table.may(&full, false) {
+                println!("exec: {full} is outside what {caller} may see", caller = m.name);
+                return Done::Value(syscall::EACCES);
+            }
+            let file = match commands::read_program(ctx, &full) {
+                Ok(f) => f,
+                Err(e) => {
+                    if !matches!(e, vfs::Error::NotFound) {
+                        println!("exec: {full}: cannot read the program ({e:?})");
+                    }
+                    return Done::Value(files::code(e));
+                }
+            };
+            let real = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or_else(|| full.clone());
+            if !table.may(&real, false) {
+                println!("exec: {real} (resolved from {full}) is outside what {caller} may see", caller = m.name);
+                return Done::Value(syscall::EACCES);
+            }
+            let Some(rest) = file.strip_prefix(b"#!") else { break (full, file, real) };
+            let line = String::from_utf8_lossy(rest.split(|&b| b == b'\n').next().unwrap_or(&[])).into_owned();
+            let line = line.trim();
+            let (interp, arg) = line.split_once([' ', '\t']).map_or((line, ""), |(a, b)| (a, b.trim()));
+            if interp.is_empty() || hops == 4 {
+                return Done::Value(ENOEXEC);
+            }
+            let mut next = alloc::vec![String::from(interp)];
+            if !arg.is_empty() {
+                next.push(String::from(arg));
+            }
+            next.push(path.clone());
+            next.extend(argv.into_iter().skip(1));
+            argv = next;
+            path = String::from(interp);
+            hops += 1;
         };
-        let real = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or(full);
-        if !table.may(&real, false) {
+        if let Err(why) = super::pkg::check(&real, &file) {
+            println!("exec: {real}: {why}");
             return Done::Value(syscall::EACCES);
         }
-        if super::pkg::check(&real, &file).is_err() {
-            return Done::Value(syscall::EACCES);
-        }
-        let parsed = match app::parse(&file) {
+        let parsed = match app::open_program(&file, app::PERM_PROGRAM, &real) {
             Ok(a) => a,
             Err(_) => return Done::Value(ENOEXEC),
         };
         if parsed.permissions & app::PERM_WINDOW != 0 {
-            return Done::Value(syscall::EACCES);
+            if table.permissions & app::PERM_SHELL == 0 || !crate::input::desktop_active() {
+                return Done::Value(syscall::EACCES);
+            }
+            drop(table);
+            return self.become_shell(ctx, i, Some(quoted(&quote(&full), &argv)), &env, false);
         }
-        let (uid, gid) = ctx.ids();
+        let (uid, gid) = (table.uid(), table.gid());
         let mut random = [0u8; 16];
         calls::getrandom(&mut random);
-        let start = Start { argv: &argv, env: &env, path: &path, uid, gid };
-        let fresh = match Task::load(&parsed, &file, &start, random, host::memory_limit(ctx)) {
+        let secure = app::set_id(&real) || uid != table.ruid || gid != table.rgid;
+        let start = Start { argv: &argv, env: &env, path: &path, uid, gid, secure };
+        let mut fresh = match Task::load(&parsed, &file, &start, random, host::memory_limit(ctx)) {
             Ok(t) => t,
             Err(_) => return Done::Value(syscall::ENOMEM),
         };
+        let exe = app::program_path(&real, &argv, &table.cwd);
+        let server = crate::winserver::granted(table.permissions & app::PERM_SYSTEM != 0, &real, table.uid());
         drop(table);
         let (pid, tgid) = (m.pid, m.tgid);
+        let former = pid;
         self.drop_threads(tgid, pid);
         let i = self.become_leader(pid);
         let m = &mut self.members[i];
+        if let Some(t) = &m.task {
+            fresh.set_affinity(t.affinity());
+        }
         m.task = Some(Box::new(fresh));
         let own = m.table().fork();
         m.table = Some(Rc::new(RefCell::new(own)));
+        let shell = m.table().permissions & app::PERM_SHELL != 0;
         m.table().exec(parsed.permissions);
+        if shell {
+            m.table().permissions = parsed.permissions;
+        }
+        if server {
+            m.table().permissions |= app::PERM_SERVER;
+        }
+        m.table().exe = exe;
         self.changed = true;
         let m = &mut self.members[i];
         m.state.sigactions.retain(|(_, a)| word(a, 0) == SIG_IGN);
+        m.state.admin.exec();
         m.name = String::from(real.rsplit('/').next().unwrap_or(&real));
         m.away = false;
         let pid = m.pid;
-        process::rename(pid, &m.name.clone());
-        for v in self.members.iter_mut() {
-            if v.park == Park::Vfork(pid) {
-                v.park = Park::Run;
-            }
-        }
+        process::rename(pid, host::comm(&m.name.clone()));
+        self.release_vfork(pid);
+        self.trace_exec(i, former, secure);
         Done::Keep
     }
 
@@ -1142,24 +2675,8 @@ impl Group {
         if options & !WAIT_FLAGS != 0 {
             return Done::Value(EINVAL);
         }
-        let me = self.members[i].tgid;
-        let my_pgid = self.members[i].pgid;
-        let want = pid as i64 as i32;
-        let matches = |m: &Member| {
-            m.ppid == me
-                && m.leader()
-                && m.pid != me
-                && match want {
-                    -1 => true,
-                    0 => m.pgid == my_pgid,
-                    p if p > 0 => m.pid == p as u32,
-                    p => m.pgid == p.unsigned_abs(),
-                }
-        };
-        if !self.members.iter().any(&matches) {
-            return Done::Value(syscall::ECHILD);
-        }
-        let Some((child, status)) = self.members.iter().find(|m| matches(m) && !m.alive()).map(|m| (m.pid, m.status.unwrap_or(0))) else {
+        let Some(found) = self.waitable(i, pid as i64 as i32, options | WAIT_EXITED) else { return Done::Value(syscall::ECHILD) };
+        let Some((child, status, dead)) = found else {
             return if options & WNOHANG != 0 { Done::Value(0) } else { Done::Block };
         };
         let task = self.members[i].task.as_mut().unwrap();
@@ -1169,8 +2686,42 @@ impl Group {
         if rusage != 0 && !task.write(rusage, &[0u8; RUSAGE]) {
             return Done::Value(EFAULT);
         }
-        self.reap(child);
+        self.waited(child, dead);
         Done::Value(child as i64)
+    }
+}
+
+fn shell_job(full: &str, argv: &[String]) -> Option<Option<String>> {
+    if full == "/bin/sh" {
+        return Some(argv.iter().skip(1).position(|a| a == "-c").map(|at| argv.get(at + 2).cloned().unwrap_or_default()));
+    }
+    let missing = || vfs::with(|fs| fs.resolve(vfs::ROOT, full).is_err()).unwrap_or(true);
+    let name = full.strip_prefix("/bin/").or_else(|| full.strip_prefix("/usr/bin/").filter(|_| missing()))?;
+    if name.contains('/') || !commands::names().any(|n| n == name) {
+        return None;
+    }
+    Some(Some(quoted(name, argv)))
+}
+
+fn quoted(name: &str, argv: &[String]) -> String {
+    let mut line = String::from(name);
+    for a in argv.iter().skip(1) {
+        line.push(' ');
+        line.push_str(&quote(a));
+    }
+    line
+}
+
+fn quote(word: &str) -> String {
+    alloc::format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+fn raise_info(m: &mut Member, sig: u32, info: Info) {
+    let before = m.pending & bit(sig);
+    raise(m, sig);
+    if before == 0 && m.pending & bit(sig) != 0 {
+        m.info.retain(|(s, _)| *s != sig);
+        m.info.push((sig, info));
     }
 }
 
@@ -1179,9 +2730,15 @@ fn raise(m: &mut Member, sig: u32) {
         return;
     }
     let handler = word(&m.action(sig), 0);
-    let ignored = sig != SIGKILL && (handler == SIG_IGN || (handler == SIG_DFL && ignored_by_default(sig)));
+    let ignored = sig != SIGKILL && m.debug.trace.is_none() && m.blocked() & bit(sig) == 0 && (handler == SIG_IGN || (handler == SIG_DFL && ignored_by_default(sig) && !stops(sig)));
     if !ignored {
+        if m.pending & bit(sig) == 0 {
+            files::wake();
+        }
         m.pending |= bit(sig);
+    }
+    if sig == SIGKILL && m.park == Park::Traced {
+        m.park = Park::Run;
     }
 }
 

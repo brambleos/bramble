@@ -1,0 +1,34 @@
+.Dd December 9, 2026
+.Dt COMM 1
+.Os
+.Sh NAME
+.Nm comm
+.Nd compare two sorted files line by line
+.Sh SYNOPSIS
+.Nm
+.Op Fl 123
+.Ar file1 file2
+.Sh DESCRIPTION
+.Nm
+reads two sorted files and prints three columns separated by tabs: lines only
+in
+.Ar file1 ,
+lines only in
+.Ar file2 ,
+and lines in both.
+Either file may be
+.Sq -
+for the standard input.
+.Bl -tag -width Ds
+.It Fl 1 , Fl 2 , Fl 3
+Leave out that column.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ comm -12 old.txt new.txt
+.Sh SEE ALSO
+.Xr cmp 1 ,
+.Xr join 1 ,
+.Xr sort 1 ,
+.Xr uniq 1

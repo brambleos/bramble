@@ -1,8 +1,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::wire::{be16, be32, ip_at};
-use super::{Error, Ip, Udp, Wait, dns_servers, parse_ip, step};
+use super::wire::{be16, be32};
+use super::{Error, Ip, Ip6, Udp, Wait, ipv6, name_servers, parse_ip, step};
 use crate::sync::SpinLock;
 use crate::timer;
 
@@ -10,8 +10,10 @@ const TRY_US: u64 = 2_000_000;
 const ROUNDS: usize = 2;
 const CACHE: usize = 16;
 const MAX_TTL_S: u32 = 3600;
+pub const A: u16 = 1;
+pub const AAAA: u16 = 28;
 
-static CACHED: SpinLock<Vec<(String, Ip, u64)>> = SpinLock::new(Vec::new());
+static CACHED: SpinLock<Vec<(String, u16, Ip6, u64)>> = SpinLock::new(Vec::new());
 
 fn valid(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
@@ -24,6 +26,17 @@ pub fn resolve(name: &str, wait: Wait) -> Result<Ip, Error> {
     if let Some(ip) = parse_ip(name) {
         return Ok(ip);
     }
+    lookup(name, A, wait).map(|a| ipv6::v4(&a).unwrap_or([0; 4]))
+}
+
+pub fn resolve6(name: &str, wait: Wait) -> Result<Ip6, Error> {
+    if let Some(ip) = ipv6::parse(name) {
+        return Ok(ip);
+    }
+    lookup(name, AAAA, wait)
+}
+
+pub fn lookup(name: &str, kind: u16, wait: Wait) -> Result<Ip6, Error> {
     if !valid(name) {
         return Err(Error::BadName);
     }
@@ -31,35 +44,38 @@ pub fn resolve(name: &str, wait: Wait) -> Result<Ip, Error> {
     let now = timer::now();
     {
         let mut c = CACHED.lock();
-        c.retain(|e| e.2 > now);
-        if let Some(e) = c.iter().find(|e| e.0 == key) {
-            return Ok(e.1);
+        c.retain(|e| e.3 > now);
+        if let Some(e) = c.iter().find(|e| e.0 == key && e.1 == kind) {
+            return Ok(e.2);
         }
     }
-    let servers = dns_servers();
+    let servers = name_servers();
     if servers.is_empty() {
         return Err(Error::NoNetwork);
     }
-    let sock = Udp::open()?;
+    let sock = Udp::open6(false)?;
     let mut last = Error::TimedOut;
     for _ in 0..ROUNDS {
-        for &server in &servers {
+        for &(server, scope) in &servers {
             let id = super::random() as u16;
-            sock.send(server, 53, &query(&key, id))?;
+            if let Err(e) = sock.send6(server, scope, 53, &query_kind(&key, id, kind)) {
+                last = e;
+                continue;
+            }
             let deadline = timer::deadline_us(TRY_US);
             'server: loop {
-                while let Some((src, port, data)) = sock.recv() {
-                    if src != server || port != 53 {
+                while let Some(p) = sock.recv6() {
+                    if p.from != server || p.port != 53 {
                         continue;
                     }
-                    match answer(&data, id) {
+                    match answer_kind(&p.data, id, kind) {
                         Some(Ok((ip, ttl))) => {
                             let mut c = CACHED.lock();
                             if c.len() >= CACHE {
                                 c.remove(0);
                             }
                             let ttl = timer::us_to_ticks(ttl.min(MAX_TTL_S) as u64 * 1_000_000);
-                            c.push((key, ip, timer::now() + ttl));
+                            c.push((key, kind, ip, timer::now() + ttl));
                             return Ok(ip);
                         }
                         Some(Err(Error::NotFound)) => return Err(Error::NotFound),
@@ -81,6 +97,14 @@ pub fn resolve(name: &str, wait: Wait) -> Result<Ip, Error> {
 }
 
 pub(super) fn query(name: &str, id: u16) -> Vec<u8> {
+    query_kind(name, id, A)
+}
+
+pub(super) fn answer(p: &[u8], id: u16) -> Option<Result<(Ip, u32), Error>> {
+    answer_kind(p, id, A).map(|r| r.map(|(a, ttl)| (ipv6::v4(&a).unwrap_or([0; 4]), ttl)))
+}
+
+fn query_kind(name: &str, id: u16, kind: u16) -> Vec<u8> {
     let mut q = Vec::with_capacity(18 + name.len());
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -88,7 +112,9 @@ pub(super) fn query(name: &str, id: u16) -> Vec<u8> {
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());
     }
-    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q.push(0);
+    q.extend_from_slice(&kind.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
     q
 }
 
@@ -104,7 +130,7 @@ fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-pub(super) fn answer(p: &[u8], id: u16) -> Option<Result<(Ip, u32), Error>> {
+fn answer_kind(p: &[u8], id: u16, want: u16) -> Option<Result<(Ip6, u32), Error>> {
     if p.len() < 12 || be16(p, 0) != id || p[2] & 0x80 == 0 {
         return None;
     }
@@ -124,8 +150,12 @@ pub(super) fn answer(p: &[u8], id: u16) -> Option<Result<(Ip, u32), Error>> {
         let (kind, class, ttl, len) = (be16(rec, 0), be16(rec, 2), be32(rec, 4), be16(rec, 8) as usize);
         i += 10;
         let data = p.get(i..i + len)?;
-        if kind == 1 && class == 1 && len == 4 {
-            return Some(Ok((ip_at(data, 0), ttl)));
+        if kind == want && class == 1 {
+            match (kind, len) {
+                (A, 4) => return Some(Ok((ipv6::mapped([data[0], data[1], data[2], data[3]]), ttl))),
+                (AAAA, 16) => return Some(Ok((ipv6::at16(data, 0), ttl))),
+                _ => {}
+            }
         }
         i += len;
     }

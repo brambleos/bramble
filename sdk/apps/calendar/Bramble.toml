@@ -1,0 +1,7 @@
+name = "calendar"
+title = "Calendar"
+version = "1.0.0"
+permissions = ["window"]
+icon = "icon.png"
+instances = "one"
+removable = false

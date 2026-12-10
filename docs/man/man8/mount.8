@@ -1,0 +1,48 @@
+.Dd December 9, 2026
+.Dt MOUNT 8
+.Os
+.Sh NAME
+.Nm mount
+.Nd list mounted volumes, or connect to a network share
+.Sh SYNOPSIS
+.Nm
+.Nm
+.Op Fl t Cm smbfs | nfs
+.Op Fl o Ar options
+.Ar source
+.Op Pa /Volumes/ Ns Ar name
+.Sh DESCRIPTION
+With no arguments,
+.Nm
+lists the root file system and every volume in
+.Pa /Volumes :
+disks with their device and file system, and network shares with their
+address, who mounted them and whether the server can still be reached.
+.Pp
+With a
+.Ar source ,
+.Nm
+mounts a network share: an address starting with
+.Ql //
+or
+.Ql smb://
+is passed to
+.Xr mount_smbfs 8 ,
+anything else to
+.Xr mount_nfs 8 ,
+unless
+.Fl t
+says which.
+Disks such as USB sticks mount themselves when plugged in.
+.Sh EXIT STATUS
+0 on success, 1 if the share could not be mounted, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ mount
+.Dl $ mount -t nfs nas.local:/export/media /Volumes/Media
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr open 1 ,
+.Xr lsblk 8 ,
+.Xr mount_nfs 8 ,
+.Xr mount_smbfs 8 ,
+.Xr umount 8

@@ -1,0 +1,34 @@
+.Dd December 9, 2026
+.Dt MV 1
+.Os
+.Sh NAME
+.Nm mv
+.Nd move or rename files
+.Sh SYNOPSIS
+.Nm
+.Op Fl finv
+.Ar source target
+.Nm
+.Op Fl finv
+.Ar source ... directory
+.Sh DESCRIPTION
+.Nm
+renames
+.Ar source
+to
+.Ar target ,
+or moves each
+.Ar source
+into
+.Ar directory .
+An existing
+.Ar target
+is replaced.
+Between volumes, such as the home folder and a USB drive, the files are
+copied and the originals removed.
+The options are accepted for compatibility and change nothing.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr cp 1 ,
+.Xr rm 1

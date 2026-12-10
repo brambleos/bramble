@@ -4,4 +4,16 @@ version = 4
 
 [[package]]
 name = "bramble"
-version = "0.3.0"
+version = "0.25.0"
+dependencies = [
+ "bramble-draw",
+ "bramble-tz",
+]
+
+[[package]]
+name = "bramble-draw"
+version = "1.0.0"
+
+[[package]]
+name = "bramble-tz"
+version = "1.0.0"

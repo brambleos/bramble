@@ -1,0 +1,43 @@
+.Dd December 9, 2026
+.Dt BASE64 1
+.Os
+.Sh NAME
+.Nm base64
+.Nd encode or decode base64
+.Sh SYNOPSIS
+.Nm
+.Op Fl di
+.Op Fl w Ar cols
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+encodes
+.Ar file ,
+or the standard input, as base64 text, or decodes it again.
+With no
+.Ar file ,
+or when it is
+.Sq - ,
+it reads a pipe or text typed at the terminal until Ctrl-D.
+.Bl -tag -width Ds
+.It Fl d , Fl -decode
+Decode.
+White space is skipped and the first
+.Sq =
+ends the data.
+.It Fl i
+When decoding, skip characters that are not base64 rather than stop.
+.It Fl w Ar cols
+Wrap encoded lines after
+.Ar cols
+characters; 0 means no wrapping.
+The default is 76.
+.El
+.Sh EXIT STATUS
+.Ex -std
+Decoding stops with status 1 at the first character that is not base64.
+.Sh EXAMPLES
+.Dl $ echo aGVsbG8K | base64 -d
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr xxd 1

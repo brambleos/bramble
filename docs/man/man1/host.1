@@ -1,0 +1,22 @@
+.Dd December 9, 2026
+.Dt HOST 1
+.Os
+.Sh NAME
+.Nm host
+.Nd look up the address of a host name
+.Sh SYNOPSIS
+.Nm
+.Ar name
+.Sh DESCRIPTION
+.Nm
+asks the name servers for the IPv4 address of
+.Ar name
+and prints it.
+Reverse lookups of addresses are not supported yet.
+.Sh EXIT STATUS
+0 if the name was found, 1 otherwise.
+.Sh EXAMPLES
+.Dl $ host example.com
+.Sh SEE ALSO
+.Xr ifconfig 8 ,
+.Xr ping 8

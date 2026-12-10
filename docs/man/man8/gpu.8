@@ -1,0 +1,45 @@
+.Dd December 9, 2026
+.Dt GPU 8
+.Os
+.Sh NAME
+.Nm gpu
+.Nd show or switch desktop compositing on the display engine
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm on | off
+.Nm
+.Cm test
+.Op Ar seconds
+.Sh DESCRIPTION
+On a Raspberry Pi the desktop's windows can be placed on the screen by the
+display engine instead of being copied together by the CPU.
+.Bl -tag -width Ds
+.It Cm status
+Print the display engine, whether it is running and what each of its
+channels shows.
+This is the default.
+.It Cm on
+Composite the desktop on the display engine.
+.It Cm off
+Composite the desktop on the CPU.
+.It Cm test Op Ar seconds
+Show a test plane in the middle of the screen for
+.Ar seconds ,
+5 by default, at most 60.
+Run
+.Ql gpu off
+first.
+.El
+.Pp
+Only root may use
+.Cm on ,
+.Cm off
+and
+.Cm test .
+QEMU has no display engine.
+.Sh EXIT STATUS
+0 on success, 1 if it failed, 2 for a usage error.
+.Sh SEE ALSO
+.Xr desktop 1

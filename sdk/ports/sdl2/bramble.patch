@@ -1,0 +1,33 @@
+diff -ru a/cmake/sdlchecks.cmake b/cmake/sdlchecks.cmake
+--- a/cmake/sdlchecks.cmake
++++ b/cmake/sdlchecks.cmake
+@@ -658,7 +658,7 @@
+ macro(CheckWayland)
+   if(SDL_WAYLAND)
+     set(WAYLAND_FOUND FALSE)
+-    pkg_check_modules(PKG_WAYLAND "wayland-client>=1.18" wayland-egl wayland-cursor egl "xkbcommon>=0.5.0")
++    pkg_check_modules(PKG_WAYLAND "wayland-client>=1.18" wayland-egl wayland-cursor "xkbcommon>=0.5.0")
+ 
+     if(PKG_WAYLAND_FOUND)
+       set(WAYLAND_FOUND TRUE)
+diff -ru a/src/video/wayland/SDL_waylandvideo.c b/src/video/wayland/SDL_waylandvideo.c
+--- a/src/video/wayland/SDL_waylandvideo.c
++++ b/src/video/wayland/SDL_waylandvideo.c
+@@ -29,6 +29,7 @@
+ #include "../../events/SDL_events_c.h"
+ 
+ #include "SDL_waylandvideo.h"
++#include "SDL_waylandframebuffer.h"
+ #include "SDL_waylandevents_c.h"
+ #include "SDL_waylandwindow.h"
+ #include "SDL_waylandopengles.h"
+@@ -256,6 +257,9 @@
+ #endif
+ 
+     device->CreateSDLWindow = Wayland_CreateWindow;
++    device->CreateWindowFramebuffer = Wayland_CreateWindowFramebuffer;
++    device->UpdateWindowFramebuffer = Wayland_UpdateWindowFramebuffer;
++    device->DestroyWindowFramebuffer = Wayland_DestroyWindowFramebuffer;
+     device->ShowWindow = Wayland_ShowWindow;
+     device->HideWindow = Wayland_HideWindow;
+     device->RaiseWindow = Wayland_RaiseWindow;

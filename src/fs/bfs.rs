@@ -22,6 +22,7 @@ const COMMIT_US: u64 = 2_000_000;
 const CACHE_NODES: usize = 4096;
 const CACHE_DATA: usize = 256;
 const DIRTY_NODES: usize = 3072;
+const NOSUM: u32 = 1 << 24;
 const RESERVE: u64 = 128;
 const OP_ROOM: u64 = 64;
 const BATCH: usize = 16;
@@ -377,6 +378,10 @@ impl Dev {
         Ok((lba + (b - first) * self.spb, first + n - b))
     }
 
+    pub fn read_blocks(&self, b: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.read(b, buf)
+    }
+
     fn read(&self, mut b: u64, buf: &mut [u8]) -> Result<(), Error> {
         let mut done = 0;
         while done < buf.len() {
@@ -433,6 +438,7 @@ pub struct Bfs {
     created: u64,
     used_count: u64,
     busy: u64,
+    kept: BTreeSet<u64>,
     pub commits: u64,
     pub notes: Vec<String>,
 }
@@ -631,6 +637,7 @@ impl Bfs {
             created: s.created,
             used_count: 0,
             busy: 0,
+            kept: BTreeSet::new(),
             commits: 0,
             notes: Vec::new(),
         };
@@ -1265,10 +1272,18 @@ impl Bfs {
     }
 
     fn reap(&mut self) -> Result<(), Error> {
+        let mut next = 0;
         loop {
-            let list = self.range_limit(key(0, K_ORPHAN, 0), key(0, K_ORPHAN, u64::MAX), 1)?;
+            let list = self.range_limit(key(0, K_ORPHAN, next), key(0, K_ORPHAN, u64::MAX), 1)?;
             let Some((k, v)) = list.into_iter().next() else { return Ok(()) };
             let ino = k.off;
+            if self.kept.contains(&ino) {
+                if ino == u64::MAX {
+                    return Ok(());
+                }
+                next = ino + 1;
+                continue;
+            }
             let target = if v.len() >= 8 { le64(&v, 0) } else { u64::MAX };
             let from = if target == u64::MAX { 0 } else { target.div_ceil(BSU) };
             if self.free_some(ino, from, BATCH)? {
@@ -1290,7 +1305,7 @@ impl Bfs {
         r
     }
 
-    fn read_block(&mut self, phys: u64, crc: u32) -> Result<Vec<u8>, Error> {
+    fn read_block(&mut self, phys: u64, crc: Option<u32>) -> Result<Vec<u8>, Error> {
         self.tick += 1;
         if let Some((b, used)) = self.data.get_mut(&phys) {
             *used = self.tick;
@@ -1298,7 +1313,7 @@ impl Bfs {
         }
         let mut b = vec![0u8; BS];
         self.dev.read(phys, &mut b)?;
-        if crc32c(&b) != crc {
+        if crc.is_some_and(|c| crc32c(&b) != c) {
             self.note(format!("data block {phys} failed its checksum"));
             return Err(Error::Io);
         }
@@ -1327,6 +1342,7 @@ impl Bfs {
             return Ok(0);
         }
         let len = (buf.len() as u64).min(n.size - off) as usize;
+        let sums = n.mode & NOSUM == 0;
         let mut done = 0usize;
         let mut chunk_cache: Option<(u64, Vec<(u64, u32)>)> = None;
         while done < len {
@@ -1356,7 +1372,7 @@ impl Bfs {
                     let mut tmp = vec![0u8; run * BS];
                     self.dev.read(phys, &mut tmp)?;
                     for r in 0..run {
-                        if crc32c(&tmp[r * BS..(r + 1) * BS]) != entries[idx + r].1 {
+                        if sums && crc32c(&tmp[r * BS..(r + 1) * BS]) != entries[idx + r].1 {
                             self.note(format!("data block {} failed its checksum", phys + r as u64));
                             return Err(Error::Io);
                         }
@@ -1366,7 +1382,7 @@ impl Bfs {
                     continue;
                 }
             }
-            let blk = self.read_block(phys, crc)?;
+            let blk = self.read_block(phys, sums.then_some(crc))?;
             let n = (BS - in_block).min(len - done);
             buf[done..done + n].copy_from_slice(&blk[in_block..in_block + n]);
             done += n;
@@ -1410,6 +1426,7 @@ impl Bfs {
     }
 
     fn write_chunk(&mut self, ino: u64, c: u64, pos: u64, data: &[u8]) -> Result<(), Error> {
+        let sums = self.inode(ino)?.mode & NOSUM == 0;
         let k = key(ino, K_DATA, c);
         let mut e = self.get(k)?.map(|v| chunk_entries(&v)).unwrap_or_default();
         e.resize(CHUNK as usize, (0, 0));
@@ -1446,7 +1463,7 @@ impl Bfs {
             let mut content = if whole || old == 0 {
                 vec![0u8; BS]
             } else {
-                match self.read_block(old, crc) {
+                match self.read_block(old, sums.then_some(crc)) {
                     Ok(b) => b,
                     Err(err) => {
                         for b in fresh {
@@ -1526,7 +1543,11 @@ impl Bfs {
         if shrink {
             let from = size.div_ceil(BSU);
             let left = self.range_limit(key(ino, K_DATA, from / CHUNK), key(ino, K_DATA, u64::MAX), 1)?;
-            if !left.is_empty() {
+            if !left.is_empty() && self.kept.contains(&ino) {
+                while !self.free_some(ino, from, BATCH)? {
+                    self.checkpoint()?;
+                }
+            } else if !left.is_empty() {
                 self.insert(key(0, K_ORPHAN, ino), size.to_le_bytes().to_vec())?;
                 self.reap_now()?;
             }
@@ -1558,6 +1579,28 @@ impl Bfs {
     fn unlink(&mut self, dir: u64, name: &str) -> Result<(), Error> {
         self.begin()?;
         self.unlink_entry(dir, name)?;
+        self.reap_now()
+    }
+
+    fn unlink_keeping(&mut self, dir: u64, name: &str) -> Result<bool, Error> {
+        self.begin()?;
+        let (ino, _) = self.find(dir, name)?.ok_or(Error::NotFound)?;
+        if self.inode(ino)?.is_dir() {
+            return Err(Error::Unsupported);
+        }
+        self.unlink_entry(dir, name)?;
+        let gone = self.inode(ino)?.nlink == 0;
+        if gone {
+            self.kept.insert(ino);
+        }
+        Ok(gone)
+    }
+
+    fn drop_keeping(&mut self, ino: u64) -> Result<(), Error> {
+        if !self.kept.remove(&ino) {
+            return Ok(());
+        }
+        self.begin()?;
         self.reap_now()
     }
 
@@ -1785,7 +1828,7 @@ impl Bfs {
     }
 
     fn posix(&self, ino: u64, n: &Inode) -> Posix {
-        Posix { mode: n.mode, uid: n.uid, gid: n.gid, nlink: n.nlink, ino, atime_ns: n.atime, mtime_ns: n.mtime, ctime_ns: n.ctime, rdev: n.rdev }
+        Posix { mode: n.mode & !NOSUM, uid: n.uid, gid: n.gid, nlink: n.nlink, ino, atime_ns: n.atime, mtime_ns: n.mtime, ctime_ns: n.ctime, rdev: n.rdev }
     }
 }
 
@@ -1847,6 +1890,14 @@ impl FileSystem for Bfs {
         self.unlink(dir, name)
     }
 
+    fn unlink_kept(&mut self, dir: Ino, name: &str) -> Result<bool, Error> {
+        self.unlink_keeping(dir, name)
+    }
+
+    fn drop_kept(&mut self, ino: Ino) -> Result<(), Error> {
+        self.drop_keeping(ino)
+    }
+
     fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error> {
         self.rename_entry(dir, name, to_dir, to_name)
     }
@@ -1862,7 +1913,7 @@ impl FileSystem for Bfs {
     fn set_mode(&mut self, ino: Ino, mode: u32) -> Result<(), Error> {
         self.begin()?;
         let mut n = self.inode(ino)?;
-        n.mode = (n.mode & S_IFMT) | (mode & 0o7777);
+        n.mode = (n.mode & (S_IFMT | NOSUM)) | (mode & 0o7777);
         n.ctime = now_ns();
         self.set_inode(ino, &n)
     }
@@ -1904,6 +1955,9 @@ impl FileSystem for Bfs {
         if !valid_name(name) {
             return Err(Error::InvalidName);
         }
+        if self.kept.contains(&ino) {
+            return Err(Error::NotFound);
+        }
         let mut n = self.inode(ino)?;
         if n.is_dir() {
             return Err(Error::IsDirectory);
@@ -1922,6 +1976,37 @@ impl FileSystem for Bfs {
 
     fn sync(&mut self) -> Result<(), Error> {
         self.commit()
+    }
+
+    fn extents(&mut self, ino: u64) -> Result<Vec<(u64, u64)>, Error> {
+        let n = self.inode(ino)?;
+        if n.is_dir() {
+            return Err(Error::IsDirectory);
+        }
+        let blocks = n.size.div_ceil(BSU);
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut fb = 0;
+        while fb < blocks {
+            let e = self.get(key(ino, K_DATA, fb / CHUNK))?.map(|v| chunk_entries(&v)).unwrap_or_default();
+            let (phys, _) = e.get((fb % CHUNK) as usize).copied().unwrap_or((0, 0));
+            if phys == 0 {
+                return Err(Error::Unsupported);
+            }
+            let (lba, _) = self.dev.piece(phys)?;
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == lba => last.1 += self.dev.spb,
+                _ => out.push((lba, self.dev.spb)),
+            }
+            fb += 1;
+        }
+        if n.mode & NOSUM == 0 {
+            self.begin()?;
+            let mut m = self.inode(ino)?;
+            m.mode |= NOSUM;
+            self.set_inode(ino, &m)?;
+            self.commit()?;
+        }
+        Ok(out)
     }
 
     fn background(&mut self, _budget_us: u64) -> bool {

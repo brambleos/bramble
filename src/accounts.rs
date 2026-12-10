@@ -16,6 +16,8 @@ pub const FILE: &str = "accounts";
 pub const MIN_PASSWORD: usize = 8;
 const MAX_ACCOUNTS: usize = 64;
 const FIRST_UID: u32 = 1000;
+pub const SHELL: &str = "/bin/zsh";
+const HEADER: &str = "# Bramble accounts: name:hash:uid:gid:comment:home:shell, the shell as set with chsh. Delete this file to go back to the accounts built into the kernel.\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Account {
@@ -62,7 +64,7 @@ fn intern(s: &str) -> &'static str {
     leaked
 }
 
-fn parse_line(line: &str) -> Option<Entry> {
+fn parse_line(line: &str, chosen: bool) -> Option<Entry> {
     let f: Vec<&str> = line.split(':').collect();
     if f.len() != 7 || !valid_name(f[0]) || !f[1].starts_with("$6$") {
         return None;
@@ -74,17 +76,18 @@ fn parse_line(line: &str) -> Option<Entry> {
         account: Account { name: intern(f[0]), uid, gid, home: intern(home) },
         hash: f[1].to_string(),
         comment: f[4].to_string(),
-        shell: f[6].to_string(),
+        shell: if chosen || f[6] != "/bin/sh" { f[6].to_string() } else { SHELL.to_string() },
     })
 }
 
 fn parse(text: &str) -> Result<Vec<Entry>, String> {
     let mut out: Vec<Entry> = Vec::new();
+    let chosen = text.starts_with(HEADER);
     for (n, line) in text.lines().map(str::trim).enumerate() {
         if line.is_empty() || line.starts_with('#') || line == "end" {
             continue;
         }
-        let e = parse_line(line).ok_or_else(|| format!("line {} is damaged", n + 1))?;
+        let e = parse_line(line, chosen).ok_or_else(|| format!("line {} is damaged", n + 1))?;
         if out.iter().any(|o| o.account.name == e.account.name || o.account.uid == e.account.uid) {
             return Err(format!("line {} repeats a name or uid", n + 1));
         }
@@ -102,7 +105,7 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut s = STORE.lock();
     if !s.ready {
-        s.entries = TEXT.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(parse_line).collect();
+        s.entries = TEXT.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| parse_line(l, false)).collect();
         s.ready = true;
     }
     f(&mut s)
@@ -142,6 +145,28 @@ pub fn find(name: &str) -> Option<Account> {
     with(|s| s.entries.iter().find(|e| e.account.name == name).map(|e| e.account))
 }
 
+pub fn by_uid(uid: u32) -> Option<Account> {
+    with(|s| s.entries.iter().find(|e| e.account.uid == uid).map(|e| e.account))
+}
+
+pub fn shell(uid: u32) -> String {
+    with(|s| s.entries.iter().find(|e| e.account.uid == uid).map(|e| e.shell.clone())).filter(|s| !s.is_empty()).unwrap_or_else(|| SHELL.to_string())
+}
+
+pub fn set_shell(name: &str, shell: &str) -> Result<(), String> {
+    with(|s| {
+        let e = s.entries.iter_mut().find(|e| e.account.name == name).ok_or_else(|| format!("there is no user {name}"))?;
+        e.shell = shell.to_string();
+        Ok::<(), String>(())
+    })?;
+    changed();
+    Ok(())
+}
+
+pub fn shadow_text() -> String {
+    with(|s| s.entries.iter().map(|e| format!("{}:{}:19000:0:99999:7:::\n", e.account.name, e.hash)).collect())
+}
+
 fn hash_of(name: &str) -> Option<String> {
     with(|s| s.entries.iter().find(|e| e.account.name == name).map(|e| e.hash.clone()))
 }
@@ -150,7 +175,58 @@ pub fn login(name: &str, password: &[u8]) -> Option<Account> {
     let found = with(|s| s.entries.iter().find(|e| e.account.name == name).map(|e| (e.account, e.hash.clone())));
     let ok = crypt::verify(password, found.as_ref().map_or(DUMMY, |f| f.1.as_str()));
     let (account, hash) = found.filter(|_| ok)?;
-    (hash_of(account.name).as_deref() == Some(hash.as_str())).then_some(account)
+    let account = (hash_of(account.name).as_deref() == Some(hash.as_str())).then_some(account)?;
+    crate::netfs::keychain::unlock(account.uid, account.name, password);
+    Some(account)
+}
+
+pub const SUDOERS: &str = "sudoers";
+static ADMINS: crate::sync::SpinLock<Vec<String>> = crate::sync::SpinLock::new(Vec::new());
+
+pub fn load_sudoers(text: &str) -> usize {
+    let names: Vec<String> = text.lines().map(str::trim).filter(|l| !l.starts_with('#') && valid_name(l)).map(String::from).collect();
+    let n = names.len();
+    *ADMINS.lock() = names;
+    changed();
+    n
+}
+
+pub fn listed_sudoer(name: &str) -> bool {
+    ADMINS.lock().iter().any(|n| n == name)
+}
+
+pub fn may_sudo(a: &Account) -> bool {
+    a.uid == 0 || listed_sudoer(a.name)
+}
+
+pub fn set_sudoer(name: &str, on: bool) -> Result<Saved, String> {
+    if find(name).is_none() && on {
+        return Err(format!("there is no user {name}"));
+    }
+    let before = ADMINS.lock().clone();
+    let text = {
+        let mut list = ADMINS.lock();
+        list.retain(|n| n != name);
+        if on {
+            list.push(String::from(name));
+        }
+        let mut t = String::from("# Users who may run commands as root with sudo, one per line.\n");
+        for n in list.iter() {
+            t.push_str(n);
+            t.push('\n');
+        }
+        t
+    };
+    let can = crate::vfs::with(|v| v.can_save()).unwrap_or(false);
+    if can {
+        let result = crate::vfs::with(|v| v.save(SUDOERS, text.as_bytes())).unwrap_or(Err(crate::vfs::Error::Busy));
+        if let Err(e) = result {
+            *ADMINS.lock() = before;
+            return Err(format!("the SD card could not be written ({}), so nothing was changed", e.text()));
+        }
+    }
+    changed();
+    Ok(if can { Saved::Card } else { Saved::Memory })
 }
 
 pub fn load_card(text: &str) -> Result<usize, String> {
@@ -162,7 +238,7 @@ pub fn load_card(text: &str) -> Result<usize, String> {
 }
 
 pub fn to_text() -> String {
-    let mut out = String::from("# Bramble accounts: name:hash:uid:gid:comment:home:shell. Delete this file to go back to the accounts built into the kernel.\n");
+    let mut out = String::from(HEADER);
     with(|s| {
         for e in &s.entries {
             out.push_str(&format!("{}:{}:{}:{}:{}:{}:{}\n", e.account.name, e.hash, e.account.uid, e.account.gid, e.comment, e.account.home, e.shell));
@@ -218,7 +294,7 @@ pub fn add(name: &str, hash: String) -> Result<Account, String> {
         }
         let uid = s.entries.iter().map(|e| e.account.uid.max(e.account.gid)).filter(|u| *u >= FIRST_UID).max().map_or(FIRST_UID, |u| u + 1);
         let account = Account { name: intern(name), uid, gid: uid, home: intern(&format!("/home/{name}")) };
-        s.entries.push(Entry { account, hash, comment: name.to_string(), shell: "/bin/sh".to_string() });
+        s.entries.push(Entry { account, hash, comment: name.to_string(), shell: SHELL.to_string() });
         Ok(account)
     })?;
     changed();

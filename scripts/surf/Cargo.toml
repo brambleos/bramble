@@ -1,0 +1,10 @@
+[package]
+name = "surftest"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bramble-gui = { path = "../../sdk/crates/bramble-gui" }
+
+[profile.release]
+opt-level = 2

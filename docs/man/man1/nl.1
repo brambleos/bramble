@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt NL 1
+.Os
+.Sh NAME
+.Nm nl
+.Nd number the lines of files
+.Sh SYNOPSIS
+.Nm
+.Op Fl b Cm a
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints each
+.Ar file ,
+or the standard input, with a line number right-aligned in six columns and a
+tab before each line.
+Empty lines are not numbered; numbering starts again at 1 for each file.
+.Bl -tag -width Ds
+.It Fl b Cm a
+Number every line, empty ones too.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr cat 1

@@ -88,6 +88,7 @@ pub fn poll(now: u64) {
         NEXT_CHECK.store(now + timer::us_to_ticks(CHECK_EVERY_US), Ordering::Relaxed);
         check_supply();
     }
+    crate::update::poll(now);
     let due = SOON.load(Ordering::Relaxed) || now >= NEXT_LOG.load(Ordering::Relaxed);
     if due && STARTED.load(Ordering::Relaxed) {
         SOON.store(false, Ordering::Relaxed);

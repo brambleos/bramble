@@ -1,0 +1,142 @@
+diff -ru a/src/backend/port/sysv_shmem.c b/src/backend/port/sysv_shmem.c
+--- a/src/backend/port/sysv_shmem.c
++++ b/src/backend/port/sysv_shmem.c
+@@ -159,6 +159,11 @@
+ 	{
+ 		int			shmget_errno = errno;
+ 
++#ifdef BRAMBLE
++		if (shmget_errno == ENOSYS && !IsPostmasterEnvironment)
++			return calloc(1, size);
++#endif
++
+ 		/*
+ 		 * Fail quietly if error indicates a collision with existing segment.
+ 		 * One would expect EEXIST, given that we said IPC_EXCL, but perhaps
+@@ -647,6 +652,15 @@
+ 				   PG_MMAP_FLAGS, -1, 0);
+ 		mmap_errno = errno;
+ 	}
++
++#ifdef BRAMBLE
++	if (ptr == MAP_FAILED && !IsPostmasterEnvironment)
++	{
++		ptr = mmap(NULL, allocsize, PROT_READ | PROT_WRITE,
++				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		mmap_errno = errno;
++	}
++#endif
+ 
+ 	if (ptr == MAP_FAILED)
+ 	{
+diff -ru a/src/backend/storage/ipc/dsm_impl.c b/src/backend/storage/ipc/dsm_impl.c
+--- a/src/backend/storage/ipc/dsm_impl.c
++++ b/src/backend/storage/ipc/dsm_impl.c
+@@ -164,6 +164,34 @@
+ 	Assert((op != DSM_OP_CREATE && op != DSM_OP_ATTACH) ||
+ 		   (*mapped_address == NULL && *mapped_size == 0));
+ 
++#ifdef BRAMBLE
++	if (!IsPostmasterEnvironment)
++	{
++		if (op == DSM_OP_CREATE)
++		{
++			void	   *address = mmap(NULL, request_size, PROT_READ | PROT_WRITE,
++									   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++
++			if (address == MAP_FAILED)
++			{
++				ereport(elevel,
++						(errcode_for_dynamic_shared_memory(),
++						 errmsg("could not map private memory for segment \"%u\": %m",
++								handle)));
++				return false;
++			}
++			*mapped_address = address;
++			*mapped_size = request_size;
++			return true;
++		}
++		if (*mapped_address != NULL)
++			munmap(*mapped_address, *mapped_size);
++		*mapped_address = NULL;
++		*mapped_size = 0;
++		return op != DSM_OP_ATTACH;
++	}
++#endif
++
+ 	switch (dynamic_shared_memory_type)
+ 	{
+ #ifdef USE_DSM_POSIX
+diff -ru a/src/backend/utils/fmgr/dfmgr.c b/src/backend/utils/fmgr/dfmgr.c
+--- a/src/backend/utils/fmgr/dfmgr.c
++++ b/src/backend/utils/fmgr/dfmgr.c
+@@ -27,6 +27,17 @@
+ #include "storage/shmem.h"
+ #include "utils/hsearch.h"
+ 
++#ifdef BRAMBLE
++extern void *bramble_dlopen(const char *file);
++extern void *bramble_dlsym(void *handle, const char *name);
++extern int	bramble_stat(const char *path, struct stat *st);
++#define dlopen(file, mode) bramble_dlopen(file)
++#define dlsym(handle, name) bramble_dlsym(handle, name)
++#define dlclose(handle) ((void) (handle))
++#define dlerror() "only the built-in libraries plpgsql and dict_snowball can be loaded"
++#define stat(path, st) bramble_stat(path, st)
++#endif
++
+ 
+ /* signature for PostgreSQL-specific library init function */
+ typedef void (*PG_init_t) (void);
+diff -ru a/src/bin/pg_ctl/pg_ctl.c b/src/bin/pg_ctl/pg_ctl.c
+--- a/src/bin/pg_ctl/pg_ctl.c
++++ b/src/bin/pg_ctl/pg_ctl.c
+@@ -481,6 +481,48 @@
+ 	}
+ #endif
+ 
++#ifdef BRAMBLE
++	{
++		char	   *line = psprintf("%s%s", pgdata_opt, post_opts);
++		char	   *args[64];
++		int			n = 0;
++		int			fd;
++
++		args[n++] = exec_path;
++		for (char *p = line, *o; *p && n < 63;)
++		{
++			char		q = 0;
++
++			while (*p == ' ')
++				p++;
++			if (!*p)
++				break;
++			args[n++] = o = p;
++			for (; *p && (q || *p != ' '); p++)
++			{
++				if (!q && (*p == '"' || *p == '\''))
++					q = *p;
++				else if (q && *p == q)
++					q = 0;
++				else
++					*o++ = *p;
++			}
++			if (*p)
++				p++;
++			*o = '\0';
++		}
++		args[n] = NULL;
++		if ((fd = open(DEVNULL, O_RDONLY)) >= 0)
++			dup2(fd, 0);
++		if (log_file != NULL && (fd = open(log_file, O_WRONLY | O_CREAT | O_APPEND, 0600)) >= 0)
++			dup2(fd, 1);
++		dup2(1, 2);
++		(void) execv(exec_path, args);
++		write_stderr(_("%s: could not start server: %m\n"), progname);
++		exit(1);
++	}
++#endif
++
+ 	/*
+ 	 * Since there might be quotes to handle here, it is easier simply to pass
+ 	 * everything to a shell to process them.  Use exec so that the postmaster

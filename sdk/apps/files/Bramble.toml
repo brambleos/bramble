@@ -1,0 +1,6 @@
+name = "files"
+title = "Files"
+version = "1.0.0"
+permissions = ["home", "drives", "window"]
+instances = "one"
+removable = false

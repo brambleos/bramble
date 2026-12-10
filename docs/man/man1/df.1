@@ -1,0 +1,23 @@
+.Dd December 9, 2026
+.Dt DF 1
+.Os
+.Sh NAME
+.Nm df
+.Nd show free space on the file systems
+.Sh SYNOPSIS
+.Nm
+.Op Fl hkT
+.Sh DESCRIPTION
+.Nm
+prints the size, used and available space of the root file system and of
+every mounted volume, in 1K blocks.
+.Bl -tag -width Ds
+.It Fl h , Fl -human-readable
+Print sizes in K, M and G.
+.It Fl k , Fl T
+Accepted for compatibility.
+.El
+.Sh SEE ALSO
+.Xr du 1 ,
+.Xr lsblk 8 ,
+.Xr mount 8

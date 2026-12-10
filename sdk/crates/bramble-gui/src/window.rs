@@ -9,8 +9,24 @@ const WIN_PRESENT: u64 = 1026;
 const WIN_EVENT: u64 = 1027;
 const WIN_CLOSE: u64 = 1028;
 const WIN_TITLE: u64 = 1029;
+const WIN_MENUS: u64 = 1033;
+const WIN_DRAG: u64 = 1034;
+const WIN_ACCEPT: u64 = 1035;
+const WIN_STYLE: u64 = 1037;
 const CLIP_SET: u64 = 1030;
 const CLIP_GET: u64 = 1031;
+const WIN_SURFACE: u64 = 1047;
+const WIN_SWAP: u64 = 1048;
+const SYS_MUNMAP: u64 = 215;
+const ENOSYS: i64 = -38;
+const BUFFERS: usize = 2;
+const PAGE: usize = 4096;
+
+pub const SEAMLESS: u32 = 2;
+pub const NO_TITLE: u32 = 4;
+pub const FULL: u32 = 8;
+const MOVE: u32 = 0x100;
+const ZOOM: u32 = 0x200;
 
 pub const SHIFT: u32 = 1;
 pub const CTRL: u32 = 2;
@@ -46,6 +62,138 @@ pub enum Event {
     Key { key: Key, mods: u32 },
     Focus(bool),
     Open,
+    Menu(u32),
+    Drop { x: i32, y: i32, count: u32 },
+}
+
+impl Event {
+    pub fn shortcut(self) -> Event {
+        match self {
+            Event::Menu(id) => match char::from_u32(id).filter(|c| c.is_ascii_graphic()) {
+                Some(c) => Event::Key { key: Key::Char(c), mods: if c.is_uppercase() { CMD | SHIFT } else { CMD } },
+                None => self,
+            },
+            e => e,
+        }
+    }
+}
+
+pub struct MenuItem {
+    label: String,
+    keys: String,
+    id: u32,
+    enabled: bool,
+    checked: bool,
+}
+
+impl MenuItem {
+    pub fn new(label: &str, id: u32) -> Self {
+        MenuItem { label: String::from(label), keys: String::new(), id, enabled: true, checked: false }
+    }
+
+    pub fn key(label: &str, c: char) -> Self {
+        let mut keys = String::from(if c.is_uppercase() { "⇧⌘" } else { "⌘" });
+        keys.extend(c.to_uppercase());
+        MenuItem { keys, ..MenuItem::new(label, c as u32) }
+    }
+
+    pub fn separator() -> Self {
+        MenuItem::new("-", 0)
+    }
+
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = on;
+        self
+    }
+
+    pub fn keys(mut self, keys: &str) -> Self {
+        self.keys = String::from(keys);
+        self
+    }
+}
+
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<MenuItem>,
+}
+
+impl Menu {
+    pub fn new(title: &str, items: Vec<MenuItem>) -> Self {
+        Menu { title: String::from(title), items }
+    }
+}
+
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn menu_spec(menus: &[Menu]) -> String {
+    let mut s = String::new();
+    for m in menus {
+        s.push_str(&clean(&m.title));
+        s.push('\n');
+        for it in &m.items {
+            if it.label == "-" {
+                s.push_str("\t-\n");
+                continue;
+            }
+            let flags = match (it.enabled, it.checked) {
+                (true, false) => "",
+                (true, true) => "c",
+                (false, false) => "d",
+                (false, true) => "dc",
+            };
+            s.push_str(&alloc::format!("\t{}\t{}\t{}\t{flags}\n", clean(&it.label), clean(&it.keys), it.id));
+        }
+    }
+    s
+}
+
+type Area = (i32, i32, i32, i32);
+
+fn join(a: Option<Area>, b: Area) -> Area {
+    a.map_or(b, |a| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
+struct Shm {
+    base: *mut u32,
+    w: i32,
+    h: i32,
+    bytes: usize,
+    back: usize,
+    stale: [Option<Area>; BUFFERS],
+}
+
+impl Shm {
+    fn open(id: u32, w: i32, h: i32) -> Result<Shm, i64> {
+        let at = syscall6(WIN_SURFACE, id as u64, w as u64, h as u64, w as u64, 0, 0);
+        if at < 0 {
+            return Err(at);
+        }
+        let bytes = (w as usize * h as usize * 4).next_multiple_of(PAGE);
+        Ok(Shm { base: at as *mut u32, w, h, bytes, back: 0, stale: [Some((0, 0, w, h)); BUFFERS] })
+    }
+
+    fn fill(&mut self, from: &Screen, r: Area) {
+        let at = unsafe { self.base.byte_add(self.back * self.bytes) };
+        let buffer = unsafe { core::slice::from_raw_parts_mut(at, self.w as usize * self.h as usize) };
+        let (x0, x1) = (r.0 as usize, r.2 as usize);
+        for y in r.1..r.3 {
+            let row = y as usize * self.w as usize;
+            buffer[row + x0..row + x1].copy_from_slice(&from.px[row + x0..row + x1]);
+        }
+    }
+}
+
+impl Drop for Shm {
+    fn drop(&mut self) {
+        syscall(SYS_MUNMAP, self.base as u64, (self.bytes * BUFFERS) as u64, 0, 0);
+    }
 }
 
 pub struct Window {
@@ -53,6 +201,12 @@ pub struct Window {
     pub screen: Screen,
     pub scale: f32,
     pub open: bool,
+    menus: String,
+    closed: bool,
+    style: core::cell::Cell<u32>,
+    shm: core::cell::RefCell<Option<Shm>>,
+    shared: core::cell::Cell<bool>,
+    failed: core::cell::Cell<Option<(i32, i32)>>,
 }
 
 fn decode(raw: &[u8; 32]) -> Option<Event> {
@@ -87,6 +241,8 @@ fn decode(raw: &[u8; 32]) -> Option<Event> {
         }
         8 => Event::Focus(a != 0),
         9 => Event::Open,
+        10 => Event::Menu(a),
+        11 => Event::Drop { x, y, count: a },
         _ => return None,
     })
 }
@@ -97,7 +253,18 @@ impl Window {
         if id < 0 {
             return Err(id);
         }
-        Ok(Window { id: id as u32, screen: Screen::new(1, 1, 0), scale: 1.0, open: true })
+        Ok(Window {
+            id: id as u32,
+            screen: Screen::new(1, 1, 0),
+            scale: 1.0,
+            open: true,
+            menus: String::new(),
+            closed: false,
+            style: core::cell::Cell::new(0),
+            shm: core::cell::RefCell::new(None),
+            shared: core::cell::Cell::new(true),
+            failed: core::cell::Cell::new(None),
+        })
     }
 
     pub fn px(&self, points: f32) -> i32 {
@@ -111,7 +278,12 @@ impl Window {
             return None;
         }
         let e = decode(&raw)?;
-        match e {
+        self.apply(&e);
+        Some(e)
+    }
+
+    pub fn apply(&mut self, e: &Event) {
+        match *e {
             Event::Resize { w, h, scale } => {
                 self.scale = scale;
                 if self.screen.w != w || self.screen.h != h {
@@ -121,12 +293,121 @@ impl Window {
             Event::Close => self.open = false,
             _ => {}
         }
-        Some(e)
+    }
+
+    pub fn set_translucent(&self, on: bool) {
+        self.style.set((self.style.get() & !1) | u32::from(on));
+        syscall(WIN_STYLE, self.id as u64, self.style.get() as u64, 0, 0);
+    }
+
+    pub fn set_style(&self, flags: u32) {
+        self.style.set((self.style.get() & 1) | (flags & (SEAMLESS | NO_TITLE | FULL)));
+        syscall(WIN_STYLE, self.id as u64, self.style.get() as u64, 0, 0);
+    }
+
+    pub fn full(&self) -> bool {
+        self.style.get() & FULL != 0
+    }
+
+    pub fn title_h(&self) -> i32 {
+        (28.0 * self.scale + 0.5) as i32
+    }
+
+    pub fn begin_move(&self) {
+        syscall(WIN_STYLE, self.id as u64, MOVE as u64, 0, 0);
+    }
+
+    pub fn zoom(&self) {
+        syscall(WIN_STYLE, self.id as u64, ZOOM as u64, 0, 0);
     }
 
     pub fn present(&self) -> bool {
         let s = &self.screen;
+        if let Some(ok) = self.swap(None) {
+            return ok;
+        }
         syscall6(WIN_PRESENT, self.id as u64, s.px.as_ptr() as u64, s.w as u64, s.h as u64, s.w as u64, 0) == 0
+    }
+
+    pub fn set_shared(&self, on: bool) {
+        self.shared.set(on);
+        if !on {
+            self.shm.borrow_mut().take();
+        }
+    }
+
+    pub fn shared(&self) -> bool {
+        self.shm.borrow().is_some()
+    }
+
+    fn swap(&self, rect: Option<Area>) -> Option<bool> {
+        let s = &self.screen;
+        if !self.shared.get() || s.px.len() != (s.w * s.h) as usize || self.failed.get() == Some((s.w, s.h)) {
+            return None;
+        }
+        let mut slot = self.shm.borrow_mut();
+        if slot.as_ref().is_none_or(|m| (m.w, m.h) != (s.w, s.h)) {
+            *slot = None;
+            match Shm::open(self.id, s.w, s.h) {
+                Ok(m) => *slot = Some(m),
+                Err(e) => {
+                    self.shared.set(e != ENOSYS);
+                    self.failed.set(Some((s.w, s.h)));
+                    return None;
+                }
+            }
+        }
+        let m = slot.as_mut()?;
+        let r = rect.unwrap_or((0, 0, s.w, s.h));
+        let back = m.back;
+        m.fill(s, join(m.stale[back], r));
+        m.stale[back] = None;
+        for (i, st) in m.stale.iter_mut().enumerate() {
+            if i != back {
+                *st = Some(join(*st, r));
+            }
+        }
+        let wire = [r.0 as u32, r.1 as u32, (r.2 - r.0) as u32, (r.3 - r.1) as u32];
+        let at = if rect.is_some() { wire.as_ptr() as u64 } else { 0 };
+        let next = syscall6(WIN_SWAP, self.id as u64, back as u64, s.w as u64, s.h as u64, at, 0);
+        if next < 0 {
+            *slot = None;
+            self.failed.set(Some((s.w, s.h)));
+            return None;
+        }
+        m.back = next as usize % BUFFERS;
+        Some(true)
+    }
+
+    pub fn present_rect(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let s = &self.screen;
+        let (x0, y0) = (x.clamp(0, s.w), y.clamp(0, s.h));
+        let (x1, y1) = (x.saturating_add(w).clamp(x0, s.w), y.saturating_add(h).clamp(y0, s.h));
+        if x1 == x0 || y1 == y0 {
+            return true;
+        }
+        if let Some(ok) = self.swap(Some((x0, y0, x1, y1))) {
+            return ok;
+        }
+        let r = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
+        syscall6(WIN_PRESENT, self.id as u64, s.px.as_ptr() as u64, s.w as u64, s.h as u64, s.w as u64, r.as_ptr() as u64) == 0
+    }
+
+    pub fn set_menus(&mut self, menus: &[Menu]) {
+        let spec = menu_spec(menus);
+        if spec != self.menus {
+            syscall(WIN_MENUS, spec.as_ptr() as u64, spec.len() as u64, 0, 0);
+            self.menus = spec;
+        }
+    }
+
+    pub fn accept_drops(&self) {
+        syscall(WIN_ACCEPT, 1, 0, 0, 0);
+    }
+
+    pub fn drag_files(&self, paths: &[&str]) -> bool {
+        let text = paths.join("\n");
+        syscall(WIN_DRAG, self.id as u64, text.as_ptr() as u64, text.len() as u64, 0) == 0
     }
 
     pub fn set_title(&self, title: &str) {
@@ -134,10 +415,12 @@ impl Window {
     }
 
     pub fn close(&mut self) {
-        if self.open {
+        if !self.closed {
             syscall(WIN_CLOSE, self.id as u64, 0, 0, 0);
-            self.open = false;
+            self.closed = true;
         }
+        self.shm.borrow_mut().take();
+        self.open = false;
     }
 }
 
@@ -145,6 +428,29 @@ impl Drop for Window {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub enum Wake {
+    Event(u32, Event),
+    Ready,
+    Idle,
+}
+
+pub fn wait(timeout_ms: i64, watch: &[i32]) -> Wake {
+    let mut raw = [0u8; 32];
+    match syscall(WIN_EVENT, raw.as_mut_ptr() as u64, timeout_ms as u64, watch.as_ptr() as u64, watch.len() as u64) {
+        1 => match decode(&raw) {
+            Some(e) => Wake::Event(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), e),
+            None => Wake::Idle,
+        },
+        2 => Wake::Ready,
+        _ => Wake::Idle,
+    }
+}
+
+pub fn set_app_menus(menus: &[Menu]) {
+    let spec = menu_spec(menus);
+    syscall(WIN_MENUS, spec.as_ptr() as u64, spec.len() as u64, 0, 0);
 }
 
 pub fn set_clipboard(text: &str) {

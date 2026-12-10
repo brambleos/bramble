@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import struct
 import sys
 import time
 
@@ -13,6 +14,7 @@ NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 VERSION = re.compile(r"^[0-9]+(\.[0-9]+){0,3}$")
 APP_MAX = 64 << 20
 FORMAT = "bramble-repo 1"
+META_FORMAT = "bramble-meta 1"
 
 
 def add(p, q):
@@ -117,7 +119,42 @@ def entries(recipes):
     return out
 
 
-def build(recipes, repo, key_path, serial=None):
+def manifest(data, at):
+    m_at, m_len = struct.unpack_from("<2I", data, at)
+    out = {}
+    for line in data[m_at:m_at + m_len].decode(errors="replace").splitlines():
+        k, _, v = line.partition("=")
+        if k.strip():
+            out[k.strip()] = v.strip().strip('"')
+    return out
+
+
+def describe(name, data):
+    if struct.unpack_from("<H", data, 8)[0] == 2:
+        m = manifest(data, 44)
+        l_at, l_len = struct.unpack_from("<2I", data, 52)
+        paths = [line.split(" ", 2)[2] for line in data[l_at:l_at + l_len].decode().splitlines() if line.count(" ") >= 2]
+        commands = sorted(p[len("usr/bin/"):] for p in paths if p.startswith("usr/bin/") and "/" not in p[len("usr/bin/"):])
+        needs = [d.strip() for d in m.get("depends", "").split(",") if d.strip()]
+        return ("tool" if commands else "library"), needs, commands
+    perms = [p.strip() for p in manifest(data, 44).get("permissions", "").split(",")]
+    return ("app", [], []) if "window" in perms else ("tool", [], [name])
+
+
+def read_info(path):
+    info = {}
+    if path:
+        for line in open(path):
+            if line.startswith("#") or not line.strip():
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) != 3 or "\r" in line or len(f[1]) > 40 or len(f[2]) > 80:
+                sys.exit(f"pkgrepo: {path}: need NAME, CATEGORY and LICENCE separated by tabs: {line.strip()}")
+            info[f[0]] = (f[1], f[2])
+    return info
+
+
+def build(recipes, repo, key_path, serial=None, info_path=None):
     secret = read_key(key_path)
     pool = os.path.join(repo, "pool")
     os.makedirs(pool, exist_ok=True)
@@ -129,6 +166,8 @@ def build(recipes, repo, key_path, serial=None):
         if m and int(m[1]) >= serial:
             serial = int(m[1]) + 1
     lines = [FORMAT, f"serial {serial}"]
+    meta = [META_FORMAT, f"serial {serial}"]
+    info = read_info(info_path)
     for name, version, path, summary in entries(recipes):
         data = open(path, "rb").read()
         if len(data) > APP_MAX or len(data) < 64:
@@ -145,8 +184,19 @@ def build(recipes, repo, key_path, serial=None):
         os.replace(tmp, target)
         digest = hashlib.sha512(data).hexdigest()
         lines.append(f"package {name}\t{version}\t{len(data)}\t{digest}\tpool/{file}\t{summary}")
+        kind, needs, commands = describe(name, data)
+        category, licence = info.get(name, ("", ""))
+        meta.append(f"meta {name}\t{kind}\t{category}\t{licence}\t{','.join(needs)}\t{','.join(commands)}")
     text = ("\n".join(lines) + "\n").encode()
     sig = sign(secret, text)
+    details = ("\n".join(meta) + "\n").encode()
+    for name, data in (("meta.part", details), ("meta.sig.part", (sign(secret, details).hex() + "\n").encode())):
+        with open(os.path.join(repo, name), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    os.replace(os.path.join(repo, "meta.sig.part"), os.path.join(repo, "meta.sig"))
+    os.replace(os.path.join(repo, "meta.part"), os.path.join(repo, "meta"))
     for name, data in (("index.part", text), ("index.sig.part", (sig.hex() + "\n").encode())):
         with open(os.path.join(repo, name), "wb") as f:
             f.write(data)
@@ -159,16 +209,21 @@ def build(recipes, repo, key_path, serial=None):
 
 def main():
     args = sys.argv[1:]
+    info = None
+    if "--info" in args:
+        i = args.index("--info")
+        info = args[i + 1]
+        del args[i:i + 2]
     if args[:1] == ["keygen"] and len(args) == 2:
         keygen(args[1])
     elif args[:1] == ["public"] and len(args) == 2:
         print(public_key(read_key(args[1])).hex())
     elif args[:1] == ["build"] and len(args) in (4, 5):
-        build(args[1], args[2], args[3], int(args[4]) if len(args) == 5 else None)
+        build(args[1], args[2], args[3], int(args[4]) if len(args) == 5 else None, info)
     elif args[:1] == ["sign"] and len(args) == 3:
         print(sign(read_key(args[1]), open(args[2], "rb").read()).hex())
     else:
-        sys.exit("usage: pkgrepo.py keygen KEYFILE | public KEYFILE | build RECIPES REPO KEYFILE [SERIAL] | sign KEYFILE FILE")
+        sys.exit("usage: pkgrepo.py keygen KEYFILE | public KEYFILE | build RECIPES REPO KEYFILE [SERIAL] [--info PACKAGE-INFO] | sign KEYFILE FILE")
 
 
 if __name__ == "__main__":

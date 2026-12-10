@@ -11,6 +11,13 @@ use crate::timer;
 
 mod dhcp;
 pub mod dns;
+#[cfg(feature = "pi5")]
+pub mod gem;
+pub mod hwaddr;
+pub mod ipv6;
+pub mod mii;
+pub mod pf;
+mod route;
 pub mod sntp;
 mod tcp;
 #[cfg(feature = "virt")]
@@ -19,19 +26,37 @@ mod wire;
 
 use wire::{be16, broadcast_of, in_subnet, ip_at};
 
+pub use ipv6::Ip6;
+
 pub type Ip = [u8; 4];
 pub type Mac = [u8; 6];
 pub type Datagram = (Ip, u16, Vec<u8>);
 
+#[derive(Clone)]
+pub struct Packet {
+    pub from: Ip6,
+    pub port: u16,
+    pub scope: u32,
+    pub hops: u8,
+    pub data: Vec<u8>,
+}
+
 const BROADCAST: Mac = [0xFF; 6];
+pub const MDNS_GROUP: Ip = [224, 0, 0, 251];
+pub const LOOPBACK: Ip = [127, 0, 0, 1];
+const LOOP_ROUNDS: usize = 64;
+const MDNS_MAC: Mac = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
 const ARP_ENTRIES: usize = 32;
 const ARP_WAITING: usize = 16;
 const ARP_TTL_US: u64 = 300_000_000;
+const DEFAULT_TTL: u8 = 64;
 const ARP_RETRY_US: u64 = 1_000_000;
 const ARP_TRIES: u8 = 3;
 const RX_BUDGET: usize = 128;
 const UDP_SOCKETS: usize = 8;
 const UDP_QUEUE: usize = 16;
+const RAW_SOCKETS: usize = 8;
+const RAW_QUEUE: usize = 32;
 const ECHO_QUEUE: usize = 16;
 const ECHO_KEEP_US: u64 = 30_000_000;
 const BUSY_US: u64 = 2_000_000;
@@ -47,6 +72,9 @@ pub trait Device: Send {
     fn poll(&mut self, now: u64);
     fn next_wake(&self, now: u64) -> u64 {
         now.saturating_add(crate::timer::us_to_ticks(10_000))
+    }
+    fn speed(&self) -> Option<mii::Link> {
+        None
     }
 }
 
@@ -92,7 +120,58 @@ pub struct Stats {
     pub dropped: u64,
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub struct Manual {
+    pub ip: Ip,
+    pub prefix: u8,
+    pub gateway: Option<Ip>,
+    pub dns: Vec<Ip>,
+}
+
+impl Manual {
+    pub fn check(&self) -> Result<(), &'static str> {
+        if !(1..=32).contains(&self.prefix) {
+            return Err("the subnet mask is not valid");
+        }
+        if self.ip == [0; 4] || self.ip[0] == 127 || self.ip[0] >= 224 {
+            return Err("that IP address can't be used on a network");
+        }
+        if self.prefix < 31 && (self.ip == broadcast_of(self.ip, self.prefix) || self.ip == network_of(self.ip, self.prefix)) {
+            return Err("the IP address is the subnet's network or broadcast address");
+        }
+        if let Some(g) = self.gateway {
+            if !in_subnet(g, self.ip, self.prefix) {
+                return Err("the router is not on the same subnet as the IP address");
+            }
+            if g == self.ip {
+                return Err("the router can't have the same address as this computer");
+            }
+        }
+        if self.dns.len() > 3 {
+            return Err("give at most three DNS servers");
+        }
+        Ok(())
+    }
+}
+
+fn network_of(ip: Ip, prefix: u8) -> Ip {
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
+    (u32::from_be_bytes(ip) & mask).to_be_bytes()
+}
+
+#[derive(Clone)]
+pub struct Addr6 {
+    pub ip: Ip6,
+    pub prefix: u8,
+    pub state: ipv6::State,
+    pub auto: bool,
+    pub preferred_s: Option<u64>,
+    pub valid_s: Option<u64>,
+}
+
+#[derive(Clone)]
 pub struct Info {
+    pub index: u32,
     pub name: String,
     pub mac: Mac,
     pub up: bool,
@@ -101,12 +180,19 @@ pub struct Info {
     pub dns: Vec<Ip>,
     pub dhcp: &'static str,
     pub lease_left_s: Option<u64>,
+    pub manual: Option<Manual>,
     pub stats: Stats,
+    pub speed: Option<mii::Link>,
+    pub addrs6: Vec<Addr6>,
+    pub routers6: Vec<(Ip6, Option<u64>)>,
+    pub prefixes6: Vec<(Ip6, u8, Option<u64>)>,
+    pub dns6: Vec<Ip6>,
+    pub hops6: u8,
 }
 
 #[derive(Clone, Copy)]
 pub struct Echo {
-    pub from: Ip,
+    pub from: Ip6,
     pub seq: u16,
     pub ttl: u8,
     pub len: usize,
@@ -129,12 +215,22 @@ struct Iface {
     gateway: Option<Ip>,
     dns: Vec<Ip>,
     dhcp: dhcp::Client,
+    manual: Option<Manual>,
     arp: Vec<Arp>,
     waiting: VecDeque<(Ip, Vec<u8>)>,
     stats: Stats,
+    v6: ipv6::V6,
 }
 
 impl Iface {
+    fn use_manual(&mut self, m: &Manual) {
+        self.forget();
+        self.dhcp.stop();
+        self.addr = Some((m.ip, m.prefix));
+        self.gateway = m.gateway;
+        self.dns = m.dns.clone();
+    }
+
     fn forget(&mut self) {
         self.addr = None;
         self.gateway = None;
@@ -149,10 +245,31 @@ impl Iface {
     }
 }
 
+struct UdpPort {
+    port: u16,
+    v4: bool,
+    v6: bool,
+    queue: VecDeque<Packet>,
+    ttl: u8,
+    refused: Option<(Ip, u16)>,
+}
+
+struct RawSock {
+    id: u32,
+    v6: bool,
+    ping: bool,
+    ident: u16,
+    filter: [u32; 8],
+    queue: VecDeque<Packet>,
+    ttl: u8,
+}
+
 struct Stack {
     ifaces: Vec<Iface>,
     tcp: tcp::Table,
-    udp: Vec<(u16, VecDeque<Datagram>)>,
+    udp: Vec<UdpPort>,
+    raws: Vec<RawSock>,
+    next_raw: u32,
     echoes: VecDeque<Echo>,
     next_port: u16,
     ip_id: u16,
@@ -162,6 +279,8 @@ struct Stack {
 }
 
 static NET: SpinLock<Stack> = SpinLock::new(Stack::new());
+static MANUAL: SpinLock<Vec<(String, Manual)>> = SpinLock::new(Vec::new());
+const CONFIG_FILE: &str = "network.conf";
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -174,6 +293,7 @@ fn happened() {
 }
 
 pub fn register(dev: Box<dyn Device>) {
+    let manual = MANUAL.lock().iter().find(|(n, _)| n == dev.name()).map(|(_, m)| m.clone());
     let mut s = NET.lock();
     let mac = dev.mac();
     s.seed ^= u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]).rotate_left(17) ^ timer::now();
@@ -185,9 +305,11 @@ pub fn register(dev: Box<dyn Device>) {
         gateway: None,
         dns: Vec::new(),
         dhcp: dhcp::Client::new(),
+        manual,
         arp: Vec::new(),
         waiting: VecDeque::new(),
         stats: Stats::default(),
+        v6: ipv6::V6::new(),
     });
     COUNT.store(s.ifaces.len(), Ordering::Release);
 }
@@ -221,72 +343,236 @@ pub fn init() {
 }
 
 pub fn poll(now: u64) {
-    if COUNT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     if let Some(mut s) = NET.try_lock() {
         s.poll(now);
     }
+    if COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     sntp::tick(now);
     resolv();
+    crate::netfs::poll(now);
 }
 
 static RESOLV: AtomicU64 = AtomicU64::new(0);
 
 fn resolv() {
     let Some(s) = NET.try_lock() else { return };
+    let servers = s.name_servers();
+    drop(s);
     let mut sign = 0xcbf2_9ce4_8422_2325u64;
-    let mut servers: Vec<Ip> = Vec::new();
-    for ip in s.ifaces.iter().filter(|f| f.addr.is_some()).flat_map(|f| f.dns.iter()) {
-        if !servers.contains(ip) {
-            servers.push(*ip);
-            sign = (sign ^ u32::from_be_bytes(*ip) as u64).wrapping_mul(0x100_0000_01b3);
+    for (ip, scope) in &servers {
+        for b in ip.iter().chain(&scope.to_be_bytes()) {
+            sign = (sign ^ *b as u64).wrapping_mul(0x100_0000_01b3);
         }
     }
-    drop(s);
     if RESOLV.load(Ordering::Relaxed) == sign {
         return;
     }
-    let text: String = servers.iter().map(|ip| alloc::format!("nameserver {}\n", show(*ip))).collect();
+    let text: String = servers.iter().map(|(ip, scope)| alloc::format!("nameserver {}\n", show_scoped(*ip, *scope))).collect();
     if crate::ramfs::put_etc("resolv.conf", &text) {
         RESOLV.store(sign, Ordering::Relaxed);
     }
 }
 
 pub fn next_wake(now: u64) -> u64 {
-    if COUNT.load(Ordering::Relaxed) == 0 {
-        return u64::MAX;
-    }
     match NET.try_lock() {
         Some(s) => s.next_wake(now),
         None => now.saturating_add(timer::us_to_ticks(BUSY_POLL_US)),
     }
 }
 
+pub fn link_text(l: &mii::Link) -> String {
+    alloc::format!("{} Mb/s, {} duplex", l.mbps, if l.full { "full" } else { "half" })
+}
+
 pub fn interfaces() -> Vec<Info> {
     let now = timer::now();
-    NET.lock()
-        .ifaces
-        .iter()
-        .map(|f| Info {
+    let s = NET.lock();
+    s.ranked()
+        .map(|k| (k, &s.ifaces[k]))
+        .map(|(k, f)| Info {
+            index: k as u32 + 1,
             name: f.dev.name().to_string(),
             mac: f.mac,
             up: f.up,
             addr: f.addr,
             gateway: f.gateway,
             dns: f.dns.clone(),
-            dhcp: f.dhcp.phase.name(),
-            lease_left_s: (f.addr.is_some() && f.dhcp.expiry != u64::MAX)
+            dhcp: if f.manual.is_some() { "manual" } else { f.dhcp.phase.name() },
+            lease_left_s: (f.manual.is_none() && f.addr.is_some() && f.dhcp.expiry != u64::MAX)
                 .then(|| timer::ticks_to_us(f.dhcp.expiry.saturating_sub(now)) / 1_000_000),
+            manual: f.manual.clone(),
             stats: f.stats,
+            speed: if f.up { f.dev.speed() } else { None },
+            addrs6: f
+                .v6
+                .addrs
+                .iter()
+                .map(|a| Addr6 { ip: a.ip, prefix: a.prefix, state: a.state, auto: a.auto, preferred_s: ipv6::left(now, a.preferred), valid_s: ipv6::left(now, a.valid) })
+                .collect(),
+            routers6: f.v6.routers.iter().map(|r| (r.0, ipv6::left(now, r.1))).collect(),
+            prefixes6: f.v6.prefixes.iter().map(|p| (p.0, p.1, ipv6::left(now, p.2))).collect(),
+            dns6: f.v6.dns.iter().map(|d| d.0).collect(),
+            hops6: f.v6.hops,
         })
         .collect()
+}
+
+pub fn tcp_listening(port: u16) -> bool {
+    NET.lock().tcp.listens(port)
+}
+
+pub fn index_of(name: &str) -> Option<u32> {
+    let s = NET.lock();
+    s.ifaces.iter().position(|f| f.dev.name() == name).map(|k| k as u32 + 1)
+}
+
+pub fn wired(name: &str) -> bool {
+    name.starts_with("eth")
+}
+
+pub fn free_name() -> &'static str {
+    const NAMES: [&str; 4] = ["eth0", "eth1", "eth2", "eth3"];
+    let s = NET.lock();
+    NAMES.iter().copied().find(|n| !s.ifaces.iter().any(|f| f.dev.name() == *n)).unwrap_or("eth9")
+}
+
+pub fn pick_mac(found: Option<Mac>, board: bool, port: u8) -> (Mac, &'static str) {
+    if let Some(m) = found.filter(hwaddr::usable) {
+        return (m, "from the adapter");
+    }
+    if board && let Some(m) = crate::mailbox::board_mac() {
+        return (m, "from the firmware");
+    }
+    match crate::mailbox::board_serial().and_then(|s| hwaddr::from_serial(s, port)) {
+        Some(m) => (m, "made from the board serial"),
+        None => (hwaddr::FALLBACK, "fixed"),
+    }
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 15 && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn configure(name: &str, manual: Option<Manual>, save: bool) -> Result<bool, String> {
+    if !valid_name(name) {
+        return Err(alloc::format!("{name}: not a network device name"));
+    }
+    if let Some(m) = &manual {
+        m.check().map_err(String::from)?;
+    }
+    {
+        let mut t = MANUAL.lock();
+        t.retain(|(n, _)| n != name);
+        if let Some(m) = &manual {
+            t.push((name.to_string(), m.clone()));
+        }
+    }
+    let now = timer::now();
+    let mut s = NET.lock();
+    let xid = s.rand();
+    if let Some(i) = s.ifaces.iter().position(|f| f.dev.name() == name) {
+        let f = &mut s.ifaces[i];
+        let changed = f.manual != manual;
+        f.manual = manual.clone();
+        if f.up && changed {
+            match &manual {
+                Some(m) => {
+                    f.use_manual(m);
+                    let ip = m.ip;
+                    s.arp_request(i, ip);
+                }
+                None => {
+                    f.forget();
+                    f.dhcp.start(now, xid);
+                }
+            }
+        }
+    }
+    drop(s);
+    happened();
+    match &manual {
+        Some(m) => crate::println!("net: {name} uses a manual address {}/{}", show(m.ip), m.prefix),
+        None => crate::println!("net: {name} uses DHCP"),
+    }
+    Ok(save && save_config())
+}
+
+fn save_config() -> bool {
+    let mut text = String::from("# Bramble network settings\n");
+    for (name, m) in MANUAL.lock().iter() {
+        text += &alloc::format!("\n[{name}]\naddress={}/{}\n", show(m.ip), m.prefix);
+        if let Some(g) = m.gateway {
+            text += &alloc::format!("gateway={}\n", show(g));
+        }
+        if !m.dns.is_empty() {
+            text += &alloc::format!("dns={}\n", m.dns.iter().map(|d| show(*d)).collect::<Vec<_>>().join(","));
+        }
+    }
+    let saved = crate::vfs::with(|v| v.can_save() && v.save(CONFIG_FILE, text.as_bytes()).is_ok()).unwrap_or(false);
+    if saved {
+        crate::println!("net: saved {CONFIG_FILE}");
+    }
+    saved
+}
+
+pub fn parse_config(text: &str) -> Vec<(String, Manual)> {
+    let mut out: Vec<(String, Option<Manual>)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if valid_name(name) {
+                out.push((name.to_string(), None));
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((_, m)) = out.last_mut() else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "address" => {
+                *m = parse_cidr(value).map(|(ip, prefix)| Manual { ip, prefix, gateway: None, dns: Vec::new() });
+            }
+            "gateway" => {
+                if let Some(m) = m {
+                    m.gateway = parse_ip(value);
+                }
+            }
+            "dns" => {
+                if let Some(m) = m {
+                    m.dns = value.split([',', ' ']).filter_map(parse_ip).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter().filter_map(|(n, m)| m.filter(|m| m.check().is_ok()).map(|m| (n, m))).collect()
+}
+
+pub fn parse_cidr(s: &str) -> Option<(Ip, u8)> {
+    match s.split_once('/') {
+        Some((ip, p)) => Some((parse_ip(ip)?, p.parse().ok().filter(|p| (1..=32).contains(p))?)),
+        None => Some((parse_ip(s)?, 24)),
+    }
+}
+
+pub fn mask_prefix(mask: Ip) -> Option<u8> {
+    let v = u32::from_be_bytes(mask);
+    let p = v.leading_ones();
+    (v.checked_shl(p).unwrap_or(0) == 0 && p > 0).then_some(p as u8)
+}
+
+pub fn load_config() {
+    let Some(data) = crate::vfs::with(|v| v.load_saved(CONFIG_FILE, |d| core::str::from_utf8(d).is_ok())).flatten() else { return };
+    for (name, m) in parse_config(core::str::from_utf8(&data).unwrap_or("")) {
+        let _ = configure(&name, Some(m), false);
+    }
 }
 
 pub fn dns_servers() -> Vec<Ip> {
     let s = NET.lock();
     let mut v: Vec<Ip> = Vec::new();
-    for ip in s.ifaces.iter().filter(|f| f.addr.is_some()).flat_map(|f| f.dns.iter()) {
+    for ip in s.preferred().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
         if !v.contains(ip) {
             v.push(*ip);
         }
@@ -296,6 +582,42 @@ pub fn dns_servers() -> Vec<Ip> {
 
 pub fn show(ip: Ip) -> String {
     alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+pub fn show_any(a: Ip6) -> String {
+    match ipv6::v4(&a) {
+        Some(ip) => show(ip),
+        None => ipv6::show(a),
+    }
+}
+
+pub fn show_scoped(a: Ip6, scope: u32) -> String {
+    if scope != 0 && ipv6::link_scope(&a) { alloc::format!("{}%{scope}", ipv6::show(a)) } else { show_any(a) }
+}
+
+pub fn parse_any(s: &str) -> Option<(Ip6, u32)> {
+    if let Some(ip) = parse_ip(s) {
+        return Some((ipv6::mapped(ip), 0));
+    }
+    let (addr, scope) = match s.split_once('%') {
+        Some((a, z)) => (a, Some(z)),
+        None => (s, None),
+    };
+    let ip = ipv6::parse(addr)?;
+    let scope = match scope {
+        None => 0,
+        Some(z) if !z.is_empty() && z.bytes().all(|b| b.is_ascii_digit()) => z.parse().ok()?,
+        Some(z) => index_of(z)?,
+    };
+    Some((ip, scope))
+}
+
+pub fn name_servers() -> Vec<(Ip6, u32)> {
+    NET.lock().name_servers()
+}
+
+pub fn source_for(dst: Ip6, scope: u32) -> Option<Ip6> {
+    NET.lock().source(dst, scope).ok()
 }
 
 pub fn parse_ip(s: &str) -> Option<Ip> {
@@ -331,6 +653,23 @@ pub fn ping(dst: Ip, id: u16, seq: u16, size: usize) -> Result<(), Error> {
     s.send_ip(None, dst, 1, &m, now)
 }
 
+pub fn ping6(dst: Ip6, scope: u32, id: u16, seq: u16, size: usize) -> Result<(), Error> {
+    if let Some(ip) = ipv6::v4(&dst) {
+        return ping(ip, id, seq, size);
+    }
+    let mut s = NET.lock();
+    let now = timer::now();
+    s.busy_until = now + timer::us_to_ticks(BUSY_US);
+    let mut m = alloc::vec![0u8; 8 + size];
+    m[0] = 128;
+    m[4..6].copy_from_slice(&id.to_be_bytes());
+    m[6..8].copy_from_slice(&seq.to_be_bytes());
+    for (i, b) in m[8..].iter_mut().enumerate() {
+        *b = 0x10u8.wrapping_add(i as u8);
+    }
+    s.send6(None, &dst, scope, 58, |src| ipv6::finish(src, &dst, m), now).map(|_| ())
+}
+
 pub fn echo(id: u16) -> Option<Echo> {
     let mut s = NET.lock();
     let now = timer::now();
@@ -358,16 +697,24 @@ pub struct Udp(u16);
 
 impl Udp {
     pub fn open() -> Result<Self, Error> {
+        Self::open_as(true, false)
+    }
+
+    pub fn open6(v6only: bool) -> Result<Self, Error> {
+        Self::open_as(!v6only, true)
+    }
+
+    fn open_as(v4: bool, v6: bool) -> Result<Self, Error> {
         let mut s = NET.lock();
         if s.udp.len() >= UDP_SOCKETS {
             return Err(Error::Busy);
         }
         let mut port = s.next_port;
-        while port < 49152 || s.udp.iter().any(|u| u.0 == port) {
+        while port < 49152 || s.udp.iter().any(|u| u.port == port) {
             port = if port < 49152 { 49152 + (s.rand() % 16384) as u16 } else { port.wrapping_add(1) };
         }
         s.next_port = port.wrapping_add(1);
-        s.udp.push((port, VecDeque::new()));
+        s.udp.push(UdpPort { port, v4, v6, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
         Ok(Udp(port))
     }
 
@@ -375,27 +722,78 @@ impl Udp {
         let mut s = NET.lock();
         let now = timer::now();
         s.busy_until = now + timer::us_to_ticks(BUSY_US);
-        let (_, _, src) = s.route(dst)?;
+        if wire::multicast(dst) {
+            return s.send_multicast(dst, self.0, port, data);
+        }
+        let src = s.source4(dst)?;
         let u = wire::udp(src, dst, self.0, port, data);
-        s.send_ip(Some(src), dst, 17, &u, now)
+        let ttl = s.udp.iter().find(|u| u.port == self.0).map_or(DEFAULT_TTL, |u| u.ttl);
+        s.send_ip_ttl(Some(src), dst, 17, &u, ttl, now)
+    }
+
+    pub fn send6(&self, dst: Ip6, scope: u32, port: u16, data: &[u8]) -> Result<(), Error> {
+        if let Some(ip) = ipv6::v4(&dst) {
+            return self.send(ip, port, data);
+        }
+        let mut s = NET.lock();
+        let now = timer::now();
+        s.busy_until = now + timer::us_to_ticks(BUSY_US);
+        let sport = self.0;
+        s.send6(None, &dst, scope, 17, |src| wire::udp6(src, &dst, sport, port, data), now).map(|_| ())
     }
 
     pub fn recv(&self) -> Option<Datagram> {
         let mut s = NET.lock();
         s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
-        s.udp.iter_mut().find(|u| u.0 == self.0)?.1.pop_front()
+        let q = &mut s.udp.iter_mut().find(|u| u.port == self.0)?.queue;
+        while let Some(p) = q.pop_front() {
+            if let Some(ip) = ipv6::v4(&p.from) {
+                return Some((ip, p.port, p.data));
+            }
+        }
+        None
+    }
+
+    pub fn recv6(&self) -> Option<Packet> {
+        let mut s = NET.lock();
+        s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
+        s.udp.iter_mut().find(|u| u.port == self.0)?.queue.pop_front()
     }
 
     pub fn bind(port: u16) -> Result<Self, Error> {
+        Self::bind_as(port, true, false)
+    }
+
+    pub fn bind6(port: u16, v6only: bool) -> Result<Self, Error> {
+        Self::bind_as(port, !v6only, true)
+    }
+
+    fn bind_as(port: u16, v4: bool, v6: bool) -> Result<Self, Error> {
         if port == 0 {
-            return Self::open();
+            return Self::open_as(v4, v6);
         }
         let mut s = NET.lock();
-        if s.udp.len() >= UDP_SOCKETS || s.udp.iter().any(|u| u.0 == port) {
+        if s.udp.len() >= UDP_SOCKETS || s.udp.iter().any(|u| u.port == port) {
             return Err(Error::Busy);
         }
-        s.udp.push((port, VecDeque::new()));
+        s.udp.push(UdpPort { port, v4, v6, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
         Ok(Udp(port))
+    }
+
+    pub fn set_ttl(&self, ttl: u8) {
+        if let Some(u) = NET.lock().udp.iter_mut().find(|u| u.port == self.0) {
+            u.ttl = if ttl == 0 { DEFAULT_TTL } else { ttl };
+        }
+    }
+
+    pub fn refused(&self, peer: Ip, port: u16, take: bool) -> bool {
+        let mut s = NET.lock();
+        let Some(u) = s.udp.iter_mut().find(|u| u.port == self.0) else { return false };
+        let hit = u.refused == Some((peer, port));
+        if take || u.refused.is_some_and(|r| r != (peer, port)) {
+            u.refused = None;
+        }
+        hit
     }
 
     pub fn port(&self) -> u16 {
@@ -403,33 +801,142 @@ impl Udp {
     }
 
     pub fn peek(&self) -> Option<Datagram> {
-        NET.lock().udp.iter().find(|u| u.0 == self.0)?.1.front().cloned()
+        let p = self.peek6()?;
+        ipv6::v4(&p.from).map(|ip| (ip, p.port, p.data))
+    }
+
+    pub fn peek6(&self) -> Option<Packet> {
+        NET.lock().udp.iter().find(|u| u.port == self.0)?.queue.front().cloned()
     }
 
     pub fn source_for(dst: Ip) -> Option<Ip> {
-        NET.lock().route(dst).ok().map(|(_, _, src)| src)
+        NET.lock().source4(dst).ok()
     }
 }
 
 impl Drop for Udp {
     fn drop(&mut self) {
-        NET.lock().udp.retain(|u| u.0 != self.0);
+        NET.lock().udp.retain(|u| u.port != self.0);
     }
 }
 
-pub use tcp::{Recv, State as TcpState};
+pub struct Raw(u32);
+
+impl Raw {
+    pub fn open(v6: bool, ping: bool) -> Result<Self, Error> {
+        let mut s = NET.lock();
+        if s.raws.len() >= RAW_SOCKETS {
+            return Err(Error::Busy);
+        }
+        s.next_raw = s.next_raw.wrapping_add(1);
+        let id = s.next_raw;
+        let ident = if ping { s.free_ident(v6) } else { 0 };
+        s.raws.push(RawSock { id, v6, ping, ident, filter: [0; 8], queue: VecDeque::new(), ttl: DEFAULT_TTL });
+        Ok(Raw(id))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut RawSock) -> R) -> Option<R> {
+        NET.lock().raws.iter_mut().find(|r| r.id == self.0).map(f)
+    }
+
+    pub fn bind(&self, ident: u16) -> Result<(), Error> {
+        let mut s = NET.lock();
+        let Some(me) = s.raws.iter().find(|r| r.id == self.0) else { return Err(Error::Closed) };
+        let v6 = me.v6;
+        if ident == 0 || !me.ping {
+            return Ok(());
+        }
+        if s.raws.iter().any(|r| r.id != self.0 && r.ping && r.v6 == v6 && r.ident == ident) {
+            return Err(Error::Busy);
+        }
+        if let Some(r) = s.raws.iter_mut().find(|r| r.id == self.0) {
+            r.ident = ident;
+        }
+        Ok(())
+    }
+
+    pub fn ident(&self) -> u16 {
+        self.with(|r| r.ident).unwrap_or(0)
+    }
+
+    pub fn filter(&self) -> [u32; 8] {
+        self.with(|r| r.filter).unwrap_or([0; 8])
+    }
+
+    pub fn set_filter(&self, filter: [u32; 8]) {
+        self.with(|r| r.filter = filter);
+    }
+
+    pub fn set_ttl(&self, ttl: u8) {
+        self.with(|r| r.ttl = if ttl == 0 { DEFAULT_TTL } else { ttl });
+    }
+
+    pub fn send(&self, dst: Ip6, scope: u32, data: &[u8]) -> Result<(), Error> {
+        let mut s = NET.lock();
+        let now = timer::now();
+        s.busy_until = now + timer::us_to_ticks(BUSY_US);
+        let Some((v6, ping, ident, ttl)) = s.raws.iter().find(|r| r.id == self.0).map(|r| (r.v6, r.ping, r.ident, r.ttl)) else { return Err(Error::Closed) };
+        let mut m = data.to_vec();
+        if ping && m.len() >= 8 {
+            m[4..6].copy_from_slice(&ident.to_be_bytes());
+        }
+        match (v6, ipv6::v4(&dst)) {
+            (false, Some(ip)) => {
+                if ping && m.len() >= 4 {
+                    m[2..4].copy_from_slice(&[0, 0]);
+                    let c = wire::checksum(&m);
+                    m[2..4].copy_from_slice(&c.to_be_bytes());
+                }
+                s.send_ip_ttl(None, ip, 1, &m, ttl, now)
+            }
+            (true, None) if m.len() >= 4 => s.send6(None, &dst, scope, 58, |src| ipv6::finish(src, &dst, m), now).map(|_| ()),
+            (true, None) => Err(Error::Closed),
+            _ => Err(Error::Unreachable),
+        }
+    }
+
+    pub fn recv(&self) -> Option<Packet> {
+        let mut s = NET.lock();
+        s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
+        s.raws.iter_mut().find(|r| r.id == self.0)?.queue.pop_front()
+    }
+
+    pub fn peek(&self) -> Option<Packet> {
+        NET.lock().raws.iter().find(|r| r.id == self.0)?.queue.front().cloned()
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        NET.lock().raws.retain(|r| r.id != self.0);
+    }
+}
+
+pub use tcp::{Info as TcpInfo, Recv, State as TcpState};
 
 pub struct Tcp(tcp::Handle);
 
 impl Tcp {
     pub fn connect(ip: Ip, port: u16, timeout_us: u64, wait: Wait) -> Result<Self, Error> {
+        Self::dial((ipv6::mapped(ip), 0), port, false, timeout_us, wait)
+    }
+
+    pub fn connect6(ip: Ip6, scope: u32, port: u16, timeout_us: u64, wait: Wait) -> Result<Self, Error> {
+        Self::dial((ip, scope), port, false, timeout_us, wait)
+    }
+
+    pub fn connect_reserved(ip: Ip, port: u16, timeout_us: u64, wait: Wait) -> Result<Self, Error> {
+        Self::dial((ipv6::mapped(ip), 0), port, true, timeout_us, wait)
+    }
+
+    fn dial((ip, scope): (Ip6, u32), port: u16, reserved: bool, timeout_us: u64, wait: Wait) -> Result<Self, Error> {
         let deadline = timer::deadline_us(timeout_us);
         let h = {
             let mut s = NET.lock();
             let now = timer::now();
-            let (_, _, src) = s.route(ip)?;
+            let src = s.source(ip, scope)?;
             let rnd = s.rand();
-            let h = s.tcp.connect(src, ip, port, now, rnd)?;
+            let h = if reserved { s.tcp.connect_reserved(src, ip, port, now, rnd)? } else { s.tcp.connect(src, ip, port, now, rnd)? };
             s.flush(now);
             h
         };
@@ -441,9 +948,13 @@ impl Tcp {
     }
 
     pub fn start(ip: Ip, port: u16) -> Result<Self, Error> {
+        Self::start6(ipv6::mapped(ip), 0, port)
+    }
+
+    pub fn start6(ip: Ip6, scope: u32, port: u16) -> Result<Self, Error> {
         let mut s = NET.lock();
         let now = timer::now();
-        let (_, _, src) = s.route(ip)?;
+        let src = s.source(ip, scope)?;
         let rnd = s.rand();
         let h = s.tcp.connect(src, ip, port, now, rnd)?;
         s.flush(now);
@@ -467,11 +978,20 @@ impl Tcp {
     }
 
     pub fn ends(&self) -> Option<((Ip, u16), (Ip, u16))> {
+        let ((l, lp), (r, rp)) = self.ends6()?;
+        Some(((ipv6::v4(&l).unwrap_or([0; 4]), lp), (ipv6::v4(&r).unwrap_or([0; 4]), rp)))
+    }
+
+    pub fn ends6(&self) -> Option<((Ip6, u16), (Ip6, u16))> {
         NET.lock().tcp.ends(self.0)
     }
 
     pub fn readable(&self) -> bool {
         NET.lock().tcp.readable(self.0)
+    }
+
+    pub fn info(&self) -> Option<TcpInfo> {
+        NET.lock().tcp.info(self.0)
     }
 
     pub fn queued(&self) -> usize {
@@ -517,13 +1037,23 @@ impl Tcp {
     }
 }
 
-pub struct Listener(u16);
+pub struct Listener(u16, bool);
 
 impl Listener {
     pub fn bind(port: u16, backlog: usize) -> Result<Self, Error> {
-        let mut s = NET.lock();
-        let rnd = s.rand();
-        s.tcp.listen(port, backlog, rnd).map(Listener)
+        Self::bind6(port, backlog, (true, false))
+    }
+
+    pub fn bind6(port: u16, backlog: usize, families: (bool, bool)) -> Result<Self, Error> {
+        let bound = {
+            let mut s = NET.lock();
+            let rnd = s.rand();
+            s.tcp.listen(port, backlog, rnd, families).map(|p| Listener(p, families.1))
+        };
+        if bound.is_ok() {
+            pf::follow_sshd();
+        }
+        bound
     }
 
     pub fn port(&self) -> u16 {
@@ -531,11 +1061,11 @@ impl Listener {
     }
 
     pub fn accept(&self) -> Option<Tcp> {
-        NET.lock().tcp.accept(self.0).map(Tcp)
+        NET.lock().tcp.accept(self.0, self.1).map(Tcp)
     }
 
     pub fn pending(&self) -> bool {
-        NET.lock().tcp.pending(self.0)
+        NET.lock().tcp.pending(self.0, self.1)
     }
 }
 
@@ -543,7 +1073,7 @@ impl Drop for Listener {
     fn drop(&mut self) {
         let mut s = NET.lock();
         let now = timer::now();
-        s.tcp.unlisten(self.0, now);
+        s.tcp.unlisten(self.0, self.1, now);
         s.flush(now);
     }
 }
@@ -560,6 +1090,8 @@ impl Stack {
             ifaces: Vec::new(),
             tcp: tcp::Table::new(),
             udp: Vec::new(),
+            raws: Vec::new(),
+            next_raw: 0,
             echoes: VecDeque::new(),
             next_port: 0,
             ip_id: 0,
@@ -597,6 +1129,7 @@ impl Stack {
                 let (event, send) = f.dhcp.tick(now, f.mac, xid);
                 self.dhcp_result(i, event, send, now);
                 self.arp_tick(i, now);
+                self.v6_tick(i, now);
             }
         }
         if self.tcp.tick(now) {
@@ -606,7 +1139,7 @@ impl Stack {
     }
 
     fn next_wake(&self, now: u64) -> u64 {
-        if self.backlog {
+        if self.backlog || !self.tcp.out.is_empty() {
             return now;
         }
         let mut wake = u64::MAX;
@@ -619,11 +1152,14 @@ impl Stack {
             for e in f.arp.iter().filter(|e| e.mac.is_none()) {
                 wake = wake.min(e.at + retry);
             }
+            if f.up {
+                wake = wake.min(f.v6.wake());
+            }
         }
         if let Some(t) = self.tcp.next_wake() {
             wake = wake.min(t);
         }
-        if now < self.busy_until {
+        if now < self.busy_until && !self.ifaces.is_empty() {
             wake = wake.min(now + timer::us_to_ticks(BUSY_POLL_US));
         }
         wake.max(now)
@@ -641,10 +1177,19 @@ impl Stack {
         f.forget();
         if up {
             f.mac = f.dev.mac();
-            f.dhcp.start(now, xid);
+            match f.manual.clone() {
+                Some(m) => {
+                    f.use_manual(&m);
+                    self.arp_request(i, m.ip);
+                }
+                None => f.dhcp.start(now, xid),
+            }
+            self.v6_up(i, now);
         } else {
             f.dhcp.stop();
+            self.v6_down(i);
         }
+        happened();
     }
 
     fn dhcp_result(&mut self, i: usize, event: dhcp::Event, send: Option<dhcp::Send>, now: u64) {
@@ -683,20 +1228,152 @@ impl Stack {
         self.ip_id
     }
 
+    fn preferred(&self) -> impl Iterator<Item = &Iface> {
+        self.ranked().map(|i| &self.ifaces[i])
+    }
+
+    fn ranked(&self) -> impl Iterator<Item = usize> + '_ {
+        route::ranked(self.ifaces.len(), |i| wired(self.ifaces[i].dev.name()))
+    }
+
     fn route(&self, dst: Ip) -> Result<(usize, Ip, Ip), Error> {
-        let mut gateway = None;
-        for (i, f) in self.ifaces.iter().enumerate().filter(|(_, f)| f.up) {
-            let Some((ip, p)) = f.addr else { continue };
-            if in_subnet(dst, ip, p) || dst == [255; 4] {
-                return Ok((i, dst, ip));
+        self.route_from(None, dst)
+    }
+
+    fn source(&self, dst: Ip6, scope: u32) -> Result<Ip6, Error> {
+        match ipv6::v4(&dst) {
+            Some(ip) => self.source4(ip).map(ipv6::mapped),
+            None if self.local(&dst) => Ok(dst),
+            None => self.route6(None, &dst, scope).map(|r| r.2),
+        }
+    }
+
+    fn source4(&self, dst: Ip) -> Result<Ip, Error> {
+        match dst {
+            [127, ..] => Ok(LOOPBACK),
+            _ if self.local(&ipv6::mapped(dst)) => Ok(dst),
+            _ => self.route(dst).map(|r| r.2),
+        }
+    }
+
+    fn local(&self, dst: &Ip6) -> bool {
+        match ipv6::v4(dst) {
+            Some(ip) => ip[0] == 127 || self.ifaces.iter().any(|f| f.addr.is_some_and(|(a, _)| a == ip)),
+            None => *dst == ipv6::LOOPBACK || self.ifaces.iter().any(|f| f.v6.owns(dst)),
+        }
+    }
+
+    fn loop4(&mut self, (src, dst): (Ip, Ip), proto: u8, payload: &[u8], now: u64) {
+        match proto {
+            1 => {
+                let id = self.next_id();
+                let whole = wire::ipv4(src, dst, 1, id, payload);
+                self.icmp_input((src, dst), 64, payload, &whole, now);
             }
-            if gateway.is_none()
-                && let Some(g) = f.gateway
-            {
-                gateway = Some((i, g, ip));
+            6 => self.loop_tcp(ipv6::mapped(src), ipv6::mapped(dst), payload, now),
+            17 => self.loop_udp(ipv6::mapped(src), payload),
+            _ => {}
+        }
+    }
+
+    fn loop_tcp(&mut self, src: Ip6, dst: Ip6, seg: &[u8], now: u64) {
+        let rnd = self.rand();
+        self.tcp.input(src, dst, seg, now, rnd);
+        happened();
+    }
+
+    fn loop_udp(&mut self, from: Ip6, u: &[u8]) {
+        if u.len() >= 8
+            && !self.udp_deliver(be16(u, 2), Packet { from, port: be16(u, 0), scope: 0, hops: 64, data: u[8..].to_vec() })
+            && let Some(ip) = ipv6::v4(&from)
+        {
+            self.udp_refused(be16(u, 0), (ip, be16(u, 2)));
+        }
+    }
+
+    fn udp_refused(&mut self, port: u16, peer: (Ip, u16)) {
+        if let Some(u) = self.udp.iter_mut().find(|u| u.port == port && u.v4) {
+            u.refused = Some(peer);
+            happened();
+        }
+    }
+
+    fn name_servers(&self) -> Vec<(Ip6, u32)> {
+        let mut v: Vec<(Ip6, u32)> = Vec::new();
+        for ip in self.preferred().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
+            let s = (ipv6::mapped(*ip), 0);
+            if !v.contains(&s) {
+                v.push(s);
             }
         }
-        match gateway {
+        for s in self.v6_dns() {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+        }
+        v
+    }
+
+    fn free_ident(&mut self, v6: bool) -> u16 {
+        loop {
+            let id = (self.rand() % 65535) as u16 + 1;
+            if !self.raws.iter().any(|r| r.ping && r.v6 == v6 && r.ident == id) {
+                return id;
+            }
+        }
+    }
+
+    fn echo_in(&mut self, from: Ip6, (id, seq): (u16, u16), ttl: u8, len: usize, now: u64) {
+        if self.echoes.len() >= ECHO_QUEUE {
+            self.echoes.pop_front();
+        }
+        self.echoes.push_back(Echo { from, id, seq, ttl, len, at: now });
+    }
+
+    fn raw_in(&mut self, v6: bool, got: Packet, icmp: &[u8]) {
+        let reply = if v6 { 129 } else { 0 };
+        let mut woke = false;
+        for r in self.raws.iter_mut().filter(|r| r.v6 == v6) {
+            let data = if r.ping {
+                if icmp.len() < 8 || icmp[0] != reply || be16(icmp, 4) != r.ident {
+                    continue;
+                }
+                icmp.to_vec()
+            } else {
+                let kind = icmp[0];
+                if r.filter[kind as usize >> 5] & (1 << (kind & 31)) != 0 {
+                    continue;
+                }
+                got.data.clone()
+            };
+            if r.queue.len() >= RAW_QUEUE {
+                r.queue.pop_front();
+            }
+            r.queue.push_back(Packet { data, ..got.clone() });
+            woke = true;
+        }
+        if woke {
+            happened();
+        }
+    }
+
+    fn udp_deliver(&mut self, port: u16, got: Packet) -> bool {
+        let v4 = ipv6::v4(&got.from).is_some();
+        let Some(u) = self.udp.iter_mut().find(|u| u.port == port && if v4 { u.v4 } else { u.v6 }) else { return false };
+        if u.queue.len() >= UDP_QUEUE {
+            u.queue.pop_front();
+        }
+        u.queue.push_back(got);
+        happened();
+        true
+    }
+
+    fn route_from(&self, src: Option<Ip>, dst: Ip) -> Result<(usize, Ip, Ip), Error> {
+        let link = |i: usize| {
+            let f = &self.ifaces[i];
+            route::Link { wired: wired(f.dev.name()), up: f.up, addr: f.addr, gateway: f.gateway }
+        };
+        match route::choose(self.ifaces.len(), link, src, dst) {
             Some(r) => Ok(r),
             None if self.ifaces.iter().any(|f| f.addr.is_some()) => Err(Error::Unreachable),
             None => Err(Error::NoNetwork),
@@ -704,14 +1381,47 @@ impl Stack {
     }
 
     fn send_ip(&mut self, src: Option<Ip>, dst: Ip, proto: u8, payload: &[u8], now: u64) -> Result<(), Error> {
-        let (i, hop, ip) = self.route(dst)?;
-        if src.is_some_and(|s| s != ip) {
-            return Err(Error::Unreachable);
+        self.send_ip_ttl(src, dst, proto, payload, DEFAULT_TTL, now)
+    }
+
+    fn send_ip_ttl(&mut self, src: Option<Ip>, dst: Ip, proto: u8, payload: &[u8], ttl: u8, now: u64) -> Result<(), Error> {
+        if self.local(&ipv6::mapped(dst)) {
+            let from = match src {
+                Some(ip) => ip,
+                None => self.source4(dst)?,
+            };
+            self.loop4((from, dst), proto, payload, now);
+            return Ok(());
         }
+        let (i, hop, ip) = self.route_from(src, dst)?;
+        self.fw_out4(i, (ip, dst), proto, payload)?;
         let id = self.next_id();
-        let packet = wire::ipv4(ip, dst, proto, id, payload);
+        let packet = wire::ipv4_ttl(ip, dst, proto, id, ttl, payload);
         self.send_to(i, hop, packet, now);
         Ok(())
+    }
+
+    fn send_multicast(&mut self, group: Ip, sport: u16, dport: u16, data: &[u8]) -> Result<(), Error> {
+        let mut sent = false;
+        for i in 0..self.ifaces.len() {
+            let f = &self.ifaces[i];
+            let Some((src, _)) = f.addr.filter(|_| f.up) else { continue };
+            let u = wire::udp(src, group, sport, dport, data);
+            if self.fw_out4(i, (src, group), 17, &u).is_err() {
+                continue;
+            }
+            let id = self.next_id();
+            let packet = wire::ipv4_ttl(src, group, 17, id, 255, &u);
+            self.transmit(i, wire::multicast_mac(group), 0x0800, &packet);
+            sent = true;
+        }
+        if sent {
+            Ok(())
+        } else if self.ifaces.iter().any(|f| f.addr.is_some()) {
+            Err(Error::Unreachable)
+        } else {
+            Err(Error::NoNetwork)
+        }
     }
 
     fn send_to(&mut self, i: usize, hop: Ip, packet: Vec<u8>, now: u64) {
@@ -809,12 +1519,16 @@ impl Stack {
         let f = &mut self.ifaces[i];
         f.stats.rx_packets += 1;
         f.stats.rx_bytes += frame.len() as u64;
-        if frame.len() < 14 || (frame[0..6] != f.mac && frame[0..6] != BROADCAST) {
+        if frame.len() < 14 || (frame[0..6] != f.mac && frame[0..6] != BROADCAST && frame[0..6] != MDNS_MAC && !ipv6::multicast_frame(&frame[0..6])) {
             return;
         }
         match be16(frame, 12) {
             0x0806 => self.arp_input(i, &frame[14..], now),
             0x0800 => self.ip_input(i, &frame[14..], now),
+            0x86DD => {
+                let smac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+                self.ip6_input(i, smac, &frame[14..], now);
+            }
             _ => {}
         }
     }
@@ -868,20 +1582,23 @@ impl Stack {
             return;
         }
         let (src, dst, ttl, proto) = (ip_at(p, 12), ip_at(p, 16), p[8], p[9]);
+        if src[0] == 127 {
+            return;
+        }
         let body = &p[ihl..total];
         let local = self.ifaces[i].addr;
         let ours = match local {
-            Some((ip, prefix)) => dst == ip || dst == [255; 4] || dst == broadcast_of(ip, prefix),
+            Some((ip, prefix)) => dst == ip || dst == [255; 4] || dst == broadcast_of(ip, prefix) || (dst == MDNS_GROUP && proto == 17),
             None => proto == 17,
         };
-        if !ours {
+        if !ours || !self.fw_in4(i, &p[..total], now) {
             return;
         }
         match proto {
-            1 if local.is_some_and(|(ip, _)| dst == ip) => self.icmp_input(src, dst, ttl, body, now),
+            1 if local.is_some_and(|(ip, _)| dst == ip) => self.icmp_input((src, dst), ttl, body, &p[..total], now),
             6 if local.is_some_and(|(ip, _)| dst == ip) => {
                 let rnd = self.rand();
-                self.tcp.input(src, dst, body, now, rnd);
+                self.tcp.input(ipv6::mapped(src), ipv6::mapped(dst), body, now, rnd);
                 happened();
             }
             17 => self.udp_input(i, src, dst, body, now),
@@ -889,10 +1606,11 @@ impl Stack {
         }
     }
 
-    fn icmp_input(&mut self, src: Ip, dst: Ip, ttl: u8, m: &[u8], now: u64) {
+    fn icmp_input(&mut self, (src, dst): (Ip, Ip), ttl: u8, m: &[u8], whole: &[u8], now: u64) {
         if m.len() < 8 || wire::checksum(m) != 0 {
             return;
         }
+        self.raw_in(false, Packet { from: ipv6::mapped(src), port: 0, scope: 0, hops: ttl, data: whole.to_vec() }, m);
         match m[0] {
             8 => {
                 let mut r = m.to_vec();
@@ -902,11 +1620,25 @@ impl Stack {
                 r[2..4].copy_from_slice(&c.to_be_bytes());
                 let _ = self.send_ip(Some(dst), src, 1, &r, now);
             }
-            0 => {
-                if self.echoes.len() >= ECHO_QUEUE {
-                    self.echoes.pop_front();
+            0 => self.echo_in(ipv6::mapped(src), (be16(m, 4), be16(m, 6)), ttl, m.len(), now),
+            3 if m[1] != 4 && m.len() >= 28 && m[8] >> 4 == 4 && m[17] == 6 => {
+                let inner = &m[8..];
+                let ihl = (inner[0] & 15) as usize * 4;
+                if inner.len() >= ihl + 4 {
+                    let e = if matches!(m[1], 2 | 3) { Error::Refused } else { Error::Unreachable };
+                    let local = (ipv6::mapped(ip_at(inner, 12)), be16(inner, ihl));
+                    let remote = (ipv6::mapped(ip_at(inner, 16)), be16(inner, ihl + 2));
+                    if self.tcp.unreachable(local, remote, e) {
+                        happened();
+                    }
                 }
-                self.echoes.push_back(Echo { from: src, id: be16(m, 4), seq: be16(m, 6), ttl, len: m.len(), at: now });
+            }
+            3 if m[1] == 3 && m.len() >= 28 && m[8] >> 4 == 4 && m[17] == 17 => {
+                let inner = &m[8..];
+                let ihl = (inner[0] & 15) as usize * 4;
+                if inner.len() >= ihl + 4 {
+                    self.udp_refused(be16(inner, ihl), (ip_at(inner, 16), be16(inner, ihl + 2)));
+                }
             }
             _ => {}
         }
@@ -938,21 +1670,20 @@ impl Stack {
         if self.ifaces[i].addr.is_none() {
             return;
         }
-        if let Some((_, q)) = self.udp.iter_mut().find(|s| s.0 == dport) {
-            if q.len() >= UDP_QUEUE {
-                q.pop_front();
-            }
-            q.push_back((src, sport, u[8..].to_vec()));
-            happened();
-        }
+        self.udp_deliver(dport, Packet { from: ipv6::mapped(src), port: sport, scope: 0, hops: 0, data: u[8..].to_vec() });
     }
 
     fn flush(&mut self, now: u64) {
-        if self.tcp.out.is_empty() {
-            return;
-        }
-        for (src, dst, seg) in core::mem::take(&mut self.tcp.out) {
-            let _ = self.send_ip(Some(src), dst, 6, &seg, now);
+        for _ in 0..LOOP_ROUNDS {
+            if self.tcp.out.is_empty() {
+                return;
+            }
+            for (src, dst, seg) in core::mem::take(&mut self.tcp.out) {
+                let _ = match (ipv6::v4(&src), ipv6::v4(&dst)) {
+                    (Some(src), Some(dst)) => self.send_ip(Some(src), dst, 6, &seg, now),
+                    _ => self.send6(Some(src), &dst, 0, 6, |_| seg, now).map(|_| ()),
+                };
+            }
         }
     }
 }

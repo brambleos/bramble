@@ -13,6 +13,7 @@ import time
 
 TIMEOUT = 110
 HELLO = b"hello from the host\n"
+MOVED = b"moved to /hello.txt\n"
 BOOT_LINE = "net: eth0 52:54:00:12:34:56 10.0.2.15/24 via 10.0.2.2"
 
 
@@ -30,8 +31,9 @@ def serve(root):
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", "/hello.txt")
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Length", str(len(MOVED)))
                 self.end_headers()
+                self.wfile.write(MOVED)
             elif self.path == "/chunked":
                 self.send_response(200)
                 self.send_header("Transfer-Encoding", "chunked")
@@ -157,10 +159,15 @@ def full(qemu, url, digest):
         g.run("ping -c 3 10.0.2.2", "3 packets transmitted, 3 received, 0% packet loss", "ping 10.0.2.2 failed")
         g.run(f"cd /tmp && wget -q {url}/hello.txt && cat hello.txt", "\r\nhello from the host\r\n", "wget of a small file failed")
         g.run(f"wget {url}/big.bin && sha512sum big.bin | cut -c1-32", "\r\n" + digest[:32] + "\r\n", "wget of a 1 MiB file failed", 40)
-        g.run(f"curl -s {url}/redirect", "\r\nhello from the host\r\n", "curl did not follow a redirect")
+        g.run(f"curl -sL {url}/redirect", "\r\nhello from the host\r\n", "curl -L did not follow a redirect")
+        g.run(f"curl {url}/redirect; echo status=$?", "\r\nmoved to /hello.txt\r\nstatus=0\r\n", "curl without -L did not print the redirect")
         g.run(f"curl {url}/chunked | wc -c", "\r\n14\r\n", "curl did not decode a chunked reply")
         g.run("curl https://example.com; echo $?", "HTTPS is not supported yet\r\n1\r\n", "https was not refused clearly")
         g.run("curl http://10.0.2.2:1/; echo $?", "Connection refused\r\n7\r\n", "a closed port was not refused")
+        text = g.run("curl -s http://10.0.2.2:1/; echo status=$?", "\r\nstatus=7\r\n", "curl -s did not end with status 7")
+        if "Connection refused" in text:
+            g.fail("curl -s printed its error")
+        g.run("curl -sS http://10.0.2.2:1/; echo status=$?", "Connection refused\r\nstatus=7\r\n", "curl -sS did not print its error")
         good = time_server(True)
         bad = time_server(False)
         g.run(f"timesync 10.0.2.2:{bad}; echo status=$?", "status=1", "a time reply with the wrong cookie was accepted", 20)
@@ -179,6 +186,29 @@ def full(qemu, url, digest):
         else:
             g.fail("DHCP did not restart after the link came back")
         g.run("ping -c 1 10.0.2.2", "1 packets transmitted, 1 received", "ping failed after the link came back")
+        g.run("ifconfig eth0 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3", "eth0: fixed address 10.0.2.20/24 via 10.0.2.2, DNS 10.0.2.3", "ifconfig did not set a fixed address")
+        g.run("ip addr", "inet 10.0.2.20/24 brd 10.0.2.255 scope global eth0", "ip addr did not show the fixed address")
+        g.run("ip route", "default via 10.0.2.2 dev eth0 proto static", "ip route did not show the fixed router")
+        g.run("ping -c 2 10.0.2.2", "2 packets transmitted, 2 received", "ping failed from the fixed address")
+        g.run(f"wget -q -O - {url}/hello.txt", "\r\nhello from the host\r\n", "wget failed from the fixed address")
+        g.monitor("set_link n0 off")
+        g.run("ip link", "state DOWN", "the link going down was not noticed")
+        g.monitor("set_link n0 on")
+        for _ in range(20):
+            if "inet 10.0.2.20/24" in g.run("ip addr", "link/ether", "ip addr failed"):
+                break
+            time.sleep(0.25)
+        else:
+            g.fail("the fixed address did not come back with the link")
+        g.run("ifconfig eth0 10.0.2.255/24; echo status=$?", "status=1", "a broadcast address was accepted")
+        g.run("ifconfig eth0 dhcp", "eth0: using DHCP", "ifconfig could not go back to DHCP")
+        for _ in range(20):
+            if "inet 10.0.2.15/24" in g.run("ip addr", "link/ether", "ip addr failed"):
+                break
+            time.sleep(0.25)
+        else:
+            g.fail("DHCP did not come back after ifconfig eth0 dhcp")
+        g.run("ping -c 1 10.0.2.2", "1 packets transmitted, 1 received", "ping failed after going back to DHCP")
         g.finish()
     finally:
         g.close()
@@ -210,7 +240,7 @@ def main():
         modern(qemu, url)
     finally:
         httpd.shutdown()
-    print("\nPASS: DHCP, ip, ping, wget, curl (redirect, chunked, refused, https), timesync (cookie check), host, link down/up, legacy and modern virtio")
+    print("\nPASS: DHCP, ip, ping, wget, curl (-L, a redirect printed without -L, chunked, refused, -s, -sS, https), timesync (cookie check), host, link down/up, a fixed address kept across link down/up and back to DHCP, legacy and modern virtio")
     return 0
 
 

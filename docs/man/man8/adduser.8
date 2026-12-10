@@ -1,0 +1,54 @@
+.Dd December 9, 2026
+.Dt ADDUSER 8
+.Os
+.Sh NAME
+.Nm adduser ,
+.Nm useradd
+.Nd add a user
+.Sh SYNOPSIS
+.Nm adduser
+.Ar name
+.Nm useradd
+.Ar name
+.Sh DESCRIPTION
+.Nm
+asks twice for a password and adds the user
+.Ar name
+with the next free user id from 1000, a group of the same number and the home
+folder
+.Pa /home/ Ns Ar name .
+Only root may add users.
+.Pp
+A name has at most 32 lower-case letters, digits,
+.Sq -
+and
+.Sq _ ,
+and starts with a letter or
+.Sq _ .
+A password has 8 or more printable ASCII characters.
+When the standard input is a pipe, the password lines are read from it.
+There can be at most 64 users.
+.Pp
+New users cannot use
+.Xr sudo 8
+until root runs
+.Ql usermod -aG admin Ar name .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa bramble/accounts
+on the SD card: the accounts, kept across restarts.
+Without a writable card, new users last until the next restart.
+.It Pa /etc/passwd , /etc/group , /etc/shadow
+made from the accounts.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if the user was not added, 2 for a usage error.
+.Sh EXAMPLES
+.Dl # adduser alice
+.Dl # usermod -aG admin alice
+.Sh SEE ALSO
+.Xr passwd 1 ,
+.Xr users 1 ,
+.Xr deluser 8 ,
+.Xr sudo 8 ,
+.Xr usermod 8

@@ -1,0 +1,47 @@
+.Dd December 9, 2026
+.Dt LOGGER 1
+.Os
+.Sh NAME
+.Nm logger
+.Nd write to the system log
+.Sh SYNOPSIS
+.Nm
+.Op Fl is
+.Op Fl t Ar tag
+.Op Fl p Ar facility.level
+.Op Ar message ...
+.Sh DESCRIPTION
+.Nm
+sends
+.Ar message ,
+or each line of its input when there is none, through
+.Xr syslog 3
+to
+.Pa /dev/log ,
+from where
+.Xr launchd 8
+writes it to
+.Pa /var/log/system.log .
+.Bl -tag -width Ds
+.It Fl i
+Add the process id.
+.It Fl s
+Print the message on the standard error too.
+.It Fl t Ar tag
+Mark the line with
+.Ar tag
+instead of your user name.
+.It Fl p Ar facility.level
+Use this priority, such as
+.Cm user.notice ,
+the default, or
+.Cm daemon.err .
+.El
+.Sh EXIT STATUS
+0, or 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ logger -t backup finished
+.Dl $ log show --process backup
+.Sh SEE ALSO
+.Xr log 1 ,
+.Xr launchd 8

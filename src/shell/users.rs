@@ -9,12 +9,12 @@ use crate::{crypt, print, println, timer};
 
 const WRONG_DELAY_US: u64 = 2_000_000;
 
-struct Input<'a> {
-    piped: Option<&'a [u8]>,
+pub(super) struct Input<'a> {
+    pub(super) piped: Option<&'a [u8]>,
 }
 
 impl Input<'_> {
-    fn secret(&mut self, ctx: &mut Ctx, prompt: &str) -> Option<String> {
+    pub(super) fn secret(&mut self, ctx: &mut Ctx, prompt: &str) -> Option<String> {
         if let Some(data) = self.piped.as_mut() {
             if data.is_empty() {
                 return None;
@@ -74,7 +74,7 @@ impl Input<'_> {
     }
 }
 
-fn wipe(s: String) {
+pub(super) fn wipe(s: String) {
     let mut bytes = s.into_bytes();
     for b in bytes.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
@@ -152,6 +152,55 @@ pub fn passwd(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) ->
     saved("passwd", &format!("the password for {name} was changed"), accounts::change(|| accounts::set_hash(name, h)))
 }
 
+pub fn chsh(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i32 {
+    let (shell, rest) = match a {
+        [flag, shell, rest @ ..] if flag == "-s" => (Some(shell.as_str()), rest),
+        rest => (None, rest),
+    };
+    if rest.len() > 1 || rest.iter().any(|r| r.starts_with('-')) {
+        println!("usage: chsh [-s SHELL] [USER]");
+        return 2;
+    }
+    let target = rest.first().map(String::as_str).unwrap_or(ctx.user.name);
+    let Some(account) = accounts::find(target) else {
+        println!("chsh: there is no user {target}");
+        return 1;
+    };
+    let own = account.name == ctx.user.name;
+    if !own && !admin(ctx, "chsh") {
+        return 1;
+    }
+    let listed = shells();
+    let Some(shell) = shell else {
+        println!("The login shell for {} is {}.", account.name, accounts::shell(account.uid));
+        println!("Change it with chsh -s SHELL, using one of: {}", listed.join(" "));
+        return 0;
+    };
+    if !listed.iter().any(|s| s == shell) {
+        println!("chsh: {shell} is not listed in /etc/shells; use one of: {}", listed.join(" "));
+        return 1;
+    }
+    if !ctx.user.is_admin() {
+        let mut input = Input { piped: input };
+        println!("Changing the login shell for {}.", account.name);
+        let Some(current) = input.secret(ctx, &format!("Password for {}: ", account.name)) else { return ctx.end(1) };
+        let ok = accounts::login(account.name, current.as_bytes()).is_some();
+        wipe(current);
+        if !ok {
+            ctx.sleep_until(timer::now() + timer::us_to_ticks(WRONG_DELAY_US));
+            println!("chsh: that is not the password, so nothing was changed");
+            return ctx.end(1);
+        }
+    }
+    let name = account.name;
+    saved("chsh", &format!("the login shell for {name} is now {shell}"), accounts::change(|| accounts::set_shell(name, shell)))
+}
+
+fn shells() -> Vec<String> {
+    let text = crate::vfs::with(|fs| fs.resolve(crate::vfs::ROOT, "/etc/shells").and_then(|id| fs.read(id))).and_then(Result::ok).unwrap_or_default();
+    String::from_utf8_lossy(&text).lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from).collect()
+}
+
 pub fn adduser(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i32 {
     let [name] = a else {
         println!("usage: adduser NAME");
@@ -196,7 +245,157 @@ pub fn deluser(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i3
         return 1;
     }
     let result = accounts::change(|| accounts::remove(name).map(|_| ()));
+    if result.is_ok() && accounts::listed_sudoer(name) {
+        let _ = accounts::set_sudoer(name, false);
+    }
     saved("deluser", &format!("deleted {name}; their home folder is kept"), result)
+}
+
+const SUDO_GRACE_US: u64 = 5 * 60 * 1_000_000;
+const SUDO_TRIES: usize = 3;
+static GRANTS: crate::sync::SpinLock<Vec<(u32, &'static str, u64)>> = crate::sync::SpinLock::new(Vec::new());
+
+fn granted(pid: u32, name: &str) -> bool {
+    let now = timer::now();
+    let mut g = GRANTS.lock();
+    g.retain(|e| e.2 > now);
+    g.iter().any(|e| e.0 == pid && e.1 == name)
+}
+
+fn grant(pid: u32, name: &'static str) {
+    let until = timer::now() + timer::us_to_ticks(SUDO_GRACE_US);
+    let mut g = GRANTS.lock();
+    g.retain(|e| !(e.0 == pid && e.1 == name));
+    g.push((pid, name, until));
+}
+
+fn forget(pid: u32, name: &str) {
+    GRANTS.lock().retain(|e| !(e.0 == pid && e.1 == name));
+}
+
+pub fn sudo(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
+    const USAGE: &str = "usage: sudo [-u USER] [-k] COMMAND [ARG]...\n       sudo -v | -l | -k";
+    let (mut target, mut validate, mut list, mut kill, mut i) = ("root", false, false, false, 0);
+    while let Some(w) = a.get(i).filter(|w| w.starts_with('-') && w.len() > 1) {
+        match w.as_str() {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-u" => {
+                i += 1;
+                let Some(u) = a.get(i) else {
+                    println!("{USAGE}");
+                    return 1;
+                };
+                target = u.as_str();
+            }
+            "-v" => validate = true,
+            "-l" => list = true,
+            "-k" | "-K" => kill = true,
+            w if w.starts_with("-u") => target = &w[2..],
+            _ => {
+                println!("sudo: unknown option {w}\n{USAGE}");
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    let cmd = &a[i..];
+    let me = ctx.user;
+    if kill {
+        forget(ctx.pid, me.name);
+        if cmd.is_empty() && !validate && !list {
+            return 0;
+        }
+    }
+    if list {
+        if accounts::may_sudo(&me) {
+            println!("User {} may run the following commands on bramble:\n    (ALL) ALL", me.name);
+            return 0;
+        }
+        println!("User {} is not allowed to run sudo on bramble.", me.name);
+        return 1;
+    }
+    if cmd.is_empty() && !validate {
+        println!("{USAGE}");
+        return 1;
+    }
+    if !accounts::may_sudo(&me) {
+        println!("{} is not in the sudoers file; root can add them with usermod -aG admin {}.", me.name, me.name);
+        return 1;
+    }
+    let Some(as_user) = accounts::find(target) else {
+        println!("sudo: unknown user {target}");
+        return 1;
+    };
+    let mut piped = Input { piped: input };
+    if me.uid != 0 && !granted(ctx.pid, me.name) {
+        let mut ok = false;
+        for attempt in 0..SUDO_TRIES {
+            let Some(pw) = piped.secret(ctx, &format!("[sudo] password for {}: ", me.name)) else { return ctx.end(1) };
+            ok = accounts::login(me.name, pw.as_bytes()).is_some();
+            wipe(pw);
+            if ok {
+                break;
+            }
+            ctx.sleep_until(timer::now() + timer::us_to_ticks(WRONG_DELAY_US));
+            if attempt + 1 < SUDO_TRIES {
+                println!("Sorry, try again.");
+            }
+        }
+        if !ok {
+            println!("sudo: {SUDO_TRIES} incorrect password attempts");
+            return ctx.end(1);
+        }
+    }
+    grant(ctx.pid, me.name);
+    if cmd.is_empty() {
+        return 0;
+    }
+    let names = ["USER", "LOGNAME", "HOME", "SUDO_USER", "SUDO_UID", "SUDO_GID"];
+    let saved_env: Vec<Option<String>> = names.iter().map(|n| ctx.env.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())).collect();
+    for (k, v) in [("USER", as_user.name.into()), ("LOGNAME", as_user.name.into()), ("HOME", as_user.home.into()), ("SUDO_USER", me.name.into()), ("SUDO_UID", format!("{}", me.uid)), ("SUDO_GID", format!("{}", me.gid))] {
+        super::commands::set_env(ctx.env, k, &v);
+    }
+    let rest = piped.piped;
+    ctx.user = as_user;
+    let status = super::commands::dispatch(ctx, cmd, rest, out);
+    ctx.user = me;
+    for (n, old) in names.iter().zip(saved_env) {
+        match old {
+            Some(v) => super::commands::set_env(ctx.env, n, &v),
+            None => ctx.env.retain(|(k, _)| k != n),
+        }
+    }
+    status
+}
+
+pub fn usermod(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
+    const USAGE: &str = "usage: usermod -aG admin NAME   (let NAME use sudo)\n       usermod -rG admin NAME   (stop NAME using sudo)";
+    let (on, group, name) = match a {
+        [flag, group, name] if flag == "-aG" || flag == "-Ga" => (true, group, name),
+        [flag, group, name] if flag == "-rG" || flag == "-Gr" => (false, group, name),
+        [f1, f2, group, name] if f1 == "-a" && f2 == "-G" => (true, group, name),
+        [f1, f2, group, name] if f1 == "-r" && f2 == "-G" => (false, group, name),
+        _ => {
+            println!("{USAGE}");
+            return 2;
+        }
+    };
+    if !["admin", "sudo", "wheel"].contains(&group.as_str()) {
+        println!("usermod: only the admin group (also called sudo or wheel) is supported");
+        return 1;
+    }
+    if !admin(ctx, "usermod") {
+        return 1;
+    }
+    if accounts::find(name).is_some_and(|u| u.uid == 0) {
+        println!("usermod: root can always use sudo");
+        return 1;
+    }
+    let what = if on { format!("{name} can now use sudo") } else { format!("{name} can no longer use sudo") };
+    saved("usermod", &what, accounts::set_sudoer(name, on))
 }
 
 pub fn users(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {

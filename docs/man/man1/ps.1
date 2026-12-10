@@ -1,0 +1,29 @@
+.Dd December 9, 2026
+.Dt PS 1
+.Os
+.Sh NAME
+.Nm ps
+.Nd list processes
+.Sh SYNOPSIS
+.Nm
+.Op Fl Aef
+.Nm
+.Op Cm aux
+.Sh DESCRIPTION
+.Nm
+lists the processes started from this shell with their process id, terminal,
+CPU time and command.
+.Bl -tag -width Ds
+.It Fl e , Fl A
+List every process: the kernel's tasks, services, apps and shells.
+.It Fl f
+Add the user, parent process id, CPU use and start time.
+.It Cm aux
+The BSD form: every process with its user, CPU and memory use, sizes, state
+and start time.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr htop 1 ,
+.Xr top 1

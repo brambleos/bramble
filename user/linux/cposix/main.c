@@ -7,11 +7,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
 
 #define SELF "/Applications/cposix.app"
 #define MOVED 1000000
@@ -317,6 +328,24 @@ static void signal_test(void) {
 
 static void pair_test(void) {
     check(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EACCES, "sockets need the network permission");
+    pid_t sh = fork();
+    if (sh == 0) {
+        execl("/bin/sh", "sh", "-c", "true", (char *)NULL);
+        _exit(errno == EACCES ? 0 : 1);
+    }
+    int shs = -1;
+    waitpid(sh, &shs, 0);
+    char out[16];
+    errno = 0;
+    long ran = syscall(1024, "ls", 2L, out, 16L, 0L);
+    check(WIFEXITED(shs) && WEXITSTATUS(shs) == 0 && ran == -1 && errno == EPERM, "the shell needs the shell permission");
+    errno = 0;
+    check(open("/etc/shadow", O_RDONLY) == -1 && errno == EACCES, "/etc/shadow needs the accounts permission");
+    struct sysinfo si;
+    memset(&si, 0xff, sizeof si);
+    check(sysinfo(&si) == 0 && si.mem_unit == 1 && si.totalram > (16UL << 20) && si.freeram <= si.totalram && si.procs >= 1 && si.uptime < (1L << 40) && sysconf(_SC_PHYS_PAGES) > 4096, "sysinfo");
+    int tf = open("/tmp/cposix-tmp", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    check(tf >= 0 && write(tf, "t", 1) == 1 && close(tf) == 0 && unlink("/tmp/cposix-tmp") == 0, "a file in /tmp");
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return check(0, "socketpair between processes");
     pid_t pid = fork();
@@ -373,9 +402,9 @@ static void escape_test(const char *home) {
     snprintf(rel, sizeof rel, "%s/cposix-escape-rel", home);
     unlink(abs);
     unlink(rel);
-    check(open("/tmp/cposix-secret", O_RDONLY) == -1 && errno == EACCES, "sandbox blocks /tmp");
-    symlink("/tmp", abs);
-    symlink("../tmp", rel);
+    check(open("/srv/cposix-secret", O_RDONLY) == -1 && errno == EACCES, "sandbox blocks other folders");
+    symlink("/srv", abs);
+    symlink("../srv", rel);
     snprintf(path, sizeof path, "%s/cposix-secret", abs);
     check(open(path, O_RDONLY) == -1 && errno == EACCES, "absolute link cannot escape");
     snprintf(path, sizeof path, "%s/cposix-secret", rel);
@@ -384,6 +413,332 @@ static void escape_test(const char *home) {
     check(open(path, O_WRONLY | O_CREAT, 0644) == -1 && errno == EACCES, "link cannot create outside");
     unlink(abs);
     unlink(rel);
+}
+
+static int child_lock(const char *path, short type, off_t start, off_t len) {
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return -2;
+    struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
+    int r = fcntl(fd, F_SETLK, &fl);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+static int child_status(int (*body)(const char *), const char *arg) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(body(arg));
+    int st = status_of(pid);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 100;
+}
+
+static int blocked_by_parent(const char *path) {
+    if (child_lock(path, F_WRLCK, 5, 1) != -1 || errno != EAGAIN) return 1;
+    int fd = open(path, O_RDWR);
+    struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
+    if (fcntl(fd, F_GETLK, &fl) != 0 || fl.l_type != F_WRLCK || fl.l_pid != getppid() || fl.l_start != 0 || fl.l_len != 10) return 2;
+    if (child_lock(path, F_WRLCK, 20, 10) != 0) return 3;
+    if (child_lock(path, F_RDLCK, 0, 1) != -1) return 4;
+    return 0;
+}
+
+static int lock_free(const char *path) {
+    return child_lock(path, F_WRLCK, 0, 0) == 0 ? 0 : 1;
+}
+
+static int flock_busy(const char *path) {
+    int fd = open(path, O_RDONLY);
+    return flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK ? 0 : 1;
+}
+
+static int flock_free(const char *path) {
+    int fd = open(path, O_RDONLY);
+    return flock(fd, LOCK_SH | LOCK_NB) == 0 ? 0 : 1;
+}
+
+static int fifo_writer(const char *path) {
+    int fd = open(path, O_WRONLY);
+    return fd >= 0 && write(fd, "fifo", 4) == 4 ? 0 : 1;
+}
+
+static int unix_client(const char *path) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strncpy(a.sun_path, path, sizeof a.sun_path - 1);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 1;
+    if (write(s, "hello", 5) != 5) return 2;
+    char b[8] = {0};
+    if (read(s, b, 5) != 5 || strcmp(b, "world") != 0) return 3;
+    return 0;
+}
+
+static int send_fd(const char *path) {
+    int sock = atoi(path);
+    int fd = open("/tmp/cposix-rights", O_RDONLY);
+    char data = 'r';
+    struct iovec iov = {.iov_base = &data, .iov_len = 1};
+    union {
+        struct cmsghdr h;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } u;
+    memset(&u, 0, sizeof u);
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    return sendmsg(sock, &m, 0) == 1 ? 0 : 1;
+}
+
+static int wait_for(int sig, siginfo_t *info, long ms) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+    return sigtimedwait(&set, info, &ts);
+}
+
+static void gaps_test(const char *home) {
+    char path[512], dir[512], sock[512];
+    snprintf(path, sizeof path, "%s/cposix-gaps.txt", home);
+    snprintf(dir, sizeof dir, "%s/cposix-gaps-dir", home);
+    snprintf(sock, sizeof sock, "%s/cposix.sock", home);
+    unlink(path);
+    rmdir(dir);
+    unlink(sock);
+    struct stat st;
+    umask(022);
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0666);
+    check(fd >= 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0644, "umask applies to new files");
+    umask(077);
+    check(mkdir(dir, 0777) == 0 && stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700, "umask applies to new folders");
+    umask(022);
+    rmdir(dir);
+    char z = 1;
+    check(ftruncate(fd, 100000) == 0 && fstat(fd, &st) == 0 && st.st_size == 100000 && pread(fd, &z, 1, 99999) == 1 && z == 0, "truncate grows a file");
+    check(posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0, "fadvise");
+    pwrite(fd, "mapped data", 11, 0);
+    char *map = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(map != MAP_FAILED && memcmp(map, "mapped data", 11) == 0 && map[4096] == 0, "file mmap");
+    if (map != MAP_FAILED) munmap(map, 8192);
+    check(syscall(SYS_faccessat2, AT_FDCWD, path, R_OK | W_OK, AT_EACCESS) == 0, "faccessat2");
+    struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 10};
+    check(fcntl(fd, F_SETLK, &fl) == 0 && child_status(blocked_by_parent, path) == 0, "fcntl record locks");
+    fl.l_type = F_UNLCK;
+    check(fcntl(fd, F_SETLK, &fl) == 0 && child_status(lock_free, path) == 0, "fcntl unlock");
+    fl.l_type = F_WRLCK;
+    fcntl(fd, F_SETLK, &fl);
+    int other = open(path, O_RDONLY);
+    close(other);
+    check(child_status(lock_free, path) == 0, "close drops record locks");
+    check(flock(fd, LOCK_EX) == 0 && child_status(flock_busy, path) == 0 && flock(fd, LOCK_UN) == 0 && child_status(flock_free, path) == 0, "flock");
+    int out = open("/tmp/cposix-copy", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    char cp[16] = {0};
+    check(out >= 0 && copy_file_range(fd, &(off_t){0}, out, NULL, 11, 0) == 11 && pread(out, cp, 11, 0) == 11 && strcmp(cp, "mapped data") == 0, "copy_file_range");
+    close(out);
+    unlink("/tmp/cposix-copy");
+    close(fd);
+    unlink(path);
+    char fifo[512];
+    snprintf(fifo, sizeof fifo, "%s/cposix-fifo", home);
+    unlink(fifo);
+    check(mkfifo(fifo, 0600) == 0 && stat(fifo, &st) == 0 && S_ISFIFO(st.st_mode), "mkfifo");
+    pid_t pid = fork();
+    if (pid == 0) _exit(fifo_writer(fifo));
+    int rf = open(fifo, O_RDONLY);
+    char fb[8] = {0};
+    ssize_t got = rf >= 0 ? read(rf, fb, 4) : -1;
+    int fst = status_of(pid);
+    check(got == 4 && strcmp(fb, "fifo") == 0 && WIFEXITED(fst) && WEXITSTATUS(fst) == 0 && read(rf, fb, 4) == 0, "read through a fifo");
+    close(rf);
+    unlink(fifo);
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strncpy(a.sun_path, sock, sizeof a.sun_path - 1);
+    int bound = ls >= 0 && bind(ls, (struct sockaddr *)&a, sizeof a) == 0 && listen(ls, 4) == 0;
+    check(bound && stat(sock, &st) == 0 && S_ISSOCK(st.st_mode), "unix socket bind");
+    pid = fork();
+    if (pid == 0) _exit(unix_client(sock));
+    int c = accept(ls, NULL, NULL);
+    char ub[8] = {0};
+    struct ucred cred = {0};
+    socklen_t cl = sizeof cred;
+    int talked = c >= 0 && read(c, ub, 5) == 5 && strcmp(ub, "hello") == 0 && write(c, "world", 5) == 5;
+    int peer = c >= 0 && getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cl) == 0 && cred.uid == getuid();
+    int ust = status_of(pid);
+    check(talked && WIFEXITED(ust) && WEXITSTATUS(ust) == 0, "unix socket connect and accept");
+    check(peer, "unix socket peer credentials");
+    close(c);
+    close(ls);
+    errno = 0;
+    int dead = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(connect(dead, (struct sockaddr *)&a, sizeof a) == -1 && errno == ECONNREFUSED, "connect with nobody listening");
+    close(dead);
+    unlink(sock);
+    int rfd = open("/tmp/cposix-rights", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    write(rfd, "passed", 6);
+    close(rfd);
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    char num[16];
+    snprintf(num, sizeof num, "%d", sv[1]);
+    pid = fork();
+    if (pid == 0) _exit(send_fd(num));
+    char data = 0, rb[8] = {0};
+    union {
+        struct cmsghdr h;
+        char buf[CMSG_SPACE(sizeof(int))];
+    } u;
+    struct iovec iov = {.iov_base = &data, .iov_len = 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
+    int passed = -1;
+    if (recvmsg(sv[0], &m, 0) == 1 && data == 'r') {
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        if (h && h->cmsg_type == SCM_RIGHTS) memcpy(&passed, CMSG_DATA(h), sizeof passed);
+    }
+    status_of(pid);
+    check(passed >= 0 && read(passed, rb, 6) == 6 && strcmp(rb, "passed") == 0, "SCM_RIGHTS passes a descriptor");
+    close(passed);
+    close(sv[0]);
+    close(sv[1]);
+    unlink("/tmp/cposix-rights");
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigaddset(&block, SIGUSR2);
+    sigaddset(&block, SIGALRM);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    pid = fork();
+    if (pid == 0) _exit(7);
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    int sig = wait_for(SIGCHLD, &info, 3000);
+    check(sig == SIGCHLD && info.si_pid == pid && info.si_code == CLD_EXITED && info.si_status == 7, "SIGCHLD carries the exit status");
+    status_of(pid);
+    pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    kill(pid, SIGTERM);
+    memset(&info, 0, sizeof info);
+    sig = wait_for(SIGCHLD, &info, 3000);
+    check(sig == SIGCHLD && info.si_pid == pid && info.si_code == CLD_KILLED && info.si_status == SIGTERM, "SIGCHLD reports the killing signal");
+    status_of(pid);
+    errno = 0;
+    check(wait_for(SIGUSR2, NULL, 50) == -1 && errno == EAGAIN, "sigtimedwait times out");
+    raise(SIGUSR2);
+    sigset_t pend;
+    sigemptyset(&pend);
+    check(sigpending(&pend) == 0 && sigismember(&pend, SIGUSR2) && wait_for(SIGUSR2, NULL, 0) == SIGUSR2, "sigpending");
+    struct itimerval it = {{0, 0}, {0, 50000}}, left;
+    check(setitimer(ITIMER_REAL, &it, NULL) == 0 && getitimer(ITIMER_REAL, &left) == 0 && left.it_value.tv_usec + left.it_value.tv_sec > 0 && wait_for(SIGALRM, NULL, 3000) == SIGALRM, "setitimer");
+    timer_t t;
+    struct sigevent ev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR2, .sigev_value.sival_int = 42};
+    struct itimerspec ts = {{0, 0}, {0, 30000000}};
+    memset(&info, 0, sizeof info);
+    int made = timer_create(CLOCK_MONOTONIC, &ev, &t) == 0;
+    check(made && timer_settime(t, 0, &ts, NULL) == 0 && wait_for(SIGUSR2, &info, 3000) == SIGUSR2 && info.si_code == SI_TIMER && info.si_value.sival_int == 42 && timer_delete(t) == 0, "timer_create");
+    sigprocmask(SIG_UNBLOCK, &block, NULL);
+    check(setpriority(PRIO_PROCESS, 0, 5) == 0 && getpriority(PRIO_PROCESS, 0) == 5, "setpriority");
+    int procfd = open("/proc", O_RDONLY | O_DIRECTORY);
+    char rel[32], statb[64] = {0};
+    snprintf(rel, sizeof rel, "%d/stat", (int)getpid());
+    int sf = procfd >= 0 ? openat(procfd, rel, O_RDONLY) : -1;
+    int pl = snprintf(path, sizeof path, "%d (", (int)getpid());
+    check(sf >= 0 && read(sf, statb, sizeof statb - 1) > pl && strncmp(statb, path, pl) == 0, "openat relative to /proc");
+    close(sf);
+    close(procfd);
+}
+
+static void event_test(void) {
+    pthread_attr_t attr;
+    void *stack = NULL;
+    size_t size = 0;
+    check(pthread_getattr_np(pthread_self(), &attr) == 0 && pthread_attr_getstack(&attr, &stack, &size) == 0 && stack && size >= 4096 && size <= (64 << 20), "main thread stack from pthread_getattr_np");
+    long page = sysconf(_SC_PAGESIZE);
+    char *m = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(m, 'q', 2 * page);
+    char *grown = mremap(m, 2 * page, 64 * page, MREMAP_MAYMOVE);
+    int kept = grown != MAP_FAILED && grown[0] == 'q' && grown[2 * page - 1] == 'q' && grown[63 * page] == 0;
+    char *shrunk = kept ? mremap(grown, 64 * page, page, 0) : MAP_FAILED;
+    check(kept && shrunk == grown && shrunk[0] == 'q', "mremap grows, moves and shrinks");
+    if (shrunk != MAP_FAILED) munmap(shrunk, page);
+    char *gone = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(gone, page);
+    errno = 0;
+    check(mremap(gone, page, 2 * page, 0) == MAP_FAILED && errno == EFAULT, "mremap of an unmapped address gives EFAULT");
+    struct timespec res = {0, 0};
+    check(clock_getres(CLOCK_MONOTONIC, &res) == 0 && res.tv_sec == 0 && res.tv_nsec > 0 && res.tv_nsec <= 1000000, "clock_getres");
+    char info[4096] = {0};
+    int mf = open("/proc/meminfo", O_RDONLY);
+    ssize_t got = mf >= 0 ? read(mf, info, sizeof info - 1) : -1;
+    close(mf);
+    unsigned long total = 0, swap = 1;
+    char *t = got > 0 ? strstr(info, "MemTotal:") : NULL, *w = got > 0 ? strstr(info, "SwapTotal:") : NULL;
+    check(t && w && sscanf(t, "MemTotal: %lu kB", &total) == 1 && sscanf(w, "SwapTotal: %lu kB", &swap) == 1 && total > 0 && swap == 0 && strstr(info, "MemAvailable:") && strstr(info, "SwapFree:"), "/proc/meminfo");
+    int ev = eventfd(0, EFD_NONBLOCK);
+    uint64_t v = 0;
+    int empty = read(ev, &v, 8) == -1 && errno == EAGAIN;
+    v = 3;
+    write(ev, &v, 8);
+    v = 4;
+    write(ev, &v, 8);
+    v = 0;
+    check(ev >= 0 && empty && read(ev, &v, 8) == 8 && v == 7, "eventfd");
+    int sem = eventfd(2, EFD_SEMAPHORE);
+    uint64_t a = 0, b = 0;
+    check(read(sem, &a, 8) == 8 && read(sem, &b, 8) == 8 && a == 1 && b == 1, "eventfd semaphore");
+    close(sem);
+    int tf = timerfd_create(CLOCK_MONOTONIC, 0);
+    struct itimerspec its = {{0, 10000000}, {0, 20000000}};
+    uint64_t ticks = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int armed = tf >= 0 && timerfd_settime(tf, 0, &its, NULL) == 0 && read(tf, &ticks, 8) == 8;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check(armed && ticks >= 1 && ms >= 15 && ms < 2000, "timerfd");
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int p[2];
+    pipe(p);
+    struct epoll_event e = {.events = EPOLLIN, .data.u64 = 11};
+    int added = ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, ev, &e) == 0;
+    e.data.u64 = 22;
+    added = added && epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == 0;
+    e.data.u64 = 33;
+    added = added && epoll_ctl(ep, EPOLL_CTL_ADD, tf, &e) == 0;
+    errno = 0;
+    int dup_add = epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e) == -1 && errno == EEXIST;
+    struct itimerspec off = {{0, 0}, {0, 0}};
+    timerfd_settime(tf, 0, &off, NULL);
+    struct epoll_event out[4];
+    int quiet = epoll_wait(ep, out, 4, 30) == 0;
+    write(p[1], "x", 1);
+    int one = epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 22 && (out[0].events & EPOLLIN);
+    int still = epoll_wait(ep, out, 4, 0) == 1;
+    char c;
+    read(p[0], &c, 1);
+    v = 1;
+    write(ev, &v, 8);
+    int counter = epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.u64 == 11;
+    read(ev, &v, 8);
+    struct itimerspec soon = {{0, 0}, {0, 20000000}};
+    timerfd_settime(tf, 0, &soon, NULL);
+    int timed = epoll_wait(ep, out, 4, 2000) == 1 && out[0].data.u64 == 33;
+    close(p[1]);
+    int hup = epoll_wait(ep, out, 4, 1000) >= 1;
+    e.events = EPOLLIN | EPOLLONESHOT;
+    e.data.u64 = 44;
+    epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &e);
+    epoll_ctl(ep, EPOLL_CTL_DEL, tf, NULL);
+    int once = epoll_wait(ep, out, 4, 0) == 1 && out[0].data.u64 == 44 && epoll_wait(ep, out, 4, 0) == 0;
+    check(added && dup_add && quiet && one && still && counter && timed && hup && once, "epoll");
+    close(p[0]);
+    close(ep);
+    close(ev);
+    close(tf);
 }
 
 int main(int argc, char **argv) {
@@ -402,6 +757,8 @@ int main(int argc, char **argv) {
     pair_test();
     link_test(home);
     escape_test(home);
+    gaps_test(home);
+    event_test();
     if (failures) {
         printf("cposix: %d failed\n", failures);
         return 1;

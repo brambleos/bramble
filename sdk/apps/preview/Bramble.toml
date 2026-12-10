@@ -4,3 +4,4 @@ version = "1.0.0"
 permissions = ["home", "drives", "window"]
 opens = ["png", "jpg", "jpeg", "gif", "bmp", "pdf"]
 icon = "icon.png"
+removable = false

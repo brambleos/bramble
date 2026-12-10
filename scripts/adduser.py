@@ -42,7 +42,7 @@ def main():
     else:
         uid = max([int(l.split(":")[2]) for l in entries.values()] + [999]) + 1
     home = "/root" if uid == 0 else f"/home/{name}"
-    entry = f"{name}:{sha512crypt.new_hash(password)}:{uid}:{uid}:{name}:{home}:/bin/sh"
+    entry = f"{name}:{sha512crypt.new_hash(password)}:{uid}:{uid}:{name}:{home}:/bin/zsh"
     lines = [entry if l.split(":", 1)[0] == name else l for l in lines]
     if name not in entries:
         lines.append(entry)

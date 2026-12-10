@@ -1,0 +1,129 @@
+.Dd December 9, 2026
+.Dt BRAMBLE 7
+.Os
+.Sh NAME
+.Nm bramble
+.Nd overview of the Bramble operating system
+.Sh DESCRIPTION
+Bramble is a Unix-like operating system for the Raspberry Pi 3, 4 and 5,
+written from scratch in Rust.
+It also runs in QEMU.
+.Ss The desktop and the shell
+With a screen attached Bramble starts a desktop with a menu bar, Dock,
+Launchpad, Spotlight and windows.
+Without one, or over the serial port, it offers a login prompt.
+Each Terminal window and SSH login runs
+.Xr zsh 1 ,
+set up like macOS's, and
+.Pa /bin/sh
+is zsh too.
+The serial console runs
+.Xr sh 1 ,
+the shell built into the kernel.
+.Ss Commands and apps
+The everyday commands, such as
+.Xr ls 1 ,
+.Xr cp 1 ,
+.Xr grep 1
+and
+.Xr ps 1 ,
+are built into the shell and appear in
+.Pa /bin .
+.Ql help
+lists them, and each has a manual page.
+.Pp
+Every other program is an app: a static AArch64 Linux program packed into a
+.Pa .app
+file with a name, version, icon and permissions.
+Ported Unix programs such as
+.Xr awk 1 ,
+.Xr less 1 ,
+.Xr man 1 ,
+.Xr vim 1
+and
+.Xr git 1
+are apps too.
+An app may only reach what its permissions allow:
+.Cm home
+for the user's home folder,
+.Cm drives
+for
+.Pa /Volumes ,
+.Cm network ,
+.Cm window
+for a window on the desktop,
+.Cm accounts
+to become another user, and
+.Cm shell
+to run
+.Pa /bin/sh .
+Without any it can only read the system folders.
+Apps from the signed package repository are installed with
+.Xr pkg 8 .
+.Ss Users
+Each user has a home folder in
+.Pa /home ;
+root's is
+.Pa /root .
+.Xr adduser 8 ,
+.Xr deluser 8
+and
+.Xr passwd 1
+manage accounts, and members of the admin group may use
+.Xr sudo 8 .
+.Ss Storage
+On a Raspberry Pi, Bramble boots from the FAT partition of the SD card and only
+ever writes inside its
+.Pa bramble
+folder there.
+Every folder except
+.Pa /tmp ,
+.Pa /dev
+and the system folders is kept in
+.Pa bramble/system.bfs ,
+a copy-on-write file system with checksums inside one file.
+Changes reach the card within two seconds.
+Without an SD card, as in QEMU, the folders live in memory.
+USB drives and network shares appear in
+.Pa /Volumes ;
+see
+.Xr lsblk 8
+and
+.Xr mount 8 .
+.Ss Network
+Bramble uses Ethernet or Wi-Fi
+.Pq Xr wifi 8
+with DHCP or a fixed address
+.Pq Xr ifconfig 8 ,
+sets its clock from a time server
+.Pq Xr timesync 8 ,
+and can run an SSH server
+.Pq Xr sshd 8 .
+.Ss Manual pages
+.Xr man 1
+shows a page through
+.Xr less 1 ;
+.Ql man -k Ar word ,
+or
+.Xr apropos 1 ,
+searches the page descriptions.
+Section 1 holds commands, 5 file formats, 7 overviews such as this one and
+.Xr hier 7 ,
+and 8 commands for administering the system.
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa bramble/system.bfs
+the store holding every kept folder, on the SD card
+.It Pa bramble/accounts
+the accounts, if made with
+.Ql make adduser ,
+on the SD card
+.It Pa /usr/share/man
+the manual pages
+.El
+.Sh SEE ALSO
+.Xr help 1 ,
+.Xr man 1 ,
+.Xr sh 1 ,
+.Xr hier 7 ,
+.Xr pkg 8

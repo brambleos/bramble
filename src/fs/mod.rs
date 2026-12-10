@@ -1,7 +1,9 @@
 
 pub mod bfs;
 mod check;
+pub mod cpio;
 pub mod exfat;
+pub mod ext4;
 pub mod fat;
 pub mod part;
 
@@ -98,6 +100,15 @@ pub trait FileSystem: Send {
     fn extents(&mut self, _ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
         Err(Error::Unsupported)
     }
+    fn unlink_kept(&mut self, _dir: Ino, _name: &str) -> Result<bool, Error> {
+        Err(Error::Unsupported)
+    }
+    fn drop_kept(&mut self, _ino: Ino) -> Result<(), Error> {
+        Ok(())
+    }
+    fn replace(&mut self, _dir: Ino, _name: &str, _from: &str) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
 }
 
 pub fn mount_any(dev: crate::block::Handle, start: u64, blocks: u64, read_only: bool) -> Result<Box<dyn FileSystem>, Error> {
@@ -110,6 +121,8 @@ pub fn mount_any(dev: crate::block::Handle, start: u64, blocks: u64, read_only: 
         exfat::mount(dev, start, blocks, read_only)
     } else if fat::probe(&b) {
         fat::mount(dev, start, blocks, read_only)
+    } else if ext4::sniff(&dev, start) {
+        ext4::mount(dev, start, blocks, read_only)
     } else {
         Err(Error::Unsupported)
     }

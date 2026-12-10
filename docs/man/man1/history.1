@@ -1,0 +1,23 @@
+.Dd December 9, 2026
+.Dt HISTORY 1
+.Os
+.Sh NAME
+.Nm history
+.Nd list earlier commands
+.Sh SYNOPSIS
+.Nm
+.Op Ar n
+.Nm
+.Fl c
+.Sh DESCRIPTION
+.Nm
+is built into the shell.
+It prints the commands typed in this shell, numbered, or only the last
+.Ar n .
+The up and down arrow keys step through the same list.
+.Bl -tag -width Ds
+.It Fl c
+Clear the list.
+.El
+.Sh SEE ALSO
+.Xr sh 1

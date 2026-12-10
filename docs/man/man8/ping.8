@@ -1,0 +1,60 @@
+.Dd December 9, 2026
+.Dt PING 8
+.Os
+.Sh NAME
+.Nm ping ,
+.Nm ping6
+.Nd send ICMP echo requests to a host
+.Sh SYNOPSIS
+.Nm ping
+.Op Fl 4 | 6
+.Op Fl c Ar count
+.Op Fl s Ar size
+.Ar host
+.Nm ping6
+.Op Fl c Ar count
+.Op Fl s Ar size
+.Ar host
+.Sh DESCRIPTION
+.Nm ping
+looks up
+.Ar host ,
+sends it an ICMP echo request every second and prints each reply with its
+round-trip time.
+It stops after
+.Ar count
+requests, or at Ctrl-C, and prints how many were lost and the
+minimum, average and maximum times.
+.Pp
+.Ar host
+may be a name, an IPv4 address or an IPv6 address.
+A link-local IPv6 address takes its interface after a percent sign, as in
+.Li fe80::1%eth0 .
+.Nm ping6
+is
+.Nm ping Fl 6 .
+.Bl -tag -width Ds
+.It Fl 4
+Use IPv4 only.
+.It Fl 6
+Use IPv6 only.
+.It Fl c Ar count
+Send
+.Ar count
+requests, then wait up to two seconds for the last replies.
+.It Fl s Ar size
+Send
+.Ar size
+bytes of data in each request, 56 by default, at most 1472 over IPv4.
+.El
+.Sh EXIT STATUS
+0 if any reply came, 1 if none did, 2 if
+.Ar host
+could not be looked up.
+.Sh EXAMPLES
+.Dl $ ping -c 3 192.168.1.1
+.Dl $ ping6 -c 3 fe80::1%eth0
+.Sh SEE ALSO
+.Xr host 1 ,
+.Xr ifconfig 8 ,
+.Xr ip 8

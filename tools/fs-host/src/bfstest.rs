@@ -362,6 +362,59 @@ fn random_ops(rep: &mut Report, seed: u64, ops: usize, blocks: u64) {
     }
 }
 
+fn kept_open(rep: &mut Report) {
+    let (mem, dev) = mem_dev(4096);
+    bfs::format(&dev, "kept").expect("format");
+    let e = |x: Error| x.text().to_string();
+    let run = || -> Result<String, String> {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 4096) as u8).collect();
+        let mut fs = reopen(&mem)?;
+        let free = fs.free_blocks();
+        let a = fs.create(ROOT_INO, "a", false).map_err(e)?;
+        let b = fs.create(ROOT_INO, "b", false).map_err(e)?;
+        for ino in [a, b] {
+            fs.write(ino, 0, &data).map_err(e)?;
+        }
+        fs.commit().map_err(e)?;
+        for name in ["a", "b"] {
+            if !fs.unlink_kept(ROOT_INO, name).map_err(e)? {
+                return Err(format!("{name} still had a link after its only name went"));
+            }
+        }
+        fs.write(a, data.len() as u64, b"tail").map_err(e)?;
+        fs.truncate(b, 100_000).map_err(e)?;
+        fs.commit().map_err(e)?;
+        fs.check()?;
+        let mut back = vec![0u8; data.len() + 4];
+        if fs.read(a, 0, &mut back).map_err(e)? != back.len() || back[..data.len()] != data[..] || &back[data.len()..] != b"tail" {
+            return Err("the unlinked file lost its contents".into());
+        }
+        if fs.meta(b).map_err(e)?.size != 100_000 {
+            return Err("the unlinked file did not shrink".into());
+        }
+        if !fs.list(ROOT_INO).map_err(e)?.is_empty() {
+            return Err("an unlinked name is still listed".into());
+        }
+        fs.drop_kept(a).map_err(e)?;
+        fs.commit().map_err(e)?;
+        fs.check()?;
+        drop(fs);
+        let mut fs = reopen(&mem)?;
+        fs.check()?;
+        if fs.meta(b).is_ok() {
+            return Err("the file still open at the cut came back".into());
+        }
+        if fs.free_blocks() + 4 < free {
+            return Err(format!("{} blocks did not come back", free - fs.free_blocks()));
+        }
+        Ok(format!("{} of {free} blocks free again", fs.free_blocks()))
+    };
+    match run() {
+        Ok(how) => rep.ok(&format!("bramblefs unlinked open files keep their data, shrink, go on close and after a cut ({how})")),
+        Err(why) => rep.bad("bramblefs unlinked open files", &why),
+    }
+}
+
 fn writes(mem: &Mem) -> u64 {
     mem.0.lock().unwrap().writes
 }
@@ -667,6 +720,18 @@ fn on_fat(rep: &mut Report, work: &std::path::Path) {
     );
 }
 
+pub fn make(img: &std::path::Path, label: &str) -> Result<String, String> {
+    let dev = crate::block::FileDev::open(img, 512);
+    let blocks = dev.blocks;
+    let h = crate::block::Handle::new(Box::new(dev));
+    let e = |x: Error| x.text().to_string();
+    let d = Dev::new(h, &[(0, blocks)]).map_err(e)?;
+    bfs::format(&d, label).map_err(e)?;
+    let mut fs = Bfs::open(d, false).map_err(e)?;
+    fs.sync().map_err(e)?;
+    Ok(format!("{} MB bramblefs labelled {label}", (blocks * 512) >> 20))
+}
+
 pub fn check_store(img: &std::path::Path) -> Result<String, String> {
     let data = std::fs::read(img).map_err(|e| e.to_string())?;
     let (mem, mut fat) = crate::suites::mount_image(data, 512, false)?;
@@ -702,6 +767,7 @@ pub fn suite(rep: &mut Report, quick: bool, work: &std::path::Path) {
         random_ops(rep, seed, if quick { 1500 } else { 6000 }, 8192);
     }
     random_ops(rep, 0x5151_5151_0000_0007, if quick { 1500 } else { 4000 }, 600);
+    kept_open(rep);
     power_cuts(rep, 0xC0FF_EE00_0000_0001, if quick { 4 } else { 12 }, 25);
     power_cuts(rep, 0xC0FF_EE00_0000_0002, if quick { 3 } else { 8 }, 60);
     corruption(rep, 0xBAD0_0000_0000_0001, if quick { 150 } else { 600 });

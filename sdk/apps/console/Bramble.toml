@@ -1,0 +1,8 @@
+name = "console"
+title = "Console"
+version = "1.0.0"
+permissions = ["home", "window"]
+icon = "icon.png"
+instances = "one"
+group = "Utilities"
+removable = false

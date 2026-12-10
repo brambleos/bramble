@@ -1,0 +1,39 @@
+.Dd December 9, 2026
+.Dt WC 1
+.Os
+.Sh NAME
+.Nm wc
+.Nd count lines, words and bytes
+.Sh SYNOPSIS
+.Nm
+.Op Fl lwmc
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+counts the newlines, words and bytes in each
+.Ar file ,
+or in the standard input, and prints them in that order before the name.
+A word is a run of characters between white space.
+With more than one file a
+.Dq total
+line follows.
+.Bl -tag -width Ds
+.It Fl l , Fl -lines
+Count lines.
+.It Fl w , Fl -words
+Count words.
+.It Fl m , Fl -chars
+Count UTF-8 characters.
+.It Fl c , Fl -bytes
+Count bytes.
+.El
+.Pp
+Given any of these, only the chosen counts are printed, always in the order
+lines, words, characters, bytes.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ ls /Applications | wc -l
+.Sh SEE ALSO
+.Xr cksum 1 ,
+.Xr du 1

@@ -207,6 +207,7 @@ impl Wifi {
         self.link.set_var("event_msgs", &mask)?;
         let _ = self.link.set_var_int("bus:txglom", 0);
         self.link.set_int(WLC_UP, 1)?;
+        let _ = self.link.set_var_int("allmulti", 1);
         let _ = self.link.set_int(WLC_SET_PM, 0);
         Ok(())
     }

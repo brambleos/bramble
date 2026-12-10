@@ -1,0 +1,41 @@
+if [[ ! -o interactive ]]; then
+    return
+fi
+
+HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history
+HISTSIZE=2000
+SAVEHIST=1000
+
+setopt BEEP
+
+typeset -g -A key
+key[Home]=${terminfo[khome]}
+key[End]=${terminfo[kend]}
+key[Delete]=${terminfo[kdch1]}
+key[Up]=${terminfo[kcuu1]}
+key[Down]=${terminfo[kcud1]}
+
+for k in "${key[Home]}" '^[[H' '^[OH' '^[[1~'; do [[ -n $k ]] && bindkey "$k" beginning-of-line; done
+for k in "${key[End]}" '^[[F' '^[OF' '^[[4~'; do [[ -n $k ]] && bindkey "$k" end-of-line; done
+for k in "${key[Delete]}" '^[[3~'; do [[ -n $k ]] && bindkey "$k" delete-char; done
+for k in "${key[Up]}" '^[[A' '^[OA'; do [[ -n $k ]] && bindkey "$k" up-line-or-search; done
+for k in "${key[Down]}" '^[[B' '^[OB'; do [[ -n $k ]] && bindkey "$k" down-line-or-search; done
+bindkey '^[b' backward-word
+bindkey '^[f' forward-word
+bindkey '^[[1;3D' backward-word
+bindkey '^[[1;3C' forward-word
+bindkey '^[[1;5D' backward-word
+bindkey '^[[1;5C' forward-word
+bindkey '^[^?' backward-kill-word
+unset k
+
+PS1="%n@%m %1~ %# "
+
+command_not_found_handler() {
+    if (( $+commands[$1.app] )); then
+        "$1.app" "${@:2}"
+        return
+    fi
+    print -u2 "zsh: command not found: $1"
+    return 127
+}

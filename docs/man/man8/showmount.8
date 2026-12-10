@@ -1,0 +1,24 @@
+.Dd December 9, 2026
+.Dt SHOWMOUNT 8
+.Os
+.Sh NAME
+.Nm showmount
+.Nd list the exports of an NFS server
+.Sh SYNOPSIS
+.Nm
+.Fl e
+.Ar server Ns Op : Ns Ar port
+.Sh DESCRIPTION
+.Nm
+asks the mount service of
+.Ar server ,
+found through rpcbind on
+.Ar port
+(111 by default), for its exports and prints each with the hosts or groups it
+is open to.
+.Sh EXIT STATUS
+0 on success, 1 if the server could not be asked, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ showmount -e nas.local
+.Sh SEE ALSO
+.Xr mount_nfs 8

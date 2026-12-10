@@ -1,0 +1,98 @@
+.Dd December 9, 2026
+.Dt SOFTWAREUPDATE 8
+.Os
+.Sh NAME
+.Nm softwareupdate
+.Nd find, install and try signed Bramble system updates
+.Sh SYNOPSIS
+.Nm
+.Fl l
+.Nm
+.Fl i
+.Op Fl a
+.Op Fl -restart
+.Nm
+.Fl -restart
+.Nm
+.Fl -status
+.Sh DESCRIPTION
+.Nm
+updates Bramble itself: the kernel and the initramfs that the Raspberry Pi
+firmware starts from the card.
+Releases come from the same repository as
+.Xr pkg 8 ,
+under
+.Pa system/ Ns Ar board Ns Pa /index ,
+which is signed with the same Ed25519 key and lists the version, size and
+SHA-512 checksum of each file.
+.Pp
+An update is installed beside the running system as a second set of files,
+.Pa bramble- Ns Ar board Ns Pa -a.img
+and
+.Pa .cpio ,
+or
+.Pa -b ,
+whichever is not running.
+Each file is checked twice, as it arrives and again after it is read back from
+the card, before anything that starts the computer is changed.
+.Pa config.txt
+is not changed by an install: the new set is written to
+.Pa tryboot.txt ,
+which the firmware reads instead of
+.Pa config.txt
+for one start only, when asked to.
+After that start has run for 20 seconds with the card writable, Bramble points
+.Pa config.txt
+at the new set, replacing it in one step.
+If the new set does not start, the next power cycle starts the old one, and
+Bramble records that the update failed.
+.Pp
+.Nm
+never lists, moves or changes any other file on the card.
+.Bl -tag -width Ds
+.It Fl l , Fl -list
+Look for a newer release for this board and for package upgrades.
+.It Fl i , Fl -install
+Download, check and install the newer release, ready to try.
+.It Fl a , Fl -all
+With
+.Fl i ,
+also upgrade packages as
+.Ql pkg upgrade
+does.
+.It Fl -restart
+Check the installed update on the card again, ask the firmware to start it
+once, and restart.
+.It Fl -status
+Print the running release, the set the card starts from and the state of the
+last update, one tab-separated name and value a line.
+.El
+.Pp
+Installing and restarting need root.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa config.txt
+the firmware's settings; only the kernel and initramfs lines of this board's
+section change, and the initramfs line of
+.Ql [all]
+moves into each board's section.
+.It Pa tryboot.txt
+what the firmware starts for one try.
+.It Pa bramble-update.txt
+the state of the last update: ready, trying, committed or failed.
+.It Pa bramble- Ns Ar board Ns Pa -a.img , Pa bramble- Ns Ar board Ns Pa -b.img
+the two update sets; the factory
+.Pa bramble- Ns Ar board Ns Pa .img
+and
+.Pa bramble-firmware.cpio
+are never changed.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a usage error.
+.Sh EXAMPLES
+.Dl $ softwareupdate -l
+.Dl # softwareupdate -i --restart
+.Dl # softwareupdate -i -a
+.Sh SEE ALSO
+.Xr pkg 8 ,
+.Xr reboot 8

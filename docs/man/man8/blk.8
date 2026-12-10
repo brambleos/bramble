@@ -1,0 +1,40 @@
+.Dd December 9, 2026
+.Dt BLK 8
+.Os
+.Sh NAME
+.Nm blk
+.Nd test block device reads and writes
+.Sh SYNOPSIS
+.Nm
+.Cm sum
+.Ar name lba count
+.Op Ar passes
+.Nm
+.Cm fill
+.Ar name lba count seed
+.Sh DESCRIPTION
+.Nm
+exists only in builds for QEMU, to test the block drivers.
+.Bl -tag -width Ds
+.It Cm sum
+Read
+.Ar count
+blocks of device
+.Ar name
+from block
+.Ar lba ,
+.Ar passes
+times, and print the SHA-512 of the data and the speed.
+.It Cm fill
+Write
+.Ar count
+blocks of a pattern made from
+.Ar seed
+and the block address, and print the same.
+This destroys what was there.
+.El
+.Pp
+Device names are those shown by
+.Xr lsblk 8 .
+.Sh SEE ALSO
+.Xr lsblk 8

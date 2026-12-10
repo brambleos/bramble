@@ -1,0 +1,55 @@
+.Dd December 9, 2026
+.Dt SORT 1
+.Os
+.Sh NAME
+.Nm sort
+.Nd sort lines
+.Sh SYNOPSIS
+.Nm
+.Op Fl bfnru
+.Op Fl k Ar field
+.Op Fl t Ar sep
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+sorts the lines of all the
+.Ar file Ns s ,
+or of the standard input, together and prints them.
+Lines are compared byte by byte; lines whose keys are equal are ordered by the
+whole line.
+.Bl -tag -width Ds
+.It Fl b
+Ignore blanks at the start of the key.
+.It Fl f
+Fold lower case to upper case when comparing.
+.It Fl k Ar field
+Compare from field
+.Ar field
+(counting from 1) to the end of the line.
+Only the first number of a
+.Ar field , Ns Ar end
+or
+.Ar field . Ns Ar char
+specification is used.
+.It Fl n , Fl -numeric-sort
+Compare the number at the start of each key, with an optional sign and
+decimal point.
+.It Fl r , Fl -reverse
+Reverse the order.
+.It Fl t Ar sep
+Fields are separated by the single character
+.Ar sep
+rather than by runs of blanks.
+.It Fl u , Fl -unique
+Print only the first of lines whose keys are equal.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if a file cannot be read and 2 for a bad option.
+.Sh EXAMPLES
+.Dl $ du -s * | sort -rn | head
+.Dl $ sort -t: -k3 -n /etc/passwd
+.Sh SEE ALSO
+.Xr comm 1 ,
+.Xr join 1 ,
+.Xr shuf 1 ,
+.Xr uniq 1

@@ -1,0 +1,30 @@
+.Dd December 9, 2026
+.Dt UMOUNT 8
+.Os
+.Sh NAME
+.Nm umount
+.Nd disconnect a network share or eject a volume
+.Sh SYNOPSIS
+.Nm
+.Op Fl f
+.Ar point | url ...
+.Sh DESCRIPTION
+.Nm
+disconnects each network share, named by its mount point in
+.Pa /Volumes
+or by its address.
+Only the user who mounted a share, or root, may disconnect it.
+.Pp
+Given the mount point of a disk,
+.Nm
+ejects it; only root may do that from the shell, others can use Eject in
+Files.
+.Fl f
+is accepted and changes nothing.
+.Sh EXIT STATUS
+0 on success, 1 if anything was not unmounted, 64 for a usage error.
+.Sh EXAMPLES
+.Dl $ umount /Volumes/Photos
+.Sh SEE ALSO
+.Xr lsblk 8 ,
+.Xr mount 8

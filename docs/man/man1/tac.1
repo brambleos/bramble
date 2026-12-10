@@ -1,0 +1,25 @@
+.Dd December 9, 2026
+.Dt TAC 1
+.Os
+.Sh NAME
+.Nm tac
+.Nd print files last line first
+.Sh SYNOPSIS
+.Nm
+.Op Ar file ...
+.Sh DESCRIPTION
+.Nm
+prints the lines of each
+.Ar file
+in reverse order, each file on its own.
+With no
+.Ar file ,
+or for
+.Sq - ,
+it reads the standard input.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr cat 1 ,
+.Xr rev 1 ,
+.Xr sort 1

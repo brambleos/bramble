@@ -1,0 +1,73 @@
+--- a/llvm/lib/Support/Unix/DynamicLibrary.inc	2026-12-09 22:02:57
++++ b/llvm/lib/Support/Unix/DynamicLibrary.inc	2026-12-09 22:02:58
+@@ -27,6 +27,8 @@
+ void *DynamicLibrary::HandleSet::DLOpen(const char *File, std::string *Err) {
+   void *Handle = ::dlopen(File, RTLD_LAZY | RTLD_GLOBAL);
+   if (!Handle) {
++    if (!File)
++      return RTLD_DEFAULT;
+     if (Err)
+       *Err = ::dlerror();
+     return &DynamicLibrary::Invalid;
+@@ -66,6 +68,50 @@
+ 
+ #endif
+ 
++#if !defined(__GLIBC__) && !defined(__APPLE__)
++#include <math.h>
++#include <string.h>
++
++static void *DoSearchLibCalls(const char *SymbolName) {
++  using F1 = float (*)(float);
++  using F2 = float (*)(float, float);
++  using D1 = double (*)(double);
++  using D2 = double (*)(double, double);
++  static const struct {
++    const char *Name;
++    void *Address;
++  } LibCalls[] = {
++      {"memcpy", reinterpret_cast<void *>(&::memcpy)},
++      {"memmove", reinterpret_cast<void *>(&::memmove)},
++      {"memset", reinterpret_cast<void *>(&::memset)},
++      {"fmodf", reinterpret_cast<void *>(static_cast<F2>(&::fmodf))},
++      {"fmod", reinterpret_cast<void *>(static_cast<D2>(&::fmod))},
++      {"powf", reinterpret_cast<void *>(static_cast<F2>(&::powf))},
++      {"pow", reinterpret_cast<void *>(static_cast<D2>(&::pow))},
++      {"sinf", reinterpret_cast<void *>(static_cast<F1>(&::sinf))},
++      {"sin", reinterpret_cast<void *>(static_cast<D1>(&::sin))},
++      {"cosf", reinterpret_cast<void *>(static_cast<F1>(&::cosf))},
++      {"cos", reinterpret_cast<void *>(static_cast<D1>(&::cos))},
++      {"expf", reinterpret_cast<void *>(static_cast<F1>(&::expf))},
++      {"exp", reinterpret_cast<void *>(static_cast<D1>(&::exp))},
++      {"exp2f", reinterpret_cast<void *>(static_cast<F1>(&::exp2f))},
++      {"exp2", reinterpret_cast<void *>(static_cast<D1>(&::exp2))},
++      {"logf", reinterpret_cast<void *>(static_cast<F1>(&::logf))},
++      {"log", reinterpret_cast<void *>(static_cast<D1>(&::log))},
++      {"log2f", reinterpret_cast<void *>(static_cast<F1>(&::log2f))},
++      {"log2", reinterpret_cast<void *>(static_cast<D1>(&::log2))},
++      {"log10f", reinterpret_cast<void *>(static_cast<F1>(&::log10f))},
++      {"log10", reinterpret_cast<void *>(static_cast<D1>(&::log10))},
++      {"ldexpf", reinterpret_cast<void *>(static_cast<float (*)(float, int)>(&::ldexpf))},
++      {"ldexp", reinterpret_cast<void *>(static_cast<double (*)(double, int)>(&::ldexp))},
++  };
++  for (const auto &Call : LibCalls)
++    if (!strcmp(SymbolName, Call.Name))
++      return Call.Address;
++  return nullptr;
++}
++#endif
++
+ // Must declare the symbols in the global namespace.
+ static void *DoSearch(const char *SymbolName) {
+ #define EXPLICIT_SYMBOL(SYM)                                                   \
+@@ -132,5 +178,10 @@
+ #endif
+ #undef EXPLICIT_SYMBOL
+ 
++#if !defined(__GLIBC__) && !defined(__APPLE__)
++  if (void *Address = DoSearchLibCalls(SymbolName))
++    return Address;
++#endif
++
+   return nullptr;
+ }

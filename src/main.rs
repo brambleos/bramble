@@ -7,20 +7,23 @@ extern crate alloc;
 mod accounts;
 mod app;
 mod block;
+mod bluetooth;
 mod board;
 mod cache;
 mod clock;
 mod console;
 mod cpu;
+mod cursor;
 mod crypt;
-mod desktop;
 mod dma;
 mod ed25519;
 mod exception;
 #[cfg(feature = "pi5")]
 mod fan;
+mod fiber;
 mod font;
 mod framebuffer;
+mod gpu;
 mod fs;
 mod gfx;
 mod health;
@@ -32,13 +35,16 @@ mod mailbox;
 mod mmio;
 mod mmu;
 mod net;
+mod netfs;
+mod notify;
 #[cfg(not(feature = "pi3"))]
 mod pcie;
 mod power;
+mod prefs;
 mod process;
 mod ramfs;
 mod selftest;
-#[cfg(feature = "qemu-exit")]
+#[cfg(any(feature = "qemu-exit", feature = "sim"))]
 mod semihost;
 #[cfg(not(feature = "virt"))]
 mod sd;
@@ -47,15 +53,24 @@ mod sdio;
 mod sha1;
 mod sha512;
 mod shell;
+mod shutdown;
 mod smp;
+mod sound;
+mod swap;
 mod sync;
 mod syscall;
 mod task;
 mod timer;
+mod tz;
 mod uart;
+mod update;
 mod usb;
+#[cfg(any(feature = "pi3", feature = "pi4"))]
+mod vchiq;
+mod v3d;
 mod vfs;
 mod wifi;
+mod winserver;
 
 use alloc::collections::VecDeque;
 use core::panic::PanicInfo;
@@ -70,14 +85,24 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     let start = timer::now();
     exception::init();
     uart::init();
-    let info = board::probe();
+    #[cfg_attr(not(feature = "virt"), allow(unused_mut))]
+    let mut info = board::probe();
+    #[cfg(feature = "virt")]
+    if let Some(m) = initrd::memory(dtb, board::RAM_START, board::RAM_START + board::RAM_MAX).or_else(|| initrd::memory(board::RAM_START, board::RAM_START, board::RAM_START + board::RAM_MAX))
+        && let Some(&(_, end)) = m.ram[..m.ram_len].iter().find(|r| r.0 == board::RAM_START)
+    {
+        info.ram_end = end.clamp(info.ram_end, board::RAM_START + board::RAM_MAX);
+    }
     mmu::init(&board::regions(&info));
     if let Some(fb) = info.framebuffer {
         console::attach_screen(fb);
     }
+    gpu::init(info.framebuffer);
     dma::init();
     let found = initrd::locate(dtb, board::RAM_START, info.ram_end);
     let ram_total = setup_heap(&info, dtb);
+    gfx::font::install();
+    process::set_machine(board::name(info.revision), ram_total);
     process::init(start);
     clock::init();
 
@@ -120,6 +145,7 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     irq::init();
     irq::enable(irq::Source::Timer);
     irq::enable(irq::Source::Uart);
+    v3d::init(dtb);
     cpu::irq_enable();
     smp::start();
 
@@ -130,10 +156,14 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     }
     #[cfg(not(feature = "virt"))]
     sd::init();
+    #[cfg(feature = "pi5")]
+    net::gem::probe();
     usb::init();
+    sound::init();
     #[cfg(feature = "pi5")]
     fan::init();
     wifi::init();
+    bluetooth::init();
     let (keyboards, mice) = usb::input_devices();
     println!("input: {keyboards} keyboard(s), {mice} mouse/mice, serial console");
     net::init();
@@ -147,51 +177,47 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     initrd::publish();
     initrd::publish_fonts();
     vfs::init();
+    shell::link_programs();
     vfs::poll();
+    swap::boot();
+    shell::restore_packages();
     health::start();
+    update::boot();
+    net::load_config();
+    tz::init();
+    net::pf::load_config();
+    shell::load_names();
     wifi::autojoin();
+    bluetooth::load_pairings();
     save_log();
-    let mut session = shell::Session::new(board::name(info.revision), info.ram_end - board::RAM_START, start);
+    let mut session = shell::Session::new(board::name(info.revision), ram_total, start);
+    shell::start_at_boot(board::name(info.revision), ram_total, start);
+    winserver::init(shell::Info { board: board::name(info.revision), ram_bytes: ram_total, boot: start });
 
     #[cfg(feature = "qemu-exit")]
     {
         let input_ok = (keyboards + mice == 0 && block::list().is_empty()) || input_test(&mut session);
+        shut_down(false);
+        vfs::sync_all();
         semihost::exit(if ok && input_ok { 0 } else { 1 });
     }
 
     #[cfg(not(feature = "qemu-exit"))]
     {
-        if let Some(fb) = info.framebuffer
-            && gfx::font::available()
-        {
-            let sys = desktop::SysInfo {
-                board: board::name(info.revision),
-                ram: info.ram_end - board::RAM_START,
-                boot: start,
-                width: fb.width,
-                height: fb.height,
-            };
-            match desktop::run(fb, &mut session, sys) {
-                shell::Action::Reboot => {
-                    health::end();
-                    power::reboot()
-                }
-                shell::Action::PowerOff => {
-                    health::end();
-                    power::poweroff()
-                }
-                shell::Action::None => {}
-            }
+        if winserver::installed() {
+            println!("windowserver: launchd starts the window server");
+        } else if info.framebuffer.is_some() {
+            println!("windowserver: no window server is installed; the text console has the screen");
         }
         session.start();
         loop {
             match run(&mut session, None) {
                 Outcome::Reboot => {
-                    health::end();
+                    shut_down(true);
                     power::reboot()
                 }
                 Outcome::PowerOff => {
-                    health::end();
+                    shut_down(false);
                     power::poweroff()
                 }
                 Outcome::TimedOut => {}
@@ -208,7 +234,14 @@ fn input_test(session: &mut shell::Session) -> bool {
     if let Some((x, y, buttons)) = console::pointer() {
         println!("input test: pointer at {x},{y} buttons {buttons}");
     }
-    println!("input test: {}", if matches!(outcome, Outcome::PowerOff) { "done" } else { "timed out" });
+    println!(
+        "input test: {}",
+        match outcome {
+            Outcome::PowerOff => "done",
+            Outcome::Reboot => "restarting",
+            Outcome::TimedOut => "timed out",
+        }
+    );
     matches!(outcome, Outcome::PowerOff)
 }
 
@@ -224,14 +257,31 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
     loop {
         let now = timer::now();
         usb::poll(now);
+        sound::poll(now);
         input::tick(now);
+        bluetooth::poll(now);
         net::poll(now);
         #[cfg(feature = "pi5")]
         fan::poll(now);
         health::poll(now);
         vfs::poll();
         session.tick(now);
-        while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(input::read_byte) {
+        shell::step_services();
+        winserver::poll(now);
+        shell::step_share_jobs(&mut |until| {
+            pump(&mut ahead, Some(until), shell::Want::Quiet);
+        });
+        let mut action = shell::take_action();
+        if action.is_none() && !winserver::owns_input() && input::take_power_key() {
+            println!("input: power key; shutting down");
+            action = Some(shell::Action::PowerOff);
+        }
+        match action {
+            Some(shell::Action::Reboot) => return Outcome::Reboot,
+            Some(shell::Action::PowerOff) => return Outcome::PowerOff,
+            _ => {}
+        }
+        while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(keyboard) {
             let mut tick = |until: Option<u64>, want: shell::Want| pump(&mut ahead, until, want);
             match session.feed(b, timer::now(), &mut tick) {
                 shell::Action::None => {}
@@ -244,30 +294,70 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
             return Outcome::TimedOut;
         }
         let mut wake = now.saturating_add(timer::us_to_ticks(1_000_000));
-        for t in [session.next_deadline(), deadline].into_iter().flatten() {
+        for t in [session.next_deadline(), deadline, shell::service_wake(), winserver::next_wake()].into_iter().flatten() {
             wake = wake.min(t);
         }
         idle(now, wake);
     }
 }
 
+fn keyboard() -> Option<u8> {
+    if winserver::owns_input() { None } else { input::read_byte() }
+}
+
+fn shut_down(reboot: bool) {
+    winserver::save_prefs();
+    let mut s = shutdown::Shutdown::new(reboot);
+    let mut screen = if s.done() { None } else { winserver::ending(&s) };
+    let mut next = timer::now();
+    while !s.done() {
+        let now = timer::now();
+        usb::poll(now);
+        net::poll(now);
+        vfs::poll();
+        shell::step_services();
+        winserver::poll(now);
+        s.step(timer::now());
+        if let Some(e) = &mut screen
+            && now >= next
+        {
+            next = now + timer::us_to_ticks(100_000);
+            e.update(&s);
+        }
+        power::watchdog_pet(WATCHDOG_SECONDS);
+        idle(now, now.saturating_add(timer::us_to_ticks(10_000)).min(shell::service_wake().unwrap_or(u64::MAX)));
+    }
+    if let Some(e) = &mut screen {
+        e.update(&s);
+    }
+    health::end();
+}
+
 fn idle(now: u64, until: u64) {
-    let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now));
+    let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now)).min(sound::next_wake(now));
     #[cfg(feature = "pi5")]
     {
         wake = wake.min(fan::next_wake());
     }
-    if vfs::checking() {
+    if vfs::checking() || swap::busy() {
         wake = wake.min(now.saturating_add(timer::us_to_ticks(1_000)));
     }
     if let Some(t) = input::next_deadline() {
         wake = wake.min(t);
     }
+    if let Some(t) = bluetooth::next_wake(now) {
+        wake = wake.min(t);
+    }
     cpu::irq_disable();
     let start = timer::now();
-    if !uart::has_input() && !input::has_input() && start < wake {
+    if !uart::has_input() && !input::has_input() && !bluetooth::has_input() && start < wake {
         timer::wake_at(wake);
-        cpu::wfi();
+        if smp::waiting() {
+            cpu::irq_enable();
+            cpu::wfe();
+        } else {
+            cpu::wfi();
+        }
         timer::add_idle(timer::now().saturating_sub(start));
     }
     cpu::irq_enable();
@@ -280,21 +370,25 @@ fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shel
         }
         let now = timer::now();
         usb::poll(now);
+        sound::poll(now);
         input::tick(now);
+        bluetooth::poll(now);
         net::poll(now);
         #[cfg(feature = "pi5")]
         fan::poll(now);
         health::poll(now);
         vfs::poll();
         power::watchdog_pet(WATCHDOG_SECONDS);
-        while let Some(b) = uart::read_byte().or_else(input::read_byte) {
+        while let Some(b) = uart::read_byte().or_else(keyboard) {
             shell::queue_key(ahead, b, TYPEAHEAD);
         }
+        shell::step_services();
+        winserver::poll(now);
         if let Some(p) = shell::from_queue(ahead, want) {
             return p;
         }
         match until {
-            Some(t) if timer::now() < t => idle(now, t.min(now.saturating_add(timer::us_to_ticks(1_000_000)))),
+            Some(t) if timer::now() < t => idle(now, t.min(now.saturating_add(timer::us_to_ticks(1_000_000))).min(shell::service_wake().unwrap_or(u64::MAX))),
             _ => return shell::Poll::Idle,
         }
     }
@@ -331,6 +425,9 @@ fn setup_heap(info: &board::Info, dtb: u64) -> u64 {
     }
     if let Some(fb) = &info.framebuffer {
         hole(fb.base as u64, fb.base as u64 + fb.size as u64);
+    }
+    if let Some((s, e)) = v3d::memory() {
+        hole(s, e);
     }
     if let Some(m) = &map {
         for &(s, e) in &m.reserved[..m.reserved_len] {

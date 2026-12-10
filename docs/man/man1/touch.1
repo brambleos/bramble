@@ -1,0 +1,26 @@
+.Dd December 9, 2026
+.Dt TOUCH 1
+.Os
+.Sh NAME
+.Nm touch
+.Nd create files or update their times
+.Sh SYNOPSIS
+.Nm
+.Op Fl acm
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+sets the modification time of each
+.Ar file
+to now, creating it empty if it does not exist.
+.Bl -tag -width Ds
+.It Fl c , Fl -no-create
+Do not create missing files.
+.It Fl a , Fl m
+Accepted for compatibility; only the modification time is kept.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr ls 1 ,
+.Xr stat 1
