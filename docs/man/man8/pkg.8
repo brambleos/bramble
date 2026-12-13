@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 10, 2026
 .Dt PKG 8
 .Os
 .Sh NAME
@@ -37,6 +37,15 @@ installed them and they have not changed since.
 .It Cm update
 Fetch and check the index.
 An index older than the one already fetched is refused.
+Packages over 64 MiB are in a second signed list,
+.Pa pool/index-large ,
+with the same serial as the index; a repository without one has none, and a
+list that does not match the index is ignored.
+The categories and licences come from
+.Pa pool/meta ,
+or from
+.Pa meta
+when that is missing.
 .It Cm list
 List every package in the index, with a
 .Sq \(OK
@@ -45,8 +54,8 @@ by those installed and the newer version of those that can be upgraded.
 List the packages whose name or description contains
 .Ar text .
 .It Cm info Ar name
-Print a package's version, size, checksum and description, and whether it is
-installed.
+Print a package's version, size, checksum and description, whether it is
+installed, and its category, licence, dependencies and commands.
 .It Cm installed
 List the installed packages and their versions.
 .It Cm install Ar name ...
@@ -97,6 +106,10 @@ Without a writable SD card, installed packages last until the next restart.
 an installed app.
 .It Pa /Packages/.index
 the last index fetched.
+.It Pa /Packages/.index-large
+the packages over 64 MiB that came with it.
+.It Pa /Packages/.meta
+the categories, licences, dependencies and commands of the packages.
 .It Pa /Packages/.installed
 the installed packages, their versions and checksums.
 .It Pa /Packages/.repo

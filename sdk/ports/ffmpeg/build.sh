@@ -16,11 +16,11 @@ rm -rf "$work/ffmpeg-$version" "$work/ffmpeg-$version-oss"
 bramble_fetch "$work" "ffmpeg-$version.tar.xz" "$sha256" "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz"
 cp -R "$work/ffmpeg-$version" "$work/ffmpeg-$version-oss"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start ffmpeg "$version" zlib
 [ -f "$root/usr/include/zlib.h" ] || { echo "!! ffmpeg links zlib; build the zlib package first" >&2; exit 1; }
 cd "$work/ffmpeg-$version"
-./configure --prefix=/usr --libdir=/usr/lib --enable-cross-compile --arch=aarch64 --target-os=linux \
+./configure --prefix=/usr --libdir=/usr/lib --enable-cross-compile --arch=$PORT_CPU --target-os=linux \
     --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="nm -g" --pkg-config=pkg-config \
     --enable-static --disable-shared --enable-pic --disable-debug --disable-stripping \
     --disable-gpl --disable-nonfree --disable-version3 \
@@ -37,7 +37,7 @@ for pc in "$stage"/usr/lib/pkgconfig/*.pc; do
 done
 bramble_lib_abi
 cd "$work/ffmpeg-$version-oss"
-./configure --prefix=/usr --enable-cross-compile --arch=aarch64 --target-os=linux \
+./configure --prefix=/usr --enable-cross-compile --arch=$PORT_CPU --target-os=linux \
     --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="nm -g" --pkg-config=pkg-config \
     --enable-static --disable-shared --disable-debug --disable-doc \
     --disable-gpl --disable-nonfree --disable-version3 \
@@ -50,9 +50,9 @@ cd "$work/ffmpeg-$version-oss"
 grep -q '^License: LGPL version 2.1 or later' configure.log || { echo "!! the ffmpeg program is not configured as LGPL 2.1+" >&2; exit 1; }
 sed -n '/^Enabled outdevs:/,/^$/p' configure.log | grep -qw oss || { echo "!! ffmpeg found no sys/soundcard.h, so it has no OSS output" >&2; exit 1; }
 make -j4 ffmpeg >make.log 2>&1 || { tail -40 make.log; exit 1; }
-strip_tool=$(ls "$("$HOME/.cargo/bin/rustc" --print sysroot)"/lib/rustlib/*/bin/llvm-strip | head -1)
+strip_tool=$(bramble_strip)
 "$strip_tool" --strip-all -o ffmpeg.stripped ffmpeg
-file ffmpeg.stripped | grep -q "ARM aarch64" || { echo "!! ffmpeg is not an aarch64 program" >&2; exit 1; }
+file ffmpeg.stripped | grep -q "$PORT_FILE_ARCH" || { echo "!! ffmpeg is not an $PORT_ARCH program" >&2; exit 1; }
 "$pack" ffmpeg.stripped "$out/ffmpeg.app" --name ffmpeg --version "$version" --permissions home,drives --launchpad no --stack 8M
 cd "$work/ffmpeg-$version"
 bramble_lib_finish COPYING.LGPLv2.1 LICENSE.md

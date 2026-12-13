@@ -5,6 +5,14 @@ use core::ffi::CStr;
 
 use crate::sys;
 
+/// struct stat size in bytes, per arch. The kernel fills an arm64 stat
+/// (128 bytes) or an x86_64 stat (144 bytes) buffer; st_size sits at
+/// offset 48 on both, so the readers below work unchanged.
+#[cfg(target_arch = "aarch64")]
+const STAT_SIZE: usize = 128;
+#[cfg(target_arch = "x86_64")]
+const STAT_SIZE: usize = 144;
+
 pub struct Entry {
     pub name: String,
     pub dir: bool,
@@ -100,7 +108,7 @@ pub fn read_dir(path: &str) -> Result<Vec<Entry>, String> {
             if name != "." && name != ".." && !name.is_empty() {
                 let full = join(path, &name);
                 let size = with_cstr(&full, |c| {
-                    let mut st = [0u8; 128];
+                    let mut st = [0u8; STAT_SIZE];
                     if sys::stat(c, &mut st) == 0 { u64::from_le_bytes(st[48..56].try_into().unwrap()) } else { 0 }
                 })
                 .unwrap_or(0);
@@ -119,7 +127,7 @@ pub fn read_dir(path: &str) -> Result<Vec<Entry>, String> {
 
 pub fn exists(path: &str) -> bool {
     with_cstr(path, |c| {
-        let mut st = [0u8; 128];
+        let mut st = [0u8; STAT_SIZE];
         sys::stat(c, &mut st) == 0
     })
     .unwrap_or(false)
@@ -127,7 +135,7 @@ pub fn exists(path: &str) -> bool {
 
 pub fn size_of(path: &str) -> Option<u64> {
     with_cstr(path, |c| {
-        let mut st = [0u8; 128];
+        let mut st = [0u8; STAT_SIZE];
         (sys::stat(c, &mut st) == 0).then(|| u64::from_le_bytes(st[48..56].try_into().unwrap()))
     })
     .flatten()

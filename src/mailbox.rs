@@ -28,6 +28,11 @@ pub const TAG_ALLOCATE_BUFFER: u32 = 0x0004_0001;
 pub const TAG_GET_DISPLAY_SIZE: u32 = 0x0004_0003;
 pub const TAG_GET_PITCH: u32 = 0x0004_0008;
 const TAG_GET_THROTTLED: u32 = 0x0003_0046;
+const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
+const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
+const TAG_GET_CLOCK_MEASURED: u32 = 0x0003_0047;
+pub const CLOCK_ARM: u32 = 3;
+pub const CLOCK_CORE: u32 = 4;
 #[cfg(not(feature = "virt"))]
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
 pub const TAG_SET_PHYSICAL_SIZE: u32 = 0x0004_8003;
@@ -109,6 +114,17 @@ impl Request {
         call(&mut self.buf)
     }
 
+    #[cfg(feature = "pi3")]
+    pub fn send_uncached(&mut self) -> Result<(), Error> {
+        if self.overflow {
+            return Err(Error::TooLarge);
+        }
+        self.buf.0[self.len] = 0;
+        self.buf.0[0] = ((self.len + 1) * 4) as u32;
+        self.buf.0[1] = 0;
+        call_words_via(&mut self.buf.0, 0xC000_0000)
+    }
+
     pub fn value(&self, at: usize, index: usize) -> Option<u32> {
         let code = unsafe { read_volatile(addr_of!(self.buf.0[at + 2])) };
         if code & TAG_RESPONSE == 0 {
@@ -147,12 +163,17 @@ fn call(buf: &mut Buffer) -> Result<(), Error> {
 
 #[cfg(not(feature = "virt"))]
 fn call_words(buf: &mut [u32]) -> Result<(), Error> {
+    call_words_via(buf, 0)
+}
+
+#[cfg(not(feature = "virt"))]
+fn call_words_via(buf: &mut [u32], alias: u32) -> Result<(), Error> {
     let addr = buf.as_mut_ptr() as usize;
     if addr > u32::MAX as usize || !addr.is_multiple_of(64) {
         return Err(Error::BadAddress);
     }
     let len = size_of_val(buf);
-    let word = addr as u32 | PROPERTY_CHANNEL;
+    let word = (addr as u32 | alias) | PROPERTY_CHANNEL;
     cache::clean_invalidate(addr, len);
     wait_until(|| MBOX.read(WRITE_STATUS) & FULL == 0)?;
     MBOX.write(WRITE, word);
@@ -212,14 +233,25 @@ pub fn edid_block(block: u32) -> Option<[u8; 128]> {
 
 #[cfg(not(feature = "virt"))]
 #[repr(C, align(64))]
-struct Long([u32; COMMAND_LINE_WORDS]);
+pub struct LineBuf([u32; COMMAND_LINE_WORDS]);
 
 #[cfg(not(feature = "virt"))]
-static COMMAND_LINE: crate::sync::SpinLock<Long> = crate::sync::SpinLock::new(Long([0; COMMAND_LINE_WORDS]));
+impl LineBuf {
+    pub const fn new() -> Self {
+        Self([0; COMMAND_LINE_WORDS])
+    }
+}
+
+#[cfg(not(feature = "virt"))]
+static COMMAND_LINE: crate::sync::SpinLock<LineBuf> = crate::sync::SpinLock::new(LineBuf::new());
 
 #[cfg(not(feature = "virt"))]
 pub fn command_line(out: &mut [u8]) -> Option<usize> {
-    let mut buf = COMMAND_LINE.lock();
+    command_line_in(&mut COMMAND_LINE.lock(), out)
+}
+
+#[cfg(not(feature = "virt"))]
+pub fn command_line_in(buf: &mut LineBuf, out: &mut [u8]) -> Option<usize> {
     let room = (COMMAND_LINE_WORDS - 6) * 4;
     buf.0.fill(0);
     buf.0[0] = (COMMAND_LINE_WORDS * 4) as u32;
@@ -241,6 +273,18 @@ pub fn clock_rate(clock: u32) -> Option<u32> {
     single(TAG_GET_CLOCK_RATE, &[clock], 2).map(|v| v[1]).filter(|&hz| hz != 0)
 }
 
+pub fn boost_arm() {
+    let mhz = |hz: Option<u32>| hz.map_or(0, |h| h / 1_000_000);
+    let before = clock_rate(CLOCK_ARM);
+    let Some(max) = single(TAG_GET_MAX_CLOCK_RATE, &[CLOCK_ARM], 2).map(|v| v[1]).filter(|&hz| hz != 0) else {
+        crate::println!("cpu: the firmware gives no top ARM clock, so it stays at {} MHz", mhz(before));
+        return;
+    };
+    let set = single(TAG_SET_CLOCK_RATE, &[CLOCK_ARM, max, 0], 2).map(|v| v[1]).filter(|&hz| hz != 0);
+    let measured = single(TAG_GET_CLOCK_MEASURED, &[CLOCK_ARM], 2).map(|v| v[1]).filter(|&hz| hz != 0);
+    crate::println!("cpu: ARM clock {} MHz, raised to {} of {} MHz (measured {} MHz)", mhz(before), mhz(set), mhz(Some(max)), mhz(measured));
+}
+
 /// The SoC temperature in milli-degrees Celsius, as the firmware measures it. Every Raspberry Pi
 /// firmware answers this, but only since the Pi 3, so it is None rather than wrong elsewhere.
 #[cfg(not(feature = "virt"))]
@@ -255,6 +299,17 @@ pub fn temperature() -> Option<u32> {
 
 pub fn throttled() -> Option<u32> {
     single(TAG_GET_THROTTLED, &[0], 1).map(|v| v[0])
+}
+
+#[cfg(not(any(feature = "virt", feature = "pi5")))]
+pub fn throttled_and_temperature() -> (Option<u32>, Option<u32>) {
+    let mut request = Request::new();
+    let flags = request.tag(TAG_GET_THROTTLED, &[0], 1);
+    let temp = request.tag(TAG_GET_TEMPERATURE, &[0], 2);
+    if request.send().is_err() {
+        return (None, None);
+    }
+    (request.value(flags, 0), request.value(temp, 1).filter(|&t| t > 0 && t < 150_000))
 }
 
 pub fn pitch() -> Option<u32> {

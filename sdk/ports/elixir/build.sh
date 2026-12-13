@@ -51,10 +51,10 @@ cp bin/mix "$stage/usr/lib/elixir/bin/mix"
     io:format("stripped ~b modules~n", [length(Fs)]),
     halt().' -extra "$stage/usr/lib/elixir/lib"
 
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 strip_tool=$(ls "$("$HOME/.cargo/bin/rustc" --print sysroot)"/lib/rustlib/*/bin/llvm-strip | head -1)
-zig cc -target aarch64-linux-musl -fPIE -pie -O2 -DVERSION="\"$version\"" -o "$work/elixir-launcher" "$dir/elixir.c"
-file -b "$work/elixir-launcher" | grep -q "ARM aarch64.*static" || { echo "!! the elixir launcher is not a static aarch64 program" >&2; exit 1; }
+zig cc -target $PORT_HOST -fPIE -pie -O2 -DVERSION="\"$version\"" -o "$work/elixir-launcher" "$dir/elixir.c"
+file -b "$work/elixir-launcher" | grep -q "$PORT_FILE_ARCH.*static" || { echo "!! the elixir launcher is not a static $PORT_ARCH program" >&2; exit 1; }
 "$strip_tool" --strip-all "$work/elixir-launcher"
 mkdir -p "$stage/usr/bin"
 for p in elixir elixirc iex mix; do

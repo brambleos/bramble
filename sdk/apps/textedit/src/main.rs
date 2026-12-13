@@ -437,7 +437,7 @@ impl App {
             match k {
                 "dark" => changed |= theme::set_dark(v == "1"),
                 "accent" => {
-                    let c = u32::from_str_radix(v, 16).unwrap_or(0x007A_FF) | 0xFF00_0000;
+                    let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                     changed |= theme::accent() != c;
                     theme::set_accent(c);
                 }
@@ -2093,7 +2093,16 @@ fn main() {
     app.flush();
     loop {
         match window::wait(app.timeout(), &[]) {
-            Wake::Event(id, e) => app.event(id, e),
+            Wake::Event(id, e) => {
+                app.event(id, e);
+                for _ in 0..window::BATCH_MAX {
+                    let Wake::Event(id, e) = window::wait(0, &[]) else { break };
+                    app.event(id, e);
+                    if app.wins.is_empty() {
+                        break;
+                    }
+                }
+            }
             _ => app.tick(),
         }
         if app.wins.is_empty() {

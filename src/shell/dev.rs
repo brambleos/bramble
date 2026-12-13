@@ -9,6 +9,7 @@ use crate::syscall::{self, EAGAIN, EIO, ENOENT};
 pub const PTYS_MAX: usize = 64;
 pub const PTY_DEV: u64 = 0x8800;
 pub const PTMX_INO: u64 = 0x7fff_0000;
+const PTY_KEY: usize = 0xf000_0000_0000_0000;
 const IN_MAX: usize = 4096;
 const OUT_MAX: usize = 64 << 10;
 const SIGNALS_MAX: usize = 64;
@@ -380,9 +381,17 @@ fn current(n: usize) -> Option<u32> {
     }
 }
 
+fn pty_key(n: usize, generation: u32) -> usize {
+    PTY_KEY | (n << 32) | generation as usize
+}
+
+fn stir(n: usize, generation: u32) {
+    super::files::stir(pty_key(n, generation));
+}
+
 pub fn open_slave(n: usize, nonblock: bool) -> Result<PtyEnd, i64> {
     let generation = current(n).ok_or(ENOENT)?;
-    with(n, generation, |p, _| {
+    let r = with(n, generation, |p, _| {
         if p.locked || p.masters == 0 {
             return Err(EIO);
         }
@@ -390,7 +399,9 @@ pub fn open_slave(n: usize, nonblock: bool) -> Result<PtyEnd, i64> {
         p.seen = true;
         Ok(PtyEnd { n, generation, master: false, nonblock })
     })
-    .unwrap_or(Err(ENOENT))
+    .unwrap_or(Err(ENOENT));
+    stir(n, generation);
+    r
 }
 
 pub struct Info {
@@ -468,6 +479,14 @@ impl PtyEnd {
         with(self.n, self.generation, f)
     }
 
+    pub fn key(&self) -> usize {
+        pty_key(self.n, self.generation)
+    }
+
+    fn stir(&self) {
+        stir(self.n, self.generation);
+    }
+
     pub fn read(&self, len: usize) -> Result<Vec<u8>, i64> {
         let master = self.master;
         let r = self.with(|p, _| {
@@ -494,6 +513,9 @@ impl PtyEnd {
             }
             if p.masters == 0 { Ok(Vec::new()) } else { Err(EAGAIN) }
         });
+        if matches!(&r, Some(Ok(d)) if !d.is_empty()) {
+            self.stir();
+        }
         r.unwrap_or(Err(EIO))
     }
 
@@ -530,7 +552,9 @@ impl PtyEnd {
             }
             if n == 0 && !data.is_empty() { Err(EAGAIN) } else { Ok(n) }
         });
-        super::files::wake();
+        if matches!(r, Some(Ok(n)) if n > 0) {
+            self.stir();
+        }
         r.unwrap_or(Err(EIO))
     }
 
@@ -568,7 +592,7 @@ impl PtyEnd {
 
     pub fn set_termios(&self, data: &[u8], flush: bool) {
         self.with(|p, _| p.set_termios(data, flush));
-        super::files::wake();
+        self.stir();
     }
 
     pub fn flush(&self, what: u64) {
@@ -582,6 +606,7 @@ impl PtyEnd {
                 p.output.clear();
             }
         });
+        self.stir();
     }
 
     pub fn winsize(&self) -> [u8; 8] {
@@ -633,6 +658,7 @@ impl PtyEnd {
                 }
             }
         });
+        self.stir();
     }
 
     pub fn control(&self) -> (u32, u32) {
@@ -660,6 +686,7 @@ impl PtyEnd {
             p.seen = true;
         })
         .ok_or(EIO)?;
+        self.stir();
         Ok(PtyEnd { n: self.n, generation, master: false, nonblock })
     }
 
@@ -683,6 +710,7 @@ impl Drop for PtyEnd {
             t.ptys[self.n] = None;
         }
         drop(t);
+        self.stir();
         super::files::wake();
     }
 }

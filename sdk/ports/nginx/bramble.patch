@@ -1,0 +1,105 @@
+diff -ruN orig/auto/cross new/auto/cross
+--- orig/auto/cross	1970-01-01 01:00:00
++++ new/auto/cross	2026-12-10 08:24:05
+@@ -0,0 +1,26 @@
++ngx_answer=`awk -F '	' -v f="$ngx_cross" \
++    '$1 == f { print $2; found = 1; exit } END { exit !found }' \
++    $NGX_CROSS_ANSWERS`
++
++if [ $? != 0 ]; then
++    echo
++    echo "$0: error: $NGX_CROSS_ANSWERS has no answer for \"$ngx_cross\""
++    echo
++    exit 1
++fi
++
++case "$ngx_answer" in
++    runs)
++        printf '#!/bin/sh\nexit 0\n' > $NGX_AUTOTEST
++    ;;
++
++    fails)
++        printf '#!/bin/sh\nexit 1\n' > $NGX_AUTOTEST
++    ;;
++
++    *)
++        printf '#!/bin/sh\nprintf %%s "%s"\n' "$ngx_answer" > $NGX_AUTOTEST
++    ;;
++esac
++
++chmod +x $NGX_AUTOTEST
+diff -ruN orig/auto/endianness new/auto/endianness
+--- orig/auto/endianness	2026-12-10 08:24:04
++++ new/auto/endianness	2026-12-10 08:24:05
+@@ -31,6 +31,11 @@
+ 
+ eval "$ngx_test >> $NGX_AUTOCONF_ERR 2>&1"
+ 
++if [ -x $NGX_AUTOTEST ] && [ -n "$NGX_CROSS_ANSWERS" ]; then
++    ngx_cross="little endian"
++    . auto/cross
++fi
++
+ if [ -x $NGX_AUTOTEST ]; then
+     if $NGX_AUTOTEST >/dev/null 2>&1; then
+         echo " little endian"
+diff -ruN orig/auto/feature new/auto/feature
+--- orig/auto/feature	2026-12-10 08:24:04
++++ new/auto/feature	2026-12-10 08:24:05
+@@ -47,6 +47,16 @@
+ eval "/bin/sh -c \"$ngx_test\" >> $NGX_AUTOCONF_ERR 2>&1"
+ 
+ 
++if [ -x $NGX_AUTOTEST ] && [ -n "$NGX_CROSS_ANSWERS" ]; then
++    case "$ngx_feature_run" in
++        yes|value|bug)
++            ngx_cross="$ngx_feature"
++            . auto/cross
++        ;;
++    esac
++fi
++
++
+ if [ -x $NGX_AUTOTEST ]; then
+ 
+     case "$ngx_feature_run" in
+diff -ruN orig/auto/types/sizeof new/auto/types/sizeof
+--- orig/auto/types/sizeof	2026-12-10 08:24:04
++++ new/auto/types/sizeof	2026-12-10 08:24:05
+@@ -39,6 +39,12 @@
+ eval "$ngx_test >> $NGX_AUTOCONF_ERR 2>&1"
+ 
+ 
++if [ -x $NGX_AUTOTEST ] && [ -n "$NGX_CROSS_ANSWERS" ]; then
++    ngx_cross="sizeof $ngx_type"
++    . auto/cross
++fi
++
++
+ if [ -x $NGX_AUTOTEST ]; then
+     ngx_size=`$NGX_AUTOTEST`
+     echo " $ngx_size bytes"
+diff -ruN orig/src/os/unix/ngx_process.c new/src/os/unix/ngx_process.c
+--- orig/src/os/unix/ngx_process.c	2026-12-10 08:24:05
++++ new/src/os/unix/ngx_process.c	2026-12-10 08:24:05
+@@ -143,14 +143,18 @@
+         }
+ 
+         on = 1;
+-        if (ioctl(ngx_processes[s].channel[0], FIOASYNC, &on) == -1) {
++        if (ioctl(ngx_processes[s].channel[0], FIOASYNC, &on) == -1
++            && ngx_errno != ENOTTY)
++        {
+             ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+                           "ioctl(FIOASYNC) failed while spawning \"%s\"", name);
+             ngx_close_channel(ngx_processes[s].channel, cycle->log);
+             return NGX_INVALID_PID;
+         }
+ 
+-        if (fcntl(ngx_processes[s].channel[0], F_SETOWN, ngx_pid) == -1) {
++        if (fcntl(ngx_processes[s].channel[0], F_SETOWN, ngx_pid) == -1
++            && ngx_errno != NGX_EINVAL)
++        {
+             ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+                           "fcntl(F_SETOWN) failed while spawning \"%s\"", name);
+             ngx_close_channel(ngx_processes[s].channel, cycle->log);

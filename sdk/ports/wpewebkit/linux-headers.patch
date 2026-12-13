@@ -1,0 +1,75 @@
+diff -ruN a/Source/JavaScriptCore/assembler/MacroAssemblerARM64.cpp b/Source/JavaScriptCore/assembler/MacroAssemblerARM64.cpp
+--- a/Source/JavaScriptCore/assembler/MacroAssemblerARM64.cpp	2026-12-10 07:27:36
++++ b/Source/JavaScriptCore/assembler/MacroAssemblerARM64.cpp	2026-12-10 07:27:44
+@@ -43,7 +43,9 @@
+ #endif
+ 
+ #if OS(LINUX)
++#if __has_include(<asm/hwcap.h>)
+ #include <asm/hwcap.h>
++#endif
+ #if __has_include(<sys/auxv.h>)
+ #include <sys/auxv.h>
+ #else
+diff -ruN a/Source/WebCore/platform/unix/SharedMemoryUnix.cpp b/Source/WebCore/platform/unix/SharedMemoryUnix.cpp
+--- a/Source/WebCore/platform/unix/SharedMemoryUnix.cpp	2026-12-10 07:27:36
++++ b/Source/WebCore/platform/unix/SharedMemoryUnix.cpp	2026-12-10 07:27:44
+@@ -48,6 +48,9 @@
+ #if HAVE(LINUX_MEMFD_H)
+ #include <linux/memfd.h>
+ #include <sys/syscall.h>
++#elif OS(LINUX) && defined(MFD_CLOEXEC)
++#include <sys/syscall.h>
++#define HAVE_LIBC_MEMFD 1
+ #endif
+ 
+ namespace WebCore {
+@@ -80,7 +83,7 @@
+ {
+     int fileDescriptor = -1;
+ 
+-#if HAVE(LINUX_MEMFD_H)
++#if HAVE(LINUX_MEMFD_H) || defined(HAVE_LIBC_MEMFD)
+     static bool isMemFdAvailable = true;
+     if (isMemFdAvailable) {
+         do {
+diff -ruN a/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp b/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp
+--- a/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp	2026-12-10 07:27:36
++++ b/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp	2026-12-10 07:27:44
+@@ -38,6 +38,9 @@
+ #if HAVE(LINUX_MEMFD_H)
+ #include <linux/memfd.h>
+ #include <sys/syscall.h>
++#elif OS(LINUX) && defined(MFD_CLOEXEC)
++#include <sys/syscall.h>
++#define HAVE_LIBC_MEMFD 1
+ #endif
+ 
+ namespace WPE {
+@@ -48,7 +51,7 @@
+ {
+     int fileDescriptor = -1;
+ 
+-#if HAVE(LINUX_MEMFD_H)
++#if HAVE(LINUX_MEMFD_H) || defined(HAVE_LIBC_MEMFD)
+     static bool isMemFdAvailable = true;
+     if (isMemFdAvailable) {
+         do {
+diff -ruN a/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSeat.cpp b/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSeat.cpp
+--- a/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSeat.cpp	2026-12-10 07:27:36
++++ b/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSeat.cpp	2026-12-10 07:27:44
+@@ -31,7 +31,14 @@
+ #include "WPEKeymapXKB.h"
+ #include "WPEKeysyms.h"
+ #include "WPEToplevelWaylandPrivate.h"
++#if __has_include(<linux/input.h>)
+ #include <linux/input.h>
++#else
++#define BTN_MOUSE 0x110
++#define BTN_LEFT 0x110
++#define BTN_RIGHT 0x111
++#define BTN_MIDDLE 0x112
++#endif
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/SystemTracing.h>
+ #include <wtf/TZoneMallocInlines.h>

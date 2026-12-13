@@ -8,6 +8,7 @@ debian_sha256=c0cd4380d674ef7e4dc96c2b970735b09a5e02741f50be96e6f5a2efc42e3119
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 . "$dir/../net.sh"
 
 work=$(bramble_abs "$1")
@@ -28,9 +29,9 @@ for p in $(cat "$work/netcat-debian/debian/patches/series"); do
     patch -p1 -s < "$work/netcat-debian/debian/patches/$p"
 done
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-"$CC" -Os -D_GNU_SOURCE -DDEBIAN_VERSION="\"$debian\"" -I"$dir/compat" -include "$dir/compat/prelude.h" \
+"$CC" $(bramble_cflags -Os) -D_GNU_SOURCE -DDEBIAN_VERSION="\"$debian\"" -I"$dir/compat" -include "$dir/compat/prelude.h" \
     -Wno-macro-redefined -Wno-pointer-sign -static -o nc netcat.c atomicio.c socks.c "$dir/compat/compat.c" \
     >make.log 2>&1 || { tail -30 make.log; exit 1; }
 

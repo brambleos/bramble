@@ -8,6 +8,8 @@ use crate::gfx::Surface;
 const WORKERS: usize = 2;
 const QUEUE_MAX: usize = 64;
 const DONE_MAX: usize = 32;
+const HEAD: u64 = 64 << 10;
+const PREVIEW_MAX: i32 = 320;
 
 pub struct Picture {
     pub surface: Surface,
@@ -65,6 +67,18 @@ fn decode(data: &[u8], w: u32, h: u32, fill: bool) -> Result<Picture, String> {
     }
 }
 
+fn from_preview(k: &Key) -> Option<Picture> {
+    if k.fill || k.w.max(k.h) > PREVIEW_MAX {
+        return None;
+    }
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&k.path).ok()?, HEAD), &mut head).ok()?;
+    let source = image::probe(&head).map(|(_, w, h)| (w, h));
+    let small = image::preview(&head, k.w as u32, k.h as u32)?;
+    let img = image::resize_fit(&small, k.w as u32, k.h as u32);
+    Some(Picture { surface: surface(img), source })
+}
+
 fn worker() {
     loop {
         let k = {
@@ -77,7 +91,10 @@ fn worker() {
                 g = WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let r = crate::picture::read_file(&k.path).and_then(|data| decode(&data, k.w as u32, k.h as u32, k.fill));
+        let r = match std::panic::catch_unwind(|| from_preview(&k)).ok().flatten() {
+            Some(p) => Ok(p),
+            None => crate::picture::read_file(&k.path).and_then(|data| decode(&data, k.w as u32, k.h as u32, k.fill)),
+        };
         let mut g = lock();
         g.busy.retain(|b| *b != k);
         if g.done.len() >= DONE_MAX {

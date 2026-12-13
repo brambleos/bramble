@@ -2162,6 +2162,20 @@ impl FileSystem for Fat {
         Ok(ino)
     }
 
+    fn extend(&mut self, ino: Ino, bytes: u64) -> Result<(), Error> {
+        self.writable()?;
+        if bytes > MAX_SIZE {
+            return Err(Error::TooBig);
+        }
+        if bytes <= self.file(ino)?.size as u64 {
+            return Ok(());
+        }
+        self.no_fill = true;
+        let r = self.grow(ino, bytes, None, 0).map(|_| ());
+        self.no_fill = false;
+        self.done(r)
+    }
+
     fn extents(&mut self, ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
         self.chain(ino, true)?;
         let runs = self.file(ino)?.chain.as_ref().map(|c| c.0.clone()).ok_or(Error::Io)?;

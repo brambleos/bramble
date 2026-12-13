@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use elf::{Elf, PF_R, PF_W, PF_X};
 
-const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--launchpad yes|no] [--group NAME] [--removable yes|no] [--icon ICON.png] [--stack SIZE]\n       pack --kind files DIR OUTPUT.pkg --name NAME --version V [--depends a,b]";
+const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--launchpad yes|no] [--group NAME] [--removable yes|no] [--icon ICON.png] [--stack SIZE] [--arch aarch64|x86_64]\n       pack --kind files DIR OUTPUT.pkg --name NAME --version V [--depends a,b]";
 const MAGIC: &[u8; 8] = b"BRAMBLE\0";
 const VERSION: u16 = 1;
 const FILES_VERSION: u16 = 2;
@@ -15,7 +15,7 @@ const PATH_MAX: usize = 1024;
 const HEADER: usize = 96;
 const SEGMENT: usize = 32;
 const PAGE: u64 = 4096;
-const IMAGE_MAX: u64 = 64 << 20;
+const IMAGE_MAX: u64 = 256 << 20;
 const STACK_MIN: u64 = 16 << 10;
 const STACK_MAX: u64 = 8 << 20;
 const STACK_DEFAULT: u64 = 64 << 10;
@@ -27,7 +27,7 @@ const RELOCS_MAX: usize = 1_000_000;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const EXECUTE: u32 = 4;
-const PERMISSIONS: [&str; 6] = ["home", "drives", "network", "window", "accounts", "shell"];
+const PERMISSIONS: [&str; 7] = ["home", "drives", "network", "window", "accounts", "shell", "jit"];
 
 struct Options {
     input: String,
@@ -45,6 +45,7 @@ struct Options {
     stack: u64,
     kind: Option<String>,
     depends: Vec<String>,
+    arch: u16,
 }
 
 struct Segment {
@@ -63,11 +64,29 @@ fn size(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+fn arch_of(value: &str) -> Result<u16, String> {
+    match value {
+        "aarch64" => Ok(elf::EM_AARCH64),
+        "x86_64" => Ok(elf::EM_X86_64),
+        other => Err(format!("--arch must be aarch64 or x86_64, got {other}")),
+    }
+}
+
+fn default_arch() -> Result<u16, String> {
+    match std::env::var("PACK_ARCH").as_deref() {
+        Ok("aarch64") => Ok(elf::EM_AARCH64),
+        Ok("x86_64") => Ok(elf::EM_X86_64),
+        Ok(other) => Err(format!("PACK_ARCH must be aarch64 or x86_64, got {other}")),
+        Err(_) => Ok(elf::EM_AARCH64),
+    }
+}
+
 fn options(args: &[String]) -> Result<Options, String> {
     let mut files = Vec::new();
     let (mut name, mut version, mut permissions, mut stack, mut title) = (None, None, Vec::new(), STACK_DEFAULT, None);
     let (mut opens, mut instances, mut icon, mut launchpad, mut group) = (Vec::new(), None, None, None, None);
     let (mut removable, mut kind, mut depends) = (None, None, Vec::new());
+    let mut arch = default_arch()?;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if !arg.starts_with("--") {
@@ -89,13 +108,14 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--icon" => icon = Some(value.clone()),
             "--permissions" => permissions = value.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
             "--stack" => stack = size(value).ok_or_else(|| format!("--stack {value} is not a size"))?,
+            "--arch" => arch = arch_of(value)?,
             _ => return Err(format!("unknown option {arg}")),
         }
     }
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| USAGE.to_string())?;
     let name = name.ok_or("--name is required")?;
     let version = version.ok_or("--version is required")?;
-    Ok(Options { input, output, name, version, title, opens, instances, launchpad, group, removable, permissions, icon, stack, kind, depends })
+    Ok(Options { input, output, name, version, title, opens, instances, launchpad, group, removable, permissions, icon, stack, kind, depends, arch })
 }
 
 fn manifest(o: &Options) -> Result<String, String> {
@@ -292,6 +312,9 @@ fn pack(o: &Options) -> Result<String, String> {
     let manifest = manifest(o)?;
     let data = std::fs::read(&o.input).map_err(|e| format!("cannot read it: {e}"))?;
     let elf = elf::parse(&data)?;
+    if elf.machine != o.arch {
+        return Err(format!("it is a {} program, but this build packs {}", elf::machine_name(elf.machine), elf::machine_name(o.arch)));
+    }
     let base = elf.loads.iter().map(|l| l.vaddr & !(PAGE - 1)).min().unwrap();
     let mut segments = segments(&elf, &data, base)?;
     let relocs = relocate(&elf, base, &mut segments)?;

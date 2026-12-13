@@ -6,6 +6,7 @@ pub mod exfat;
 pub mod ext4;
 pub mod fat;
 pub mod part;
+pub mod pkgimg;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -41,6 +42,20 @@ pub struct Meta {
     pub mtime: u64,
     pub read_only: bool,
     pub posix: Option<Posix>,
+}
+
+pub struct Map {
+    pub dev: crate::block::Handle,
+    pub runs: Vec<(u64, u64)>,
+    pub skip: usize,
+    pub len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Started {
+    Done,
+    Flying,
+    Later,
 }
 
 pub trait FileSystem: Send {
@@ -100,6 +115,9 @@ pub trait FileSystem: Send {
     fn extents(&mut self, _ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
         Err(Error::Unsupported)
     }
+    fn extend(&mut self, _ino: Ino, _bytes: u64) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     fn unlink_kept(&mut self, _dir: Ino, _name: &str) -> Result<bool, Error> {
         Err(Error::Unsupported)
     }
@@ -108,6 +126,30 @@ pub trait FileSystem: Send {
     }
     fn replace(&mut self, _dir: Ino, _name: &str, _from: &str) -> Result<(), Error> {
         Err(Error::Unsupported)
+    }
+    fn block_map(&mut self, _ino: Ino, _offset: u64, _len: usize) -> Option<Map> {
+        None
+    }
+    fn verify(&mut self, _ino: Ino, _offset: u64, _data: &[u8]) -> bool {
+        true
+    }
+    fn settled(&mut self, _ino: Ino) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn ticket(&mut self, _ino: Ino) -> Option<u64> {
+        None
+    }
+    fn room(&mut self) -> Option<usize> {
+        None
+    }
+    fn durable(&mut self) -> Result<u64, Error> {
+        Ok(0)
+    }
+    fn start_sync(&mut self) -> Result<Started, Error> {
+        self.sync().map(|_| Started::Done)
+    }
+    fn queued(&mut self) -> Option<u64> {
+        None
     }
 }
 

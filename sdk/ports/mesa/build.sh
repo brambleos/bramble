@@ -32,7 +32,7 @@ bramble_mako_tools
 rm -rf "$work/mesa-$version"
 bramble_fetch "$work" "mesa-$version.tar.xz" "$sha256" "https://archive.mesa3d.org/mesa-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start mesa "$version"
 cd "$work/mesa-$version"
 bramble_lib_cxx

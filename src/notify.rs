@@ -209,7 +209,20 @@ pub fn valid(mask: u32) -> bool {
 
 pub struct Handle(u64);
 
+#[derive(Clone, Copy)]
+pub struct HandleRef(u64);
+
+impl HandleRef {
+    pub fn ready(&self) -> Option<bool> {
+        REGISTRY.lock().list.iter().find(|i| i.key == self.0).map(|i| !i.queue.is_empty())
+    }
+}
+
 impl Handle {
+    pub fn quick(&self) -> HandleRef {
+        HandleRef(self.0)
+    }
+
     pub fn new() -> Result<Handle, i64> {
         let mut r = REGISTRY.lock();
         if r.list.len() >= INSTANCES_MAX {

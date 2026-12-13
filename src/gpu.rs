@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::framebuffer::Framebuffer;
 use crate::mmio::Mmio;
@@ -11,6 +12,7 @@ static FB: SpinLock<Option<Framebuffer>> = SpinLock::new(None);
 static TEST_BUFFER: SpinLock<usize> = SpinLock::new(0);
 static ENGINE: SpinLock<Option<Engine>> = SpinLock::new(None);
 static REASON: SpinLock<&'static str> = SpinLock::new("the desktop has not started");
+static MADE: AtomicU64 = AtomicU64::new(0);
 
 const END: u32 = 1 << 31;
 const VALID: u32 = 1 << 30;
@@ -23,6 +25,7 @@ const PLANE_WORDS: u32 = 7 << 24;
 const ALPHA_FIXED: u32 = 1 << 30;
 const ALPHA_PREMULT: u32 = 1 << 29;
 const AREA_WORDS: usize = 320;
+const AREAS: usize = 3;
 const AREA_GAP: usize = 64;
 const FIRMWARE_MAX: usize = 128;
 const UNITY6: u32 = 1 << 15;
@@ -225,13 +228,13 @@ impl Hvs {
         out
     }
 
-    fn free_areas(&self) -> Option<[usize; 2]> {
+    fn free_areas(&self) -> Option<[usize; AREAS]> {
         let busy = self.busy();
-        let need = 2 * AREA_WORDS;
+        let need = AREAS * AREA_WORDS;
         let mut at = self.list_words().checked_sub(need)?;
         loop {
             if busy.iter().all(|&(s, n)| at + need + AREA_GAP <= s || at >= s + n + AREA_GAP) {
-                return Some([at, at + AREA_WORDS]);
+                return Some(core::array::from_fn(|i| at + i * AREA_WORDS));
             }
             at = at.checked_sub(AREA_GAP)?;
         }
@@ -340,6 +343,58 @@ fn format_name(f: u32) -> &'static str {
     }
 }
 
+#[cfg(not(feature = "gpu-sim"))]
+impl Hvs {
+    fn shows(&self, at: usize, ctl: u32, bus: u32) -> bool {
+        match self.kind {
+            Gen::Four => {
+                let ptr = self.word(at + if ctl & UNITY != 0 { 4 } else { 5 });
+                ptr & 0x3FFF_FFFF == bus & 0x3FFF_FFFF
+            }
+            Gen::Six => {
+                let p = at + if ctl & UNITY6 != 0 { 5 } else { 6 };
+                self.word(p) & 0xFF == 0 && self.word(p + 1) == bus
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "gpu-sim"))]
+pub fn output_of(fb: &Framebuffer) -> Option<(u32, u32)> {
+    let h = hvs()?;
+    if !h.running() {
+        return None;
+    }
+    let limit = h.list_words();
+    for x in 0..3 {
+        let c = h.channel(x);
+        if !(c.on && c.running) {
+            continue;
+        }
+        let mut at = h.active_list(x);
+        for _ in 0..WALK_MAX {
+            if at >= limit {
+                break;
+            }
+            let ctl = h.word(at);
+            let size = ((ctl >> 24) & 0x3F) as usize;
+            if ctl & END != 0 || size == 0 {
+                break;
+            }
+            if ctl & VALID != 0 && h.shows(at, ctl, fb.bus) {
+                return Some((c.width, c.height));
+            }
+            at += size;
+        }
+    }
+    None
+}
+
+#[cfg(feature = "gpu-sim")]
+pub fn output_of(_fb: &Framebuffer) -> Option<(u32, u32)> {
+    None
+}
+
 /// The display engine by name, or None on a board Bramble composites on the CPU.
 pub fn engine() -> Option<&'static str> {
     let h = hvs()?;
@@ -407,6 +462,11 @@ pub fn status(out: &mut String) -> bool {
     }
     if let Some(fb) = fb {
         out.push_str(&format!("framebuffer from the firmware: bus 0x{:08X} {}x{} pitch {}\n", fb.bus, fb.width, fb.height, fb.pitch));
+    }
+    if let Some(r) = crate::display::report() {
+        out.push_str(&r.line());
+        out.push('\n');
+        out.push_str(&r.details());
     }
     if active() {
         out.push_str("desktop: composited by the display engine\n");
@@ -476,7 +536,7 @@ pub fn test(out: &mut String, seconds: u64) -> bool {
     fill_test(buffer);
     clean(buffer, (TEST_SIZE * TEST_SIZE * 4) as usize);
     let (px, py) = ((e.width - TEST_SIZE as i32).max(0) / 2, (e.height - TEST_SIZE as i32).max(0) / 2);
-    let plane = Plane { addr: buffer, stride: (TEST_SIZE * 4) as usize, x: px, y: py, w: TEST_SIZE as i32, h: TEST_SIZE as i32, opaque: false };
+    let plane = Plane { addr: buffer, stride: (TEST_SIZE * 4) as usize, x: px, y: py, w: TEST_SIZE as i32, h: TEST_SIZE as i32, opaque: false, alpha: 255 };
     let firmware = e.firmware_planes;
     let start = e.hvs.frames(e.channel);
     let shown = e.show(&[plane], None).and_then(|_| e.settle());
@@ -490,10 +550,11 @@ pub fn test(out: &mut String, seconds: u64) -> bool {
     let back = e.restore().is_ok() && e.hvs.list(e.channel) == e.firmware_list;
     match shown {
         Ok(()) => out.push_str(&format!(
-            "gpu: showed a {TEST_SIZE}x{TEST_SIZE} plane at {px},{py} on channel {} for {seconds} s above the firmware's {firmware} plane(s) (lists at words {} and {}){}{}; {}\n",
+            "gpu: showed a {TEST_SIZE}x{TEST_SIZE} plane at {px},{py} on channel {} for {seconds} s above the firmware's {firmware} plane(s) (lists at words {}, {} and {}){}{}; {}\n",
             e.channel,
             e.areas[0],
             e.areas[1],
+            e.areas[2],
             if moved { "" } else { ", but the frame counter did not move" },
             if kept { "" } else { ", but the firmware changed the list meanwhile" },
             if underflow { "the display engine reported an underflow" } else { "no underflow" }
@@ -520,7 +581,7 @@ fn fill_test(buffer: usize) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Plane {
     pub addr: usize,
     pub stride: usize,
@@ -529,6 +590,7 @@ pub struct Plane {
     pub w: i32,
     pub h: i32,
     pub opaque: bool,
+    pub alpha: u8,
 }
 
 struct Engine {
@@ -539,21 +601,21 @@ struct Engine {
     firmware: Vec<u32>,
     firmware_planes: usize,
     firmware_list: u32,
-    areas: [usize; 2],
-    next: usize,
+    areas: [usize; AREAS],
+    made: [u64; AREAS],
+    cursors: [Option<Plane>; AREAS],
+    floor: u64,
     pending: Option<u32>,
+    since: u64,
     current: u32,
     alias: u32,
-    cursor: Option<CursorSlot>,
+    cursor: Option<Plane>,
     last: Vec<Plane>,
+    reserved: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Copy)]
-struct CursorSlot {
-    at: usize,
-    words: usize,
-    slot: usize,
-    upm: u32,
+fn upm_units(pitch: u32) -> u32 {
+    ((pitch + 62) / 32 * 32 * 2).div_ceil(UPM_UNIT)
 }
 
 impl Engine {
@@ -583,7 +645,7 @@ impl Engine {
         match self.hvs.kind {
             Gen::Four => out.extend_from_slice(&[
                 VALID | PLANE_WORDS | ORDER_ABGR | EXPAND_ROUND | UNITY | RGBA8888,
-                (0xFF << 24) | ((y0 as u32) << 12) | x0 as u32,
+                ((p.alpha as u32) << 24) | ((y0 as u32) << 12) | x0 as u32,
                 alpha | (((y1 - y0) as u32) << 16) | (x1 - x0) as u32,
                 CONTEXT,
                 self.alias | (addr as u32 & 0x3FFF_FFFF),
@@ -592,17 +654,20 @@ impl Engine {
             ]),
             Gen::Six => {
                 let pitch = p.stride as u32;
-                let units = ((pitch + 62) / 32 * 32 * 2).div_ceil(UPM_UNIT);
-                if *upm + units > UPM_END {
+                let units = upm_units(pitch);
+                let mut base = *upm;
+                while let Some(&(b, n)) = self.reserved.iter().find(|&&(b, n)| base < b + n && b < base + units) {
+                    base = b + n;
+                }
+                if base + units > UPM_END {
                     return Err("the display engine ran out of pixel memory");
                 }
-                let base = *upm;
-                *upm += units;
+                *upm = base + units;
                 let addr = addr as u64;
                 out.extend_from_slice(&[
                     VALID | PLANE6_WORDS | UNITY6 | ORDER6_ARGB | RGBA8888,
                     ((y0 as u32) << 16) | x0 as u32,
-                    alpha | (0xFFF << 4),
+                    alpha | ((p.alpha as u32 * 0xFFF / 255) << 4),
                     (((y1 - y0 - 1) as u32) << 16) | (x1 - x0 - 1) as u32,
                     CONTEXT,
                     ((addr >> 32) as u32 & 0xFF) | (base << 16) | ((HANDLE_FIRST + slot as u32) << 10),
@@ -614,56 +679,78 @@ impl Engine {
         Ok(())
     }
 
-    fn show(&mut self, planes: &[Plane], cursor: Option<Plane>) -> Result<(), &'static str> {
-        self.settle()?;
-        let mut words = self.firmware.clone();
+    fn latched(&mut self) -> bool {
+        match self.pending {
+            Some(at) if self.hvs.active_list(self.channel) as u32 == at => {
+                self.pending = None;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    fn live(&self) -> u64 {
+        let on = self.hvs.active_list(self.channel);
+        self.areas.iter().position(|&a| a == on).map_or(self.floor, |i| self.made[i])
+    }
+
+    fn spare(&self) -> usize {
+        let busy = [self.hvs.active_list(self.channel), self.hvs.list(self.channel) as usize];
+        (0..AREAS).find(|&i| !busy.contains(&self.areas[i])).unwrap_or(0)
+    }
+
+    fn show(&mut self, planes: &[Plane], cursor: Option<Plane>) -> Result<u64, &'static str> {
+        let covered = planes.iter().any(|p| p.opaque && p.alpha == 255 && p.x <= 0 && p.y <= 0 && p.x + p.w >= self.width && p.y + p.h >= self.height);
+        let mut words = if covered { Vec::new() } else { self.firmware.clone() };
         let mut upm = UPM_FIRST;
         let room = if cursor.is_some() { MAX_PLANES - 1 } else { MAX_PLANES };
         for (slot, p) in planes.iter().take(room).enumerate() {
             self.encode(p, slot, &mut upm, &mut words)?;
         }
-        let mut found = None;
         if let Some(c) = cursor {
-            let (start, base, slot) = (words.len(), upm, planes.len().min(room));
-            self.encode(&c, slot, &mut upm, &mut words)?;
-            if words.len() > start {
-                found = Some(CursorSlot { at: start, words: words.len() - start, slot, upm: base });
-            }
+            self.encode(&c, planes.len().min(room), &mut upm, &mut words)?;
         }
         words.push(END);
         if words.len() > AREA_WORDS {
             return Err("the display list is too long");
         }
-        let area = self.areas[self.next];
-        for (i, &w) in words.iter().enumerate() {
-            self.hvs.set_word(area + i, w);
+        if self.latched() {
+            self.since = timer::now();
         }
-        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        let i = self.spare();
+        let area = self.areas[i];
+        for (k, &w) in words.iter().enumerate() {
+            self.hvs.set_word(area + k, w);
+        }
+        crate::cpu::dsb_sy();
         self.hvs.set_list(self.channel, area as u32);
+        let seq = MADE.fetch_add(1, Ordering::AcqRel) + 1;
+        self.made[i] = seq;
+        self.cursors[i] = cursor;
         self.pending = Some(area as u32);
         self.current = area as u32;
-        self.next ^= 1;
-        self.cursor = found.map(|c| CursorSlot { at: area + c.at, ..c });
+        self.cursor = cursor;
         self.last = planes.to_vec();
-        Ok(())
+        Ok(seq)
     }
 
     fn move_cursor(&mut self, p: &Plane) -> bool {
-        let Some(c) = self.cursor else {
-            let last = core::mem::take(&mut self.last);
-            return self.show(&last, Some(*p)).is_ok();
-        };
-        let mut words = Vec::with_capacity(c.words);
-        let mut upm = c.upm;
-        if self.encode(p, c.slot, &mut upm, &mut words).is_err() || words.len() != c.words {
+        if self.cursor == Some(*p) {
             return false;
         }
-        for (i, &w) in words.iter().enumerate().skip(1) {
-            self.hvs.set_word(c.at + i, w);
+        let last = core::mem::take(&mut self.last);
+        let shown = self.show(&last, Some(*p)).is_ok();
+        if !shown {
+            self.last = last;
         }
-        self.hvs.set_word(c.at, words[0]);
-        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
-        true
+        shown
+    }
+
+    fn showing(&self, base: usize, len: usize) -> bool {
+        let on = self.hvs.active_list(self.channel);
+        let inside = |c: &Option<Plane>| c.is_some_and(|c| c.addr >= base && c.addr < base + len);
+        inside(&self.cursor) || self.areas.iter().position(|&a| a == on).is_some_and(|i| inside(&self.cursors[i]))
     }
 
     fn restore(&mut self) -> Result<(), &'static str> {
@@ -754,6 +841,16 @@ fn prepare() -> Result<Engine, &'static str> {
     }
     h.clear_underflow(x);
     let firmware_planes = if h.kind == Gen::Four { entries.len() } else { keep.len() };
+    let reserved = match h.kind {
+        Gen::Four => Vec::new(),
+        Gen::Six => keep
+            .iter()
+            .map(|&(at, _)| {
+                let p = if h.word(at) & UNITY6 != 0 { 5 } else { 6 };
+                (((h.word(at + p) >> 16) & 0x1FFF), upm_units(h.word(at + p + 2) & 0x1FFFF))
+            })
+            .collect(),
+    };
     Ok(Engine {
         hvs: h,
         channel: x,
@@ -763,18 +860,37 @@ fn prepare() -> Result<Engine, &'static str> {
         firmware_planes,
         firmware_list: list as u32,
         areas,
-        next: 0,
+        made: [0; AREAS],
+        cursors: [None; AREAS],
+        floor: MADE.load(Ordering::Acquire),
         pending: None,
+        since: 0,
         current: list as u32,
         alias: fb.bus & 0xC000_0000,
         cursor: None,
         last: Vec::new(),
+        reserved,
     })
 }
 
-pub fn show(planes: &[Plane]) -> Result<(), &'static str> {
+pub fn show(planes: &[Plane]) -> Result<u64, &'static str> {
     let cursor = crate::cursor::plane();
     ENGINE.lock().as_mut().ok_or("the display engine is off")?.show(planes, cursor)
+}
+
+pub fn live() -> Result<u64, &'static str> {
+    let mut g = ENGINE.lock();
+    let e = g.as_mut().ok_or("the display engine is off")?;
+    e.latched();
+    Ok(e.live())
+}
+
+pub fn made() -> u64 {
+    MADE.load(Ordering::Acquire)
+}
+
+pub fn showing_cursor(base: usize, len: usize) -> bool {
+    ENGINE.lock().as_ref().is_some_and(|e| e.showing(base, len))
 }
 
 pub fn move_cursor(plane: Option<Plane>, from: Option<crate::gfx::Rect>) {
@@ -797,13 +913,30 @@ pub fn wait() -> Result<(), &'static str> {
 }
 
 pub fn health() -> Result<(), &'static str> {
-    let g = ENGINE.lock();
-    let e = g.as_ref().ok_or("the display engine is off")?;
-    if e.hvs.list(e.channel) != e.current {
+    let r = check();
+    if let Err(why) = r {
+        *REASON.lock() = why;
+    }
+    r
+}
+
+fn check() -> Result<(), &'static str> {
+    let mut g = ENGINE.lock();
+    let e = g.as_mut().ok_or("the display engine is off")?;
+    let now = e.hvs.list(e.channel);
+    if now != e.current {
+        if !e.areas.iter().any(|&a| a as u32 == now) {
+            e.firmware_list = now;
+            e.current = now;
+            e.pending = None;
+        }
         return Err("the firmware changed the display list");
     }
     if e.hvs.underflow(e.channel) {
         return Err("the display engine could not keep up (underflow)");
+    }
+    if !e.latched() && timer::ticks_to_us(timer::now().saturating_sub(e.since)) > LATCH_US {
+        return Err("the display engine did not take the new display list");
     }
     Ok(())
 }
@@ -835,6 +968,11 @@ pub fn clean(addr: usize, len: usize) {
 }
 
 #[cfg(feature = "gpu-sim")]
+pub fn sim_summary() -> String {
+    sim::summary()
+}
+
+#[cfg(feature = "gpu-sim")]
 pub fn scanout(rects: &[crate::gfx::Rect]) {
     if let Some(fb) = *FB.lock() {
         sim::scanout(&fb, rects);
@@ -843,6 +981,8 @@ pub fn scanout(rects: &[crate::gfx::Rect]) {
 
 #[cfg(feature = "gpu-sim")]
 mod sim {
+    use alloc::format;
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -850,6 +990,11 @@ mod sim {
     use crate::framebuffer::Framebuffer;
     use crate::gfx::{Rect, blend};
     use crate::sync::SpinLock;
+    use crate::timer;
+
+    const REFRESH_US: u64 = 16_667;
+    const REPORTS: u32 = 20;
+    const SUM_PIXELS: usize = 1920 * 1080;
 
     struct Sim {
         dlist: Vec<u32>,
@@ -860,8 +1005,24 @@ mod sim {
         height: u32,
         base: Vec<u32>,
         warned: bool,
+        vsync: u64,
+        seen: Seen,
+        watched: u64,
+        crowded: u64,
+        checks: u64,
+        listed: u64,
+        changes: u64,
+        reports: u32,
     }
 
+    #[derive(Default)]
+    struct Seen {
+        at: usize,
+        words: Vec<u32>,
+        planes: Vec<(Layer, u64)>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
     struct Layer {
         addr: usize,
         pitch: usize,
@@ -870,6 +1031,7 @@ mod sim {
         w: i32,
         h: i32,
         opaque: bool,
+        alpha: u32,
         swap: bool,
     }
 
@@ -892,24 +1054,55 @@ mod sim {
                 fb.pitch,
                 END,
             ]);
-            *g = Some(Sim { dlist, list: [0; 3], active: [0; 3], frames: 0, width: fb.width, height: fb.height, base, warned: false });
+            *g = Some(Sim {
+                dlist,
+                list: [0; 3],
+                active: [0; 3],
+                frames: 0,
+                width: fb.width,
+                height: fb.height,
+                base,
+                warned: false,
+                vsync: 0,
+                seen: Seen::default(),
+                watched: 0,
+                crowded: 0,
+                checks: 0,
+                listed: 0,
+                changes: 0,
+                reports: 0,
+            });
         }
         true
     }
 
-    pub fn read(offset: usize) -> u32 {
-        let g = SIM.lock();
-        let Some(s) = g.as_ref() else { return 0 };
-        match offset {
-            0x0 => 1 << 31,
-            0x20 | 0x24 | 0x28 => s.list[(offset - 0x20) / 4],
-            0x30 | 0x34 | 0x38 => s.active[(offset - 0x30) / 4],
-            0x40 => (1 << 31) | (s.width << 12) | s.height,
-            0x48 => 2 << 30,
-            0x58 => (s.frames & 0x3F) << 18,
-            0x2000..0x6000 => s.dlist[(offset - 0x2000) / 4],
-            _ => 0,
+    fn say(lines: Vec<String>) {
+        for l in lines {
+            crate::println!("{l}");
         }
+    }
+
+    pub fn read(offset: usize) -> u32 {
+        let mut said = Vec::new();
+        let v = {
+            let mut g = SIM.lock();
+            let Some(s) = g.as_mut() else { return 0 };
+            if matches!(offset, 0x30 | 0x34 | 0x38 | 0x58) {
+                tick(s, &mut said);
+            }
+            match offset {
+                0x0 => 1 << 31,
+                0x20 | 0x24 | 0x28 => s.list[(offset - 0x20) / 4],
+                0x30 | 0x34 | 0x38 => s.active[(offset - 0x30) / 4],
+                0x40 => (1 << 31) | (s.width << 12) | s.height,
+                0x48 => 2 << 30,
+                0x58 => (s.frames & 0x3F) << 18,
+                0x2000..0x6000 => s.dlist[(offset - 0x2000) / 4],
+                _ => 0,
+            }
+        };
+        say(said);
+        v
     }
 
     pub fn write(offset: usize, value: u32) {
@@ -923,23 +1116,148 @@ mod sim {
     }
 
     pub fn latch() {
+        let mut said = Vec::new();
         if let Some(s) = SIM.lock().as_mut() {
-            s.active = s.list;
-            s.frames = s.frames.wrapping_add(1);
+            tick(s, &mut said);
         }
+        say(said);
+    }
+
+    fn tick(s: &mut Sim, said: &mut Vec<String>) {
+        let now = timer::now();
+        if now < s.vsync {
+            return;
+        }
+        let period = timer::us_to_ticks(REFRESH_US).max(1);
+        let n = if s.vsync == 0 { 1 } else { (now - s.vsync) / period + 1 };
+        s.vsync = if s.vsync == 0 { now + period } else { s.vsync + n * period };
+        s.frames = s.frames.wrapping_add(n as u32);
+        let now_sums = check(s, said);
+        s.active = s.list;
+        watch(s, &now_sums, said);
+    }
+
+    fn sum(l: &Layer) -> u64 {
+        let (mut a, mut b) = ([0u64; 4], [0u64; 4]);
+        let step = (l.w.max(0) as usize * l.h.max(0) as usize).div_ceil(SUM_PIXELS).max(1);
+        for y in (0..l.h.max(0) as usize).step_by(step) {
+            let at = (l.addr + y * l.pitch) as *const u64;
+            let w = l.w.max(0) as usize;
+            for i in 0..w / 8 {
+                for k in 0..4 {
+                    let v = unsafe { at.add(4 * i + k).read_unaligned() };
+                    a[k] = a[k].wrapping_add(v ^ 1);
+                    b[k] = b[k].wrapping_add(a[k]);
+                }
+            }
+            let tail = unsafe { core::slice::from_raw_parts((l.addr + y * l.pitch) as *const u32, w) };
+            for (k, &v) in tail[w / 8 * 8..].iter().enumerate() {
+                a[k % 4] = a[k % 4].wrapping_add(v as u64 + 1);
+                b[k % 4] = b[k % 4].wrapping_add(a[k % 4]);
+            }
+            for v in &mut b {
+                *v = v.rotate_left(7) ^ y as u64;
+            }
+        }
+        (0..4).fold(0u64, |h, k| (h ^ a[k] ^ b[k].rotate_left(32)).rotate_left(13))
+    }
+
+    fn check(s: &mut Sim, said: &mut Vec<String>) -> Vec<(Layer, u64)> {
+        let seen = core::mem::take(&mut s.seen);
+        if seen.planes.is_empty() && seen.words.is_empty() {
+            return Vec::new();
+        }
+        s.watched += 1;
+        if seen.planes.len() >= 4 {
+            s.crowded += 1;
+        }
+        let mut bad = Vec::new();
+        if let Some(i) = (0..seen.words.len()).find(|&i| s.dlist.get(seen.at + i) != Some(&seen.words[i])) {
+            s.listed += 1;
+            bad.push(format!(
+                "gpu: sim flicker: display list word {} changed from {:08X} to {:08X} while the display engine was reading it",
+                seen.at + i,
+                seen.words[i],
+                s.dlist.get(seen.at + i).copied().unwrap_or(0)
+            ));
+        }
+        let mut now = Vec::with_capacity(seen.planes.len());
+        for &(l, was) in &seen.planes {
+            let got = sum(&l);
+            s.checks += 1;
+            if got != was {
+                bad.push(format!("gpu: sim flicker: the plane at {},{} size {}x{} (memory 0x{:X}) changed while the display engine showed it", l.x, l.y, l.w, l.h, l.addr));
+            }
+            now.push((l, got));
+        }
+        s.changes += bad.len() as u64;
+        for line in bad {
+            if s.reports < REPORTS {
+                s.reports += 1;
+                said.push(line);
+            }
+        }
+        now
+    }
+
+    fn watch(s: &mut Sim, known: &[(Layer, u64)], said: &mut Vec<String>) {
+        let at = s.active[0] as usize;
+        let base = s.base.as_ptr() as usize & 0x3FFF_FFFF;
+        let layers = layers(s, at, said);
+        let mut end = at;
+        while end < s.dlist.len() {
+            let ctl = s.dlist[end];
+            let size = ((ctl >> 24) & 0x3F) as usize;
+            if ctl & END != 0 || size == 0 {
+                break;
+            }
+            end += size;
+        }
+        let words = s.dlist[at..(end + 1).min(s.dlist.len())].to_vec();
+        let planes = layers
+            .into_iter()
+            .filter(|l| l.addr != base)
+            .map(|l| {
+                let v = known.iter().find(|k| k.0 == l).map_or_else(|| sum(&l), |k| k.1);
+                (l, v)
+            })
+            .collect();
+        s.seen = Seen { at, words, planes };
     }
 
     pub fn base() -> Option<usize> {
         SIM.lock().as_ref().map(|s| s.base.as_ptr() as usize)
     }
 
+    pub fn summary() -> String {
+        let g = SIM.lock();
+        let Some(s) = g.as_ref() else { return String::new() };
+        format!(
+            "display engine sim: {} frames watched, {} with 4 or more planes, {} plane checks, {} changes on screen ({} to the display list, {} to plane pictures)\n",
+            s.watched,
+            s.crowded,
+            s.checks,
+            s.changes,
+            s.listed,
+            s.changes - s.listed
+        )
+    }
+
     fn swap(p: u32) -> u32 {
         (p & 0xFF00_FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16)
     }
 
-    fn layers(s: &mut Sim) -> Vec<Layer> {
+    fn fade(d: u32, v: u32, a: u32) -> u32 {
+        let ch = |s: u32| {
+            let (x, y) = ((v >> s) & 0xFF, (d >> s) & 0xFF);
+            ((x * a + y * (255 - a) + 127) / 255) << s
+        };
+        0xFF00_0000 | ch(16) | ch(8) | ch(0)
+    }
+
+    fn layers(s: &mut Sim, start: usize, said: &mut Vec<String>) -> Vec<Layer> {
         let mut out = Vec::new();
-        let mut at = s.active[0] as usize;
+        let mut at = start;
         while at + 7 <= s.dlist.len() {
             let ctl = s.dlist[at];
             if ctl & END != 0 {
@@ -954,13 +1272,12 @@ mod sim {
                 && ctl & UNITY != 0
                 && ctl & 0xF == RGBA8888
                 && (order == 2 || order == 3)
-                && pos0 >> 24 == 0xFF
-                && (mode == 1 || (mode == 0 && pos2 & ALPHA_PREMULT != 0))
+                && (mode == 1 || (mode == 0 && pos2 & ALPHA_PREMULT != 0 && pos0 >> 24 == 0xFF))
                 && pitch & !0xFFFF == 0;
             if !fine {
                 if !s.warned {
                     s.warned = true;
-                    crate::println!("gpu: sim cannot show the display list entry at word {at}: {:08X} {:08X} {:08X}", ctl, pos0, pos2);
+                    said.push(format!("gpu: sim cannot show the display list entry at word {at}: {:08X} {:08X} {:08X}", ctl, pos0, pos2));
                 }
                 if size == 0 {
                     break;
@@ -976,6 +1293,7 @@ mod sim {
                 w: (pos2 & 0xFFF) as i32,
                 h: ((pos2 >> 16) & 0xFFF) as i32,
                 opaque: pos2 & ALPHA_FIXED != 0,
+                alpha: pos0 >> 24,
                 swap: order == 2,
             });
             at += size;
@@ -985,36 +1303,71 @@ mod sim {
 
     pub fn scanout(fb: &Framebuffer, rects: &[Rect]) {
         latch();
-        let mut g = SIM.lock();
-        let Some(s) = g.as_mut() else { return };
-        let layers = layers(s);
-        let screen = Rect::new(0, 0, s.width as i32, s.height as i32);
-        let mut row: Vec<u32> = Vec::new();
-        for r in rects {
-            let r = r.intersect(&screen);
-            if r.is_empty() {
-                continue;
+        let mut said = Vec::new();
+        let (layers, jobs) = {
+            let mut g = SIM.lock();
+            let Some(s) = g.as_mut() else { return };
+            let newest = s.list[0] as usize;
+            let layers = layers(s, newest, &mut said);
+            let screen = Rect::new(0, 0, s.width as i32, s.height as i32);
+            let mut list: Vec<Rect> = rects.iter().map(|r| r.intersect(&screen)).filter(|r| !r.is_empty()).collect();
+            list.sort_unstable_by_key(|r| (r.y, r.x, r.w, r.h));
+            list.dedup();
+            if list.contains(&screen) {
+                list = vec![screen];
             }
-            row.resize(r.w as usize, 0);
-            for y in r.y..r.bottom() {
+            let jobs: Vec<Rect> = list
+                .iter()
+                .flat_map(|r| {
+                    let n = r.h.clamp(1, 16);
+                    (0..n).map(move |k| {
+                        let (y0, y1) = (r.y + r.h * k / n, r.y + r.h * (k + 1) / n);
+                        Rect::new(r.x, y0, r.w, y1 - y0)
+                    })
+                })
+                .filter(|r| !r.is_empty())
+                .collect();
+            (layers, jobs)
+        };
+        let fb = *fb;
+        crate::smp::parallel(jobs.len(), &|i| rows(&fb, &layers, jobs[i]));
+        say(said);
+    }
+
+    fn rows(fb: &Framebuffer, layers: &[Layer], r: Rect) {
+        let mut row = vec![0u32; r.w as usize];
+        for y in r.y..r.bottom() {
+            let covers = |l: &Layer| l.opaque && l.alpha == 255 && y >= l.y && y < l.y + l.h && l.x <= r.x && l.x + l.w >= r.right();
+            let first = layers.iter().rposition(covers);
+            if first.is_none() {
                 row.fill(0xFF00_0000);
-                for l in &layers {
-                    if y < l.y || y >= l.y + l.h {
-                        continue;
-                    }
-                    let (x0, x1) = (r.x.max(l.x), r.right().min(l.x + l.w));
-                    let line = l.addr + (y - l.y) as usize * l.pitch;
-                    for x in x0..x1 {
-                        let v = unsafe { ((line + (x - l.x) as usize * 4) as *const u32).read_volatile() };
-                        let v = if l.swap { swap(v) } else { v };
-                        let d = &mut row[(x - r.x) as usize];
-                        *d = if l.opaque { v | 0xFF00_0000 } else { blend(*d, v) };
+            }
+            for l in &layers[first.unwrap_or(0)..] {
+                let (x0, x1) = (r.x.max(l.x), r.right().min(l.x + l.w));
+                if y < l.y || y >= l.y + l.h || x0 >= x1 {
+                    continue;
+                }
+                let at = l.addr + (y - l.y) as usize * l.pitch + (x0 - l.x) as usize * 4;
+                let src = unsafe { core::slice::from_raw_parts(at as *const u32, (x1 - x0) as usize) };
+                let dst = &mut row[(x0 - r.x) as usize..(x1 - r.x) as usize];
+                match (l.opaque, l.alpha, l.swap) {
+                    (true, 255, false) => dst.iter_mut().zip(src).for_each(|(d, &v)| *d = v | 0xFF00_0000),
+                    (true, 255, true) => dst.iter_mut().zip(src).for_each(|(d, &v)| *d = swap(v) | 0xFF00_0000),
+                    _ => {
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            let v = if l.swap { swap(v) } else { v };
+                            *d = if l.opaque { fade(*d, v, l.alpha) } else { blend(*d, v) };
+                        }
                     }
                 }
-                let dst = (fb.base + y as usize * fb.pitch as usize + r.x as usize * 4) as *mut u32;
+            }
+            let out = (fb.base + y as usize * fb.pitch as usize + r.x as usize * 4) as *mut u32;
+            if fb.swap_rb {
                 for (i, &v) in row.iter().enumerate() {
-                    unsafe { dst.add(i).write_volatile(if fb.swap_rb { swap(v) } else { v }) };
+                    unsafe { out.add(i).write_volatile(swap(v)) };
                 }
+            } else {
+                unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
             }
         }
     }

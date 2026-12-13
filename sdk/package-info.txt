@@ -1,9 +1,9 @@
-# NAME<TAB>CATEGORY<TAB>LICENCE, for the signed package details (meta) beside the index; the Packages app groups Discover by category
+# NAME<TAB>CATEGORY<TAB>LICENCE[<TAB>NEEDS], for the signed package details (meta) beside the index; the Packages app groups Discover by category; NEEDS lists the packages an app needs (files packages carry --depends instead), and pkg installs them with the app
 bterm	Apps	Part of Bramble
 bedit	Editors	Part of Bramble
 bview	Apps	Part of Bramble
 notes	Apps	Part of Bramble
-archive	Archives	Part of Bramble
+archive	Archives	Part of Bramble	bsdunzip,bsdtar
 nano	Editors	GPL-3.0-or-later
 zip	Archives	Info-ZIP
 unzip	Archives	Info-ZIP
@@ -49,4 +49,20 @@ netcat	Network	BSD-3-Clause AND BSD-2-Clause
 drill	Network	BSD-3-Clause
 iperf3	Network	BSD-3-Clause AND MIT
 curl	Network	curl AND MPL-2.0
+openssh	Network	SSH-OpenSSH AND BSD-2-Clause AND BSD-3-Clause AND ISC AND Apache-2.0 AND Zlib
+rsync	Network	GPL-3.0-or-later
+autossh	Network	BSD-style (autossh)
+sshpass	Network	GPL-2.0-or-later
 git	Developer tools	GPL-2.0-only
+webkit-libs	Libraries	LGPL-2.1-or-later AND GPL-3.0 WITH GCC-exception-3.1 AND MIT AND BSD AND more
+icu	Libraries	Unicode-3.0
+wpewebkit	Libraries	LGPL-2.1-only AND BSD-2-Clause AND BSD-3-Clause
+cog-libs	Libraries	MIT
+cog	Network	MIT	cog-libs,wpewebkit,webkit-libs,icu,web-fonts
+web-fonts	Fonts	OFL-1.1 AND Bitstream-Vera
+browser	Network	MIT
+nginx	Servers	BSD-2-Clause AND BSD-3-Clause WITH PCRE2-exception AND Apache-2.0 AND Zlib
+node	Developer tools	MIT AND Artistic-2.0
+player	Apps	Part of Bramble; ffmpeg (LGPL-2.1-or-later), dav1d (BSD-2-Clause), zlib (Zlib)
+vlc-bin	Apps	GPL-2.0-or-later; links LGPL-2.1-or-later and permissive libraries
+vlc	Apps	Part of Bramble; starts VLC (GPL-2.0-or-later) from vlc-bin	vlc-bin

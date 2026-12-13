@@ -6,6 +6,7 @@ sha256=de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 . "$dir/../net.sh"
 
 work=$(bramble_abs "$1")
@@ -20,9 +21,9 @@ rm -rf "$src"
 bramble_fetch "$work" "iperf-$version.tar.gz" "$sha256" \
     "https://downloads.es.net/pub/iperf/iperf-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static-bin --without-openssl \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static-bin --without-openssl \
     --without-sctp >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j8 >make.log 2>&1 || { tail -40 make.log; exit 1; }
 

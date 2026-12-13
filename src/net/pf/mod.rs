@@ -175,7 +175,7 @@ pub fn load_config() {
 }
 
 fn start() -> bool {
-    let conns = NET.lock().tcp.connections();
+    let conns = NET.read().tcp.connections();
     let now = now_ms();
     let changed = with(|f| {
         let changed = f.enable(now);

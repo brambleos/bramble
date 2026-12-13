@@ -61,6 +61,12 @@ mod board {
         let mut request = mailbox::Request::new();
         let at = request.tag(tag, values, words);
         request.send().ok()?;
+        #[cfg(feature = "pi3")]
+        if request.answered(at).is_none() {
+            request = mailbox::Request::new();
+            request.tag(tag, values, words);
+            request.send_uncached().ok()?;
+        }
         let mut out = [0; 6];
         for (i, v) in out.iter_mut().enumerate().take(words) {
             *v = request.value(at, i)?;

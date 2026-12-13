@@ -152,7 +152,7 @@ impl Viewer {
 
     pub fn draw(&mut self, s: &mut Surface, m: &M) {
         let b = s.bounds();
-        let area = Rect::new(0, m.title_h, b.w, b.h - m.title_h);
+        let area = b;
         self.view_h = area.h;
         match &mut self.content {
             Content::Text(lines) => {
@@ -179,7 +179,7 @@ impl Viewer {
                 }
             }
             Content::Image { full, fitted } => {
-                s.fill(b, rgb(38, 38, 40));
+                s.fill(b, if theme::get().dark { rgb(38, 38, 40) } else { theme::get().window });
                 let (fw, fh) = (full.w as f32, full.h as f32);
                 let k = (area.w as f32 / fw).min(area.h as f32 / fh).min(1.0);
                 let (w, h) = (((fw * k) as i32).max(1), ((fh * k) as i32).max(1));
@@ -191,8 +191,8 @@ impl Viewer {
                 }
             }
             Content::Loading => {
-                s.fill(b, rgb(38, 38, 40));
-                draw_centered(s, b.w / 2, area.y + area.h / 2, Face::Regular, m.font, "Loading…", rgb(170, 170, 176), area);
+                s.fill(b, if theme::get().dark { rgb(38, 38, 40) } else { theme::get().window });
+                draw_centered(s, b.w / 2, area.y + area.h / 2, Face::Regular, m.font, "Loading…", theme::get().dim, area);
             }
             Content::Failed(msg) => {
                 s.fill(b, theme::get().window);

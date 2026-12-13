@@ -1,0 +1,14 @@
+# NAME<TAB>CATEGORY<TAB>LICENCE[<TAB>NEEDS] for the local repository of Debian packages (make debian-repo)
+debian-base-1	Libraries	Debian 13, see its .sources
+debian-base-2	Libraries	Debian 13, see its .sources
+debian-base-3	Libraries	Debian 13, see its .sources
+debian-base-4	Libraries	Debian 13, see its .sources
+debian-base	Libraries	Debian 13, see its .sources
+debian-gtk-1	Libraries	Debian 13, see its .sources
+debian-gtk-2	Libraries	Debian 13, see its .sources
+debian-gtk	Libraries	Debian 13, see its .sources
+debian-firefox-1	Libraries	Debian 13, see its .sources
+debian-firefox-2	Libraries	Debian 13, see its .sources
+debian-firefox-3	Libraries	Debian 13, see its .sources
+debian-firefox	Network	MPL-2.0 and Debian 13, see its .sources
+firefox	Network	MPL-2.0	debian-firefox

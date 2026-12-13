@@ -54,6 +54,16 @@ fn sniff(d: &[u8]) -> Option<Format> {
     }
 }
 
+pub fn preview(data: &[u8], want_w: u32, want_h: u32) -> Option<Image> {
+    let (small, orient) = jpeg::exif_preview(data)?;
+    let (w, h) = jpeg::probe(small)?;
+    if w.max(h) < want_w.max(want_h) {
+        return None;
+    }
+    let img = jpeg::decode(small, 0, 0).ok()?;
+    Some(jpeg::reorient(img, orient))
+}
+
 pub fn probe(data: &[u8]) -> Option<(Format, u32, u32)> {
     let f = sniff(data)?;
     let (w, h) = match f {

@@ -8,6 +8,7 @@ event_version=2.1.13-stable
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -35,9 +36,9 @@ rm -rf "$src"
 bramble_fetch "$work" "tmux-$version.tar.gz" "$sha256" "https://github.com/tmux/tmux/releases/download/$version/tmux-$version.tar.gz"
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-./configure --host=aarch64-linux-musl --prefix=/usr --enable-static --disable-utf8proc --disable-systemd \
+./configure --host=$PORT_HOST --prefix=/usr --enable-static --disable-utf8proc --disable-systemd \
     --disable-cgroups --disable-sixel --disable-jemalloc \
     LIBEVENT_CFLAGS="-I$event/include" LIBEVENT_LIBS="-L$event/lib -levent_core" \
     LIBEVENT_CORE_CFLAGS="-I$event/include" LIBEVENT_CORE_LIBS="-L$event/lib -levent_core" \
@@ -46,6 +47,6 @@ cd "$src"
     CPPFLAGS="-I$event/include -I$curses/include" LDFLAGS="-L$event/lib -L$curses/lib -Wl,--strip-all" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j8 >make.log 2>&1 || { tail -40 make.log; exit 1; }
-file tmux | grep -q "ARM aarch64" || { echo "!! tmux is not an aarch64 binary" >&2; exit 1; }
+file tmux | grep -q "$PORT_FILE_ARCH" || { echo "!! tmux is not an $PORT_ARCH binary" >&2; exit 1; }
 pack_tmux
 echo "$stamp" > "$work/tmux.built"

@@ -143,3 +143,23 @@ If the adapter line is missing, run `lsusb` and report the lines for 0424.
 4. Open System Information → Network and Settings → Network: Ethernet (eth0) connected, with its speed.
 5. Fallback: with Wi-Fi joined too, run `ping -c 30 1.1.1.1` and pull the cable halfway through. Expect `eth0: link down`, a few lost pings, then replies over `wlan0`; `ip route` shows only the `wlan0` default. Plug it back in: `eth0: link up`, DHCP again, and `ip route` shows `eth0` first.
 6. An SSH session opened to the Wi-Fi address before the cable went in should stay open throughout.
+
+### The Wyse 5070: RTL8111 as a PCI function
+
+`src/net/rtl8111/pci.rs` finds the NIC by vendor and device id (10EC:8168),
+enables BAR2 - BAR0 is the I/O window and is left alone - with memory decode
+and bus mastering on, I/O decode off and INTx disabled, and programs its
+interrupt: MSI-X when the function has it, MSI otherwise. The RTL8111 exposes
+MSI-X, so it gets one entry and one message from the caller's `pci::Message`.
+
+`Window` is the driver's `Regs` over BAR2 with volatile accesses at BAR +
+offset. `PoolDma` is the driver's `Dma` over the caller's page allocator, with
+physical equal to virtual on the identity map; `fence` is a `SeqCst` compiler
+fence, since the volatile MMIO store that rings the doorbell already orders on
+x86 and what is needed is that the descriptor stores are not moved past it.
+
+`tools/pcifront-host` checks the front end against a fake config space: it picks
+the 8168 and not an 8139 in the same bus, it reads BAR2 and refuses BAR0, the
+command register ends memory and bus master on with I/O and INTx off, MSI-X is
+preferred over MSI, and a function with neither capability is refused rather
+than brought up without an interrupt.

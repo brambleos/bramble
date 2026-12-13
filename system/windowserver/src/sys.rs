@@ -10,8 +10,14 @@ pub const WS_INPUT: u64 = 1053;
 pub const WS_LOGIN: u64 = 1054;
 pub const WS_RELAY: u64 = 1055;
 pub const WS_PICTURE: u64 = 1056;
+#[cfg(target_arch = "aarch64")]
 const SYS_FUTEX: u64 = 98;
+#[cfg(target_arch = "x86_64")]
+const SYS_FUTEX: u64 = 202;
+#[cfg(target_arch = "aarch64")]
 const SYS_MUNMAP: u64 = 215;
+#[cfg(target_arch = "x86_64")]
+const SYS_MUNMAP: u64 = 11;
 
 pub const H_HELLO: u64 = 0;
 pub const H_LOG: u64 = 1;
@@ -30,8 +36,10 @@ pub const D_PLANES: u64 = 3;
 pub const D_ENGINE: u64 = 4;
 pub const D_REASON: u64 = 5;
 pub const D_SIM_CHECK: u64 = 6;
+pub const D_LIVE: u64 = 7;
 
 pub const C_IMAGE: u64 = 0;
+pub const C_SHOW: u64 = 1;
 pub const C_GAIN: u64 = 3;
 
 pub const L_ACCOUNTS: u64 = 0;
@@ -39,6 +47,10 @@ pub const L_CHECK: u64 = 1;
 pub const L_LOGOUT: u64 = 2;
 pub const L_USER: u64 = 3;
 pub const L_WAIT: u64 = 4;
+pub const L_KIOSK: u64 = 5;
+pub const L_AUTO: u64 = 6;
+pub const L_ESCAPE: u64 = 7;
+pub const L_UNLOCK: u64 = 8;
 
 pub const R_TAKE: u64 = 0;
 pub const R_EVENT: u64 = 1;
@@ -63,6 +75,7 @@ static BELL: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static QEMU: AtomicBool = AtomicBool::new(false);
 static SIM: AtomicBool = AtomicBool::new(false);
+static SPLASH: AtomicBool = AtomicBool::new(false);
 
 pub struct Info {
     pub values: BTreeMap<String, String>,
@@ -95,6 +108,7 @@ pub fn hello() -> Result<Info, i64> {
     let info = Info { values };
     QEMU.store(info.get("qemu") == "1", Ordering::Relaxed);
     SIM.store(info.get("sim") == "1", Ordering::Relaxed);
+    SPLASH.store(info.get("splash") == "1", Ordering::Relaxed);
     Ok(info)
 }
 
@@ -104,6 +118,10 @@ pub fn qemu() -> bool {
 
 pub fn sim() -> bool {
     SIM.load(Ordering::Relaxed)
+}
+
+pub fn splash() -> bool {
+    SPLASH.load(Ordering::Relaxed)
 }
 
 fn ring_seq() -> u64 {
@@ -131,6 +149,13 @@ pub fn wait_until(deadline_us: u64) {
     let us = (deadline_us - now).min(1_000_000);
     let ts = [(us / 1_000_000) as i64, ((us % 1_000_000) * 1000) as i64];
     syscall6(SYS_FUTEX, at, 0, seq, ts.as_ptr() as u64, 0, 0);
+}
+
+pub fn ring() {
+    let at = BELL.load(Ordering::Acquire);
+    if at != 0 {
+        syscall6(SYS_FUTEX, at, 1, i32::MAX as u64, 0, 0, 0);
+    }
 }
 
 pub fn log(text: &str) {

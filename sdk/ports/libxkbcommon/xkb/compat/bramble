@@ -1,0 +1,3 @@
+default xkb_compatibility "bramble" {
+	interpret Any + AnyOf(all) { action = SetMods(modifiers = modMapMods, clearLocks); };
+};

@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::{crypt, ed25519, exception, heap, mmu, println, sha512, timer};
+use crate::{cpu, crypt, ed25519, exception, heap, mmu, println, sha512, timer};
 
 const TICK_HZ: u64 = 1000;
 const TICKS_TO_COUNT: u64 = 100;
@@ -130,7 +130,7 @@ fn protection() -> Result<(), &'static str> {
 
 fn breakpoint() -> Result<(), &'static str> {
     let before = exception::breakpoints();
-    unsafe { core::arch::asm!("brk #0x42") };
+    cpu::breakpoint();
     if exception::breakpoints() == before + 1 { Ok(()) } else { Err("breakpoint was not handled") }
 }
 

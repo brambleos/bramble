@@ -1,0 +1,5 @@
+default xkb_keycodes "bramble" {
+	minimum = 8;
+	maximum = 255;
+	<ESC> = 9;
+};

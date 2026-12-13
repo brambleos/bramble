@@ -20,6 +20,7 @@ unzip_sha256=036d96991646d0449ed0aa952e4fbe21b476ce994abc276e49d30e686708bd37
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -29,7 +30,7 @@ zip_src=$work/zip30
 unzip_src=$work/unzip60
 bramble_stamp "$work" zip "$0" "$out/zip.app" "$out/unzip.app"
 
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 
 # -DNO_LCHMOD keeps unzip off lchmod(), which musl only grew recently; -DDATE_FORMAT=DF_YMD is the
 # ISO-ish order Bramble's own desktop shows. bzip2 members are not compiled in either way, so no
@@ -46,7 +47,7 @@ make -f unix/Makefile -B zips CC="$CC" CPP="$CC -E" CFLAGS="-std=gnu89 $flags" \
     LFLAGS1="$link" LFLAGS2="" OBJA="" OCRCU8="crc32_.o" OCRCTB="" \
     BINDIR=/usr MANDIR=man >"$work/zip-build.log" 2>&1 \
     || { tail -40 "$work/zip-build.log"; exit 1; }
-file zip | grep -q "ARM aarch64" || { echo "!! zip is not an aarch64 binary" >&2; exit 1; }
+file zip | grep -q "$PORT_FILE_ARCH" || { echo "!! zip is not an $PORT_ARCH binary" >&2; exit 1; }
 
 bramble_fetch "$work" unzip60.tar.gz "$unzip_sha256" \
     https://distfiles.macports.org/unzip/unzip60.tar.gz \
@@ -57,7 +58,7 @@ make -f unix/Makefile -B unzips CC="$CC" LOCAL_UNZIP="-std=gnu89 $unzip_flags" \
     CFLAGS="-std=gnu89 $unzip_flags" LF2="$link" LFLAGS1="" D_USE_BZ2= L_BZ2= \
     prefix=/usr MANDIR=man >"$work/unzip-build.log" 2>&1 \
     || { tail -40 "$work/unzip-build.log"; exit 1; }
-file unzip | grep -q "ARM aarch64" || { echo "!! unzip is not an aarch64 binary" >&2; exit 1; }
+file unzip | grep -q "$PORT_FILE_ARCH" || { echo "!! unzip is not an $PORT_ARCH binary" >&2; exit 1; }
 
 "$pack" "$zip_src/zip" "$out/zip.app" --name zip --version "$zip_version" \
     --permissions home,drives --launchpad no --stack 2M

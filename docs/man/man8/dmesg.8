@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 10, 2026
 .Dt DMESG 8
 .Os
 .Sh NAME
@@ -9,9 +9,21 @@
 .Sh DESCRIPTION
 .Nm
 prints the messages the kernel has written since it started, as far back as its
-log buffer keeps them.
+64 KiB log buffer keeps them.
+Each line starts with the time since the kernel started, in seconds and
+microseconds, as
+.Ql [   12.345678] .
+What the serial console session prints is not included.
+The same lines go to
+.Pa /var/log/system.log
+as
+.Ql kernel[0] ,
+where
+.Ql log show
+prints them with the time of day.
 .Sh EXAMPLES
 .Dl $ dmesg | grep -i usb
 .Sh SEE ALSO
+.Xr log 1 ,
 .Xr lsblk 8 ,
 .Xr lsusb 8

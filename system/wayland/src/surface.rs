@@ -1,5 +1,6 @@
 use crate::client::{Buffer, Positioner};
 use crate::draw::Rect;
+use crate::shared::Shared;
 
 #[derive(Default)]
 pub struct Pending {
@@ -216,6 +217,7 @@ pub struct Top {
     pub min: (i32, i32),
     pub max: (i32, i32),
     pub px: (i32, i32),
+    pub buffer: (i32, i32),
     pub cfg: (i32, i32),
     pub asked: Option<(i32, i32)>,
     pub activated: bool,
@@ -224,6 +226,9 @@ pub struct Top {
     pub close_at: Option<u64>,
     pub hidden: bool,
     pub canvas: Vec<u32>,
+    pub composed: bool,
+    pub shared: Option<Shared>,
+    pub unshared: bool,
     pub damage: Option<Rect>,
     pub popups: Vec<u32>,
     pub decoration: Option<u32>,
@@ -239,6 +244,7 @@ impl Top {
             min: (0, 0),
             max: (0, 0),
             px: (0, 0),
+            buffer: (0, 0),
             cfg: (0, 0),
             asked: None,
             activated: false,
@@ -247,6 +253,9 @@ impl Top {
             close_at: None,
             hidden: false,
             canvas: Vec::new(),
+            composed: false,
+            shared: None,
+            unshared: false,
             damage: None,
             popups: Vec::new(),
             decoration: None,

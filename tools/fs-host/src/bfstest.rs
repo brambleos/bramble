@@ -7,6 +7,9 @@ use crate::fs::{Error, FileSystem, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::suites::Report;
 use crate::util::Rng;
 
+#[path = "growtest.rs"]
+pub mod growtest;
+
 const NAMES: [&str; 10] = ["a", "b", "notes.txt", "photo.jpg", "src", "lib", "x", "Read Me", "data.bin", "z"];
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -656,9 +659,71 @@ fn crc(rep: &mut Report) {
     let same = (0..200).all(|_| {
         let n = rng.below(5000) as usize;
         let d = rng.bytes(n);
-        bfs::crc32c(&d) == bfs::crc32c_soft(&d)
+        bfs::crc32c(&d) == bfs32c_table(&d)
     });
-    rep.check("bramblefs CRC32C (hardware and table agree, standard check value)", if ok && same { Ok(()) } else { Err(String::from("mismatch")) });
+    // Every short length, and a slice that starts mid-buffer: the vector paths
+    // take a bulk of 8-byte steps with a byte tail, so the tails and an odd
+    // start are where they differ from the table.
+    let buf = rng.bytes(4200);
+    let lengths = (0..=260).chain([511, 512, 513, 1023, 1024, 4095, 4096, 4097]).all(|n| {
+        (0..8).all(|off| {
+            let d = &buf[off..off + n];
+            bfs::crc32c(d) == bfs32c_table(d) && bfs::crc32c_soft(d) == bfs32c_table(d)
+        })
+    });
+    // The seeded form - a seed in, no inversion out, which is how ext4 chains
+    // its checksums - is what the table above and the ext4 suite both cover: the
+    // suite mounts images e2fsprogs checksummed, writes its own metadata and has
+    // e2fsck verify it, so a wrong CRC32C fails there in both directions.
+    rep.check("bramblefs CRC32C (hardware and table agree, standard check value)", if ok && same && lengths { Ok(()) } else { Err(String::from("mismatch")) });
+    let mb = 32u64 << 20;
+    let big = rng.bytes(1 << 16);
+    let mut h = std::hint::black_box(0u32);
+    let t = std::time::Instant::now();
+    for _ in 0..mb / big.len() as u64 {
+        h = h.wrapping_mul(31).wrapping_add(bfs::crc32c(&big));
+    }
+    let hw = t.elapsed().as_secs_f64();
+    let mut t2 = std::hint::black_box(0u32);
+    let t = std::time::Instant::now();
+    for _ in 0..mb / big.len() as u64 {
+        t2 = t2.wrapping_mul(31).wrapping_add(bfs32c_table(&big));
+    }
+    let tab = t.elapsed().as_secs_f64();
+    let gbps = |s: f64| (mb as f64 / (1 << 30) as f64) / s;
+    rep.ok(&format!("CRC32C over {} MiB: {:0.1} GiB/s as compiled, {:0.1} GiB/s by table ({:0.1}x)", mb >> 20, gbps(hw), gbps(tab), tab / hw));
+}
+
+// CRC32C by table, the way the kernel does it when it has no instruction for it,
+// so the host can compare the hardware path against the table on any machine and
+// time the two.
+static CRC32C_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut b = 0;
+        while b < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            b += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+#[allow(dead_code)]
+fn crc32c_seed(seed: u32, data: &[u8]) -> u32 {
+    let mut c = seed;
+    for &b in data {
+        c = CRC32C_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
+}
+
+fn bfs32c_table(data: &[u8]) -> u32 {
+    !crc32c_seed(!0u32, data)
 }
 
 fn on_fat(rep: &mut Report, work: &std::path::Path) {
@@ -733,14 +798,15 @@ pub fn make(img: &std::path::Path, label: &str) -> Result<String, String> {
 }
 
 pub fn check_store(img: &std::path::Path) -> Result<String, String> {
-    let data = std::fs::read(img).map_err(|e| e.to_string())?;
-    let (mem, mut fat) = crate::suites::mount_image(data, 512, false)?;
+    let h = crate::block::Handle::new(Box::new(crate::block::FileDev::open(img, 512)));
+    let p = crate::fs::part::scan(&h).first().cloned().ok_or("no partition")?;
+    let mut fat = crate::fs::mount_any(h.clone(), p.start, p.blocks, true).map_err(|e| format!("mount: {e:?}"))?;
     let e = |x: Error| x.text().to_string();
     let dir = fat.lookup(fat.root(), "bramble").map_err(e)?;
     let ino = fat.lookup(dir, "system.bfs").map_err(e)?;
     let size = fat.meta(ino).map_err(e)?.size;
     let ext = fat.extents(ino).map_err(e)?;
-    let dev = Dev::new(mem.handle(), &ext).map_err(e)?;
+    let dev = Dev::new(h, &ext).map_err(e)?;
     let mut fs = Bfs::open(dev, true).map_err(|x| format!("mount: {}", x.text()))?;
     let summary = fs.check()?;
     let mut lines = Vec::new();
@@ -757,7 +823,7 @@ pub fn check_store(img: &std::path::Path) -> Result<String, String> {
         }
     }
     lines.sort_by(|a, b| a.rsplit(' ').next().cmp(&b.rsplit(' ').next()));
-    Ok(format!("{} MB in {} pieces; {summary}\n{}", size >> 20, ext.len(), lines.join("\n")))
+    Ok(format!("{} MB in {} pieces, {} blocks; {summary}\n{}", size >> 20, ext.len(), fs.blocks(), lines.join("\n")))
 }
 
 pub fn suite(rep: &mut Report, quick: bool, work: &std::path::Path) {

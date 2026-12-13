@@ -12,8 +12,10 @@ D = -121665 * pow(121666, P - 2, P) % P
 SQRT_M1 = pow(2, (P - 1) // 4, P)
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 VERSION = re.compile(r"^[0-9]+(\.[0-9]+){0,3}$")
-APP_MAX = 64 << 20
+APP_MAX = 256 << 20
+INDEX_APP_MAX = 64 << 20
 FORMAT = "bramble-repo 1"
+LARGE_FORMAT = "bramble-repo-large 1"
 META_FORMAT = "bramble-meta 1"
 
 
@@ -129,7 +131,7 @@ def manifest(data, at):
     return out
 
 
-def describe(name, data):
+def describe(name, data, needs=()):
     if struct.unpack_from("<H", data, 8)[0] == 2:
         m = manifest(data, 44)
         l_at, l_len = struct.unpack_from("<2I", data, 52)
@@ -138,7 +140,7 @@ def describe(name, data):
         needs = [d.strip() for d in m.get("depends", "").split(",") if d.strip()]
         return ("tool" if commands else "library"), needs, commands
     perms = [p.strip() for p in manifest(data, 44).get("permissions", "").split(",")]
-    return ("app", [], []) if "window" in perms else ("tool", [], [name])
+    return ("app", list(needs), []) if "window" in perms else ("tool", list(needs), [name])
 
 
 def read_info(path):
@@ -148,9 +150,12 @@ def read_info(path):
             if line.startswith("#") or not line.strip():
                 continue
             f = line.rstrip("\n").split("\t")
-            if len(f) != 3 or "\r" in line or len(f[1]) > 40 or len(f[2]) > 80:
-                sys.exit(f"pkgrepo: {path}: need NAME, CATEGORY and LICENCE separated by tabs: {line.strip()}")
-            info[f[0]] = (f[1], f[2])
+            if len(f) not in (3, 4) or "\r" in line or len(f[1]) > 40 or len(f[2]) > 80:
+                sys.exit(f"pkgrepo: {path}: need NAME, CATEGORY, LICENCE and perhaps NEEDS separated by tabs: {line.strip()}")
+            needs = [n.strip() for n in f[3].split(",") if n.strip()] if len(f) == 4 else []
+            if any(not NAME.match(n) or n == f[0] for n in needs):
+                sys.exit(f"pkgrepo: {path}: {f[0]} needs a bad package name: {f[3]}")
+            info[f[0]] = (f[1], f[2], needs)
     return info
 
 
@@ -165,7 +170,7 @@ def build(recipes, repo, key_path, serial=None, info_path=None):
         m = re.search(r"^serial (\d+)$", open(old).read(), re.M)
         if m and int(m[1]) >= serial:
             serial = int(m[1]) + 1
-    lines = [FORMAT, f"serial {serial}"]
+    lines, large = [], []
     meta = [META_FORMAT, f"serial {serial}"]
     info = read_info(info_path)
     for name, version, path, summary in entries(recipes):
@@ -183,28 +188,26 @@ def build(recipes, repo, key_path, serial=None, info_path=None):
             os.fsync(f.fileno())
         os.replace(tmp, target)
         digest = hashlib.sha512(data).hexdigest()
-        lines.append(f"package {name}\t{version}\t{len(data)}\t{digest}\tpool/{file}\t{summary}")
-        kind, needs, commands = describe(name, data)
-        category, licence = info.get(name, ("", ""))
+        (large if len(data) > INDEX_APP_MAX else lines).append(f"package {name}\t{version}\t{len(data)}\t{digest}\tpool/{file}\t{summary}")
+        category, licence, wanted = info.get(name, ("", "", []))
+        if wanted and struct.unpack_from("<H", data, 8)[0] == 2:
+            sys.exit(f"pkgrepo: {name} is a files package; give its needs with pack --depends, not in {info_path}")
+        kind, needs, commands = describe(name, data, wanted)
         meta.append(f"meta {name}\t{kind}\t{category}\t{licence}\t{','.join(needs)}\t{','.join(commands)}")
-    text = ("\n".join(lines) + "\n").encode()
-    sig = sign(secret, text)
-    details = ("\n".join(meta) + "\n").encode()
-    for name, data in (("meta.part", details), ("meta.sig.part", (sign(secret, details).hex() + "\n").encode())):
-        with open(os.path.join(repo, name), "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-    os.replace(os.path.join(repo, "meta.sig.part"), os.path.join(repo, "meta.sig"))
-    os.replace(os.path.join(repo, "meta.part"), os.path.join(repo, "meta"))
-    for name, data in (("index.part", text), ("index.sig.part", (sig.hex() + "\n").encode())):
-        with open(os.path.join(repo, name), "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-    os.replace(os.path.join(repo, "index.sig.part"), os.path.join(repo, "index.sig"))
-    os.replace(os.path.join(repo, "index.part"), os.path.join(repo, "index"))
-    print(f"pkgrepo: serial {serial}, {len(lines) - 2} packages, key {public_key(secret).hex()}")
+    put(repo, [("pool/index-large", LARGE_FORMAT, large), ("pool/meta", None, meta), ("meta", None, meta), ("index", FORMAT, lines)], secret, serial)
+    print(f"pkgrepo: serial {serial}, {len(lines) + len(large)} packages ({len(large)} over {INDEX_APP_MAX >> 20} MiB in pool/index-large), key {public_key(secret).hex()}")
+
+
+def put(repo, files, secret, serial):
+    for path, head, body in files:
+        text = ("\n".join(([head, f"serial {serial}"] if head else []) + body) + "\n").encode()
+        target = os.path.join(repo, path)
+        for name, data in ((target + ".sig", (sign(secret, text).hex() + "\n").encode()), (target, text)):
+            with open(name + ".part", "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(name + ".part", name)
 
 
 def main():

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import fnmatch
 import glob
+import importlib.util
 import json
 import os
 import queue
@@ -14,9 +15,13 @@ import threading
 import time
 
 START = 2048
-SECTORS = 522240
+SIZE = 4 << 30
+SECTORS = SIZE // 512 - START
+ZERO = bytes(1 << 20)
 
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+PACKS = "bramble-packages.cpio"
 SHARED = os.path.expanduser("~/Bramble Shared")
 SKIP = ["--exclude", "._*", "--exclude", ".DS_Store", "--exclude", ".Trashes", "--exclude", ".fseventsd", "--exclude", ".Spotlight-V100"]
 
@@ -42,7 +47,11 @@ def fat_image(path, label, sectors, fill):
         f.write(bytes((START - 1) * 512))
         with open(part, "rb") as src:
             while chunk := src.read(1 << 20):
-                f.write(chunk)
+                if chunk == ZERO[:len(chunk)]:
+                    f.seek(len(chunk), 1)
+                else:
+                    f.write(chunk)
+        f.truncate((START + sectors) * 512)
     os.remove(part)
     os.rmdir(mnt)
     os.rmdir(tmp)
@@ -50,9 +59,46 @@ def fat_image(path, label, sectors, fill):
 
 def card(path):
     fat_image(path, "BRAMBLESIM", SECTORS, lambda mnt: os.makedirs(os.path.join(mnt, "bramble", "home")))
-    with open(path, "r+b") as f:
-        f.truncate(256 << 20)
     print(f"made a new simulated SD card at {path}")
+
+
+def grow(path):
+    size = os.path.getsize(path)
+    if size >= SIZE:
+        return
+    old = path[:-4] + f"-{size >> 20}MB.img"
+    os.replace(path, old)
+    tmp = tempfile.mkdtemp(prefix="bramble-sim-")
+    src = os.path.join(tmp, "old")
+    os.makedirs(src)
+    try:
+        subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", src, "-imagekey", "diskimage-class=CRawDiskImage", old], check=True, capture_output=True)
+        try:
+            fat_image(path, "BRAMBLESIM", SECTORS, lambda mnt: subprocess.run(["rsync", "-rt", *SKIP, src + "/", mnt + "/"], check=True))
+        finally:
+            subprocess.run(["hdiutil", "detach", src], capture_output=True)
+    except BaseException:
+        if os.path.exists(path):
+            os.remove(path)
+        os.replace(old, path)
+        raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"the simulated SD card is now {SIZE >> 30} GB, with everything from the old {size >> 20} MB card; the old card is kept at {old}")
+
+
+def packages(path, source):
+    spec = importlib.util.spec_from_file_location("fatput", os.path.join(HERE, "fatput.py"))
+    fp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fp)
+    if fp.same(path, START, PACKS, source):
+        return
+    fp.remove(path, START, PACKS)
+    done = subprocess.run([sys.executable, "-I", os.path.join(HERE, "fatput.py"), path, str(START), source, PACKS], capture_output=True, text=True)
+    if done.returncode != 0:
+        print(f"the preinstalled packages could not go on the simulated SD card: {done.stdout.strip()}", flush=True)
+        return
+    print(f"put {PACKS} on the simulated SD card; Bramble installs its packages as it starts, as on a real card", flush=True)
 
 
 def skipped(name):
@@ -208,10 +254,17 @@ def watch(qmp, stick, lock, stop, folder):
 
 
 def main():
-    sd = os.path.abspath(sys.argv[1])
-    qemu = sys.argv[2:]
+    args = sys.argv[1:]
+    packs = None
+    if args[:1] == ["--packages"]:
+        packs, args = os.path.abspath(args[1]), args[2:]
+    sd = os.path.abspath(args[0])
+    qemu = args[1:]
     if not os.path.exists(sd):
         card(sd)
+    grow(sd)
+    if packs and os.path.isfile(packs):
+        packages(sd, packs)
     folder = os.path.dirname(sd)
     for old in glob.glob(os.path.join(folder, "sim-shared-*.img")):
         os.remove(old)

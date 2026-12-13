@@ -421,14 +421,26 @@ impl Cmac {
         let mut cur = [0u8; 16];
         let mut used = 0;
         for p in parts {
-            for &b in p.iter() {
+            let mut p: &[u8] = p;
+            while !p.is_empty() {
                 if used == 16 {
                     xor16(&mut x, &cur);
                     self.aes.encrypt(&mut x);
                     used = 0;
                 }
-                cur[used] = b;
-                used += 1;
+                if used == 0 && p.len() > 16 {
+                    let whole = (p.len() - 1) / 16 * 16;
+                    for block in p[..whole].as_chunks::<16>().0 {
+                        xor16(&mut x, block);
+                        self.aes.encrypt(&mut x);
+                    }
+                    p = &p[whole..];
+                    continue;
+                }
+                let take = (16 - used).min(p.len());
+                cur[used..used + take].copy_from_slice(&p[..take]);
+                used += take;
+                p = &p[take..];
             }
         }
         if used == 16 {

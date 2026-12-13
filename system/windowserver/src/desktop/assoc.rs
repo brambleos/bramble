@@ -23,15 +23,11 @@ pub fn ext(path: &str) -> String {
     }
 }
 
-fn head(path: &str) -> Option<Vec<u8>> {
-    crate::app::manifest_head(path)
-}
-
 pub fn apps(home: Option<&str>) -> Vec<AppEntry> {
     launchpad::installed(home)
         .into_iter()
         .map(|(title, path, window)| {
-            let h = head(&path).unwrap_or_default();
+            let h = launchpad::head(&path).unwrap_or_default();
             let opens = app::manifest_value(&h, "opens").map(|v| v.split(',').map(|e| String::from(e.trim())).filter(|e| !e.is_empty()).collect()).unwrap_or_default();
             let single = app::manifest_value(&h, "instances").is_some_and(|v| v == "one");
             AppEntry { title, path, window, opens, single }
@@ -56,6 +52,10 @@ pub fn default_for<'a>(all: &'a [AppEntry], e: &str) -> Option<&'a AppEntry> {
     {
         return Some(a);
     }
-    handlers(all, e).into_iter().next()
+    handlers(all, e).into_iter().min_by_key(|a| !built_in(&a.path))
+}
+
+fn built_in(path: &str) -> bool {
+    path.starts_with("/System/Applications/") || path.starts_with("/Applications/")
 }
 

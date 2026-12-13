@@ -101,7 +101,11 @@ pub fn default_for<'a>(all: &'a [AppEntry], e: &str) -> Option<&'a AppEntry> {
     {
         return Some(a);
     }
-    handlers(all, e).into_iter().next()
+    handlers(all, e).into_iter().min_by_key(|a| !built_in(&a.path))
+}
+
+fn built_in(path: &str) -> bool {
+    path.starts_with("/System/Applications/") || path.starts_with("/Applications/")
 }
 
 pub fn remember(e: &str, app_path: &str) {

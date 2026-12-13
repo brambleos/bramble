@@ -8,11 +8,19 @@ use crate::{println, vfs};
 
 const CORE_SIGNALS: [i32; 10] = [3, 4, 5, 6, 7, 8, 11, 24, 25, 31];
 const NT_PRSTATUS: u32 = 1;
+#[cfg(target_arch = "aarch64")]
 const NT_FPREGSET: u32 = 2;
+#[cfg(target_arch = "x86_64")]
+const NT_PRFPREG: u32 = 0x100;
+#[cfg(target_arch = "aarch64")]
+const NT_FPNOTE: u32 = NT_FPREGSET;
+#[cfg(target_arch = "x86_64")]
+const NT_FPNOTE: u32 = NT_PRFPREG;
 const NT_PRPSINFO: u32 = 3;
 const NT_AUXV: u32 = 6;
 const NT_SIGINFO: u32 = 0x5349_4749;
 const NT_FILE: u32 = 0x4649_4c45;
+#[cfg(target_arch = "aarch64")]
 const NT_ARM_TLS: u32 = 0x401;
 const PAGE: u64 = 4096;
 const PT_LOAD: u32 = 1;
@@ -21,7 +29,25 @@ const EHDR: usize = 64;
 const PHDR: usize = 56;
 const ET_CORE: u16 = 4;
 const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
+/// e_machine of a core file this kernel writes, that is, of its own programs.
+const EM_HOST: u16 = if cfg!(feature = "wyse") { EM_X86_64 } else { EM_AARCH64 };
+// Offset and length of the register payload inside the NT_PRSTATUS note. Both
+// arches place it at 112, matching elf_prstatus's pr_reg; the length is 272 on
+// arm64 (31 GPR + SP + PC + SPSCR) and 216 on x86_64 (27-word
+// user_regs_struct), with pr_fpvalid immediately after.
+#[cfg(target_arch = "aarch64")]
+const REG_OFF: usize = 112;
+#[cfg(target_arch = "aarch64")]
+const REG_LEN: usize = 272;
+#[cfg(target_arch = "aarch64")]
 const PRSTATUS: usize = 392;
+#[cfg(target_arch = "x86_64")]
+const REG_OFF: usize = 112;
+#[cfg(target_arch = "x86_64")]
+const REG_LEN: usize = 216;
+#[cfg(target_arch = "x86_64")]
+const PRSTATUS: usize = 336;
 const PRPSINFO: usize = 136;
 const CORE_DUMPED: i32 = 0x80;
 const FILTER: u64 = 0x33;
@@ -169,8 +195,8 @@ impl Group {
             for (j, v) in [pid, ppid, pgid, sid].iter().enumerate() {
                 d[32 + j * 4..36 + j * 4].copy_from_slice(&v.to_le_bytes());
             }
-            d[112..384].copy_from_slice(&prstatus(&regs));
-            d[384..388].copy_from_slice(&1u32.to_le_bytes());
+            d[REG_OFF..REG_OFF + REG_LEN].copy_from_slice(&prstatus(&regs));
+            d[REG_OFF + REG_LEN..REG_OFF + REG_LEN + 4].copy_from_slice(&1u32.to_le_bytes());
             note(&mut notes, "CORE", NT_PRSTATUS, &d);
             if n == 0 {
                 let mut p = alloc::vec![0u8; PRPSINFO];
@@ -187,7 +213,8 @@ impl Group {
                 note(&mut notes, "CORE", NT_AUXV, &task.auxv());
                 note(&mut notes, "CORE", NT_FILE, &file_note(&task.regions()));
             }
-            note(&mut notes, "CORE", NT_FPREGSET, &fpregs(&regs));
+            note(&mut notes, "CORE", NT_FPNOTE, &fpregs(&regs));
+            #[cfg(target_arch = "aarch64")]
             note(&mut notes, "LINUX", NT_ARM_TLS, &task.tls().to_le_bytes());
         }
         let task = self.members[threads[0]].task.as_ref().unwrap();
@@ -218,7 +245,7 @@ impl Group {
         out.try_reserve_exact(total as usize).ok()?;
         out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         out.extend_from_slice(&ET_CORE.to_le_bytes());
-        out.extend_from_slice(&EM_AARCH64.to_le_bytes());
+        out.extend_from_slice(&EM_HOST.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(&(EHDR as u64).to_le_bytes());

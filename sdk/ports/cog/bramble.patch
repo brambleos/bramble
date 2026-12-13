@@ -1,0 +1,433 @@
+diff -ruN a/launcher/cog-bramble.c b/launcher/cog-bramble.c
+--- a/launcher/cog-bramble.c	1970-01-01 01:00:00
++++ b/launcher/cog-bramble.c	2026-12-10 22:15:13
+@@ -0,0 +1,285 @@
++/*
++ * cog-bramble.c
++ *
++ * Distributed under terms of the MIT license.
++ */
++
++#include "cog-bramble.h"
++
++#include "fractional-scale-v1-client-protocol.h"
++#include "viewporter-client-protocol.h"
++#include <wpe/wayland/wpe-wayland.h>
++#include <wpe/wpe-platform.h>
++#include <xkbcommon/xkbcommon.h>
++
++#define COG_BRAMBLE_WORLD "cog-bar"
++
++static struct {
++    struct wp_viewporter                  *viewporter;
++    struct wp_fractional_scale_manager_v1 *scaler;
++    struct wp_viewport                    *viewport;
++    double                                 scale;
++} s_fit;
++
++static const char s_bar_script[] =
++    "(function(url) {\n"
++    "    let bar = window.cogBar;\n"
++    "    if (!bar || !bar.host.isConnected) {\n"
++    "        const host = document.createElement('div');\n"
++    "        host.style.cssText = 'all: initial; position: fixed; left: 0; top: 0; right: 0; z-index: 2147483647';\n"
++    "        const root = host.attachShadow({ mode: 'closed' });\n"
++    "        const form = document.createElement('form');\n"
++    "        form.style.cssText = 'display: flex; margin: 0; padding: 6px; background: #ececec; border-bottom: 1px solid "
++    "#b0b0b0; font: 14px sans-serif';\n"
++    "        const input = document.createElement('input');\n"
++    "        input.type = 'text';\n"
++    "        input.spellcheck = false;\n"
++    "        input.autocomplete = 'off';\n"
++    "        input.style.cssText = 'flex: 1; font: inherit; color: #000; background: #fff; padding: 4px 6px; border: 1px "
++    "solid #8a8a8a; border-radius: 4px; outline: none';\n"
++    "        form.appendChild(input);\n"
++    "        root.appendChild(form);\n"
++    "        form.addEventListener('submit', (event) => {\n"
++    "            event.preventDefault();\n"
++    "            window.webkit.messageHandlers.cogBar.postMessage(input.value);\n"
++    "            host.remove();\n"
++    "        });\n"
++    "        input.addEventListener('keydown', (event) => {\n"
++    "            if (event.key === 'Escape')\n"
++    "                host.remove();\n"
++    "        });\n"
++    "        (document.body || document.documentElement).appendChild(host);\n"
++    "        bar = window.cogBar = { host, input };\n"
++    "    }\n"
++    "    bar.input.value = url;\n"
++    "    bar.input.focus();\n"
++    "    bar.input.select();\n"
++    "})(%s);";
++
++void
++cog_bramble_environment(void)
++{
++    g_setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", FALSE);
++    g_setenv("WPE_DISPLAY", "wpe-display-wayland", FALSE);
++}
++
++static void
++show_bar(WebKitWebView *web_view)
++{
++    const char      *uri = webkit_web_view_get_uri(web_view);
++    g_autofree char *quoted = NULL;
++    if (uri && g_strcmp0(uri, "about:blank")) {
++        g_autoptr(GString) text = g_string_new("\"");
++        for (const char *p = uri; *p; p++) {
++            if (*p == '"' || *p == '\\' || (guchar) *p < 0x20 || *p == '<')
++                g_string_append_printf(text, "\\u%04x", (guchar) *p);
++            else
++                g_string_append_c(text, *p);
++        }
++        g_string_append_c(text, '"');
++        quoted = g_string_free(g_steal_pointer(&text), FALSE);
++    }
++    g_autofree char *script = g_strdup_printf(s_bar_script, quoted ? quoted : "\"\"");
++    webkit_web_view_evaluate_javascript(web_view, script, -1, COG_BRAMBLE_WORLD, NULL, NULL, NULL, NULL);
++}
++
++static void
++on_bar_message(WebKitUserContentManager *manager G_GNUC_UNUSED, JSCValue *value, WebKitWebView *web_view)
++{
++    g_autofree char *text = jsc_value_to_string(value);
++    g_strstrip(text);
++    if (!*text)
++        return;
++    g_autoptr(GError) error = NULL;
++    g_autofree char  *uri = cog_uri_guess_from_user_input(text, FALSE, &error);
++    if (!uri) {
++        g_warning("Cannot open '%s': %s", text, error->message);
++        return;
++    }
++    webkit_web_view_load_uri(web_view, uri);
++}
++
++static gboolean
++super_held(WPEView *view)
++{
++    WPEKeymap *keymap = wpe_display_get_keymap(wpe_view_get_display(view));
++    if (!WPE_IS_KEYMAP_XKB(keymap))
++        return FALSE;
++    struct xkb_state *state = wpe_keymap_xkb_get_xkb_state(WPE_KEYMAP_XKB(keymap));
++    return state && xkb_state_mod_name_is_active(state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0;
++}
++
++static gboolean
++on_view_event(WPEView *view, WPEEvent *event, WebKitWebView *web_view)
++{
++    if (wpe_event_get_event_type(event) != WPE_EVENT_KEYBOARD_KEY_DOWN)
++        return FALSE;
++
++    WPEModifiers mods = wpe_event_get_modifiers(event);
++    guint        key = wpe_event_keyboard_get_keyval(event);
++    gboolean     meta = (mods & WPE_MODIFIER_KEYBOARD_META) != 0 || super_held(view);
++    gboolean     alt = (mods & WPE_MODIFIER_KEYBOARD_ALT) != 0;
++
++    if (meta && (key == WPE_KEY_l || key == WPE_KEY_L)) {
++        show_bar(web_view);
++        return TRUE;
++    }
++    if ((meta && key == WPE_KEY_bracketleft) || (alt && key == WPE_KEY_Left)) {
++        webkit_web_view_go_back(web_view);
++        return TRUE;
++    }
++    if ((meta && key == WPE_KEY_bracketright) || (alt && key == WPE_KEY_Right)) {
++        webkit_web_view_go_forward(web_view);
++        return TRUE;
++    }
++    if ((meta && (key == WPE_KEY_r || key == WPE_KEY_R)) || key == WPE_KEY_F5) {
++        webkit_web_view_reload(web_view);
++        return TRUE;
++    }
++    if (meta && (key == WPE_KEY_q || key == WPE_KEY_Q)) {
++        g_application_quit(g_application_get_default());
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void
++on_title_changed(WebKitWebView *web_view, GParamSpec *pspec G_GNUC_UNUSED, WPEView *view)
++{
++    WPEToplevel *toplevel = wpe_view_get_toplevel(view);
++    if (!toplevel)
++        return;
++    const char *title = webkit_web_view_get_title(web_view);
++    wpe_toplevel_set_title(toplevel, title && *title ? title : "Browser");
++    g_message("title: %s", title ? title : "");
++}
++
++static void
++on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data G_GNUC_UNUSED)
++{
++    if (load_event != WEBKIT_LOAD_FINISHED)
++        return;
++    const char *uri = webkit_web_view_get_uri(web_view);
++    g_message("loaded: %s", uri ? uri : "");
++    if (!g_strcmp0(uri, "about:blank"))
++        show_bar(web_view);
++}
++
++static void
++on_close(WebKitWebView *web_view, gpointer user_data G_GNUC_UNUSED)
++{
++    g_signal_stop_emission_by_name(web_view, "close");
++    g_application_quit(g_application_get_default());
++}
++
++static void
++fit_size(WPEView *view, gpointer user_data G_GNUC_UNUSED)
++{
++    int width = wpe_view_get_width(view);
++    int height = wpe_view_get_height(view);
++    if (!s_fit.viewport || width <= 0 || height <= 0)
++        return;
++    wp_viewport_set_destination(s_fit.viewport, width, height);
++    g_message("view: %dx%d at scale %.2f", width, height, wpe_view_get_scale(view));
++}
++
++static void
++fit_scale(WPEView *view)
++{
++    WPEToplevel *toplevel = wpe_view_get_toplevel(view);
++    if (!toplevel || s_fit.scale <= 0 || wpe_view_get_scale(view) == s_fit.scale)
++        return;
++    struct wl_surface *surface = wpe_toplevel_wayland_get_wl_surface(WPE_TOPLEVEL_WAYLAND(toplevel));
++    if (wl_surface_get_version(surface) >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION)
++        wl_surface_set_buffer_scale(surface, 1);
++    wpe_toplevel_scale_changed(toplevel, s_fit.scale);
++    fit_size(view, NULL);
++}
++
++static void
++on_scale(WPEView *view, GParamSpec *pspec G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED)
++{
++    fit_scale(view);
++}
++
++static void
++on_preferred_scale(void *data, struct wp_fractional_scale_v1 *fractional G_GNUC_UNUSED, uint32_t scale)
++{
++    s_fit.scale = scale / 120.0;
++    fit_scale(WPE_VIEW(data));
++}
++
++static const struct wp_fractional_scale_v1_listener s_fractional_listener = {
++    .preferred_scale = on_preferred_scale,
++};
++
++static void
++on_global(void *data G_GNUC_UNUSED, struct wl_registry *registry, uint32_t name, const char *interface,
++          uint32_t version G_GNUC_UNUSED)
++{
++    if (!g_strcmp0(interface, wp_viewporter_interface.name))
++        s_fit.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
++    else if (!g_strcmp0(interface, wp_fractional_scale_manager_v1_interface.name))
++        s_fit.scaler = wl_registry_bind(registry, name, &wp_fractional_scale_manager_v1_interface, 1);
++}
++
++static void
++on_global_remove(void *data G_GNUC_UNUSED, struct wl_registry *registry G_GNUC_UNUSED, uint32_t name G_GNUC_UNUSED)
++{
++}
++
++static const struct wl_registry_listener s_registry_listener = {
++    .global = on_global,
++    .global_remove = on_global_remove,
++};
++
++static void
++fit_attach(WPEView *view)
++{
++    WPEDisplay  *display = wpe_view_get_display(view);
++    WPEToplevel *toplevel = wpe_view_get_toplevel(view);
++    if (!WPE_IS_DISPLAY_WAYLAND(display) || !WPE_IS_TOPLEVEL_WAYLAND(toplevel))
++        return;
++
++    struct wl_display  *wl_display = wpe_display_wayland_get_wl_display(WPE_DISPLAY_WAYLAND(display));
++    struct wl_registry *registry = wl_display_get_registry(wl_display);
++    wl_registry_add_listener(registry, &s_registry_listener, NULL);
++    wl_display_roundtrip(wl_display);
++    wl_registry_destroy(registry);
++    if (!s_fit.viewporter || !s_fit.scaler)
++        return;
++
++    struct wl_surface *surface = wpe_toplevel_wayland_get_wl_surface(WPE_TOPLEVEL_WAYLAND(toplevel));
++    s_fit.viewport = wp_viewporter_get_viewport(s_fit.viewporter, surface);
++    struct wp_fractional_scale_v1 *fractional =
++        wp_fractional_scale_manager_v1_get_fractional_scale(s_fit.scaler, surface);
++    wp_fractional_scale_v1_add_listener(fractional, &s_fractional_listener, view);
++    g_signal_connect(view, "resized", G_CALLBACK(fit_size), NULL);
++    g_signal_connect(view, "notify::scale", G_CALLBACK(on_scale), NULL);
++    wl_display_roundtrip(wl_display);
++}
++
++void
++cog_bramble_attach(WebKitWebView *web_view)
++{
++    WPEView *view = webkit_web_view_get_wpe_view(web_view);
++    if (!view)
++        return;
++
++    fit_attach(view);
++
++    WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(web_view);
++    webkit_user_content_manager_register_script_message_handler(manager, "cogBar", COG_BRAMBLE_WORLD);
++    g_signal_connect_object(manager, "script-message-received::cogBar", G_CALLBACK(on_bar_message), web_view, 0);
++
++    g_signal_connect(view, "event", G_CALLBACK(on_view_event), web_view);
++    g_signal_connect(web_view, "notify::title", G_CALLBACK(on_title_changed), view);
++    g_signal_connect(web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
++    g_signal_connect(web_view, "close", G_CALLBACK(on_close), NULL);
++
++    WPEToplevel *toplevel = wpe_view_get_toplevel(view);
++    if (toplevel) {
++        wpe_toplevel_set_title(toplevel, "Browser");
++        wpe_toplevel_resize(toplevel, 1024, 680);
++    }
++}
+diff -ruN a/launcher/cog-bramble.h b/launcher/cog-bramble.h
+--- a/launcher/cog-bramble.h	1970-01-01 01:00:00
++++ b/launcher/cog-bramble.h	2026-12-10 07:26:31
+@@ -0,0 +1,16 @@
++/*
++ * cog-bramble.h
++ *
++ * Distributed under terms of the MIT license.
++ */
++
++#pragma once
++
++#include "../core/cog.h"
++
++G_BEGIN_DECLS
++
++void cog_bramble_environment(void);
++void cog_bramble_attach(WebKitWebView *web_view);
++
++G_END_DECLS
+diff -ruN a/launcher/cog-launcher.c b/launcher/cog-launcher.c
+--- a/launcher/cog-launcher.c	2026-12-10 07:25:08
++++ b/launcher/cog-launcher.c	2026-12-10 09:19:21
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "cog-launcher.h"
++#include "cog-bramble.h"
+ #include <glib-unix.h>
+ #include <math.h>
+ #include <stdlib.h>
+@@ -277,7 +278,7 @@
+     WebKitWebViewBackend *view_backend = NULL;
+ 
+     // Try to load the platform plug-in specified in the command line.
+-    CogPlatform *platform = platform_setup(self);
++    CogPlatform *platform = (s_options.platform_name || g_getenv("COG_PLATFORM_NAME")) ? platform_setup(self) : NULL;
+     if (platform) {
+         g_autoptr(GError) error = NULL;
+         view_backend = cog_platform_get_view_backend(platform, NULL, &error);
+@@ -288,24 +289,35 @@
+     }
+ 
+     // If the platform plug-in failed, try the default WPE backend.
+-    if (!view_backend) {
++    if (!view_backend && platform) {
+         g_debug("Instantiating default WPE backend as fall-back.");
+         view_backend = webkit_web_view_backend_new(wpe_view_backend_create(), NULL, NULL);
+     }
+ 
+     // At this point, either the platform plug-in or the default WPE backend
+     // must have succeeded in providing a WebKitWebViewBackend* instance.
+-    if (!view_backend)
++    if (!view_backend && platform)
+         g_error("Could not instantiate any WPE backend.");
+ 
+     g_autoptr(WebKitWebView) web_view =
+-        g_object_new(WEBKIT_TYPE_WEB_VIEW, "settings", cog_shell_get_web_settings(shell), "web-context", web_context,
++        view_backend ? g_object_new(WEBKIT_TYPE_WEB_VIEW, "settings", cog_shell_get_web_settings(shell), "web-context",
++                                    web_context,
+ #if COG_USE_WPE2
+-                     "network-session", self->network_session,
++                                    "network-session", self->network_session,
+ #endif
+-                     "zoom-level", s_options.scale_factor, "backend", view_backend, "is-controlled-by-automation",
+-                     cog_shell_is_automated(shell), NULL);
++                                    "zoom-level", s_options.scale_factor, "backend", view_backend,
++                                    "is-controlled-by-automation", cog_shell_is_automated(shell), NULL)
++                     : g_object_new(WEBKIT_TYPE_WEB_VIEW, "settings", cog_shell_get_web_settings(shell), "web-context",
++                                    web_context,
++#if COG_USE_WPE2
++                                    "network-session", self->network_session,
++#endif
++                                    "zoom-level", s_options.scale_factor, "is-controlled-by-automation",
++                                    cog_shell_is_automated(shell), NULL);
+ 
++    if (!view_backend)
++        cog_bramble_attach(web_view);
++
+     if (s_options.filter) {
+         WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(web_view);
+         webkit_user_content_manager_add_filter(manager, s_options.filter);
+@@ -479,7 +491,9 @@
+     g_clear_pointer(&launcher->net_mem_settings, webkit_memory_pressure_settings_free);
+ #endif /* COG_HAVE_MEM_PRESSURE */
+ 
+-    g_object_unref(cog_platform_get_default());
++    CogPlatform *platform = cog_platform_get_default();
++    if (platform)
++        g_object_unref(platform);
+ 
+     G_OBJECT_CLASS(cog_launcher_parent_class)->dispose(object);
+ }
+diff -ruN a/launcher/cog.c b/launcher/cog.c
+--- a/launcher/cog.c	2026-12-10 07:25:08
++++ b/launcher/cog.c	2026-12-10 07:26:31
+@@ -7,6 +7,7 @@
+  * Distributed under terms of the MIT license.
+  */
+ 
++#include "cog-bramble.h"
+ #include "cog-launcher.h"
+ 
+ static void
+@@ -21,6 +22,7 @@
+ int
+ main(int argc, char *argv[])
+ {
++    cog_bramble_environment();
+     g_set_application_name("Cog");
+     cog_modules_add_directory(g_getenv("COG_MODULEDIR") ?: COG_MODULEDIR);
+ 
+diff -ruN a/launcher/meson.build b/launcher/meson.build
+--- a/launcher/meson.build	2025-05-29 22:05:15
++++ b/launcher/meson.build	2026-12-10 22:15:33
+@@ -1,8 +1,27 @@
++bramble_scanner = find_program('wayland-scanner', native: true)
++bramble_protocols_dir = dependency('wayland-protocols').get_variable(pkgconfig: 'pkgdatadir')
++bramble_protocols = []
++foreach p : ['stable/viewporter/viewporter', 'staging/fractional-scale/fractional-scale-v1']
++    bramble_name = p.split('/')[-1]
++    bramble_xml = join_paths(bramble_protocols_dir, p + '.xml')
++    bramble_protocols += custom_target(bramble_name + '-client-header',
++        input: bramble_xml,
++        output: bramble_name + '-client-protocol.h',
++        command: [bramble_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
++    )
++    bramble_protocols += custom_target(bramble_name + '-code',
++        input: bramble_xml,
++        output: bramble_name + '-protocol.c',
++        command: [bramble_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
++    )
++endforeach
+ executable('cog',
+     'cog.c',
+     'cog-launcher.c',
++    'cog-bramble.c',
++    bramble_protocols,
+     c_args: ['-DG_LOG_DOMAIN="Cog"'],
+-    dependencies: cogcore_dep,
++    dependencies: [cogcore_dep, dependency('xkbcommon'), dependency('wayland-client'), dependency('wpe-platform-wayland-2.0')],
+     install: true,
+ )
+ executable('cogctl',

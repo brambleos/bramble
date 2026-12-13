@@ -14,13 +14,13 @@ rm -rf "$work/openssl-$version"
 bramble_fetch "$work" "openssl-$version.tar.gz" "$sha256" \
     "https://github.com/openssl/openssl/releases/download/openssl-$version/openssl-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start openssl "$version"
 cd "$work/openssl-$version"
 [ "$(command -v cc)" = "$CC" ] || { echo "!! cc is not the Bramble compiler" >&2; exit 1; }
-env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS ./Configure linux-aarch64 --prefix=/usr --libdir=lib --openssldir=/etc/ssl \
+env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS ./Configure "linux-$PORT_CMAKE_PROCESSOR" --prefix=/usr --libdir=lib --openssldir=/etc/ssl \
     no-shared no-tests no-docs no-apps no-module no-dso no-engine no-async no-afalgeng no-devcryptoeng \
-    -O2 -g0 -fPIC CC=cc AR="$AR" RANLIB="$RANLIB" >configure.log 2>&1 || { tail -40 configure.log; exit 1; }
+    ${PORT_TUNE:+$PORT_TUNE }-O2 -g0 -fPIC CC=cc AR="$AR" RANLIB="$RANLIB" >configure.log 2>&1 || { tail -40 configure.log; exit 1; }
 make -j8 build_libs >make.log 2>&1 || { tail -40 make.log; exit 1; }
 make install_dev DESTDIR="$stage" >>make.log 2>&1 || { tail -20 make.log; exit 1; }
 for f in libcrypto.a libssl.a pkgconfig/openssl.pc pkgconfig/libssl.pc pkgconfig/libcrypto.pc; do

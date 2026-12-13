@@ -15,7 +15,7 @@ rm -rf "$work/flac-$version"
 bramble_fetch "$work" "flac-$version.tar.xz" "$sha256" \
     "https://downloads.xiph.org/releases/flac/flac-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start flac "$version" libogg
 cd "$work/flac-$version"
 bramble_lib_configure --with-pic --disable-cpplibs --disable-programs --disable-examples --disable-doxygen-docs \

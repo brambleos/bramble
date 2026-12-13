@@ -316,6 +316,28 @@ fn with_the_display_engine_the_cursor_is_a_plane_moved_without_drawing() {
 }
 
 #[test]
+fn a_new_cursor_picture_skips_the_buffer_the_display_engine_still_reads() {
+    let _g = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let s = screen(64, 48);
+    start(&s);
+    gpu::set_active(true);
+    cursor::set_backing(None);
+    let first = cursor::plane().unwrap().addr;
+    assert!(cursor::set_image(8, &[RED; 9], 3, 3, (0, 0)));
+    let second = cursor::plane().unwrap().addr;
+    assert!(cursor::set_image(9, &[RED; 4], 2, 2, (0, 0)));
+    let third = cursor::plane().unwrap().addr;
+    assert!(first != second && second != third && third != first);
+    gpu::READING.lock().unwrap().push(first);
+    assert!(cursor::set_image(10, &[RED; 4], 2, 2, (0, 0)));
+    let fourth = cursor::plane().unwrap().addr;
+    gpu::READING.lock().unwrap().clear();
+    assert_eq!(fourth, second, "the display engine still reads the oldest picture, so the new one goes in the next free buffer");
+    gpu::set_active(false);
+    cursor::stop();
+}
+
+#[test]
 fn cursor_pictures_must_fit() {
     let _g = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
     let s = screen(32, 32);

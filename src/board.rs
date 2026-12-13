@@ -92,6 +92,7 @@ pub struct Info {
     pub ram_end: u64,
     pub framebuffer: Option<Framebuffer>,
     pub display_error: Option<(&'static str, Framebuffer)>,
+    pub display: Option<crate::display::Report>,
 }
 
 #[cfg(not(feature = "virt"))]
@@ -101,22 +102,30 @@ pub fn probe() -> Info {
         .map(|(base, size)| (base as u64 + size as u64) & !(BLOCK - 1))
         .filter(|&end| end > 0)
         .unwrap_or(RAM_START + FALLBACK_RAM_SIZE);
-    let (framebuffer, display_error) = match Framebuffer::allocate(ram_end) {
-        Ok(fb) => {
-            fb.fill(EARLY_COLOUR);
-            (Some(fb), None)
-        }
+    let (result, display) = Framebuffer::allocate(ram_end);
+    let (framebuffer, display_error) = match result {
+        Ok(fb) => (Some(fb), None),
         Err(why) => (None, Some(why)),
     };
     crate::v3d::probe(ram_end);
-    Info { revision, ram_end, framebuffer, display_error }
+    Info { revision, ram_end, framebuffer, display_error, display: Some(display) }
 }
+
+#[cfg(not(feature = "virt"))]
+pub fn clear_screen(info: &Info) {
+    if let Some(fb) = &info.framebuffer {
+        fb.fill(EARLY_COLOUR);
+    }
+}
+
+#[cfg(feature = "virt")]
+pub fn clear_screen(_info: &Info) {}
 
 #[cfg(feature = "virt")]
 pub fn probe() -> Info {
     let _ = FALLBACK_RAM_SIZE;
     crate::v3d::probe(RAM_START + RAM_SIZE);
-    Info { revision: 0, ram_end: RAM_START + RAM_SIZE, framebuffer: None, display_error: None }
+    Info { revision: 0, ram_end: RAM_START + RAM_SIZE, framebuffer: None, display_error: None, display: None }
 }
 
 pub fn regions(info: &Info) -> [Region; MAX_REGIONS] {

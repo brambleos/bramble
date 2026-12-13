@@ -7,6 +7,7 @@ memlimit_mib=192
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 script=$dir/build.sh
 
 work=$(bramble_abs "$1")
@@ -33,7 +34,7 @@ rm -rf "$src"
 bramble_fetch "$work" "xz-$version.tar.gz" "$sha256" \
     "https://github.com/tukaani-project/xz/releases/download/v$version/xz-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 sed "s/^static uint64_t memlimit_compress = 0;/static uint64_t memlimit_compress = UINT64_C($memlimit_mib) << 20;/" \
     src/xz/hardware.c > hardware.c.new
@@ -42,13 +43,13 @@ mv hardware.c.new src/xz/hardware.c
 sed 's/message(V_WARNING, _("Adjusted LZMA/message(V_VERBOSE, _("Adjusted LZMA/' src/xz/coder.c > coder.c.new
 [ "$(grep -c 'V_VERBOSE, _("Adjusted LZMA' coder.c.new)" = 2 ] || { echo "!! xz: the dictionary message moved" >&2; exit 1; }
 mv coder.c.new src/xz/coder.c
-./configure --host=aarch64-linux-musl --prefix=/usr \
+./configure --host=$PORT_HOST --prefix=/usr \
     --disable-shared --enable-static --disable-nls --disable-threads --enable-sandbox=no \
     --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-lzma-links --disable-scripts \
     --disable-doc \
-    ac_cv_func_posix_fadvise=no LDFLAGS="-static -Wl,--strip-all" >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
+    ac_cv_func_posix_fadvise=no LDFLAGS="$(bramble_program_ldflags -Wl,--strip-all)" >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j4 >make.log 2>&1 || { tail -40 make.log; exit 1; }
-file "$bin" | grep -q "ARM aarch64" || { echo "!! xz is not an aarch64 binary" >&2; exit 1; }
+file "$bin" | grep -q "$PORT_FILE_ARCH" || { echo "!! xz is not an $PORT_ARCH binary" >&2; exit 1; }
 bramble_man "$work" "$src/src/xz/xz.1"
 bramble_man_alias "$work" xz.1 unxz xzcat
 pack_all

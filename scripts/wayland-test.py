@@ -219,10 +219,19 @@ def main():
         go(term[0] + term[2] // 4, term[1] + term[3] - 30)
         click()
         pump(None, 1)
-        type_text("echo got ")
-        send("sendkey meta_l-v", 0.4)
-        type_text("\n")
-        expect("got wayland says hi", "the Wayland selection could not be pasted in the Terminal")
+        for attempt in range(2):
+            at = len(out)
+            type_text("echo got ")
+            send("sendkey meta_l-v", 0.4)
+            type_text("\n")
+            if attempt or pump(r"(?m)^got wayland says hi", 20) or b"echo" in out[at:]:
+                break
+            print("\nwayland-test: nothing typed reached the Terminal within 20 s; clicking it and typing the line again")
+            if shots:
+                shot("typing-lost")
+            click()
+            pump(None, 1)
+        expect(r"(?m)^got wayland says hi", "the Wayland selection could not be pasted in the Terminal")
 
         type_text("/Applications/testdraw2.app\n")
         m = expect_all([(r"wayland: client 2 connected", "SDL did not connect to the bridge"), (r"desktop: Wayland opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)", "SDL did not open a window through the bridge")])[1]

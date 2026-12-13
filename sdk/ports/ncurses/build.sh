@@ -6,6 +6,7 @@ sha256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -34,9 +35,9 @@ cp progs/tic progs/infocmp "$sysroot/bin/"
 hostcc=$(command -v cc)
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$cross"
-./configure --host=aarch64-linux-musl --build="$build" --prefix="$sysroot" \
+./configure --host=$PORT_HOST --build="$build" --prefix="$sysroot" \
     --without-shared --without-debug --without-ada --without-cxx --without-cxx-binding --without-manpages --without-progs \
     --without-tests --without-pkg-config --enable-widec --disable-database --disable-db-install --disable-home-terminfo \
     --disable-stripping --with-fallbacks=xterm-256color,xterm,linux,vt100,dumb,screen-256color,screen,tmux-256color,tmux \
@@ -52,4 +53,4 @@ ln -sf libncursesw.a "$sysroot/lib/libncurses.a"
 ln -sf libncursesw.a "$sysroot/lib/libcurses.a"
 ln -sf libncursesw.a "$sysroot/lib/libtinfo.a"
 echo "$bramble_new_stamp" > "$bramble_stamp_file"
-echo "built static ncursesw $version for aarch64"
+echo "built static ncursesw $version for $PORT_ARCH"

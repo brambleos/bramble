@@ -136,7 +136,7 @@ def main():
         return (int(m.group(1)), m.end()) if m else (None, since)
 
     def opened(since, seconds, why):
-        m = g.wait(rb"desktop: Terminal opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)", seconds, since)
+        m = g.wait(rb"desktop: Terminal opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)\r?\n", seconds, since)
         if not m:
             fail(why)
         return tuple(int(v) for v in m.groups()), m.end()
@@ -169,7 +169,7 @@ def main():
         if not g.wait(rb"desktop: root logged in", 30, mark):
             fail("the desktop login with the default password failed")
         (win, x0, y0, fw, fh), mark = opened(mark, 60, "Terminal did not open a window after login")
-        m = g.wait(rb"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)", 30, mark)
+        m = g.wait(rb"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)\r?\n", 30, mark)
         if not m:
             fail("Terminal did not lay out its grid")
         title_h = fh - int(m.group(1))
@@ -180,6 +180,8 @@ def main():
         g.check(f"echo '{public}' > /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys", [], 0)
         g.check("sshd start", ["sshd started on port 22"], 0, 120)
         drain = st.Drain(g)
+        if not st.ready(port):
+            fail("the SSH server did not answer on its port after sshd start")
         ssh = Shell(port, key)
         ssh.expect(b"root@bramble", 300, "ssh did not log in")
         ssh.send(b"echo ssh-before\r")

@@ -1,4 +1,5 @@
 use alloc::rc::Rc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::proc::Windows;
 use crate::syscall::{EFAULT, EINVAL, ENOMEM};
@@ -9,6 +10,16 @@ const SIDE_MAX: u64 = 8192;
 const PAGE: u64 = 4096;
 const PROT_RW: u64 = 3;
 const MAP_SHARED: u64 = 1;
+
+static TAKEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn taken(seq: u64) -> bool {
+    TAKEN.load(Ordering::Acquire) >= seq
+}
+
+pub fn set_taken(seq: u64) {
+    TAKEN.store(seq, Ordering::Release);
+}
 
 pub struct Shared {
     pub object: Rc<Object>,
@@ -37,6 +48,7 @@ pub fn open(task: &mut Task, host: &mut dyn Windows, proc: u32, window: u32, (w,
         return ENOMEM;
     }
     let object = Object::new(total);
+    object.pin(true);
     let Ok(at) = task.map_object(0, total, PROT_RW, MAP_SHARED, (object.clone(), 0, true)) else { return ENOMEM };
     if !task.read_with(at, total, |_| {}) {
         let _ = task.munmap(at, total);

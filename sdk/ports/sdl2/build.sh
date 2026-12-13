@@ -27,7 +27,7 @@ rm -rf "$work/SDL2-$version"
 bramble_fetch "$work" "SDL2-$version.tar.gz" "$sha256" \
     "https://github.com/libsdl-org/SDL/releases/download/release-$version/SDL2-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start sdl2 "$version" "wayland, libxkbcommon"
 cd "$work/SDL2-$version"
 patch -p1 < "$dir/bramble.patch" >/dev/null || { echo "!! bramble.patch does not apply to SDL $version" >&2; exit 1; }

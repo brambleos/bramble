@@ -6,9 +6,9 @@ use super::art;
 use super::files::{self, EntryKind};
 use super::settings::PANES;
 use super::ui::Key;
-use super::{Kind, M, prefs, theme};
+use super::{Kind, M, prefs, solid, theme};
 use crate::gfx::font::{self, Face};
-use crate::gfx::{Mask, Rect, Surface};
+use crate::gfx::{Mask, Rect, Surface, rgba};
 
 const MAX_FILES: usize = 4000;
 const MAX_DEPTH: usize = 8;
@@ -84,6 +84,15 @@ fn walk(dir: &str, depth: usize, out: &mut Vec<Found>) {
     }
 }
 
+fn group(t: &Target) -> &'static str {
+    match t {
+        Target::App(_) | Target::Installed(_) => "Applications",
+        Target::Pane(_) => "System Settings",
+        Target::Folder(_) => "Folders",
+        Target::File(..) => "Documents",
+    }
+}
+
 fn score(f: &Found, q: &str) -> Option<usize> {
     let at = f.lower.find(q)?;
     let word = at == 0 || !f.lower.as_bytes()[at - 1].is_ascii_alphanumeric();
@@ -107,7 +116,15 @@ impl Spotlight {
         index.extend(super::assoc::apps(home).into_iter().filter(|a| a.window).map(|a| found(&a.title, "Application", Target::Installed(a.path))));
         index.extend(PANES.iter().enumerate().map(|(i, n)| found(n, "System Settings", Target::Pane(i))));
         if let Some(h) = home {
+            let start = index.len();
             walk(h, 0, &mut index);
+            for f in &mut index[start..] {
+                let parent = f.what.rsplit_once('/').map_or("", |(p, _)| p);
+                f.what = match parent.strip_prefix(h) {
+                    Some(rest) => alloc::format!("~{rest}"),
+                    None => parent.to_string(),
+                };
+            }
         }
         let mut s = Self { rect: Rect::default(), surface: Surface::new(1, 1, 0), shadow: Mask::shadow(1, 1, 1.0, 1, 0), query: String::new(), index, shown: Vec::new(), sel: 0, rows: Vec::new(), heads: Vec::new(), icons: BTreeMap::new() };
         s.layout(m, screen);
@@ -126,13 +143,13 @@ impl Spotlight {
         let top: Vec<usize> = hits.into_iter().take(SHOWN).map(|(_, i)| i).collect();
         let mut kinds: Vec<&str> = Vec::new();
         for &i in &top {
-            if !kinds.contains(&self.index[i].what.as_str()) {
-                kinds.push(self.index[i].what.as_str());
+            if !kinds.contains(&group(&self.index[i].target)) {
+                kinds.push(group(&self.index[i].target));
             }
         }
         let mut shown = Vec::new();
         for k in kinds {
-            shown.extend(top.iter().copied().filter(|&i| self.index[i].what == k));
+            shown.extend(top.iter().copied().filter(|&i| group(&self.index[i].target) == k));
         }
         self.shown = shown;
     }
@@ -148,7 +165,7 @@ impl Spotlight {
         let mut y = field + pad / 2;
         let mut last: Option<&str> = None;
         for &i in &self.shown {
-            let what = self.index[i].what.as_str();
+            let what = group(&self.index[i].target);
             if last != Some(what) {
                 self.heads.push((y, i));
                 y += head;
@@ -183,15 +200,14 @@ impl Spotlight {
         s.px.fill(0);
         let b = s.bounds();
         let clip = b;
-        s.rounded(b, m.f(12.0), t.menu);
+        s.rounded(b, m.f(12.0), solid(t.menu));
         s.rounded_border(b, m.f(12.0), 1.0, t.menu_border);
         if t.dark {
-            s.rounded_border(b.grow(-1), m.f(11.0), 1.0, 0x1A1A_1A1A);
+            s.rounded_border(b.grow(-1), m.f(11.0), 1.0, rgba(255, 255, 255, 24));
         }
         let field = m.p(52.0);
         let (cx, cy, r) = (m.f(26.0), field as f32 / 2.0 - m.f(1.5), m.f(8.0));
-        s.rounded_border(Rect::new((cx - r) as i32, (cy - r) as i32, (2.0 * r) as i32, (2.0 * r) as i32), r, m.f(2.0), t.dim);
-        s.line(cx + r * 0.7, cy + r * 0.7, cx + r * 1.6, cy + r * 1.6, m.f(2.2), t.dim);
+        super::ui::search_glass(s, cx, cy, r, m.f(2.0), t.dim);
         let big = m.font * 1.55;
         let (asc, desc) = font::metrics(Face::Regular, big);
         let base = (field + asc - desc) / 2;
@@ -210,7 +226,7 @@ impl Spotlight {
         let (asc, desc) = font::metrics(Face::Regular, m.font);
         let (hasc, hdesc) = font::metrics(Face::Bold, m.small);
         for &(y, i) in &self.heads {
-            let label = &self.index[i].what;
+            let label = group(&self.index[i].target);
             let base = y + (m.p(24.0) + hasc - hdesc) / 2 + m.p(1.0);
             font::draw(s, m.f(18.0), base, Face::Bold, m.small, label, t.dim, clip);
         }
@@ -226,20 +242,29 @@ impl Spotlight {
                 s.blit(icon, r.x + m.p(6.0), r.y + (r.h - icon.h) / 2, clip);
             }
             let base = r.y + (r.h + asc - desc) / 2;
-            let ww = font::measure(Face::Regular, m.font, &f.what).min(r.w / 2);
+            let place = on && matches!(f.target, Target::Folder(_) | Target::File(..));
+            let mut what = if place { f.what.clone() } else { String::new() };
+            while font::measure(Face::Regular, m.font, &what) > r.w / 2 && what.chars().count() > 2 {
+                what = alloc::format!("…{}", what.chars().skip(2).collect::<String>());
+            }
+            let ww = font::measure(Face::Regular, m.font, &what);
             let lx = r.x + m.p(38.0);
             let right = r.right() - m.p(10.0);
             font::draw(s, lx as f32, base, Face::Regular, m.font, &f.name, ink, Rect::new(lx, r.y, right - ww - m.p(16.0) - lx, r.h));
-            if on {
+            if place {
                 let wx = right - ww;
-                font::draw(s, wx as f32, base, Face::Regular, m.font, &f.what, dim, Rect::new(wx, r.y, ww, r.h));
+                font::draw(s, wx as f32, base, Face::Regular, m.font, &what, dim, Rect::new(wx, r.y, ww + 1, r.h));
             }
         }
     }
 
     pub fn key(&mut self, m: &M, screen: Rect, k: Key) -> Action {
         match k {
-            Key::Esc => return Action::Close,
+            Key::Esc if self.query.is_empty() => return Action::Close,
+            Key::Esc => {
+                self.query.clear();
+                self.search();
+            }
             Key::Enter => return self.shown.get(self.sel).map_or(Action::None, |&i| Action::Open(self.index[i].target.clone())),
             Key::Up if !self.shown.is_empty() => self.sel = (self.sel + self.shown.len() - 1) % self.shown.len(),
             Key::Down | Key::Tab if !self.shown.is_empty() => self.sel = (self.sel + 1) % self.shown.len(),
@@ -255,6 +280,12 @@ impl Spotlight {
         }
         self.layout(m, screen);
         Action::None
+    }
+
+    pub fn erase(&mut self, m: &M, screen: Rect, all: bool) {
+        erase(&mut self.query, all);
+        self.search();
+        self.layout(m, screen);
     }
 
     pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -274,5 +305,18 @@ impl Spotlight {
 
     pub fn target(&self, n: usize) -> Option<Target> {
         self.shown.get(n).map(|&i| self.index[i].target.clone())
+    }
+}
+
+pub fn erase(query: &mut String, all: bool) {
+    if all {
+        query.clear();
+        return;
+    }
+    while query.ends_with(char::is_whitespace) {
+        query.pop();
+    }
+    while query.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        query.pop();
     }
 }

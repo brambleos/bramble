@@ -16,9 +16,9 @@ apps=$work/apps
 sh "$dir/build.sh" "$work" "$tool" "$pack" "$apps"
 src=$work/git-$version
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 "$CC" -Os -static -Wl,--strip-all "$dir/dashed.c" -o "$work/git-dashed"
-file "$work/git-dashed" | grep -q "ARM aarch64" || { echo "!! git-dashed is not an aarch64 binary" >&2; exit 1; }
+file "$work/git-dashed" | grep -q "$PORT_FILE_ARCH" || { echo "!! git-dashed is not an $PORT_ARCH binary" >&2; exit 1; }
 
 rm -rf "$stage"
 mkdir -p "$stage/usr/bin" "$stage/usr/libexec/git-core" "$stage/usr/share/git-core" "$stage/usr/share/man" "$stage/usr/share/licenses/git"

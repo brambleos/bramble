@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use super::app as host;
-use super::{Action, Poll, Session, Want, commands, files};
+use super::{Action, Poll, Session, Want, files};
 use crate::fiber::{self, Fiber, NEVER};
 use crate::{console, smp, timer};
 
@@ -50,7 +50,6 @@ struct State {
     held: Vec<u8>,
     once: Option<String>,
     job: bool,
-    stdin: Vec<u8>,
 }
 
 impl Shell {
@@ -59,7 +58,7 @@ impl Shell {
         let theirs = link.clone();
         let fiber = Fiber::new(Box::new(move || {
             let outer = console::to_terminal(slot);
-            let st = State { session, slot, outer, table, pid, queue: VecDeque::new(), held: Vec::new(), once, job, stdin: Vec::new() };
+            let st = State { session, slot, outer, table, pid, queue: VecDeque::new(), held: Vec::new(), once, job };
             let end = run(st, &theirs);
             *theirs.end.borrow_mut() = Some(end);
         }));
@@ -173,20 +172,10 @@ fn turn(st: &mut State, link: &Link) -> Option<Turn> {
     };
     let (slot, outer, pid, job) = (st.slot, st.outer, st.pid, st.job);
     fit(slot, &input);
-    let mut lent: files::Stdio = {
+    let lent: files::Stdio = {
         let t = st.table.borrow();
         (0..3).map(|fd| t.desc(fd).filter(|d| matches!(&*d.borrow(), files::Desc::Pipe(_) | files::Desc::File(_) | files::Desc::Socket(_) | files::Desc::Device(_)))).collect()
     };
-    if let Some(pipe) = lent.first().cloned().flatten().filter(|d| job && st.once.is_some() && matches!(&*d.borrow(), files::Desc::Pipe(_))) {
-        loop {
-            match files::take_input(&pipe, files::PIPE_SIZE) {
-                files::Got::Data(d) if !d.is_empty() && st.stdin.len() < commands::OUT_MAX => st.stdin.extend_from_slice(&d),
-                files::Got::Empty if st.stdin.len() < commands::OUT_MAX => return None,
-                _ => break,
-            }
-        }
-        lent[0] = Some(files::shared(files::Desc::Pipe(files::PipeEnd::filled(core::mem::take(&mut st.stdin)))));
-    }
     let lending = lent.iter().any(Option::is_some);
     let piped = job && lent.first().is_some_and(Option::is_some);
     if lending {
@@ -257,7 +246,10 @@ fn turn(st: &mut State, link: &Link) -> Option<Turn> {
         }
         match state {
             Input::Open => None,
-            Input::Eof => Some(Turn::Exit((session.status() & 0xff) << 8)),
+            Input::Eof => {
+                session.finish(&mut tick);
+                Some(Turn::Exit((session.status() & 0xff) << 8))
+            }
             Input::Hangup => Some(Turn::Exit(SIGHUP)),
         }
     };

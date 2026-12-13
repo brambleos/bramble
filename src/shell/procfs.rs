@@ -25,7 +25,8 @@ static SIGNALS: SpinLock<Vec<Signal>> = SpinLock::new(Vec::new());
 const FILES: [&str; 9] = ["cpuinfo", "kmsg", "loadavg", "meminfo", "mounts", "stat", "swaps", "uptime", "version"];
 const PER: [&str; 7] = ["cmdline", "comm", "exe", "maps", "schedstat", "stat", "status"];
 const NET: [&str; 3] = ["dev", "if_inet", "if_inet6"];
-const BRAMBLE: [&str; 6] = ["desktop", "gpu3d", "network", "report", "sessions", "sysinfo"];
+const THERMAL: &str = "/sys/class/thermal/thermal_zone0/temp";
+const BRAMBLE: [&str; 8] = ["desktop", "gpu3d", "kmsg", "network", "report", "sessions", "speed", "sysinfo"];
 
 pub fn is_proc(path: &str) -> bool {
     (path == "/proc" || path.starts_with("/proc/")) && path != "/proc/self" && !path.starts_with("/proc/self/")
@@ -51,11 +52,13 @@ pub fn open(path: &str) -> Option<Open> {
         ["net", "if_inet6"] => file(if_inet6()),
         ["bramble"] => dir(names(&BRAMBLE)),
         ["bramble", "desktop"] => file(desktop()),
-        ["bramble", "gpu3d"] => file(crate::v3d::proc_text()),
+        ["bramble", "gpu3d"] => file(super::unavail::v3d_text()),
         ["bramble", "network"] => file(crate::netfs::proc_network()),
-        ["bramble", "sysinfo"] => file(crate::winserver::sysinfo::proc_text()),
-        ["bramble", "report"] => file(crate::winserver::sysinfo::report_text()),
+        ["bramble", "sysinfo"] => file(super::unavail::sysinfo_text()),
+        ["bramble", "report"] => file(super::unavail::report_text()),
         ["bramble", "sessions"] => file(super::service::sessions()),
+        ["bramble", "speed"] => file(super::speed::proc_text()),
+        ["bramble", "kmsg"] => file(kernel_records()),
         [name] if FILES.contains(name) => file(top(name)),
         [pid, rest @ ..] => {
             let pid: u32 = pid.parse().ok()?;
@@ -75,8 +78,15 @@ pub fn text(path: &str, data: Vec<u8>) -> Open {
 }
 
 pub fn sys(path: &str) -> Option<Open> {
+    if path == THERMAL {
+        return super::unavail::temperature().map(|t| text(path, alloc::format!("{t}\n").into_bytes()));
+    }
     let rest = path.strip_prefix("/sys/devices/system/cpu/")?;
     matches!(rest, "online" | "possible" | "present").then(|| text(path, alloc::format!("0-{}\n", smp::online().max(1) - 1).into_bytes()))
+}
+
+pub fn sys_missing(path: &str) -> bool {
+    (path == "/sys" || path.starts_with("/sys/")) && sys(path).is_none()
 }
 
 pub fn read(o: &mut Open, max: usize) -> Vec<u8> {
@@ -115,14 +125,15 @@ fn desktop() -> String {
     let p = prefs::get();
     let now = crate::clock::now();
     alloc::format!(
-        "dark={}\naccent={:06x}\ntz_minutes={}\ntz_name={}\ntz_abbr={}\nclock_24h={}\nlayout={}\n",
+        "dark={}\naccent={:06x}\ntz_minutes={}\ntz_name={}\ntz_abbr={}\nclock_24h={}\nlayout={}\nscale={}\n",
         u8::from(prefs::wants_dark(&p, now)),
         bramble_draw::theme::accent() & 0xFF_FFFF,
         crate::tz::offset(now) / 60,
         crate::tz::name(),
         crate::tz::abbr(now),
         u8::from(p.clock_24h),
-        crate::input::layout().id()
+        super::unavail::layout(),
+        p.scale
     )
 }
 
@@ -167,6 +178,17 @@ fn state_name(c: char) -> &'static str {
     }
 }
 
+fn kernel_records() -> String {
+    let (first, text) = crate::console::kernel_lines();
+    let mut s = String::with_capacity(text.len() + text.len() / 8);
+    let us = crate::console::kernel_uptime_us();
+    let _ = writeln!(s, "now\t{}.{:06}", us / 1_000_000, us % 1_000_000);
+    for (i, line) in String::from_utf8_lossy(&text).lines().enumerate() {
+        let _ = writeln!(s, "{}\t{line}", first + i as u64);
+    }
+    s
+}
+
 fn top(name: &str) -> String {
     let mut s = String::new();
     let up = process::since_boot();
@@ -188,9 +210,9 @@ fn top(name: &str) -> String {
             let (_, total) = process::machine();
             let (heap_used, heap_size) = heap::usage();
             let (_, pool) = crate::dma::usage();
-            let files = vfs::with(|fs| fs.usage().0).unwrap_or(0) as u64;
+            let files = vfs::with(|fs| fs.usage().0).unwrap_or(0) as u64 + crate::task::cache_bytes();
             let kernel = crate::mmu::kernel_size();
-            let used = (kernel + pool as u64 + heap_used as u64).saturating_sub(files).min(total);
+            let used = (total.saturating_sub(heap_size as u64) + heap_used as u64).saturating_sub(files).min(total);
             let free = total.saturating_sub(used + files);
             let (swap_total, swap_free) = crate::swap::totals();
             for (k, v) in [
@@ -290,6 +312,10 @@ fn if_inet6() -> String {
     s
 }
 
+pub fn status_of(pid: u32) -> String {
+    process::list().into_iter().find(|p| p.pid == pid).map_or_else(String::new, |p| per(&p, "status"))
+}
+
 fn per(p: &Process, f: &str) -> String {
     let mut s = String::new();
     let (utime, stime) = if p.kind == Kind::Kernel { (0, hz(p.cpu)) } else { (hz(p.cpu), 0) };
@@ -335,6 +361,7 @@ fn per(p: &Process, f: &str) -> String {
                 kind_name(p.kind),
                 u = p.uid
             );
+            s.push_str(&super::seccomp::status(p.pid));
         }
     }
     s

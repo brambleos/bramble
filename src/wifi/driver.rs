@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::chip::{self, Bus, Result};
-use super::sdpcm::{Event, Sdpcm};
+use super::sdpcm::{self, Event, Sdpcm};
 use super::{Bss, Security, Status, format_mac};
 use crate::sync::{Owned, SpinLock};
 use crate::{initrd, net, println, sdio, timer};
@@ -47,17 +47,25 @@ const JOIN_TIMEOUT_US: u64 = 20_000_000;
 const SCAN_TIMEOUT_US: u64 = 15_000_000;
 const RETRY_US: u64 = 30_000_000;
 const RELINK_US: u64 = 2_000_000;
-const TX_QUEUE: usize = 32;
+const TX_QUEUE: usize = 256;
 const MAX_ERRORS: u32 = 20;
 const MAX_RESTARTS: u32 = 5;
 const MAX_KNOWN: usize = 8;
 const KNOWN_FILE: &str = "networks.conf";
-const RSSI_EVERY_US: u64 = 3_000_000;
+const RSSI_EVERY_US: u64 = 10_000_000;
+const CHECK_US: u64 = 10_000;
+#[cfg(feature = "pi5")]
+const MISS_LIMIT: u32 = 50;
+#[cfg(feature = "pi5")]
+const IDLE_WAKES_PER_SECOND: u32 = 2000;
 
 static WIFI: Owned<Option<Wifi>> = Owned::new(None);
 static FAILURE: SpinLock<Option<String>> = SpinLock::new(None);
 static LINK: AtomicBool = AtomicBool::new(false);
 static MAC: AtomicU64 = AtomicU64::new(0);
+static MORE: AtomicBool = AtomicBool::new(false);
+static WOKEN: AtomicBool = AtomicBool::new(false);
+static IRQS: AtomicU64 = AtomicU64::new(0);
 
 enum Join {
     Idle,
@@ -94,6 +102,11 @@ struct Wifi {
     rssi: Option<(u64, Option<i32>)>,
     known: Vec<(String, Option<String>)>,
     auto: bool,
+    irq: Option<u32>,
+    next_check: u64,
+    missed: u32,
+    #[cfg(feature = "pi5")]
+    idle_wakes: (u64, u32),
 }
 
 fn firmware(name: &str) -> Option<&'static [u8]> {
@@ -237,6 +250,72 @@ impl Wifi {
             }
         }
     }
+
+    fn tick(&mut self, now: u64) -> bool {
+        let woken = WOKEN.swap(false, Ordering::Relaxed);
+        let busy = self.link.more();
+        if self.irq.is_some() && !woken && !busy && now < self.next_check {
+            return false;
+        }
+        super::count_wake(if self.irq.is_none() { 2 } else if woken || busy { 0 } else { 1 });
+        let frames = self.link.counts.frames;
+        self.service();
+        self.next_check = now.saturating_add(timer::us_to_ticks(CHECK_US));
+        self.rearm(now, woken, busy, frames);
+        self.link.more()
+    }
+
+    #[cfg(feature = "pi5")]
+    fn start_irq(&mut self) {
+        if sdio::slowed() {
+            println!("wifi: polling the chip after a restart");
+            return;
+        }
+        match self.link.bus.sd.interrupts(|| IRQS.load(Ordering::Relaxed)) {
+            Some((id, how)) => {
+                self.irq = Some(id);
+                self.link.bus.sd.arm();
+                println!("wifi: the chip interrupts on line {id} ({how})");
+            }
+            None => println!("wifi: no interrupt line found for the chip; polling it"),
+        }
+    }
+
+    #[cfg(feature = "pi5")]
+    fn stop_irq(&mut self, why: &str) {
+        crate::irq::disable(crate::irq::Source::Wifi);
+        crate::irq::set_wifi_line(u32::MAX);
+        self.link.bus.sd.card_irq_off();
+        self.irq = None;
+        println!("wifi: {why}; polling the chip from now on");
+    }
+
+    #[cfg(feature = "pi5")]
+    fn rearm(&mut self, now: u64, woken: bool, busy: bool, frames: u32) {
+        if self.irq.is_none() || self.dead {
+            return;
+        }
+        let read = self.link.counts.frames > frames;
+        if !woken && !busy && read {
+            self.missed += 1;
+        }
+        if woken && !read {
+            if now.saturating_sub(self.idle_wakes.0) > timer::us_to_ticks(1_000_000) {
+                self.idle_wakes = (now, 0);
+            }
+            self.idle_wakes.1 += 1;
+        }
+        if self.idle_wakes.1 > IDLE_WAKES_PER_SECOND {
+            self.stop_irq("the chip's interrupt stays raised");
+        } else if self.missed >= MISS_LIMIT && u64::from(self.missed) * 4 > IRQS.load(Ordering::Relaxed) {
+            self.stop_irq("the chip's interrupts are not arriving");
+        } else if !self.link.more() {
+            self.link.bus.sd.arm();
+        }
+    }
+
+    #[cfg(not(feature = "pi5"))]
+    fn rearm(&mut self, _now: u64, _woken: bool, _busy: bool, _frames: u32) {}
 
     fn service(&mut self) {
         if self.dead {
@@ -425,6 +504,14 @@ impl Wifi {
         }
         println!("wifi: {why}; restarting the chip");
         crate::health::save_soon();
+        #[cfg(feature = "pi5")]
+        if self.irq.is_some() {
+            crate::irq::disable(crate::irq::Source::Wifi);
+            crate::irq::set_wifi_line(u32::MAX);
+            sdio::quiet();
+            self.irq = None;
+        }
+        sdio::slow_down();
         match bring_up() {
             Ok(mut fresh) => {
                 fresh.restarts = self.restarts + 1;
@@ -629,6 +716,11 @@ fn bring_up() -> Result<Wifi> {
         rssi: None,
         known: Vec::new(),
         auto: false,
+        irq: None,
+        next_check: 0,
+        missed: 0,
+        #[cfg(feature = "pi5")]
+        idle_wakes: (0, 0),
     };
     match firmware(&format!("{file}.clm_blob")) {
         Some(blob) => {
@@ -638,6 +730,8 @@ fn bring_up() -> Result<Wifi> {
         None => println!("wifi: no CLM blob, some channels may be missing"),
     }
     wifi.up()?;
+    #[cfg(feature = "pi5")]
+    wifi.start_irq();
     MAC.store(mac_bytes.iter().fold(0u64, |a, &b| a << 8 | b as u64), Ordering::Relaxed);
     println!("wifi: wlan0 up, MAC {}", format_mac(mac_bytes));
     Ok(wifi)
@@ -662,7 +756,18 @@ fn config() -> Option<(String, Option<String>)> {
 
 pub fn init() {
     let start = timer::now();
-    match bring_up() {
+    #[cfg_attr(not(feature = "pi5"), allow(unused_mut))]
+    let mut result = bring_up();
+    #[cfg(feature = "pi5")]
+    if let Err(e) = &result
+        && sdio::tried_fast()
+        && !sdio::slowed()
+    {
+        println!("wifi: {e}; starting again at 25 MHz without DMA");
+        sdio::slow_down();
+        result = bring_up();
+    }
+    match result {
         Ok(mut wifi) => {
             if let Some((ssid, password)) = config() {
                 println!("wifi: connecting to {ssid} (from wifi.conf)");
@@ -725,6 +830,74 @@ pub fn status() -> core::result::Result<Status, String> {
         let joining = matches!(w.join, Join::Joining { .. }).then(|| w.ssid.clone());
         Status { chip: w.chip, firmware: w.firmware.clone(), mac, state, rssi, network, joining }
     })
+}
+
+pub fn traffic() -> Option<String> {
+    with(|w| {
+        let c = w.link.counts;
+        let per = if c.frames > 0 { timer::ticks_to_us(c.read_ticks) / c.frames as u64 } else { 0 };
+        let wakes = match w.irq {
+            Some(line) => format!("interrupts {} on line {line} ({} missed)", IRQS.load(Ordering::Relaxed), w.missed),
+            None => String::from("polled"),
+        };
+        format!(
+            "traffic: in {} frames ({} KB, {} us each on the bus, {} in one read, {} with an announced length, {} gaps in sequence), data in {}, data out {}, events {}, combined {} ({} parts, {} bad), dropped {}, read errors {}, waits for credit {}, queued {}, {wakes}\nframe sizes: {} up to 64 bytes, {} up to 512, {} up to 1024, {} larger; {}",
+            c.frames,
+            c.bytes >> 10,
+            per,
+            c.single,
+            c.hinted,
+            c.gaps,
+            c.data_in,
+            c.data_out,
+            c.events,
+            c.glom,
+            c.glom_frames,
+            c.glom_bad,
+            c.dropped,
+            c.errors,
+            w.blocked,
+            w.tx.len(),
+            c.sizes[0],
+            c.sizes[1],
+            c.sizes[2],
+            c.sizes[3],
+            settings(w)
+        )
+    })
+    .ok()
+}
+
+fn settings(w: &Wifi) -> String {
+    #[cfg(feature = "pi5")]
+    let how = w.link.bus.sd.dma_state();
+    #[cfg(not(feature = "pi5"))]
+    let how = "programmed I/O";
+    format!("bus at {} MHz by {how}, frames read by {}", w.link.bus.sd.clock() / 1_000_000, sdpcm::read_mode())
+}
+
+pub fn tune(args: &[&str]) -> core::result::Result<String, String> {
+    let on = |s: &str| match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("expected on or off, not {s}")),
+    };
+    match args {
+        [] => {}
+        ["guess", v] => sdpcm::set_guess(on(v)?),
+        #[cfg(feature = "pi5")]
+        ["dma", v] => sdio::pause_dma(!on(v)?),
+        ["reset"] => with(|w| w.link.counts = Default::default())?,
+        _ => return Err(String::from("expected dma on|off, guess on|off or reset")),
+    }
+    with(|w| settings(w))
+}
+
+#[cfg(feature = "pi5")]
+pub fn on_irq() {
+    sdio::quiet();
+    WOKEN.store(true, Ordering::Relaxed);
+    IRQS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn scan_start() -> core::result::Result<(), String> {
@@ -874,7 +1047,20 @@ impl net::Device for Wlan {
         with(|w| w.link.rx.pop_front()).ok().flatten()
     }
 
-    fn poll(&mut self, _now: u64) {
-        let _ = with(|w| w.service());
+    fn poll(&mut self, now: u64) {
+        let more = with(|w| w.tick(now));
+        MORE.store(more.unwrap_or(false), Ordering::Relaxed);
+    }
+
+    fn next_wake(&self, now: u64) -> u64 {
+        if MORE.load(Ordering::Relaxed) || WOKEN.load(Ordering::Relaxed) { now } else { now.saturating_add(timer::us_to_ticks(CHECK_US)) }
+    }
+
+    fn quiet(&self, now: u64) -> bool {
+        let Some(slot) = WIFI.take() else { return false };
+        match slot.as_ref() {
+            None => true,
+            Some(w) => w.dead || (w.irq.is_some() && !WOKEN.load(Ordering::Relaxed) && !w.link.more() && now < w.next_check && w.link.rx.is_empty()),
+        }
     }
 }

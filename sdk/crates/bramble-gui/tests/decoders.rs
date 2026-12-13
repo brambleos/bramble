@@ -110,3 +110,44 @@ fn headers_claiming_huge_sizes_fail_cleanly() {
     png[20..24].copy_from_slice(&60000u32.to_be_bytes());
     assert!(image::decode(&png, 0, 0).is_err());
 }
+
+fn with_preview(small: &[u8], orient: u16) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II*\0");
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&(orient as u32).to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    for (tag, v) in [(0x0201u16, 56u32), (0x0202, small.len() as u32)] {
+        tiff.extend_from_slice(&tag.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&v.to_le_bytes());
+    }
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(small);
+    let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    file.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+    file.extend_from_slice(b"Exif\0\0");
+    file.extend_from_slice(&tiff);
+    file.extend_from_slice(&small[2..]);
+    file
+}
+
+#[test]
+fn exif_preview_is_found() {
+    let small = include_bytes!("seeds/odd.jpg");
+    for orient in [1, 3, 6, 8] {
+        let file = with_preview(small, orient);
+        let got = image::preview(&file, 1, 1).expect("the embedded preview");
+        let want = image::decode(&file, 0, 0).expect("the picture");
+        assert_eq!((got.w, got.h, &got.px), (want.w, want.h, &want.px), "orientation {orient}");
+        assert!(image::preview(&file, 4096, 4096).is_none());
+        assert!(image::preview(&file[..40], 1, 1).is_none());
+    }
+    assert!(image::preview(small, 1, 1).is_none());
+}

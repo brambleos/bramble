@@ -12,27 +12,34 @@ struct Layer {
     dirs: BTreeMap<usize, Ino>,
 }
 
-static LAYER: SpinLock<Option<Layer>> = SpinLock::new(None);
+static LAYERS: SpinLock<Vec<Layer>> = SpinLock::new(Vec::new());
 
 pub(super) fn below(dir: usize) -> Option<(usize, Ino)> {
-    let layer = LAYER.lock();
-    let l = layer.as_ref()?;
-    l.dirs.get(&dir).map(|&ino| (l.vol, ino))
+    LAYERS.lock().iter().find_map(|l| l.dirs.get(&dir).map(|&ino| (l.vol, ino)))
+}
+
+fn under(dir: usize) -> Vec<(usize, Ino)> {
+    LAYERS.lock().iter().filter_map(|l| l.dirs.get(&dir).map(|&ino| (l.vol, ino))).collect()
 }
 
 pub(super) fn forget(vol: usize) {
-    let mut layer = LAYER.lock();
-    if layer.as_ref().is_some_and(|l| l.vol == vol) {
-        *layer = None;
-    }
+    LAYERS.lock().retain(|l| l.vol != vol);
 }
 
-fn lower_vol() -> Option<usize> {
-    LAYER.lock().as_ref().map(|l| l.vol)
+fn is_lower(vol: usize) -> bool {
+    LAYERS.lock().iter().any(|l| l.vol == vol)
 }
 
 impl Vfs {
     pub(super) fn lay(&self, top: usize, vol: usize) -> usize {
+        self.lay_at(top, vol, false)
+    }
+
+    pub(super) fn lay_over(&self, top: usize, vol: usize) -> usize {
+        self.lay_at(top, vol, true)
+    }
+
+    fn lay_at(&self, top: usize, vol: usize, over: bool) -> usize {
         let root = vol << VOL_SHIFT;
         let mut dirs = BTreeMap::new();
         let mut todo = Vec::new();
@@ -59,12 +66,18 @@ impl Vfs {
             }
         }
         let n = dirs.len();
-        *LAYER.lock() = Some(Layer { vol, dirs });
+        let mut layers = LAYERS.lock();
+        layers.retain(|l| l.vol != vol);
+        if over {
+            layers.insert(0, Layer { vol, dirs });
+        } else {
+            layers.push(Layer { vol, dirs });
+        }
         n
     }
 
     pub fn lower(&self, id: Id) -> bool {
-        vol_of(id) != 0 && lower_vol() == Some(vol_of(id))
+        vol_of(id) != 0 && is_lower(vol_of(id))
     }
 
     pub(super) fn fixed(&self, id: Id) -> bool {
@@ -72,29 +85,43 @@ impl Vfs {
     }
 
     pub(super) fn lookup_below(&self, dir: Id, name: &str) -> Result<Id, Error> {
-        let (vol, ino) = below(dir).ok_or(Error::NotFound)?;
-        self.on(vol << VOL_SHIFT, |m| {
-            let found = m.fs.lookup(ino, name)?;
-            Ok(m.register(found, dir, name))
-        })
+        for (vol, ino) in under(dir) {
+            let found = self.on(vol << VOL_SHIFT, |m| {
+                let found = m.fs.lookup(ino, name)?;
+                Ok(m.register(found, dir, name))
+            });
+            if found.is_ok() {
+                return found;
+            }
+        }
+        Err(Error::NotFound)
     }
 
     pub(super) fn merge_below(&self, dir: Id, out: &mut Vec<Id>) {
-        let Some((vol, ino)) = below(dir) else { return };
-        let upper: BTreeSet<String> = ramfs::with(|r| r.children(dir).map(|k| k.iter().filter_map(|&c| r.node(c).map(|n| n.name.clone())).collect())).and_then(Result::ok).unwrap_or_default();
-        let extra = self.on(vol << VOL_SHIFT, |m| {
-            let list = m.fs.list(ino)?;
-            Ok(list.into_iter().filter(|(n, _)| !upper.contains(n)).map(|(name, k)| m.register(k, dir, &name)).collect::<Vec<Id>>())
-        });
-        out.extend(extra.unwrap_or_default());
+        let layers = under(dir);
+        if layers.is_empty() {
+            return;
+        }
+        let mut seen: BTreeSet<String> = ramfs::with(|r| r.children(dir).map(|k| k.iter().filter_map(|&c| r.node(c).map(|n| n.name.clone())).collect())).and_then(Result::ok).unwrap_or_default();
+        for (vol, ino) in layers {
+            let extra = self.on(vol << VOL_SHIFT, |m| {
+                let list = m.fs.list(ino)?;
+                Ok(list.into_iter().filter(|(n, _)| !seen.contains(n)).map(|(name, k)| (m.register(k, dir, &name), name)).collect::<Vec<(Id, String)>>())
+            });
+            for (id, name) in extra.unwrap_or_default() {
+                seen.insert(name);
+                out.push(id);
+            }
+        }
     }
 
     pub(super) fn free_below(&self, dir: Id, name: &str) -> Result<(), Error> {
-        let Some((vol, ino)) = below(dir) else { return Ok(()) };
-        match self.on(vol << VOL_SHIFT, |m| m.fs.lookup(ino, name)) {
-            Ok(_) => Err(Error::Exists),
-            Err(_) => Ok(()),
+        for (vol, ino) in under(dir) {
+            if self.on(vol << VOL_SHIFT, |m| m.fs.lookup(ino, name)).is_ok() {
+                return Err(Error::Exists);
+            }
         }
+        Ok(())
     }
 
     pub fn raise(&self, id: Id, keep: bool) -> Result<Id, Error> {

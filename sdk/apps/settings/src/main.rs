@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use bramble_draw::art::{self, Glyph, Wallpaper};
 use bramble_draw::date::{self, DAY_NAMES, MONTH_NAMES};
 use bramble_draw::keymap::{LAYOUTS, Layout};
-use bramble_draw::metrics::M;
+use bramble_draw::metrics::{M, auto_scale, looks_like, scales_for};
 use bramble_draw::ui::{self, Group, button, button_rect, chevron, draw_centered, human, row};
 use bramble_draw::{Face, Rect, Surface, font, mix, rgb, rgba, theme, with_alpha};
 use bramble_gui::image;
@@ -15,6 +16,7 @@ use bramble_gui::window::{self, CMD, Event, FULL, Key, Menu, MenuItem, Window};
 use bramble_tz::places::{self, Place};
 use bramble_tz::{Tz, ZONEINFO};
 
+mod kiosk;
 mod remote;
 mod update;
 
@@ -24,13 +26,36 @@ const FONTS: [&str; 4] = ["UI-Regular.ttf", "UI-Bold.ttf", "Mono-Regular.ttf", "
 const PANES: [&str; 15] =
     ["Wi-Fi", "Network", "About", "Storage", "Date & Time", "Appearance", "Desktop & Dock", "Displays", "Wallpaper", "Keyboard", "Mouse", "Users & Groups", "Sound", "Bluetooth", "General"];
 const PANE_KEYS: [&str; 15] = ["wifi", "network", "about", "storage", "time", "appearance", "dock", "displays", "wallpaper", "keyboard", "mouse", "users", "sound", "bluetooth", "general"];
+
+// The Wyse 5070 has no card slot; Bramble lives on its disk there.
+pub(crate) const CARD: &str = if cfg!(target_arch = "x86_64") { "disk" } else { "SD card" };
+const KEYWORDS: [&str; 15] = [
+    "wireless internet join password ssid hotspot",
+    "ethernet ip address dhcp dns router ipv6 firewall remote login ssh port",
+    "version memory board name uptime kernel",
+    "disks sd card usb drives eject space",
+    "clock time zone 24-hour date ntp",
+    "dark mode light mode accent colour color theme",
+    "dock size magnification dots disks desktop",
+    "resolution interface scale size screen monitor text",
+    "background desktop picture photo colour color",
+    "layout key repeat british polish shortcuts typing",
+    "tracking speed scrolling natural double-click pointer",
+    "accounts password login items kiosk mode administrator",
+    "volume mute alert output speakers audio headphones startup",
+    "pair devices keyboard mouse wireless",
+    "software update upgrade version restart",
+];
 const ORDER: [usize; 15] = [0, 13, 1, 12, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14];
+const BUSY_MS: u64 = 150;
+const HEAD: u64 = 64 << 10;
 const PANE_WIFI: usize = 0;
 const PANE_NETWORK: usize = 1;
 const PANE_ABOUT: usize = 2;
 const PANE_STORAGE: usize = 3;
 const PANE_TIME: usize = 4;
 const PANE_APPEARANCE: usize = 5;
+const PANE_DISPLAYS: usize = 7;
 const PANE_WALLPAPER: usize = 8;
 const PANE_KEYBOARD: usize = 9;
 const PANE_USERS: usize = 11;
@@ -80,6 +105,7 @@ const LAYOUT_NOTES: [&str; 4] = ["American keyboards", "PC keyboards sold in the
 const MAX_PICTURE: u64 = 48 << 20;
 const MAX_FOUND: usize = 40;
 const MENU_PANE: u32 = 100;
+const NO_OUTPUT: &str = "No sound output was found. Plug in USB speakers, a USB headset or a USB sound adapter.";
 const NET_LABELS: [&str; 4] = ["IP address", "Subnet mask", "Router", "DNS servers"];
 
 fn ctl(req: &str) -> String {
@@ -95,6 +121,45 @@ fn ctl(req: &str) -> String {
             return String::from_utf8_lossy(&buf).into_owned();
         }
         cap = n as usize;
+    }
+}
+
+const WAYLAND_PREFS: &str = "Library/Preferences/Wayland.conf";
+
+fn low_apps(home: &str) -> Vec<(String, bool)> {
+    let text = std::fs::read_to_string(format!("{}/{WAYLAND_PREFS}", home.trim_end_matches('/'))).unwrap_or_default();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for id in text.lines().filter_map(|l| l.strip_prefix("seen=")) {
+        if !id.is_empty() && !out.iter().any(|(o, _)| o == id) {
+            out.push((id.to_string(), text.lines().any(|l| l.strip_prefix("low=") == Some(id))));
+        }
+    }
+    out.sort_by_key(|(id, _)| app_name(id).to_lowercase());
+    out
+}
+
+fn toggle_low(home: &str, id: &str) {
+    let path = format!("{}/{WAYLAND_PREFS}", home.trim_end_matches('/'));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let on = text.lines().any(|l| l.strip_prefix("low=") == Some(id));
+    let mut lines: Vec<String> = text.lines().filter(|l| l.strip_prefix("low=") != Some(id)).map(String::from).collect();
+    if !on {
+        lines.push(format!("low={id}"));
+    }
+    let tmp = format!("{path}.new");
+    let body = lines.join("\n") + "\n";
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn app_name(id: &str) -> String {
+    let id = id.strip_suffix(".app").unwrap_or(id);
+    let last = id.rsplit(['.', '/']).find(|s| !s.is_empty()).unwrap_or(id);
+    let mut c = last.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 
@@ -157,6 +222,7 @@ struct Prefs {
     show_date: bool,
     zone: String,
     layout: Layout,
+    scale: u16,
 }
 
 fn read_prefs() -> Prefs {
@@ -191,6 +257,7 @@ fn read_prefs() -> Prefs {
         show_date: b("show_date"),
         zone: value(&t, "zone").to_string(),
         layout: Layout::from_id(value(&t, "layout")).unwrap_or(Layout::Us),
+        scale: value(&t, "scale").parse().unwrap_or(0),
     }
 }
 
@@ -252,6 +319,8 @@ struct Sound {
     startup: bool,
     alert: usize,
     outputs: Vec<(String, String, u32)>,
+    none: Option<String>,
+    declined: Vec<String>,
 }
 
 fn read_sound() -> Sound {
@@ -263,7 +332,11 @@ fn read_sound() -> Sound {
             (f[0] == "out" && f.len() >= 4).then(|| (f[1].to_string(), f[2].to_string(), f[3].parse().unwrap_or(0)))
         })
         .collect();
+    let none = t.lines().find_map(|l| l.strip_prefix("none\t")).map(|r| r.replace('\t', " "));
+    let declined = t.lines().filter_map(|l| l.strip_prefix("declined\t")).map(String::from).collect();
     Sound {
+        none,
+        declined,
         volume: value(&t, "volume").parse().unwrap_or(0.75),
         muted: value(&t, "muted") == "1",
         output: value(&t, "output").to_string(),
@@ -278,6 +351,8 @@ fn read_sound() -> Sound {
 fn output_kind(key: &str, rate: u32) -> String {
     let kind = if key.starts_with("usb") {
         "USB audio"
+    } else if key.starts_with("dp") {
+        "DisplayPort"
     } else if key.starts_with("hdmi") {
         "HDMI"
     } else if key == "headphones" {
@@ -285,7 +360,7 @@ fn output_kind(key: &str, rate: u32) -> String {
     } else {
         "Built-in"
     };
-    let khz = if rate % 1000 == 0 { format!("{}", rate / 1000) } else { format!("{:.1}", rate as f32 / 1000.0) };
+    let khz = if rate.is_multiple_of(1000) { format!("{}", rate / 1000) } else { format!("{:.1}", rate as f32 / 1000.0) };
     format!("{kind}, {khz} kHz")
 }
 
@@ -664,7 +739,27 @@ fn cover(src: &Surface, w: i32, h: i32) -> Surface {
     art::scale(&crop, w, h)
 }
 
+fn round_corners(s: &mut Surface, r: f32) {
+    let k = (r.ceil() as i32).min(s.w / 2).min(s.h / 2);
+    for y in (0..k).chain(s.h - k..s.h) {
+        for x in (0..k).chain(s.w - k..s.w) {
+            let c = (bramble_draw::rounded_coverage(s.w, s.h, r, x, y) * 255.0) as u32;
+            if c < 255 {
+                let p = s.at(x, y);
+                let scale = |v: u32| (v & 0xFF) * c / 255;
+                *p = scale(*p >> 24) << 24 | scale(*p >> 16) << 16 | scale(*p >> 8) << 8 | scale(*p);
+            }
+        }
+    }
+}
+
 fn thumbnail(path: &str, w: i32, h: i32) -> Option<Surface> {
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(fs::File::open(path).ok()?, HEAD), &mut head).ok()?;
+    if let Some(small) = image::preview(&head, w.max(h) as u32, w.max(h) as u32) {
+        let shot = bramble_gui::Screen::from_image(&small, rgb(255, 255, 255));
+        return Some(cover(&Surface { w: shot.w, h: shot.h, px: shot.px }, w, h));
+    }
     let data = fs::read(path).ok()?;
     let (_, iw, ih) = image::probe(&data)?;
     let max = (w.max(h) as u32 * 3).max(64);
@@ -718,6 +813,7 @@ enum Switch {
 
 #[derive(Clone, PartialEq)]
 enum Hit {
+    LowRes(String),
     Network(String),
     Join,
     Cancel,
@@ -749,6 +845,9 @@ enum Hit {
     NetCancel,
     Output(String),
     Alert(usize),
+    Scale(u16),
+    Resolution(bool),
+    Hat,
     BtPower,
     BtConnect(String),
     BtDisconnect(String),
@@ -758,6 +857,7 @@ enum Hit {
     Firewall(&'static str),
     FirewallAllow(String),
     Remote(remote::Act),
+    Kiosk(kiosk::Act),
 }
 
 #[derive(Clone, PartialEq)]
@@ -805,6 +905,8 @@ struct NetForm {
     logged: bool,
 }
 
+type Thumbing = (String, (i32, i32), Receiver<Option<Surface>>);
+
 struct Picture {
     path: String,
     thumb: Option<Surface>,
@@ -832,13 +934,20 @@ struct Settings {
     dragging: Option<(Pref, Rect)>,
     themes: Vec<Surface>,
     thumb: (i32, i32),
+    thumb_r: f32,
     pictures: Vec<Picture>,
+    thumbing: Option<Thumbing>,
     pictures_gen: u64,
     disks: Disks,
     net: Vec<Iface>,
     net_raw: String,
     users: Users,
     about: String,
+    display: String,
+    display_error: Option<String>,
+    hat: String,
+    hat_error: Option<String>,
+    low_apps: Vec<(String, bool)>,
     minute: u64,
     storage_error: Option<String>,
     picture_error: Option<String>,
@@ -860,6 +969,7 @@ struct Settings {
     follow: Option<(i32, i32)>,
     want_follow: bool,
     shown_logged: bool,
+    scale_logged: String,
     panes_logged: bool,
     query: String,
     searching: bool,
@@ -876,6 +986,7 @@ struct Settings {
     bt_scan_at: Instant,
     su: update::Pane,
     rl: remote::Pane,
+    kiosk: kiosk::Pane,
 }
 
 fn search_rect(m: &M) -> Rect {
@@ -907,6 +1018,9 @@ fn pane_rects(m: &M, panes: &[usize], all: bool) -> Vec<(usize, Rect)> {
 fn pane_icon(s: &mut Surface, m: &M, ic: Rect, i: usize) {
     let bg = PANE_COLORS[i];
     s.rounded(ic, m.f(5.0), bg);
+    if theme::get().dark && (bg >> 8 & 0xFF) < 64 {
+        s.rounded_border(ic, m.f(5.0), 1.0, rgba(255, 255, 255, 56));
+    }
     let (cx, cy) = ((ic.x + ic.w / 2) as f32, (ic.y + ic.h / 2) as f32);
     let size = ic.w as f32 * 0.56;
     let white = rgb(255, 255, 255);
@@ -949,7 +1063,7 @@ fn lock_glyph(s: &mut Surface, cx: f32, cy: f32, size: f32, color: u32) {
 }
 
 fn ring(s: &mut Surface, m: &M, r: Rect, radius: f32) {
-    let k = m.p(3.0);
+    let k = m.p(4.0);
     s.rounded_border(r.grow(k), radius + k as f32, m.f(2.5), theme::accent());
 }
 
@@ -965,6 +1079,18 @@ fn stepper(g: &mut Group, r: Rect) -> (Rect, Rect) {
 
 fn text_field(g: &mut Group, field: Rect, text: &str, focused: bool, secret: bool) {
     ui::text_field(g.s, g.m, field, text, "", focused, secret);
+}
+
+fn fit_rows(g: &mut Group, rows: &[(String, String, Option<u32>)]) {
+    let m = g.m;
+    let fitted: Vec<(String, String, Option<u32>)> = rows
+        .iter()
+        .map(|(label, value, dot)| {
+            let room = g.w - m.p(44.0) - font::measure(Face::Regular, m.font, label) - if dot.is_some() { m.p(16.0) } else { 0 };
+            (label.clone(), ui::ellipsize(Face::Regular, m.font, value, room.max(m.p(40.0))), *dot)
+        })
+        .collect();
+    g.rows(&fitted);
 }
 
 fn uptime(s: u64) -> String {
@@ -1002,13 +1128,20 @@ impl Settings {
             dragging: None,
             themes: Vec::new(),
             thumb: (0, 0),
+            thumb_r: 4.0,
             pictures: Vec::new(),
+            thumbing: None,
             pictures_gen: u64::MAX,
             disks: Disks { stamp: u64::MAX, used: 0, quota: 0, volumes: Vec::new() },
             net: Vec::new(),
             net_raw: String::new(),
             users: Users { list: Vec::new(), can_save: false, items: Vec::new(), apps: Vec::new() },
             about: String::new(),
+            display: String::new(),
+            hat: String::new(),
+            hat_error: None,
+            display_error: None,
+            low_apps: Vec::new(),
             minute: 0,
             storage_error: None,
             picture_error: None,
@@ -1030,6 +1163,7 @@ impl Settings {
             follow: None,
             want_follow: false,
             shown_logged: false,
+            scale_logged: String::new(),
             panes_logged: false,
             query: String::new(),
             searching: false,
@@ -1046,6 +1180,7 @@ impl Settings {
             bt_scan_at: now,
             su: update::Pane::default(),
             rl: remote::Pane::default(),
+            kiosk: kiosk::Pane::default(),
         }
     }
 
@@ -1077,7 +1212,11 @@ impl Settings {
 
     fn visible_panes(&self) -> Vec<usize> {
         let q = self.query.to_lowercase();
-        self.order().into_iter().filter(|&i| q.is_empty() || PANES[i].to_lowercase().contains(&q)).collect()
+        let at_word = format!(" {}", q.trim());
+        let named = |i: &usize| q.is_empty() || PANES[*i].to_lowercase().contains(&q);
+        let (mut found, more): (Vec<usize>, Vec<usize>) = self.order().into_iter().filter(|i| named(i) || format!(" {}", KEYWORDS[*i]).contains(&at_word)).partition(named);
+        found.extend(more);
+        found
     }
 
     fn visit(&mut self, pane: usize) {
@@ -1086,6 +1225,7 @@ impl Settings {
             self.close_form();
             self.users_note = None;
             self.choosing = false;
+            self.kiosk.leave();
             self.scroll = 0;
             self.dragging = None;
             self.zone_query.clear();
@@ -1099,6 +1239,7 @@ impl Settings {
         self.bt_poll_at = self.poll_at;
         self.bt_scan_at = self.poll_at;
         self.shown_logged = false;
+        self.read_prefs();
         self.refresh();
         println!("settings: pane {}", PANES[pane]);
     }
@@ -1111,11 +1252,23 @@ impl Settings {
                 self.read_firewall();
                 self.rl.refresh();
             }
-            PANE_ABOUT | PANE_TIME | 7 => self.about = ctl("about"),
+            PANE_ABOUT | PANE_TIME => self.about = ctl("about"),
+            PANE_DISPLAYS => {
+                self.about = ctl("about");
+                self.display = ctl("display");
+                self.hat = ctl("hat");
+                self.low_apps = low_apps(&self.me.home);
+            }
             PANE_STORAGE | PANE_WALLPAPER => self.disks = read_disks(),
-            PANE_USERS => self.users = read_users(),
+            PANE_USERS => {
+                self.users = read_users();
+                self.kiosk.refresh();
+            }
             PANE_SOUND => self.sound = read_sound(),
-            PANE_GENERAL => self.su.refresh(),
+            PANE_GENERAL => {
+                self.su.refresh();
+                self.about = ctl("about");
+            }
             _ => {}
         }
     }
@@ -1153,7 +1306,7 @@ impl Settings {
     }
 
     fn tick(&mut self) -> bool {
-        let mut changed = self.read_prefs();
+        let mut changed = (PANE_TIME..=PANE_KEYBOARD + 1).contains(&self.pane) && self.read_prefs();
         match self.pane {
             PANE_STORAGE | PANE_WALLPAPER => {
                 let d = read_disks();
@@ -1195,6 +1348,7 @@ impl Settings {
                 changed |= self.read_firewall();
                 changed |= self.rl.refresh();
             }
+            PANE_USERS => changed |= self.kiosk.refresh(),
             _ => {}
         }
         changed | self.tick_wifi() | self.tick_bt() | self.su.tick()
@@ -1286,12 +1440,35 @@ impl Settings {
         if tw == 0 {
             return false;
         }
-        if let Some(p) = self.pictures.iter_mut().find(|p| p.thumb.is_none() && !p.failed) {
-            match thumbnail(&p.path, tw, th) {
-                Some(s) => p.thumb = Some(s),
-                None => p.failed = true,
+        if let Some((path, size, rx)) = &self.thumbing {
+            let got = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Ok(s) => s,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            if let Some(p) = self.pictures.iter_mut().find(|p| p.path == *path && p.thumb.is_none())
+                && *size == (tw, th)
+            {
+                p.failed = got.is_none();
+                let r = self.thumb_r;
+                p.thumb = got.map(|mut t| {
+                    round_corners(&mut t, r);
+                    t
+                });
             }
+            self.thumbing = None;
             return true;
+        }
+        if let Some(p) = self.pictures.iter_mut().find(|p| p.thumb.is_none() && !p.failed) {
+            let (tx, rx) = channel();
+            let path = p.path.clone();
+            match std::thread::Builder::new().spawn(move || tx.send(thumbnail(&path, tw, th))) {
+                Ok(_) => self.thumbing = Some((p.path.clone(), (tw, th), rx)),
+                Err(_) => {
+                    p.failed = true;
+                    return true;
+                }
+            }
         }
         false
     }
@@ -1530,22 +1707,27 @@ impl Settings {
     }
 
     fn key(&mut self, k: Key) -> bool {
-        if self.pane == PANE_USERS && self.form.is_some() {
-            return self.form_key(k);
+        if !self.searching {
+            if self.pane == PANE_USERS && self.form.is_some() {
+                return self.form_key(k);
+            }
+            if self.pane == PANE_NETWORK && self.net_form.is_some() {
+                return self.net_key(k);
+            }
+            if self.pane == PANE_USERS && self.kiosk.key(k) {
+                return true;
+            }
+            if self.pane == PANE_NETWORK && self.rl.key(k) {
+                return true;
+            }
+            if self.pane == PANE_GENERAL && self.su.key(k) {
+                return true;
+            }
+            if (self.pane == PANE_TIME && self.zone_key(k)) || (self.pane == PANE_KEYBOARD && self.try_key(k)) || (self.pane == PANE_BLUETOOTH && self.bt_key(k)) {
+                return true;
+            }
         }
-        if self.pane == PANE_NETWORK && self.net_form.is_some() {
-            return self.net_key(k);
-        }
-        if self.pane == PANE_NETWORK && self.rl.key(k) {
-            return true;
-        }
-        if self.pane == PANE_GENERAL && self.su.key(k) {
-            return true;
-        }
-        if (self.pane == PANE_TIME && self.zone_key(k)) || (self.pane == PANE_KEYBOARD && self.try_key(k)) || (self.pane == PANE_BLUETOOTH && !self.searching && self.bt_key(k)) {
-            return true;
-        }
-        if self.pane != PANE_WIFI || self.asking.is_none() {
+        if self.searching || self.pane != PANE_WIFI || self.asking.is_none() {
             if self.searching {
                 match k {
                     Key::Char(c) if !c.is_control() && self.query.chars().count() < 32 => {
@@ -1793,6 +1975,7 @@ impl Settings {
                 self.firewall(&format!("fwset allow {spec} {}", u8::from(!on)));
             }
             Hit::NetCancel => self.net_form = None,
+            Hit::Kiosk(a) => self.kiosk_act(a),
             Hit::Remote(a) => {
                 if a == remote::Act::Port {
                     self.net_form = None;
@@ -1800,6 +1983,28 @@ impl Settings {
                 self.rl.act(a);
             }
             Hit::Output(key) => self.set("sound_output", if key.is_empty() { "auto" } else { &key }),
+            Hit::Scale(v) => self.set("scale", &v.to_string()),
+            Hit::LowRes(id) => {
+                toggle_low(&self.me.home, &id);
+                self.low_apps = low_apps(&self.me.home);
+            }
+            Hit::Hat => {
+                let on = value(&self.hat, "on") == "1";
+                let r = reply(&ctl(&format!("hatset {}", if on { "off" } else { "on" })));
+                self.hat_error = match r {
+                    Reply::Error(e) => Some(e),
+                    _ => None,
+                };
+                self.hat = ctl("hat");
+            }
+            Hit::Resolution(native) => {
+                let r = reply(&ctl(&format!("displayset {}", if native { "native" } else { "1080p" })));
+                self.display_error = match r {
+                    Reply::Error(e) => Some(e),
+                    _ => None,
+                };
+                self.display = ctl("display");
+            }
             Hit::Alert(i) => {
                 self.set("alert", &i.to_string());
                 bramble_gui::sound::alert_named(i);
@@ -1853,7 +2058,7 @@ impl Settings {
             4 => self.draw_time(&mut g, &p),
             5 => self.draw_appearance(&mut g, &p),
             6 => self.draw_dock(&mut g, &p),
-            7 => self.draw_displays(&mut g),
+            PANE_DISPLAYS => self.draw_displays(&mut g, &p),
             8 => self.draw_wallpaper(&mut g, &p),
             9 => self.draw_keyboard(&mut g, &p),
             10 => self.draw_mouse(&mut g, &p),
@@ -1916,7 +2121,7 @@ impl Settings {
         }
         if rects.is_empty() {
             let r = search_rect(m);
-            font::draw(s, (r.x + m.p(4.0)) as f32, r.bottom() + m.p(26.0), Face::Regular, m.font, "No Results", t.dim, clip);
+            draw_centered(s, side / 2, r.bottom() + m.p(30.0), Face::Regular, m.font, "No results", t.dim, clip);
         }
         let size = (b.w, b.h - lift);
         if (!self.panes_logged || self.logged_size != size) && self.query.is_empty() {
@@ -1925,12 +2130,25 @@ impl Settings {
             let ys: Vec<String> = rects.iter().map(|(_, r)| (r.y + r.h / 2 - lift).to_string()).collect();
             println!("settings: content {}x{}", size.0, size.1);
             println!("settings: panes at {} {}", rects[0].1.x + rects[0].1.w / 2, ys.join(" "));
+            println!("settings: pane order {}", rects.iter().map(|&(i, _)| PANES[i]).collect::<Vec<_>>().join("|"));
         }
         if core::mem::take(&mut self.announce) {
             for (r, h) in &self.hits {
                 if let Hit::Network(n) = h {
                     println!("settings: wifi network {n} at {} {}", r.x + r.w / 2, r.y + r.h / 2 - lift);
                 }
+            }
+        }
+        if self.pane == PANE_DISPLAYS {
+            let ys: Vec<String> = self.hits.iter().filter(|(_, h)| matches!(h, Hit::Scale(_))).map(|(r, _)| (r.y + r.h / 2 - lift).to_string()).collect();
+            let x = self.hits.iter().find(|(_, h)| matches!(h, Hit::Scale(_))).map_or(0, |(r, _)| r.x + r.w / 2);
+            let chosen = if p.scale == 0 { "default".to_string() } else { format!("{}%", p.scale) };
+            let line = format!("settings: interface scale {chosen}, choices at {x} {}", ys.join(" "));
+            if line != self.scale_logged {
+                let w = value(&self.about, "screen").split('\t').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                println!("settings: scales offered {}", scales_for(w).iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "));
+                println!("{line}");
+                self.scale_logged = line;
             }
         }
         if !self.shown_logged {
@@ -1945,6 +2163,9 @@ impl Settings {
                 println!("settings: layouts at {} {}", rows.first().map_or(0, |r| r.x + r.w / 2), ys.join(" "));
             }
             if self.pane == PANE_SOUND {
+                if let Some(none) = &self.sound.none {
+                    println!("settings: no sound output: {none}");
+                }
                 let at = |f: &dyn Fn(&Hit) -> bool| -> Vec<String> { self.hits.iter().filter(|(_, h)| f(h)).map(|(r, _)| format!("{} {}", r.x + r.w / 2, r.y + r.h / 2)).collect() };
                 let track = self.hits.iter().find_map(|(_, h)| if let Hit::Slider(Pref::Volume, t) = h { Some(*t) } else { None }).unwrap_or_default();
                 println!(
@@ -1995,6 +2216,9 @@ impl Settings {
             }
             self.log_remote(m, lift);
         }
+        if self.pane == PANE_USERS {
+            self.log_kiosk(m, lift);
+        }
     }
 
     fn draw_wifi(&mut self, g: &mut Group, bottom: i32) {
@@ -2011,9 +2235,13 @@ impl Settings {
         };
         let st = match st {
             Err(e) => {
-                g.rows(&[("Wi-Fi".to_string(), e, Some(GREY))]);
-                g.heading("Supported");
-                g.rows(&[row("Raspberry Pi 3 Model B", "built-in Wi-Fi"), row("Raspberry Pi 5", "built-in Wi-Fi")]);
+                fit_rows(g, &[("Wi-Fi".to_string(), e, Some(GREY))]);
+                if cfg!(target_arch = "x86_64") {
+                    g.note("This computer has no built-in Wi-Fi; plug in a USB adapter.");
+                } else {
+                    g.heading("Supported");
+                    fit_rows(g, &[row("Raspberry Pi 3 Model B", "built-in Wi-Fi"), row("Raspberry Pi 5", "built-in Wi-Fi")]);
+                }
                 return;
             }
             Ok(st) => st,
@@ -2026,8 +2254,8 @@ impl Settings {
         };
         let rows = if connected.is_some() { 2 } else { 1 };
         let r = Rect::new(g.x, g.y, g.w, row_h * rows);
-        g.s.rounded(r, m.f(9.0), t.card);
-        g.s.rounded_border(r, m.f(9.0), 1.0, t.card_border);
+        g.s.rounded(r, m.f(8.0), t.card);
+        g.s.rounded_border(r, m.f(8.0), 1.0, t.card_border);
         font::draw(g.s, (g.x + m.p(12.0)) as f32, base(g.y), Face::Regular, m.font, "Wi-Fi", t.text, clip);
         let vw = font::measure(Face::Regular, m.font, &text);
         let vx = g.x + g.w - m.p(12.0) - vw;
@@ -2036,8 +2264,9 @@ impl Settings {
         if let Some(n) = &connected {
             let top = g.y + row_h;
             g.s.fill(Rect::new(g.x + m.p(12.0), top, g.w - m.p(24.0), 1), t.line);
-            font::draw(g.s, (g.x + m.p(12.0)) as f32, base(top), Face::Bold, m.font, n, t.text, clip);
             let br = button_rect(m, g.x + g.w - m.p(12.0), top, row_h, "Disconnect");
+            let shown = ui::ellipsize(Face::Bold, m.font, n, br.x - m.p(40.0) - g.x);
+            font::draw(g.s, (g.x + m.p(12.0)) as f32, base(top), Face::Bold, m.font, &shown, t.text, clip);
             button(g.s, m, br, "Disconnect", false);
             self.hits.push((br, Hit::Disconnect));
             let icon = m.f(15.0);
@@ -2051,20 +2280,20 @@ impl Settings {
         g.y += m.p(6.0);
         let heading_y = g.y;
         g.heading(if connected.is_some() { "Other networks" } else { "Networks" });
-        if self.scanning {
+        let list: Vec<&Bss> = self.networks.iter().filter(|b| Some(&b.ssid) != connected.as_ref()).collect();
+        if self.scanning && !list.is_empty() {
             let s = "Searching…";
             let tw = font::measure(Face::Regular, m.small, s);
             font::draw(g.s, (g.x + g.w - m.p(4.0) - tw) as f32, heading_y + m.p(18.0), Face::Regular, m.small, s, t.dim, clip);
         }
-        let list: Vec<&Bss> = self.networks.iter().filter(|b| Some(&b.ssid) != connected.as_ref()).collect();
         let footer = m.p(22.0);
         let room = ((bottom - footer - g.y) / row_h).max(1) as usize;
         let extra = usize::from(self.asking.is_some());
         let shown = list.len().min(room.saturating_sub(extra)).max(usize::from(!list.is_empty()));
         let total = if list.is_empty() { 1 } else { shown + extra };
         let r = Rect::new(g.x, g.y, g.w, row_h * total as i32);
-        g.s.rounded(r, m.f(9.0), t.card);
-        g.s.rounded_border(r, m.f(9.0), 1.0, t.card_border);
+        g.s.rounded(r, m.f(8.0), t.card);
+        g.s.rounded_border(r, m.f(8.0), 1.0, t.card_border);
         if list.is_empty() {
             let s = if self.scanning || self.wifi.is_none() { "Searching…" } else { "No networks found" };
             font::draw(g.s, (g.x + m.p(12.0)) as f32, base(g.y), Face::Regular, m.font, s, t.dim, clip);
@@ -2076,7 +2305,6 @@ impl Settings {
                 g.s.fill(Rect::new(g.x + m.p(12.0), top, g.w - m.p(24.0), 1), t.line);
             }
             hits.push((Rect::new(g.x, top, g.w, row_h), Hit::Network(b.ssid.clone())));
-            font::draw(g.s, (g.x + m.p(12.0)) as f32, base(top), Face::Regular, m.font, &b.ssid, t.text, clip);
             let icon = m.f(15.0);
             let ix = g.x + g.w - m.p(22.0);
             art::wifi(g.s, ix as f32, (top + row_h / 2) as f32 + icon * 0.42, icon, signal(b.rssi), t.text, t.faint);
@@ -2089,7 +2317,10 @@ impl Settings {
                 let s = "Connecting…";
                 let tw = font::measure(Face::Regular, m.font, s);
                 font::draw(g.s, (right - tw) as f32, base(top), Face::Regular, m.font, s, t.dim, clip);
+                right -= tw + m.p(8.0);
             }
+            let name = ui::ellipsize(Face::Regular, m.font, &b.ssid, right - m.p(8.0) - g.x - m.p(12.0));
+            font::draw(g.s, (g.x + m.p(12.0)) as f32, base(top), Face::Regular, m.font, &name, t.text, clip);
             top += row_h;
             if self.asking.as_deref() == Some(b.ssid.as_str()) {
                 let join = button_rect(m, g.x + g.w - m.p(12.0), top, row_h, "Join");
@@ -2122,7 +2353,7 @@ impl Settings {
     fn draw_network(&mut self, g: &mut Group) {
         let m = g.m;
         if self.net.is_empty() {
-            g.rows(&[row("No network interfaces", "")]);
+            fit_rows(g, &[row("No network interfaces", "")]);
         }
         let admin = self.me.admin;
         let mut apply_at = None;
@@ -2172,7 +2403,7 @@ impl Settings {
                 g.y += row_h + m.p(10.0);
             } else {
                 let dash = |s: &str| if s.is_empty() { "—".to_string() } else { s.to_string() };
-                g.rows(&[
+                fit_rows(g, &[
                     row("IP address", i.addr.as_ref().map_or("—".to_string(), |a| a.0.clone())),
                     row("Subnet mask", i.addr.as_ref().map_or("—".to_string(), |a| mask_text(a.1))),
                     row("Router", dash(&i.gateway)),
@@ -2187,12 +2418,12 @@ impl Settings {
                 if !i.dns6.is_empty() {
                     rows.push(row("IPv6 DNS", i.dns6.clone()));
                 }
-                g.rows(&rows);
+                fit_rows(g, &rows);
             }
             if !i.speed.is_empty() {
-                g.rows(&[row("Speed", i.speed.clone())]);
+                fit_rows(g, &[row("Speed", i.speed.clone())]);
             }
-            g.rows(&[row("Hardware address", i.mac.clone()), row("Received / sent", format!("{} / {}", human(i.rx), human(i.tx)))]);
+            fit_rows(g, &[row("Hardware address", i.mac.clone()), row("Received / sent", format!("{} / {}", human(i.rx), human(i.tx)))]);
         }
         if !admin {
             g.note("Only an administrator can change how this computer gets its address.");
@@ -2266,12 +2497,10 @@ impl Settings {
             let av = art::avatar(m.p(36.0), &a.name);
             g.s.blit(&av, r.x + m.p(12.0), r.y + (r.h - av.h) / 2, clip);
             let tx = r.x + m.p(60.0);
-            font::draw(g.s, tx as f32, r.y + m.p(24.0), Face::Bold, m.font, &a.name, theme::get().text, clip);
             let is_admin = a.uid == 0;
             let own = self.me.name == a.name;
             let role = if is_admin { "Administrator" } else { "Standard" };
             let you = if own { " · you" } else { "" };
-            font::draw(g.s, tx as f32, r.y + m.p(41.0), Face::Regular, m.small, &format!("{role}{you} · uid {} · {}", a.uid, a.home), theme::get().dim, clip);
             let mut right = r.right() - m.p(12.0);
             if admin && !own && !is_admin {
                 let del = button_rect(m, right, r.y, r.h, "Delete…");
@@ -2284,7 +2513,12 @@ impl Settings {
                 let b = button_rect(m, right, r.y, r.h, text);
                 button(g.s, m, b, text, false);
                 self.hits.push((b, Hit::UserPassword(a.name.clone())));
+                right = b.x - m.p(8.0);
             }
+            let room = right - m.p(4.0) - tx;
+            font::draw(g.s, tx as f32, r.y + m.p(24.0), Face::Bold, m.font, &ui::ellipsize(Face::Bold, m.font, &a.name, room), theme::get().text, clip);
+            let sub = format!("{role}{you} · uid {} · {}", a.uid, a.home);
+            font::draw(g.s, tx as f32, r.y + m.p(41.0), Face::Regular, m.small, &ui::ellipsize(Face::Regular, m.small, &sub, room), theme::get().dim, clip);
         }
         if admin && self.form.is_none() {
             let row_h = m.p(30.0);
@@ -2303,7 +2537,7 @@ impl Settings {
             g.heading(&title);
             let labels = f.labels();
             if labels.is_empty() {
-                g.note("The account is removed. Their home folder stays on the SD card, so nothing in it is lost.");
+                g.note(&format!("The account is removed. Their home folder stays on the {CARD}, so nothing in it is lost."));
             } else {
                 let rects = g.card(labels.len());
                 for (i, (label, r)) in labels.iter().zip(rects).enumerate() {
@@ -2331,12 +2565,13 @@ impl Settings {
             Self::note(g, good, &text);
         }
         self.draw_login_items(g);
+        self.draw_kiosk(g);
         let saving = if self.users.can_save {
-            "Users and passwords are kept on the SD card in bramble/accounts. To go back to the accounts built into the kernel, delete that file on another computer."
+            format!("Users and passwords are kept on the {CARD} in bramble/accounts. To go back to the accounts built into the kernel, delete that file on another computer.")
         } else {
-            "There is no SD card, so changes to users last until the next restart."
+            format!("There is no {CARD}, so changes to users last until the next restart.")
         };
-        g.note(saving);
+        g.note(&saving);
         if !admin {
             g.note("Log in as root to add or delete users.");
         }
@@ -2358,7 +2593,7 @@ impl Settings {
 
     fn draw_login_items(&mut self, g: &mut Group) {
         let m = g.m;
-        g.heading("Login Items");
+        g.heading("Login items");
         g.note("These apps open in their own windows each time you log in to the desktop.");
         let items = self.users.items.clone();
         let rows = g.card(items.len().max(1));
@@ -2420,7 +2655,8 @@ impl Settings {
         let (used, quota) = (self.disks.used, self.disks.quota);
         let mut lines = vec![("Bramble".to_string(), format!("Memory disk · {} of {} used · cleared at restart", human(used), human(quota)), used, quota)];
         if let Some(c) = &card {
-            let name = if c.model.is_empty() { "SD card".to_string() } else { format!("SD card {}", c.model) };
+            let title = if cfg!(target_arch = "x86_64") { "Disk" } else { "SD card" };
+            let name = if c.model.is_empty() { title.to_string() } else { format!("{title} {}", c.model) };
             let mut sub = format!("Your home folder and settings · {} available of {}", human(c.free), human(c.total));
             match &c.health {
                 Some(h) => {
@@ -2442,10 +2678,12 @@ impl Settings {
             Self::usage_bar(g, Rect::new(tx, r.y + m.p(45.0), r.right() - m.p(14.0) - tx, m.p(6.0)), used, total);
         }
         if card.is_none() {
-            g.note("Bramble did not find its SD card, so your settings and the files in your home folder last only until restart.");
+            g.note(&format!("Bramble did not find its {CARD}, so your settings and the files in your home folder last only until restart."));
         }
         g.heading("External disks");
         if volumes.is_empty() {
+            let r = g.card(1)[0];
+            g.label(r, "No external disks connected", false);
             g.note("Connect a USB drive. It opens in Files and shows on the desktop. Eject it here or in Files before you pull it out.");
         } else {
             let heights: Vec<i32> = volumes.iter().map(|_| m.p(66.0)).collect();
@@ -2547,11 +2785,7 @@ impl Settings {
         let r = g.card_rows(&[row_h])[0];
         let clear = (!self.zone_query.is_empty()).then(|| button_rect(m, r.right() - m.p(10.0), r.y, row_h, "Clear"));
         let field = Rect::new(r.x + m.p(10.0), r.y + m.p(5.0), clear.map_or(r.right() - m.p(10.0), |b| b.x - m.p(8.0)) - r.x - m.p(10.0), r.h - m.p(10.0));
-        text_field(g, field, &self.zone_query, true, false);
-        if self.zone_query.is_empty() {
-            let fb = field.y + (field.h + asc - desc) / 2;
-            font::draw(g.s, (field.x + m.p(10.0)) as f32, fb, Face::Regular, m.font, "Type a city, country or region", t.faint, field);
-        }
+        ui::text_field(g.s, m, field, &self.zone_query, "Type a city, country or region", !self.searching, false);
         if let Some(b) = clear {
             button(g.s, m, b, "Clear", false);
             self.hits.push((b, Hit::ZoneClear));
@@ -2684,7 +2918,7 @@ impl Settings {
         let m = g.m;
         let lw = font::measure(Face::Regular, m.font, label);
         g.label(Rect::new(r.x, r.y, r.w, r.h - m.p(10.0)), label, enabled);
-        let track = ui::slider_track(m, Rect::new(r.x, r.y, r.w, r.h - m.p(12.0)), r.x + m.p(30.0) + lw);
+        let track = ui::slider_track(m, Rect::new(r.x, r.y, r.w, r.h - m.p(12.0)), (r.x + m.p(30.0) + lw).max(r.x + r.w * 2 / 5));
         ui::slider(g.s, m, track, value, Some(ends), enabled);
         if enabled {
             self.hits.push((Rect::new(track.x - m.p(10.0), track.y - m.p(12.0), track.w + m.p(20.0), track.h + m.p(24.0)), Hit::Slider(pref, track)));
@@ -2732,7 +2966,7 @@ impl Settings {
         }
         g.heading(&format!("Special characters in {}", p.layout.name()));
         let summary: Vec<(String, String, Option<u32>)> = p.layout.summary().iter().map(|(k, v)| row(k, *v)).collect();
-        g.rows(&summary);
+        fit_rows(g, &summary);
         g.note(if p.layout.both_alts() {
             "Either Option (Alt) key types these. With other keys Option still works as Alt, for shortcuts in Terminal apps."
         } else {
@@ -2741,12 +2975,9 @@ impl Settings {
         g.heading("Try it");
         let r = g.card_rows(&[m.p(34.0)])[0];
         let field = Rect::new(r.x + m.p(10.0), r.y + m.p(5.0), r.w - m.p(20.0), r.h - m.p(10.0));
-        text_field(g, field, &self.try_text, true, false);
-        if self.try_text.is_empty() {
-            font::draw(g.s, (field.x + m.p(10.0)) as f32, field.y + (field.h + asc - desc) / 2, Face::Regular, m.font, "Type here to try the layout", theme::get().faint, field);
-        }
+        ui::text_field(g.s, m, field, &self.try_text, "Type here to try the layout", !self.searching, false);
         g.heading("Keyboard shortcuts");
-        g.rows(&[
+        fit_rows(g, &[
             row("New window", "⌘N"),
             row("Close window", "⌘W"),
             row("Quit application", "⌘Q"),
@@ -2784,9 +3015,13 @@ impl Settings {
         };
         let b = match b {
             Err(e) => {
-                g.rows(&[("Bluetooth".to_string(), e, Some(GREY))]);
-                g.heading("Supported");
-                g.rows(&[row("Raspberry Pi 3 Model B", "built-in Bluetooth"), row("Raspberry Pi 5", "built-in Bluetooth")]);
+                fit_rows(g, &[("Bluetooth".to_string(), e, Some(GREY))]);
+                if cfg!(target_arch = "x86_64") {
+                    g.note("This computer has no built-in Bluetooth; plug in a USB adapter.");
+                } else {
+                    g.heading("Supported");
+                    fit_rows(g, &[row("Raspberry Pi 3 Model B", "built-in Bluetooth"), row("Raspberry Pi 5", "built-in Bluetooth")]);
+                }
                 return;
             }
             Ok(b) => b,
@@ -2849,21 +3084,24 @@ impl Settings {
                 } else {
                     "Not connected"
                 };
-                g.label2(r, &d.name, &format!("{} · {state}", bt_kind(&d.kind)));
                 let forget = button_rect(m, r.right() - m.p(12.0), r.y, r.h, "Forget");
                 button(g.s, m, forget, "Forget", false);
                 self.hits.push((forget, Hit::BtForget(d.addr.clone())));
+                let mut left = forget.x;
                 if b.powered && !d.busy {
                     let text = if d.connected { "Disconnect" } else { "Connect" };
                     let act = button_rect(m, forget.x - m.p(8.0), r.y, r.h, text);
                     button(g.s, m, act, text, false);
                     self.hits.push((act, if d.connected { Hit::BtDisconnect(d.addr.clone()) } else { Hit::BtConnect(d.addr.clone()) }));
+                    left = act.x;
                 }
+                let room = left - m.p(8.0) - r.x - m.p(12.0);
+                g.label2(r, &ui::ellipsize(Face::Regular, m.font, &d.name, room), &ui::ellipsize(Face::Regular, m.small, &format!("{} · {state}", bt_kind(&d.kind)), room));
             }
         }
         let heading_y = g.y;
         g.heading("Nearby devices");
-        if b.searching {
+        if b.searching && b.powered && !near.is_empty() {
             let s = "Searching…";
             let tw = font::measure(Face::Regular, m.small, s);
             font::draw(g.s, (g.x + g.w - m.p(4.0) - tw) as f32, heading_y + m.p(18.0), Face::Regular, m.small, s, t.dim, clip);
@@ -2881,14 +3119,15 @@ impl Settings {
         } else {
             let rows = g.card_rows(&vec![row_h; near.len()]);
             for (d, r) in near.iter().zip(rows) {
-                g.label2(r, &d.name, bt_kind(&d.kind));
-                if d.busy {
-                    g.value(r, "Connecting…");
+                let left = if d.busy {
+                    g.value(r, "Connecting…")
                 } else {
                     let act = button_rect(m, r.right() - m.p(12.0), r.y, r.h, "Connect");
                     button(g.s, m, act, "Connect", false);
                     self.hits.push((act, Hit::BtConnect(d.addr.clone())));
-                }
+                    act.x
+                };
+                g.label2(r, &ui::ellipsize(Face::Regular, m.font, &d.name, left - m.p(8.0) - r.x - m.p(12.0)), bt_kind(&d.kind));
             }
         }
         g.note("Bramble pairs Bluetooth keyboards and mice. To pair, put the device in pairing mode, then choose Connect.");
@@ -2903,29 +3142,51 @@ impl Settings {
         let (asc, desc) = font::metrics(Face::Regular, m.font);
         let snd = self.sound.clone();
         let tick = |g: &mut Group, r: Rect| font::draw(g.s, (r.right() - m.p(26.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Bold, m.font, "✓", theme::accent(), clip);
-        g.heading("Output");
-        let rows = g.card_rows(&vec![m.p(44.0); snd.outputs.len() + 1]);
-        let active = snd.outputs.iter().find(|o| o.0 == snd.active).map(|o| o.1.clone());
-        let auto_note = match &active {
-            Some(name) if snd.output.is_empty() => format!("Now playing through {name}"),
-            _ => "USB audio when plugged in, else the built-in output".to_string(),
-        };
-        g.label2(rows[0], "Automatic", &auto_note);
-        if snd.output.is_empty() {
-            tick(g, rows[0]);
-        }
-        self.hits.push((rows[0], Hit::Output(String::new())));
-        for ((key, name, rate), r) in snd.outputs.iter().zip(&rows[1..]) {
-            g.label2(*r, name, &output_kind(key, *rate));
-            if !snd.output.is_empty() && *key == snd.output {
-                tick(g, *r);
-            }
-            self.hits.push((*r, Hit::Output(key.clone())));
-        }
         if snd.outputs.is_empty() {
-            g.note("No sound output was found. Plug in USB speakers or a USB headset. Apps can still play; the sound is not heard.");
-        } else if !snd.output.is_empty() && snd.active != snd.output {
-            g.note("The chosen output is not connected, so Bramble is using another one.");
+            g.heading("Output");
+            let body = snd.none.clone().unwrap_or_else(|| NO_OUTPUT.to_string());
+            let lines = ui::wrap(&body, Face::Regular, m.font, g.w - m.p(24.0));
+            let line_h = m.p(19.0);
+            let rows = g.card_rows(&[m.p(44.0) + line_h * lines.len() as i32]);
+            let r = rows[0];
+            font::draw(g.s, (r.x + m.p(12.0)) as f32, r.y + m.p(25.0), Face::Bold, m.font, "No sound output", theme::get().text, clip);
+            for (i, line) in lines.iter().enumerate() {
+                font::draw(g.s, (r.x + m.p(12.0)) as f32, r.y + m.p(47.0) + line_h * i as i32, Face::Regular, m.font, line, theme::get().dim, clip);
+            }
+            for d in &snd.declined {
+                g.note(d);
+            }
+            g.note("Sound moves to the device as soon as it's plugged in. Until then apps still play, but nothing is heard.");
+        } else {
+            g.heading("Play sound through");
+            let rows = g.card_rows(&vec![m.p(44.0); snd.outputs.len() + 1]);
+            let active = snd.outputs.iter().find(|o| o.0 == snd.active).map(|o| o.1.clone());
+            let auto_note = match &active {
+                Some(name) if snd.output.is_empty() => format!("Picks USB sound when plugged in; now {name}"),
+                _ => "Picks USB sound when plugged in, else the built-in output".to_string(),
+            };
+            g.label2(rows[0], "Automatic", &auto_note);
+            if snd.output.is_empty() {
+                tick(g, rows[0]);
+            }
+            self.hits.push((rows[0], Hit::Output(String::new())));
+            for ((key, name, rate), r) in snd.outputs.iter().zip(&rows[1..]) {
+                let kind = output_kind(key, *rate);
+                let sub = if *key == snd.active { format!("{kind} · playing now") } else { kind };
+                g.label2(*r, name, &sub);
+                if !snd.output.is_empty() && *key == snd.output {
+                    tick(g, *r);
+                }
+                self.hits.push((*r, Hit::Output(key.clone())));
+            }
+            if !snd.output.is_empty() && snd.active != snd.output {
+                g.note("The chosen output is not connected, so Bramble is using another one.");
+            } else {
+                g.note("Click an output to play sound through it.");
+            }
+            for d in &snd.declined {
+                g.note(d);
+            }
         }
         g.heading("Volume");
         let rows = g.card_rows(&[m.p(50.0), m.p(36.0)]);
@@ -2954,6 +3215,7 @@ impl Settings {
         let th = tw * 10 / 16;
         if self.thumb != (tw, th) {
             self.thumb = (tw, th);
+            self.thumb_r = m.f(4.0);
             self.themes.clear();
             for p in &mut self.pictures {
                 p.thumb = None;
@@ -2961,7 +3223,13 @@ impl Settings {
             }
         }
         if self.themes.len() != art::THEMES.len() {
-            self.themes = (0..art::THEMES.len()).map(|i| art::theme_thumb(i, tw, th)).collect();
+            self.themes = (0..art::THEMES.len())
+                .map(|i| {
+                    let mut t = art::theme_thumb(i, tw, th);
+                    round_corners(&mut t, self.thumb_r);
+                    t
+                })
+                .collect();
         }
         let name = match &p.wallpaper {
             Wallpaper::Theme(i) => format!("{} wallpaper", art::THEMES[(*i).min(art::THEMES.len() - 1)].name),
@@ -2974,10 +3242,10 @@ impl Settings {
         let pv = Rect::new(r.x + m.p(12.0), r.y + m.p(12.0), tw, th);
         match &p.wallpaper {
             Wallpaper::Theme(i) => g.s.blit(&self.themes[(*i).min(self.themes.len() - 1)], pv.x, pv.y, clip),
-            Wallpaper::Color(i) => g.s.fill(pv, art::COLORS[(*i).min(art::COLORS.len() - 1)].1 | 0xFF00_0000),
+            Wallpaper::Color(i) => g.s.rounded(pv, m.f(4.0), art::COLORS[(*i).min(art::COLORS.len() - 1)].1 | 0xFF00_0000),
             Wallpaper::Image(path) => match self.pictures.iter().find(|q| &q.path == path).and_then(|q| q.thumb.as_ref()) {
                 Some(t) => g.s.blit(t, pv.x, pv.y, clip),
-                None => g.s.fill(pv, theme::get().control),
+                None => g.s.rounded(pv, m.f(4.0), theme::get().control),
             },
         }
         g.s.rounded_border(pv, m.f(4.0), 1.0, rgba(0, 0, 0, 40));
@@ -3014,7 +3282,7 @@ impl Settings {
         for (i, (_, c)) in art::COLORS.iter().enumerate() {
             let rr = Rect::new(g.x + i as i32 * (sw + sgap), g.y, sw, sw);
             g.s.rounded(rr, m.f(8.0), *c | 0xFF00_0000);
-            g.s.rounded_border(rr, m.f(8.0), 1.0, rgba(0, 0, 0, 30));
+            g.s.rounded_border(rr, m.f(8.0), 1.0, if theme::get().dark { rgba(255, 255, 255, 40) } else { rgba(0, 0, 0, 30) });
             if p.wallpaper == Wallpaper::Color(i) {
                 ring(g.s, m, rr, m.f(8.0));
             }
@@ -3061,7 +3329,7 @@ impl Settings {
         let ram: u64 = value(a, "ram").parse().unwrap_or(0);
         let up: u64 = value(a, "uptime").parse().unwrap_or(0);
         let heap: Vec<u64> = value(a, "heap").split('\t').map(|v| v.parse().unwrap_or(0)).collect();
-        g.rows(&[
+        fit_rows(g, &[
             row("Name", value(a, "name")),
             row("Board", value(a, "board")),
             row("Memory", format!("{} MB", ram >> 20)),
@@ -3069,19 +3337,92 @@ impl Settings {
             row("Up for", uptime(up)),
         ]);
         g.heading("Kernel memory");
-        g.rows(&[row("In use", format!("{} of {}", human(heap.first().copied().unwrap_or(0)), human(heap.get(1).copied().unwrap_or(0))))]);
+        fit_rows(g, &[row("In use", format!("{} of {}", human(heap.first().copied().unwrap_or(0)), human(heap.get(1).copied().unwrap_or(0))))]);
     }
 
-    fn draw_displays(&mut self, g: &mut Group) {
+    fn draw_displays(&mut self, g: &mut Group, p: &Prefs) {
         let m = g.m;
-        let screen: Vec<&str> = value(&self.about, "screen").split('\t').collect();
-        g.rows(&[
-            row("Resolution", format!("{} × {}", screen.first().unwrap_or(&"?"), screen.get(1).unwrap_or(&"?"))),
-            row("Interface scale", format!("{}%", (m.s * 100.0 + 0.5) as u32)),
-            row("Colour depth", "32-bit"),
-        ]);
+        let clip = g.s.bounds();
+        let (asc, desc) = font::metrics(Face::Regular, m.font);
+        let pair = |key: &str| {
+            let v: Vec<i32> = value(&self.display, key).split('\t').take(2).filter_map(|x| x.parse().ok()).collect();
+            if v.len() == 2 && v[0] > 0 && v[1] > 0 { Some((v[0], v[1])) } else { None }
+        };
+        let about = |i: usize| value(&self.about, "screen").split('\t').nth(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (sw, sh) = pair("screen").unwrap_or((about(0), about(1)));
+        fit_rows(g, &[row("Resolution", format!("{sw} × {sh}")), row("Colour depth", "32-bit")]);
+        if let Some((nw, nh)) = pair("native").filter(|&(w, h)| w > 1920 || h > 1080) {
+            g.heading("Resolution when Bramble starts");
+            let next = pair("next");
+            let rows = g.card_rows(&[m.p(44.0), m.p(44.0)]);
+            let choices = [(true, "Native".to_string(), format!("{nw} × {nh}, the sharpest picture"), (nw, nh)), (false, "1920 × 1080".to_string(), "Fewer pixels to draw; for slower screens or cables".to_string(), (1920, 1080))];
+            for (r, (native, title, sub, size)) in rows.iter().zip(choices) {
+                g.label2(*r, &title, &sub);
+                if next == Some(size) {
+                    font::draw(g.s, (r.right() - m.p(26.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Bold, m.font, "✓", theme::accent(), clip);
+                }
+                self.hits.push((*r, Hit::Resolution(native)));
+            }
+            let card = value(&self.display, "card");
+            match (&self.display_error, next) {
+                (Some(e), _) => g.note(e),
+                (None, None) if !card.is_empty() => g.note(&format!("The resolution can't be changed here: {card}.")),
+                (None, Some((w, h))) if (w, h) != (sw, sh) => g.note(&format!("Bramble changes to {w} × {h} when it starts again.")),
+                _ => g.note("A new resolution is used when Bramble starts again."),
+            }
+        }
+        if value(&self.hat, "supported") == "1" {
+            g.heading("Other screens");
+            let rows = g.card_rows(&[m.p(44.0)]);
+            let on = value(&self.hat, "on") == "1";
+            g.label2(rows[0], "3.5-inch screen on the GPIO pins", "Shows Glance full-screen on a 480 × 320 touch screen plugged onto the pins");
+            if on {
+                font::draw(g.s, (rows[0].right() - m.p(26.0)) as f32, rows[0].y + (rows[0].h + asc - desc) / 2, Face::Bold, m.font, "✓", theme::accent(), clip);
+            }
+            self.hits.push((rows[0], Hit::Hat));
+            let failure = value(&self.hat, "failure");
+            match &self.hat_error {
+                Some(e) => g.note(e),
+                None if on && !failure.is_empty() => g.note(&format!("The screen did not start: {failure}.")),
+                None if on => g.note("Glance is showing on it. Click this row to turn it off."),
+                None => g.note("Bramble can't tell whether the screen is plugged in, so turn this on only when it is."),
+            }
+        }
+        g.heading("Interface scale");
+        let scales = scales_for(sw);
+        let auto = (auto_scale(sw, sh) * 100.0 + 0.5) as u32;
+        let mut heights = vec![m.p(44.0)];
+        heights.extend(scales.iter().map(|_| m.p(36.0)));
+        let rows = g.card_rows(&heights);
+        for (r, v) in rows.iter().zip([0].iter().chain(scales.iter())) {
+            if *v == 0 {
+                let (lw, lh) = looks_like(sw, sh, auto as f32 / 100.0);
+                g.label2(*r, "Default", &format!("{auto}% for this screen, looks like {lw} × {lh}"));
+            } else {
+                g.label(*r, &format!("{v}%"), true);
+                let (lw, lh) = looks_like(sw, sh, *v as f32 / 100.0);
+                font::draw(g.s, (r.x + m.p(76.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, &format!("looks like {lw} × {lh}"), theme::get().dim, clip);
+            }
+            if p.scale == *v {
+                font::draw(g.s, (r.right() - m.p(26.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Bold, m.font, "✓", theme::accent(), clip);
+            }
+            self.hits.push((*r, Hit::Scale(*v)));
+        }
+        g.note("Menus, windows and text change size straight away. Bigger is easier to read; smaller fits more on the screen.");
+        if !self.low_apps.is_empty() {
+            g.heading("Open in low resolution");
+            let rows = g.card_rows(&vec![m.p(44.0); self.low_apps.len()]);
+            for (r, (id, on)) in rows.iter().zip(self.low_apps.clone()) {
+                g.label2(*r, &app_name(&id), "Draws at 100% and is enlarged: smoother, less sharp");
+                if on {
+                    font::draw(g.s, (r.right() - m.p(26.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Bold, m.font, "✓", theme::accent(), clip);
+                }
+                self.hits.push((*r, Hit::LowRes(id)));
+            }
+            g.note("Apps from other systems, such as Firefox, draw at full resolution unless they are ticked. A change applies the next time the app opens.");
+        }
         g.heading("Text size in Terminal");
-        g.rows(&[row("Bigger / smaller", "⌘+  /  ⌘−")]);
+        fit_rows(g, &[row("Bigger / smaller", "⌘+  /  ⌘−")]);
     }
 }
 
@@ -3126,12 +3467,16 @@ fn main() {
     st.tick();
     let mut active = true;
     let mut last_tick = Instant::now();
+    let mut drawn = Instant::now();
+    let mut dirty = false;
     while win.open {
-        let wait = if st.busy() { 150 } else { 1000 };
-        let Some(e) = win.next(wait) else {
+        let wait = if st.busy() { BUSY_MS } else { 1000 };
+        let Some(e) = win.next(wait as i64) else {
             last_tick = Instant::now();
-            if st.tick() {
+            if st.tick() || dirty {
                 draw(&mut win, &mut st, active);
+                dirty = false;
+                drawn = Instant::now();
             }
             continue;
         };
@@ -3182,12 +3527,15 @@ fn main() {
             Event::Key { key, mods } if mods & CMD == 0 => st.key(key),
             _ => false,
         };
-        if last_tick.elapsed() >= Duration::from_millis(if st.busy() { 150 } else { 1000 }) {
+        if last_tick.elapsed() >= Duration::from_millis(if st.busy() { BUSY_MS } else { 1000 }) {
             last_tick = Instant::now();
-            st.tick();
+            dirty |= st.tick();
         }
-        if redraw || st.busy() {
+        dirty |= redraw || (st.busy() && drawn.elapsed() >= Duration::from_millis(BUSY_MS));
+        if dirty && !win.more() {
             draw(&mut win, &mut st, active);
+            dirty = false;
+            drawn = Instant::now();
         }
     }
     win.close();

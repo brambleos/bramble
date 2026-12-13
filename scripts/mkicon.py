@@ -355,7 +355,22 @@ def icon_packages():
     write(OUTPUT, px)
 
 
-ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap}
+def icon_glance():
+    px = blank()
+    rounded_rect(px, 0, 0, SIZE, SIZE, 0, (34, 82, 140), (92, 140, 190), 90.0)
+    sun = (255, 199, 84)
+    circle(px, 96, 98, 38, sun)
+    for i in range(8):
+        a = math.radians(i * 45)
+        line(px, 96 + math.cos(a) * 54, 98 + math.sin(a) * 54, 96 + math.cos(a) * 72, 98 + math.sin(a) * 72, 11, sun)
+    cloud = (243, 246, 250)
+    rounded_rect(px, 66, 150, 222, 200, 25, cloud, cloud)
+    for (x, y, r) in ((112, 158, 40), (150, 134, 50), (188, 164, 30)):
+        circle(px, x, y, r, cloud)
+    write(OUTPUT, px)
+
+
+ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap, "glance": icon_glance}
 
 
 def main():

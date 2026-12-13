@@ -1,6 +1,6 @@
 [package]
 name = "bramble"
-version = "0.25.0"
+version = "0.133.0"
 edition = "2024"
 
 [features]
@@ -9,6 +9,9 @@ pi3 = []
 pi4 = []
 pi5 = []
 virt = []
+wyse = []
+smpstress = []
+wyse-savetest = []
 qemu = []
 qemu-exit = ["qemu"]
 wifi-sim = []
@@ -17,6 +20,11 @@ v3d-sim = ["qemu"]
 sim = ["qemu"]
 
 [dependencies]
+# The SDK libraries exist for apps to link against and the shared kernel
+# calls into two of them unchanged on every board (clock re-exports
+# bramble-draw's date module, tz uses bramble-tz). The x86_64 kernel target
+# is hard-float with SSE through SSE4.2, so the SSE paths compile here too,
+# and LTO strips whatever the kernel does not reach.
 bramble-draw = { path = "sdk/crates/bramble-draw" }
 bramble-tz = { path = "sdk/crates/bramble-tz" }
 

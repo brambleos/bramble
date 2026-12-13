@@ -246,15 +246,20 @@ static void exec_test(void) {
     check(execve("/Applications/none.app", args, environ) == -1 && errno == ENOENT, "exec of a missing file");
 }
 
+static volatile int vfork_mark;
+
 static void vfork_test(void) {
+    vfork_mark = 0;
     pid_t pid = vfork();
     if (pid == 0) {
+        vfork_mark = 7;
         char *args[] = {"cposix.app", "spawn-child", NULL};
         execve(SELF, args, environ);
         _exit(98);
     }
     int st = status_of(pid);
     check(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 6, "vfork and exec");
+    check(vfork_mark == 7, "vfork child shares memory");
     char *args[] = {"cposix.app", "spawn-child", NULL};
     pid = 0;
     int r = posix_spawn(&pid, SELF, NULL, NULL, args, environ);

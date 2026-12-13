@@ -1,3 +1,4 @@
+mod enabled;
 mod job;
 mod order;
 mod seats;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use job::{Capture, Domain, Job, KeepAlive, Spec};
 use launchd::plist::{self, Value};
-use launchd::{CONTROL, SYSLOG, clock, sys};
+use launchd::{CONTROL, SYSLOG, clock, kmsg, sys};
 use syslog::SystemLog;
 
 const DAEMONS: [&str; 2] = ["/System/Library/LaunchDaemons", "/Library/LaunchDaemons"];
@@ -36,6 +37,7 @@ const DEFAULT_PATH: &str = "/bin:/usr/bin";
 const OLD_SSH: &str = "/root/.dropbear/start-at-boot";
 const SSH_PORT: &str = "/root/.dropbear/port";
 const SSH_LABEL: &str = "com.bramble.sshd";
+const KMSG_POLL: Duration = Duration::from_secs(2);
 
 static PENDING: AtomicU64 = AtomicU64::new(0);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -81,6 +83,8 @@ struct Launchd {
     offset: i64,
     origin: Instant,
     zone: bramble_tz::Cache,
+    kernel: Option<kmsg::Follow>,
+    kernel_at: Instant,
 }
 
 fn main() {
@@ -173,6 +177,8 @@ impl Launchd {
             offset: clock::now(),
             origin,
             zone: bramble_tz::Cache::new(),
+            kernel: None,
+            kernel_at: Instant::now(),
         })
     }
 
@@ -207,7 +213,10 @@ impl Launchd {
     }
 
     fn boot(&mut self) {
-        if let Some(k) = read_text(KMSG) {
+        if read_text(kmsg::PATH).is_some() {
+            self.kernel = Some(kmsg::Follow::default());
+            self.follow_kernel();
+        } else if let Some(k) = read_text(KMSG) {
             for line in k.lines().take_while(|l| !l.contains("login:")).filter(|l| !l.trim().is_empty()) {
                 self.log.line("kernel", 0, line);
             }
@@ -219,9 +228,30 @@ impl Launchd {
         self.log.flush();
     }
 
+    fn follow_kernel(&mut self) {
+        self.kernel_at = Instant::now() + KMSG_POLL;
+        let Some(follow) = self.kernel.as_mut() else { return };
+        let Some(text) = read_text(kmsg::PATH) else { return };
+        let entries = follow.step(&text);
+        if entries.is_empty() {
+            return;
+        }
+        let now = kmsg::now_us(&text);
+        let wall = clock::now();
+        for e in entries {
+            let ago = now.map_or(0, |n| n.saturating_sub(e.at_us) / 1_000_000) as i64;
+            self.log.set_time(wall - ago);
+            self.log.line("kernel", 0, &e.text);
+        }
+        self.log.set_time(wall);
+    }
+
     fn run(&mut self) {
         loop {
             self.log.set_time(clock::now());
+            if Instant::now() >= self.kernel_at {
+                self.follow_kernel();
+            }
             let sigs = PENDING.swap(0, Ordering::SeqCst);
             if sigs & bit(sys::SIGTERM) != 0 && self.shutdown.is_none() {
                 self.begin_shutdown();
@@ -261,6 +291,7 @@ impl Launchd {
     }
 
     fn finish(&mut self) {
+        self.follow_kernel();
         self.log.set_time(clock::now());
         let left = self.jobs.iter().filter(|j| j.pid.is_some()).count();
         self.read_captures(true);
@@ -298,6 +329,9 @@ impl Launchd {
         }
         if let Some(s) = self.shutdown {
             until = until.min(s).min(now + Duration::from_millis(100));
+        }
+        if self.kernel.is_some() {
+            until = until.min(self.kernel_at);
         }
         if self.jobs.iter().any(|j| j.window && j.pid.is_some()) {
             until = until.min(now + seats::WINDOW_POLL);
@@ -942,7 +976,7 @@ impl Launchd {
                 if let Some(e) = refuse(uid, domain) {
                     return e;
                 }
-                let Some(i) = self.find(domain, &label) else { return (113, not_found(&label, domain)) };
+                let Some(i) = self.find(domain, &label).or_else(|| self.load_enabled(domain, &label)) else { return (113, not_found(&label, domain)) };
                 if self.jobs[i].pid.is_some() {
                     if kill {
                         self.jobs[i].restart = true;

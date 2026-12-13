@@ -1,0 +1,31 @@
+[package]
+name = "emmc-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# The checks build the kernel's SD driver the way the Wyse 5070 does: the PCI
+# front end, the eMMC card path and the 96-bit ADMA2 descriptors. The other
+# board features are declared empty so the kernel's cfg names stay honest.
+[features]
+default = ["wyse"]
+wyse = []
+pi3 = []
+pi4 = []
+pi5 = []
+virt = []
+qemu = []
+
+[profile.release]
+panic = "abort"
+
+[workspace]
+# The kernel itself is built for aarch64-unknown-none by the config at the root
+# of the tree. This crate checks the Wyse eMMC path on the machine it is
+# developed on, so it wants the host triple; a --target on the command line
+# still wins, which is how the Makefile runs it.
+[build]
+target = "aarch64-apple-darwin"

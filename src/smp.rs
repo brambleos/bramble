@@ -1,14 +1,13 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::cpu::{self, set_sysreg, sysreg};
+use crate::cpu;
+use crate::shell::fast::{self, Fast, Polled, Step};
 use crate::task::{Task, Trap};
-use crate::{cache, mmu, println, timer};
+use crate::{futex, mmu, println, syscall, timer};
 
 pub const MAX_CORES: usize = 4;
 
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-static mut secondary_boot: [u64; 4] = [0; 4];
+pub use crate::arch::cpu::core_id;
 
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 static GEN: AtomicU32 = AtomicU32::new(0);
@@ -23,11 +22,39 @@ static WORK: AtomicU64 = AtomicU64::new(0);
 static CORE_WORK: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 static FINISHED_SLICES: AtomicU64 = AtomicU64::new(0);
 static LOCAL: AtomicBool = AtomicBool::new(false);
+static QUICK_CALLS: AtomicU64 = AtomicU64::new(0);
+static QUICK_FAULTS: AtomicU64 = AtomicU64::new(0);
+static NOTES: AtomicU64 = AtomicU64::new(0);
+static DEMAND: AtomicU64 = AtomicU64::new(0);
+static RECLAIMS: AtomicU64 = AtomicU64::new(0);
+const PARK_US: u64 = 50_000;
+static SVC_ENDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub fn svc_ends() -> [u64; 8] {
+    SVC_ENDS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+static RECLAIM_UNTIL: AtomicU64 = AtomicU64::new(0);
+static PARKS: AtomicU64 = AtomicU64::new(0);
+static HANDED: AtomicU64 = AtomicU64::new(0);
+static SERVE: AtomicU64 = AtomicU64::new(0);
+static SERVED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 const IDLE: u32 = 0;
 const POSTED: u32 = 1;
 const FINISHED: u32 = 2;
-const ISR_IRQ: u64 = 1 << 7;
+
+const CLOCK_GETTIME: u64 = 113;
+const TIMESPEC_END: u64 = mmu::USER_BASE + mmu::USER_SPAN - 16;
+const NO_PARK: u32 = 0;
+const PARK_FUTEX: u32 = 1;
+const PARK_SLEEP: u32 = 2;
+const PARK_POLL: u32 = 3;
+
+pub enum Parked {
+    Futex(u64),
+    Sleep(u64),
+    Poll(u64, u64),
+}
 
 struct Slot {
     state: AtomicU32,
@@ -36,6 +63,17 @@ struct Slot {
     trap: AtomicU64,
     busy: AtomicU64,
     release: AtomicU64,
+    posted: AtomicU64,
+    lag: AtomicU64,
+    ended: AtomicU64,
+    waited: AtomicU64,
+    quick: AtomicBool,
+    fast: AtomicUsize,
+    kick: AtomicBool,
+    parked: AtomicU32,
+    until: AtomicU64,
+    seen: AtomicU64,
+    resting: AtomicBool,
 }
 
 static SLOTS: [Slot; MAX_CORES] = [const {
@@ -46,64 +84,117 @@ static SLOTS: [Slot; MAX_CORES] = [const {
         trap: AtomicU64::new(0),
         busy: AtomicU64::new(0),
         release: AtomicU64::new(0),
+        posted: AtomicU64::new(0),
+        lag: AtomicU64::new(0),
+        ended: AtomicU64::new(0),
+        waited: AtomicU64::new(0),
+        quick: AtomicBool::new(false),
+        fast: AtomicUsize::new(0),
+        kick: AtomicBool::new(false),
+        parked: AtomicU32::new(NO_PARK),
+        until: AtomicU64::new(0),
+        seen: AtomicU64::new(0),
+        resting: AtomicBool::new(false),
     }
 }; MAX_CORES];
 
-unsafe extern "C" {
-    fn _secondary();
+pub const LAP_NAMES: [&str; LAP_COUNT] = ["usb", "sound", "input", "bluetooth", "net", "fan", "health", "vfs", "session", "services", "winserver", "share", "console", "idle", "irq", "other", "calls", "faults", "slices", "rest", "local", "collect", "pick", "upkeep", "dispatch", "service_tail"];
+const LAP_COUNT: usize = 26;
+pub const LAP_USB: usize = 0;
+pub const LAP_SOUND: usize = 1;
+pub const LAP_INPUT: usize = 2;
+pub const LAP_BLUETOOTH: usize = 3;
+pub const LAP_NET: usize = 4;
+#[cfg_attr(not(feature = "pi5"), allow(dead_code))]
+pub const LAP_FAN: usize = 5;
+pub const LAP_HEALTH: usize = 6;
+pub const LAP_VFS: usize = 7;
+pub const LAP_SESSION: usize = 8;
+pub const LAP_SERVICES: usize = 9;
+pub const LAP_WINSERVER: usize = 10;
+pub const LAP_SHARE: usize = 11;
+pub const LAP_CONSOLE: usize = 12;
+pub const LAP_IDLE: usize = 13;
+pub const LAP_IRQ: usize = 14;
+pub const LAP_OTHER: usize = 15;
+pub const LAP_CALLS: usize = 16;
+pub const LAP_FAULTS: usize = 17;
+pub const LAP_SLICES: usize = 18;
+pub const LAP_REST: usize = 19;
+pub const LAP_LOCAL: usize = 20;
+pub const LAP_COLLECT: usize = 21;
+pub const LAP_PICK: usize = 22;
+pub const LAP_UPKEEP: usize = 23;
+pub const LAP_DISPATCH: usize = 24;
+pub const LAP_SERVICE_TAIL: usize = 25;
+
+static LAPS: [AtomicU64; LAP_COUNT] = [const { AtomicU64::new(0) }; LAP_COUNT];
+static LAP_MARK: AtomicU64 = AtomicU64::new(0);
+static LAP_NOW: AtomicUsize = AtomicUsize::new(LAP_OTHER);
+static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn count_pass(kind: usize) {
+    PASSES[kind % PASSES.len()].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn passes() -> [u64; 3] {
+    core::array::from_fn(|i| PASSES[i].load(Ordering::Relaxed))
+}
+
+pub struct Section(usize);
+
+pub fn section(part: usize) -> Section {
+    if core_id() != 0 {
+        return Section(usize::MAX);
+    }
+    charge();
+    Section(LAP_NOW.swap(part % LAP_COUNT, Ordering::Relaxed))
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        if self.0 != usize::MAX {
+            charge();
+            LAP_NOW.store(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
+fn charge() {
+    let now = crate::timer::now();
+    let last = LAP_MARK.swap(now, Ordering::Relaxed);
+    if last != 0 && now > last {
+        LAPS[LAP_NOW.load(Ordering::Relaxed) % LAP_COUNT].fetch_add(now - last, Ordering::Relaxed);
+    }
+}
+
+pub fn lap_irq(ticks: u64) {
+    LAPS[LAP_IRQ].fetch_add(ticks, Ordering::Relaxed);
+    LAP_MARK.fetch_add(ticks, Ordering::Relaxed);
+}
+
+pub fn laps() -> [u64; LAP_COUNT] {
+    core::array::from_fn(|i| LAPS[i].load(Ordering::Relaxed))
 }
 
 pub fn online() -> usize {
     ONLINE.load(Ordering::Acquire)
 }
 
-pub fn core_id() -> usize {
-    let m = sysreg!(mpidr_el1);
-    (((m & 0xff) | ((m >> 8) & 0xff)) as usize) % MAX_CORES
-}
-
-#[cfg(any(feature = "pi3", feature = "pi4"))]
-fn wake(core: usize, entry: u64) -> bool {
-    crate::mmu::write_low(0xd8 + core as u64 * 8, entry);
-    true
-}
-
-#[cfg(any(feature = "pi5", feature = "virt"))]
-fn wake(core: usize, entry: u64) -> bool {
-    const CPU_ON: u64 = 0xC400_0003;
-    let target = if cfg!(feature = "pi5") { (core as u64) << 8 } else { core as u64 };
-    let mut r = CPU_ON;
-    #[cfg(feature = "pi5")]
-    unsafe {
-        core::arch::asm!("smc #0", inout("x0") r, in("x1") target, in("x2") entry, in("x3") 0u64, clobber_abi("C"), options(nostack))
-    };
-    #[cfg(feature = "virt")]
-    unsafe {
-        core::arch::asm!("hvc #0", inout("x0") r, in("x1") target, in("x2") entry, in("x3") 0u64, clobber_abi("C"), options(nostack))
-    };
-    r == 0
-}
-
 pub fn start() {
-    let regs = [sysreg!(mair_el1), sysreg!(tcr_el1), sysreg!(ttbr0_el1), sysreg!(sctlr_el1)];
-    unsafe {
-        let p = &raw mut secondary_boot;
-        p.write_volatile(regs);
-        cache::clean_invalidate(p as usize, 32);
-    }
+    crate::arch::start::snapshot();
     for (core, table) in TABLE_OF.iter().enumerate().skip(1) {
         table.store(mmu::make_core_table(core), Ordering::Release);
     }
     crate::irq::enable(crate::irq::Source::Wake);
-    let entry = _secondary as *const () as usize as u64;
     let mut asked = 1;
     for core in 1..MAX_CORES {
-        if wake(core, entry) {
+        if crate::arch::start::wake(core) {
             asked += 1;
         }
     }
     cpu::dsb_sy();
-    unsafe { core::arch::asm!("sev", options(nostack, preserves_flags)) };
+    cpu::sev();
     let deadline = timer::deadline_us(200_000);
     while online() < asked && timer::now() < deadline {
         core::hint::spin_loop();
@@ -123,6 +214,7 @@ fn add_work(core: usize, ticks: u64) {
 }
 
 pub fn rest(wake: u64) {
+    let _rest = section(LAP_REST);
     if crate::fiber::rest(wake) {
         return;
     }
@@ -135,8 +227,64 @@ pub fn rest(wake: u64) {
     timer::add_idle(timer::now().saturating_sub(start));
 }
 
+#[cfg_attr(not(feature = "pi5"), allow(dead_code))]
+pub fn serve_irqs(core: usize) {
+    SERVE.fetch_or(1 << core, Ordering::AcqRel);
+    signal();
+}
+
+#[cfg_attr(not(feature = "pi5"), allow(dead_code))]
+pub fn served(core: usize) -> u64 {
+    SERVED.get(core).map_or(0, |s| s.load(Ordering::Relaxed))
+}
+
+fn serving(core: usize) -> bool {
+    SERVE.load(Ordering::Relaxed) & (1 << core) != 0
+}
+
+fn take_irqs(core: usize) {
+    if serving(core) && cpu::irq_take() {
+        SERVED[core].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn idle_wait(core: usize) {
+    if serving(core) {
+        cpu::wait_event_irqs();
+    } else {
+        cpu::wfe();
+    }
+}
+
 pub fn finished() -> u64 {
-    FINISHED_SLICES.load(Ordering::Acquire)
+    FINISHED_SLICES.load(Ordering::Acquire).wrapping_add(NOTES.load(Ordering::Acquire))
+}
+
+pub fn notes() -> u64 {
+    NOTES.load(Ordering::Acquire)
+}
+
+pub fn note() {
+    NOTES.fetch_add(1, Ordering::AcqRel);
+    if core_id() != 0 {
+        crate::irq::wake_main();
+    }
+}
+
+pub fn want() {
+    DEMAND.fetch_add(1, Ordering::AcqRel);
+    signal();
+}
+
+pub fn kick(core: usize) {
+    if let Some(slot) = SLOTS.get(core).filter(|_| core != 0) {
+        slot.kick.store(true, Ordering::SeqCst);
+        signal();
+    }
+}
+
+pub fn parks() -> (u64, u64) {
+    (PARKS.load(Ordering::Relaxed), HANDED.load(Ordering::Relaxed))
 }
 
 pub fn waiting() -> bool {
@@ -160,8 +308,17 @@ pub fn free(mask: u64) -> bool {
     (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].state.load(Ordering::Acquire) == IDLE)
 }
 
+pub fn resting(mask: u64) -> bool {
+    let mask = runner_mask() & mask;
+    (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].resting.load(Ordering::Acquire))
+}
+
 fn finished_any(mask: u64) -> bool {
     SLOTS.iter().enumerate().skip(1).any(|(c, s)| mask & (1 << c) != 0 && s.state.load(Ordering::SeqCst) == FINISHED)
+}
+
+pub fn finished_outside(mine: u64) -> bool {
+    finished_any(!mine)
 }
 
 pub fn run_local(task: &mut Task, deadline: u64, mine: u64) -> (Trap, bool) {
@@ -175,11 +332,67 @@ pub fn run_local(task: &mut Task, deadline: u64, mine: u64) -> (Trap, bool) {
     (trap, cut)
 }
 
-fn signal() {
-    unsafe { core::arch::asm!("dsb ish", "sev", options(nostack, preserves_flags)) };
+pub fn signal() {
+    cpu::send_event();
 }
 
-pub fn post(task: &mut Task, deadline: u64) -> Option<usize> {
+pub fn quick_calls() -> u64 {
+    QUICK_CALLS.load(Ordering::Relaxed)
+}
+
+pub fn slot_ages() -> [(u32, u64, u64); MAX_CORES] {
+    let now = timer::now();
+    core::array::from_fn(|c| {
+        let s = &SLOTS[c];
+        (s.state.load(Ordering::Acquire), now.saturating_sub(s.posted.load(Ordering::Relaxed)), now.saturating_sub(s.deadline.load(Ordering::Relaxed)))
+    })
+}
+
+pub fn quick_faults() -> u64 {
+    QUICK_FAULTS.load(Ordering::Relaxed)
+}
+
+pub fn post(task: &mut Task, deadline: u64, quick: bool) -> Option<usize> {
+    let core = place(task, deadline, quick, None);
+    if core.is_none() && RUNNERS.load(Ordering::Acquire) as u64 & task.affinity() != 0 {
+        want();
+    }
+    core
+}
+
+pub fn post_fast(task: &mut Task, deadline: u64, fast: Option<&Fast>) -> Option<usize> {
+    let _slices = section(LAP_SLICES);
+    place(task, deadline, false, fast)
+}
+
+pub fn reclaim(mask: u64, until: u64) -> bool {
+    let mask = runner_mask() & mask;
+    let parked = (1..MAX_CORES).find(|&c| mask & (1 << c) != 0 && SLOTS[c].resting.load(Ordering::Acquire) && !SLOTS[c].kick.load(Ordering::Acquire));
+    match parked {
+        Some(core) => {
+            RECLAIMS.fetch_add(1, Ordering::Relaxed);
+            RECLAIM_UNTIL.fetch_max(until, Ordering::Relaxed);
+            kick(core);
+            true
+        }
+        None => {
+            if mask != 0 {
+                want();
+            }
+            false
+        }
+    }
+}
+
+pub fn reclaiming() -> bool {
+    timer::now() < RECLAIM_UNTIL.load(Ordering::Relaxed)
+}
+
+pub fn reclaims() -> u64 {
+    RECLAIMS.load(Ordering::Relaxed)
+}
+
+fn place(task: &mut Task, deadline: u64, quick: bool, fast: Option<&Fast>) -> Option<usize> {
     let mask = RUNNERS.load(Ordering::Acquire) as u64 & task.affinity();
     let free = |c: &usize| mask & (1 << c) != 0 && SLOTS[*c].state.load(Ordering::Acquire) == IDLE;
     let home = task.space_id();
@@ -187,6 +400,11 @@ pub fn post(task: &mut Task, deadline: u64) -> Option<usize> {
     let slot = &SLOTS[core];
     slot.task.store(task as *mut Task as usize, Ordering::Relaxed);
     slot.deadline.store(deadline, Ordering::Relaxed);
+    slot.quick.store(quick, Ordering::Relaxed);
+    slot.fast.store(fast.map_or(0, |f| f as *const Fast as usize), Ordering::Relaxed);
+    slot.kick.store(false, Ordering::Relaxed);
+    slot.parked.store(NO_PARK, Ordering::Relaxed);
+    slot.posted.store(timer::now(), Ordering::Relaxed);
     slot.state.store(POSTED, Ordering::Release);
     signal();
     Some(core)
@@ -197,14 +415,34 @@ pub fn poll(core: usize) -> Option<(Trap, u64)> {
     if slot.state.load(Ordering::Acquire) != FINISHED {
         return None;
     }
+    let _slices = section(LAP_SLICES);
     let trap = match slot.trap.load(Ordering::Relaxed) {
         0 => Trap::Irq,
         1 => Trap::Svc,
         k => Trap::Fault(k - 2),
     };
     let busy = slot.busy.load(Ordering::Relaxed);
+    slot.waited.store(timer::now().saturating_sub(slot.ended.load(Ordering::Relaxed)), Ordering::Relaxed);
     slot.state.store(IDLE, Ordering::Release);
+    if reclaiming() {
+        NOTES.fetch_add(1, Ordering::AcqRel);
+    }
     Some((trap, busy))
+}
+
+pub fn parked(core: usize) -> Option<Parked> {
+    let slot = SLOTS.get(core)?;
+    let until = slot.until.load(Ordering::Relaxed);
+    match slot.parked.load(Ordering::Acquire) {
+        PARK_FUTEX => Some(Parked::Futex(until)),
+        PARK_SLEEP => Some(Parked::Sleep(until)),
+        PARK_POLL => Some(Parked::Poll(until, slot.seen.load(Ordering::Relaxed))),
+        _ => None,
+    }
+}
+
+pub fn waited(core: usize) -> (u64, u64) {
+    SLOTS.get(core).map_or((0, 0), |s| (s.waited.load(Ordering::Relaxed), s.lag.load(Ordering::Relaxed)))
 }
 
 pub fn release(l2: u64) -> bool {
@@ -228,22 +466,84 @@ pub fn release(l2: u64) -> bool {
 
 fn run(slot: &Slot) {
     let task = unsafe { &mut *(slot.task.load(Ordering::Relaxed) as *mut Task) };
-    unsafe {
-        set_sysreg!(cntp_cval_el0, slot.deadline.load(Ordering::Relaxed));
-        set_sysreg!(cntp_ctl_el0, 1);
-    }
+    let mut deadline = slot.deadline.load(Ordering::Relaxed);
+    timer::arm_deadline(deadline);
     let before = timer::now();
-    let trap = task.resume();
-    unsafe { set_sysreg!(cntp_ctl_el0, 0) };
-    let busy = timer::now().saturating_sub(before);
+    let slice = deadline.saturating_sub(before);
+    slot.lag.store(before.saturating_sub(slot.posted.load(Ordering::Relaxed)), Ordering::Relaxed);
+    let quick = slot.quick.load(Ordering::Relaxed);
+    let fast = unsafe { (slot.fast.load(Ordering::Relaxed) as *const Fast).as_ref() };
+    let demand = DEMAND.load(Ordering::Acquire);
+    let mut idle = 0;
+    let mut parked = NO_PARK;
+    let mut trap = task.resume();
+    let mut faulted = u64::MAX;
+    let mut why = 3;
+    loop {
+        if let Trap::Fault(kind) = trap {
+            let page = task.regs().far >> 12;
+            if fast.is_none() || page == faulted || kicked(slot) || !task.quick_fault(kind) {
+                break;
+            }
+            faulted = page;
+            QUICK_FAULTS.fetch_add(1, Ordering::Relaxed);
+            trap = task.resume();
+            continue;
+        }
+        if !matches!(trap, Trap::Svc) {
+            break;
+        }
+        faulted = u64::MAX;
+        if let Some(f) = fast {
+            if kicked(slot) {
+                why = 1;
+                break;
+            }
+            match fast::call(task, f, DEMAND.load(Ordering::Acquire) != demand) {
+                Step::Core0 => {
+                    why = 2;
+                    break;
+                }
+                Step::Answered => {}
+                Step::Yield => {
+                    trap = Trap::Irq;
+                }
+                Step::Futex(until) => parked = park(slot, task, f, (PARK_FUTEX, 0), until, (&mut deadline, slice), &mut idle),
+                Step::Sleep(until) => parked = park(slot, task, f, (PARK_SLEEP, 0), until, (&mut deadline, slice), &mut idle),
+                Step::Poll(until, seen) => parked = park(slot, task, f, (PARK_POLL, seen), until, (&mut deadline, slice), &mut idle),
+            }
+            QUICK_CALLS.fetch_add(1, Ordering::Relaxed);
+            if parked != NO_PARK || matches!(trap, Trap::Irq) || kicked(slot) {
+                trap = Trap::Irq;
+                break;
+            }
+        } else if quick && clock_here(task) {
+            QUICK_CALLS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            break;
+        }
+        trap = task.resume();
+    }
+    timer::disarm();
+    let after = timer::now();
+    let busy = after.saturating_sub(before).saturating_sub(idle);
+    slot.ended.store(after, Ordering::Relaxed);
     add_work(core_id(), busy);
     slot.busy.store(busy, Ordering::Relaxed);
+    if matches!(trap, Trap::Svc) {
+        match task.regs().x[8] {
+            73 => SVC_ENDS[why].fetch_add(1, Ordering::Relaxed),
+            22 => SVC_ENDS[why + 4].fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
     let code = match trap {
         Trap::Irq => 0,
         Trap::Svc => 1,
         Trap::Fault(k) => k + 2,
     };
     slot.trap.store(code, Ordering::Relaxed);
+    slot.parked.store(parked, Ordering::Relaxed);
     slot.state.store(FINISHED, Ordering::SeqCst);
     FINISHED_SLICES.fetch_add(1, Ordering::AcqRel);
     if LOCAL.load(Ordering::SeqCst) {
@@ -252,42 +552,111 @@ fn run(slot: &Slot) {
     signal();
 }
 
-fn irq_seen(on: bool, us: u64) -> bool {
-    let end = timer::deadline_us(us);
-    loop {
-        if (sysreg!(isr_el1) & ISR_IRQ != 0) == on {
-            return true;
-        }
-        if timer::now() >= end {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
+fn kicked(slot: &Slot) -> bool {
+    cpu::dmb_ish();
+    slot.kick.load(Ordering::Acquire)
 }
 
-fn timer_irq_works() -> bool {
-    unsafe {
-        set_sysreg!(cntp_cval_el0, timer::now());
-        set_sysreg!(cntp_ctl_el0, 1);
+fn park(slot: &Slot, task: &mut Task, fast: &Fast, (kind, mut seen): (u32, u64), until: u64, (deadline, slice): (&mut u64, u64), idle: &mut u64) -> u32 {
+    let start = timer::now();
+    let hold = (*deadline).max(start + timer::us_to_ticks(PARK_US));
+    let demand = DEMAND.load(Ordering::Acquire);
+    let sleeper = fast.sleeper();
+    PARKS.fetch_add(1, Ordering::Relaxed);
+    timer::disarm();
+    slot.resting.store(true, Ordering::Release);
+    timer::event_stream(true);
+    let outcome = loop {
+        if kind == PARK_FUTEX && sleeper.woken() {
+            futex::finish(sleeper);
+            break NO_PARK;
+        }
+        if kind == PARK_POLL && fast::events() != seen {
+            let now = fast::events();
+            match fast::repoll(task, fast) {
+                Polled::Ready => break NO_PARK,
+                Polled::Waiting => seen = now,
+                Polled::Core0 => {
+                    slot.until.store(until, Ordering::Relaxed);
+                    slot.seen.store(seen, Ordering::Relaxed);
+                    HANDED.fetch_add(1, Ordering::Relaxed);
+                    break kind;
+                }
+            }
+        }
+        let now = timer::now();
+        if now >= until {
+            if kind == PARK_FUTEX && !futex::finish(sleeper) {
+                task.regs().x[0] = syscall::ETIMEDOUT as u64;
+            }
+            if kind == PARK_POLL {
+                if !fast::expire(task) {
+                    slot.until.store(until, Ordering::Relaxed);
+                    slot.seen.store(seen, Ordering::Relaxed);
+                    HANDED.fetch_add(1, Ordering::Relaxed);
+                    break kind;
+                }
+                task.regs().x[0] = 0;
+            }
+            break NO_PARK;
+        }
+        if now >= hold || kicked(slot) || DEMAND.load(Ordering::Acquire) != demand {
+            if kind == PARK_FUTEX && !sleeper.hand_to_core0() {
+                futex::finish(sleeper);
+                break NO_PARK;
+            }
+            slot.until.store(until, Ordering::Relaxed);
+            slot.seen.store(seen, Ordering::Relaxed);
+            HANDED.fetch_add(1, Ordering::Relaxed);
+            break kind;
+        }
+        take_irqs(core_id());
+        cpu::wfe();
+    };
+    timer::event_stream(false);
+    slot.resting.store(false, Ordering::Release);
+    let now = timer::now();
+    *idle += now.saturating_sub(start);
+    if outcome == NO_PARK {
+        if now >= *deadline {
+            *deadline = now + slice;
+            slot.deadline.store(*deadline, Ordering::Relaxed);
+        }
+        timer::arm_deadline(*deadline);
     }
-    let fired = irq_seen(true, 2000);
-    unsafe { set_sysreg!(cntp_ctl_el0, 0) };
-    fired && irq_seen(false, 2000)
+    outcome
+}
+
+fn clock_here(task: &mut Task) -> bool {
+    let regs = task.regs();
+    let tp = regs.x[1];
+    if regs.x[8] != CLOCK_GETTIME || !(mmu::USER_BASE..=TIMESPEC_END).contains(&tp) {
+        return false;
+    }
+    let Some(ts) = crate::syscall::clock(regs.x[0]) else { return false };
+    let (secs, nanos) = ts.split_at(8);
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    if !crate::exception::store_user(tp, word(secs)) || !crate::exception::store_user(tp + 8, word(nanos)) {
+        return false;
+    }
+    regs.x[0] = 0;
+    true
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn secondary_main(core: u64) -> ! {
     let core = core as usize % MAX_CORES;
-    unsafe { core::arch::asm!("msr daifset, #0xf", options(nostack, preserves_flags)) };
+    cpu::mask_all();
     mmu::use_core_table(TABLE_OF[core].load(Ordering::Acquire));
     crate::irq::init_core(core);
-    if timer_irq_works() {
+    if timer::irq_works() {
         RUNNERS.fetch_or(1 << core, Ordering::AcqRel);
     }
     ONLINE.fetch_add(1, Ordering::AcqRel);
     let slot = &SLOTS[core];
     let mut seen = GEN.load(Ordering::Acquire);
     loop {
+        take_irqs(core);
         let g = GEN.load(Ordering::Acquire);
         if g != seen {
             seen = g;
@@ -304,7 +673,7 @@ extern "C" fn secondary_main(core: u64) -> ! {
             run(slot);
             continue;
         }
-        cpu::wfe();
+        idle_wait(core);
     }
 }
 
@@ -344,7 +713,7 @@ pub fn parallel(n: usize, f: &(dyn Fn(usize) + Sync)) {
     DONE.store(0, Ordering::Release);
     CLAIM.store((round as u64) << 32, Ordering::Release);
     GEN.store(round, Ordering::Release);
-    unsafe { core::arch::asm!("dsb ish", "sev", options(nostack, preserves_flags)) };
+    signal();
     run_claims(round);
     while DONE.load(Ordering::Acquire) < n {
         core::hint::spin_loop();

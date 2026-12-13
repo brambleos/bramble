@@ -306,12 +306,6 @@ impl Vfs {
         Ok(fs::read_link(self.path(id))?.to_string_lossy().into_owned())
     }
 
-    pub fn symlink(&self, parent: Id, name: &str, target: &str, _uid: u32, _gid: u32) -> Result<Id, Error> {
-        let p = join(&self.path(parent), name);
-        std::os::unix::fs::symlink(target, &p)?;
-        Ok(intern(&p, false))
-    }
-
     pub fn create(&self, parent: Id, name: &str, dir: bool, _uid: u32, _gid: u32) -> Result<Id, Error> {
         let p = join(&self.path(parent), name);
         if dir {
@@ -348,17 +342,6 @@ impl Vfs {
     pub fn write(&self, id: Id, data: &[u8], append: bool) -> Result<(), Error> {
         let mut f = fs::OpenOptions::new().write(true).append(append).truncate(!append).open(self.path(id))?;
         f.write_all(data)?;
-        Ok(())
-    }
-
-    pub fn write_at(&self, id: Id, offset: u64, data: &[u8]) -> Result<(), Error> {
-        let mut f = fs::OpenOptions::new().write(true).open(self.path(id))?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(data)?;
-        Ok(())
-    }
-
-    pub fn flush(&self, _id: Id) -> Result<(), Error> {
         Ok(())
     }
 

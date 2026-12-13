@@ -1,0 +1,4 @@
+# Firmware images are linked at 0x140000000, so the image base does not fit a
+# 32-bit address: code and data must be position independent.
+[target.x86_64-unknown-uefi]
+rustflags = ["-C", "relocation-model=pic"]

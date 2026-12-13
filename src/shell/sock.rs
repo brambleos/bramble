@@ -2,8 +2,10 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::files::{self, Desc, PipeEnd, Table, BLOCK};
 use crate::app::PERM_NETWORK;
@@ -74,6 +76,7 @@ const IOV_MAX: u64 = 1024;
 const IO_MAX: u64 = 64 << 10;
 
 const EAFNOSUPPORT: i64 = -97;
+const EADDRNOTAVAIL: i64 = -99;
 const EPROTONOSUPPORT: i64 = -93;
 const ESOCKTNOSUPPORT: i64 = -94;
 const ENOTSOCK: i64 = -88;
@@ -102,8 +105,6 @@ type Shared = Rc<RefCell<Desc>>;
 
 #[derive(Default)]
 pub struct Rights {
-    sent: u64,
-    read: u64,
     queue: VecDeque<(u64, Vec<Shared>)>,
 }
 
@@ -117,9 +118,23 @@ pub struct Link {
 
 struct Backlog {
     pending: VecDeque<Socket>,
+    waiting: Arc<AtomicUsize>,
     limit: usize,
     cred: [u32; 3],
     seq: bool,
+}
+
+impl Backlog {
+    fn put(&mut self, s: Socket) {
+        self.pending.push_back(s);
+        self.waiting.store(self.pending.len(), Ordering::Release);
+    }
+
+    fn take(&mut self) -> Option<Socket> {
+        let s = self.pending.pop_front();
+        self.waiting.store(self.pending.len(), Ordering::Release);
+        s
+    }
 }
 
 struct Registry(Vec<(String, Rc<RefCell<Backlog>>)>);
@@ -146,6 +161,55 @@ pub struct Queue {
     messages: VecDeque<Packet>,
     bytes: usize,
     closed: bool,
+    seen: Arc<Seen>,
+}
+
+#[derive(Default)]
+pub struct Seen {
+    messages: AtomicUsize,
+    bytes: AtomicUsize,
+    closed: AtomicBool,
+    gone: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl Queue {
+    fn publish(&self) {
+        self.seen.messages.store(self.messages.len(), Ordering::Release);
+        self.seen.bytes.store(self.bytes, Ordering::Release);
+        self.seen.closed.store(self.closed, Ordering::Release);
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.seen.gone.store(true, Ordering::Release);
+    }
+}
+
+pub struct PacketView {
+    inp: Arc<Seen>,
+    out: Option<Arc<Seen>>,
+    seq: bool,
+    open: bool,
+    keys: [usize; 2],
+    epoch: u64,
+}
+
+impl PacketView {
+    pub fn state(&self) -> Option<(bool, bool, bool)> {
+        if self.inp.epoch.load(Ordering::Acquire) != self.epoch {
+            return None;
+        }
+        let hup = self.seq && self.inp.closed.load(Ordering::Acquire);
+        let readable = self.inp.messages.load(Ordering::Acquire) > 0 || hup;
+        let writable = self.open && self.out.as_ref().is_none_or(|o| !o.gone.load(Ordering::Acquire) && o.bytes.load(Ordering::Acquire) < PACKET_ROOM);
+        Some((readable, writable, hup))
+    }
+
+    pub fn keys(&self) -> [usize; 2] {
+        self.keys
+    }
 }
 
 pub struct Packets {
@@ -157,23 +221,46 @@ pub struct Packets {
     cred: [u32; 3],
     key: Option<String>,
     shut_write: bool,
+    seen: Arc<Seen>,
 }
 
 impl Packets {
     fn new(seq: bool, cred: [u32; 3]) -> Self {
-        Self { seq, inp: Rc::new(RefCell::new(Queue::default())), out: None, local: None, peer: None, cred, key: None, shut_write: false }
+        let q = Queue::default();
+        let seen = q.seen.clone();
+        Self { seq, inp: Rc::new(RefCell::new(q)), out: None, local: None, peer: None, cred, key: None, shut_write: false, seen }
     }
 
     fn target(&self) -> Option<Rc<RefCell<Queue>>> {
         self.out.as_ref().and_then(Weak::upgrade)
     }
 
+    fn view(&self) -> Option<PacketView> {
+        let target = self.target();
+        let out = match &target {
+            Some(q) => Some(q.try_borrow().ok()?.seen.clone()),
+            None => None,
+        };
+        let inp = self.seen.clone();
+        let epoch = inp.epoch.load(Ordering::Acquire);
+        let open = !self.shut_write && if self.out.is_some() { target.is_some() } else { !self.seq };
+        let keys = [Rc::as_ptr(&self.inp) as usize, target.as_ref().map_or(0, |t| Rc::as_ptr(t) as usize)];
+        Some(PacketView { inp, out, seq: self.seq, open, keys, epoch })
+    }
+
+    fn changed(&self) {
+        self.seen.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn hang_up(&mut self) {
         self.shut_write = true;
+        self.changed();
         if self.seq
             && let Some(q) = self.target()
         {
-            q.borrow_mut().closed = true;
+            let mut q = q.borrow_mut();
+            q.closed = true;
+            q.publish();
         }
     }
 }
@@ -200,6 +287,7 @@ pub struct Got {
 pub struct Inet {
     v6: bool,
     v6only: bool,
+    addr: Option<Ip6>,
     recv_ttl: bool,
     proto: u8,
     ttl: u8,
@@ -209,6 +297,10 @@ pub struct Inet {
 impl Inet {
     fn any(self) -> Ip6 {
         if self.v6 { ipv6::UNSPECIFIED } else { ipv6::mapped([0; 4]) }
+    }
+
+    fn local(self) -> Ip6 {
+        self.addr.unwrap_or(self.any())
     }
 
     fn hops(self) -> (i32, i32) {
@@ -221,7 +313,26 @@ enum Dest {
     Unix(String),
 }
 
+static MADE: crate::sync::SpinLock<Vec<(String, u8, u64)>> = crate::sync::SpinLock::new(Vec::new());
+static PACKET_SENDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn made(kind: u8) {
+    let pid = crate::process::current();
+    let name = crate::process::list().into_iter().find(|p| p.pid == pid).map(|p| p.name).unwrap_or_default();
+    let mut m = MADE.lock();
+    if let Some(e) = m.iter_mut().find(|e| e.0 == name && e.1 == kind) {
+        e.2 += 1;
+    } else if m.len() < 24 {
+        m.push((name, kind, 1));
+    }
+}
+
+pub fn packet_report() -> (Vec<(String, u8, u64)>, [u64; 2]) {
+    (MADE.lock().clone(), PACKET_SENDS.each_ref().map(|c| c.load(Ordering::Relaxed)))
+}
+
 fn paired(seq: bool, nonblock: bool, a: (Option<Vec<u8>>, [u32; 3]), b: (Option<Vec<u8>>, [u32; 3])) -> (Socket, Socket) {
+    made(if !seq { 1 } else if a.0.is_some() || b.0.is_some() { 2 } else { 0 });
     let mut x = Packets::new(seq, b.1);
     let mut y = Packets::new(seq, a.1);
     x.out = Some(Rc::downgrade(&y.inp));
@@ -254,7 +365,19 @@ fn dest(task: &Task, table: &Table, fd: u64, at: u64, len: u64) -> Result<Option
         return unix_key(task, table, at, len).map(|(k, _)| Some(Dest::Unix(k)));
     }
     let inet = with(table, fd, |s| s.inet).unwrap_or_default();
-    read_addr(task, at, len, inet).map(|a| Some(Dest::Inet(a)))
+    read_addr(task, at, len, inet).map(|a| Some(Dest::Inet(toward(a))))
+}
+
+fn unspecified(ip: &Ip6) -> bool {
+    *ip == ipv6::UNSPECIFIED || *ip == ipv6::mapped([0; 4])
+}
+
+fn toward((ip, port, scope): Peer) -> Peer {
+    match ip {
+        ipv6::UNSPECIFIED => (ipv6::LOOPBACK, port, scope),
+        _ if unspecified(&ip) => (ipv6::mapped(net::LOOPBACK), port, scope),
+        _ => (ip, port, scope),
+    }
 }
 
 fn mailbox(key: &str) -> Option<Rc<RefCell<Queue>>> {
@@ -281,9 +404,11 @@ fn send_packet(p: &Packets, data: Vec<u8>, fds: Vec<Shared>, to: Option<String>,
     }
     let n = data.len() as i64;
     q.bytes += data.len();
+    PACKET_SENDS[usize::from(!fds.is_empty())].fetch_add(1, Ordering::Relaxed);
     q.messages.push_back(Packet { data, fds, from: p.local.clone(), cred });
+    q.publish();
     drop(q);
-    files::wake();
+    files::stir(Rc::as_ptr(&target) as usize);
     Ok(n)
 }
 
@@ -392,6 +517,14 @@ impl Socket {
         }
     }
 
+    pub fn stir_keys(&self) -> [usize; 2] {
+        match &self.kind {
+            Kind::Pair { read, write, .. } => [read.key(), write.key()],
+            Kind::Packet(p) => [Rc::as_ptr(&p.inp) as usize, p.target().map_or(0, |t| Rc::as_ptr(&t) as usize)],
+            Kind::Tcp { .. } | Kind::Listen(_) | Kind::Udp { .. } | Kind::Raw { .. } | Kind::Unix { .. } | Kind::UnixListen(_) => [0, 0],
+        }
+    }
+
     pub fn poll(&self) -> (bool, bool, bool) {
         match &self.kind {
             Kind::Tcp { conn: Some(c), .. } => {
@@ -421,6 +554,36 @@ impl Socket {
 
     pub fn flags(&self) -> i64 {
         2 | if self.nonblock { files::O_NONBLOCK as i64 } else { 0 }
+    }
+
+    pub fn poll_class(&self) -> usize {
+        match &self.kind {
+            Kind::Tcp { .. } | Kind::Listen(_) => 5,
+            Kind::Udp { .. } | Kind::Raw { .. } => 6,
+            Kind::Packet(_) => 7,
+            Kind::Unix { .. } | Kind::UnixListen(_) => 8,
+            Kind::Pair { .. } => 9,
+        }
+    }
+
+    pub fn local(&self) -> bool {
+        matches!(self.kind, Kind::Pair { .. } | Kind::Packet(_) | Kind::Unix { .. } | Kind::UnixListen(_))
+    }
+
+    pub fn keyed(&self) -> bool {
+        matches!(&self.kind, Kind::Pair { link, .. } if !self.shut_read && !self.passcred && !netlink(link))
+    }
+
+    pub fn quick(&self) -> Option<files::Quick> {
+        match &self.kind {
+            Kind::Pair { read, write, .. } if self.keyed() => Some(PipeEnd::quick_pair(read, write)),
+            Kind::Tcp { conn: Some(c), .. } if !self.shut_read => Some(files::Quick::Tcp(c.quick())),
+            Kind::Listen(l) => l.quick().map(files::Quick::Listen),
+            Kind::UnixListen(l) => Some(files::Quick::Backlog(l.backlog.borrow().waiting.clone())),
+            Kind::Udp { sock: Some(u), peer, .. } => u.quick(peer.and_then(|(ip, port, _)| ipv6::v4(&ip).map(|v| (v, port)))).map(files::Quick::Udp),
+            Kind::Packet(p) => p.view().map(|v| files::Quick::Packet(Arc::new(v))),
+            _ => None,
+        }
     }
 }
 
@@ -509,6 +672,10 @@ fn wait(s: &Socket, nonblock: bool, retry: &mut Option<u64>) -> i64 {
     BLOCK
 }
 
+fn netlink(link: &Link) -> bool {
+    link.local.as_deref().is_some_and(|l| l.len() == NETLINK_ADDR && l[0] == AF_NETLINK as u8)
+}
+
 pub fn netlink_writer(s: &Socket) -> Option<PipeEnd> {
     match &s.kind {
         Kind::Pair { read, link, .. } if link.local.as_deref().is_some_and(|l| l.len() == NETLINK_ADDR && l[0] == AF_NETLINK as u8) => Some(read.writer()),
@@ -533,7 +700,10 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
         let kind = match (ty & SOCK_TYPE, protocol) {
             (SOCK_STREAM, 0) => Kind::Unix { bound: None, seq: false },
             (SOCK_SEQPACKET, 0) => Kind::Unix { bound: None, seq: true },
-            (SOCK_DGRAM, 0) => Kind::Packet(Packets::new(false, creds(table))),
+            (SOCK_DGRAM, 0) => {
+                made(3);
+                Kind::Packet(Packets::new(false, creds(table)))
+            }
             (SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, _) => return EPROTONOSUPPORT,
             _ => return EINVAL,
         };
@@ -564,7 +734,7 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
         (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _) => return EPROTONOSUPPORT,
         _ => return EINVAL,
     };
-    let inet = Inet { v6, v6only: false, recv_ttl: false, proto: protocol as u8, ttl: 0, device: 0 };
+    let inet = Inet { v6, v6only: false, addr: None, recv_ttl: false, proto: protocol as u8, ttl: 0, device: 0 };
     let s = Socket { kind, nonblock: ty & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet, passcred: false };
     table.install(Desc::Socket(s), ty & SOCK_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64)
 }
@@ -648,27 +818,32 @@ pub fn bind(task: &Task, table: &Table, fd: u64, at: u64, len: u64, umask: u32) 
         Ok(i) => i,
         Err(e) => return e,
     };
-    let (_, port, _) = match read_addr(task, at, len, inet) {
+    let (ip, port, _) = match read_addr(task, at, len, inet) {
         Ok(a) => a,
         Err(e) => return e,
     };
-    with(table, fd, |s| match &mut s.kind {
+    let at = (!unspecified(&ip)).then_some(ip);
+    let here = at.is_some_and(net::is_local);
+    let r = with(table, fd, |s| match &mut s.kind {
         Kind::Udp { sock, port: want, .. } => {
             if sock.is_some() {
                 return EINVAL;
             }
-            match if inet.v6 { Udp::bind6(port, inet.v6only) } else { Udp::bind(port) } {
+            match Udp::bind_on((at.filter(|_| here), port), if inet.v6 { (!inet.v6only, true) } else { (true, false) }) {
                 Ok(u) => {
                     *want = u.port();
                     *sock = Some(u);
+                    s.inet.addr = at;
                     0
                 }
                 Err(net::Error::Busy) => EADDRINUSE,
                 Err(e) => code(e),
             }
         }
+        Kind::Tcp { conn: None, .. } if at.is_some() && !here => EADDRNOTAVAIL,
         Kind::Tcp { conn: None, bound, .. } if *bound == 0 => {
             *bound = port;
+            s.inet.addr = at;
             0
         }
         Kind::Raw { sock, ping: true, .. } => match sock.bind(port) {
@@ -679,20 +854,22 @@ pub fn bind(task: &Task, table: &Table, fd: u64, at: u64, len: u64, umask: u32) 
         Kind::Raw { .. } => 0,
         Kind::Tcp { .. } | Kind::Listen(_) | Kind::Pair { .. } | Kind::Unix { .. } | Kind::UnixListen(_) | Kind::Packet(_) => EINVAL,
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(|e| e);
+    table.remirror(fd);
+    r
 }
 
 pub fn listen(table: &Table, fd: u64, backlog: u64) -> i64 {
     let cred = creds(table);
     let limit = backlog.clamp(1, 128) as usize;
-    with(table, fd, |s| match &s.kind {
+    let r = with(table, fd, |s| match &s.kind {
         Kind::Listen(_) => 0,
         Kind::UnixListen(l) => {
             l.backlog.borrow_mut().limit = limit;
             0
         }
         Kind::Unix { bound: Some((name, key)), seq } => {
-            let backlog = Rc::new(RefCell::new(Backlog { pending: VecDeque::new(), limit, cred, seq: *seq }));
+            let backlog = Rc::new(RefCell::new(Backlog { pending: VecDeque::new(), waiting: Arc::new(AtomicUsize::new(0)), limit, cred, seq: *seq }));
             let mut reg = UNIX.lock();
             reg.0.retain(|(k, _)| k != key);
             reg.0.push((key.clone(), backlog.clone()));
@@ -702,7 +879,7 @@ pub fn listen(table: &Table, fd: u64, backlog: u64) -> i64 {
         }
         Kind::Unix { bound: None, .. } => EINVAL,
         Kind::Packet(_) => EOPNOTSUPP,
-        Kind::Tcp { conn: None, bound, .. } => match Listener::bind6(*bound, backlog.min(128) as usize, if s.inet.v6 { (!s.inet.v6only, true) } else { (true, false) }) {
+        Kind::Tcp { conn: None, bound, .. } => match Listener::bind6((s.inet.addr, *bound), backlog.min(128) as usize, if s.inet.v6 { (!s.inet.v6only, true) } else { (true, false) }) {
             Ok(l) => {
                 s.kind = Kind::Listen(l);
                 0
@@ -713,7 +890,9 @@ pub fn listen(table: &Table, fd: u64, backlog: u64) -> i64 {
         Kind::Tcp { .. } => EINVAL,
         Kind::Udp { .. } | Kind::Raw { .. } | Kind::Pair { .. } => EOPNOTSUPP,
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(|e| e);
+    table.remirror(fd);
+    r
 }
 
 pub fn accept(task: &mut Task, table: &mut Table, fd: u64, at: u64, len_at: u64, flags: u64, retry: &mut Option<u64>) -> i64 {
@@ -722,7 +901,7 @@ pub fn accept(task: &mut Task, table: &mut Table, fd: u64, at: u64, len_at: u64,
     }
     let unix = with(table, fd, |s| match &s.kind {
         Kind::UnixListen(l) => {
-            let next = l.backlog.borrow_mut().pending.pop_front();
+            let next = l.backlog.borrow_mut().take();
             Some(next.ok_or_else(|| wait(s, false, retry)))
         }
         _ => None,
@@ -786,6 +965,7 @@ fn unix_connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &
                 let Some(q) = mailbox(&key.0) else { return ECONNREFUSED };
                 p.out = Some(Rc::downgrade(&q));
                 p.peer = Some(key.1.clone());
+                p.changed();
                 return 0;
             }
             Kind::Unix { bound, seq } => (bound.as_ref().map(|(n, _)| n.clone()), *seq),
@@ -801,7 +981,7 @@ fn unix_connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &
         *retry = None;
         let cred = backlog.borrow().cred;
         let (client, server) = if seq { paired(true, s.nonblock, (local, me), (Some(key.1.clone()), cred)) } else { connected(s.nonblock, (local, me), (Some(key.1.clone()), cred)) };
-        backlog.borrow_mut().pending.push_back(server);
+        backlog.borrow_mut().put(server);
         s.kind = client.kind;
         files::wake();
         0
@@ -811,12 +991,16 @@ fn unix_connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &
 
 pub fn connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &mut Option<u64>) -> i64 {
     if family(task, at, len) == Some(AF_UNIX) {
-        return unix_connect(task, table, fd, at, len, retry);
+        let r = unix_connect(task, table, fd, at, len, retry);
+        if r == 0 {
+            table.remirror_all();
+        }
+        return r;
     }
-    with(table, fd, |s| {
+    let r = with(table, fd, |s| {
         let nonblock = s.nonblock;
         let inet = s.inet;
-        let to = read_addr(task, at, len, inet);
+        let to = read_addr(task, at, len, inet).map(toward);
         match &mut s.kind {
             Kind::Udp { sock, port, peer } => {
                 let (ip, p, scope) = match to {
@@ -880,7 +1064,9 @@ pub fn connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &m
             Kind::Unix { .. } | Kind::Packet(_) => EAFNOSUPPORT,
         }
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(|e| e);
+    table.remirror_all();
+    r
 }
 
 pub fn name(task: &mut Task, table: &Table, fd: u64, at: u64, len_at: u64, peer: bool) -> i64 {
@@ -899,8 +1085,8 @@ pub fn name(task: &mut Task, table: &Table, fd: u64, at: u64, len_at: u64, peer:
         Ok(None) => {}
     }
     let ends = with(table, fd, |s| {
-        let any = s.inet.any();
-        let local = |to: &Option<Peer>| to.and_then(|(ip, _, scope)| net::source_for(ip, scope)).unwrap_or(any);
+        let any = s.inet.local();
+        let local = |to: &Option<Peer>| s.inet.addr.or_else(|| to.and_then(|(ip, _, scope)| net::source_for(ip, scope))).unwrap_or(any);
         let r = match &s.kind {
             Kind::Tcp { conn: Some(c), .. } => c.ends6().map(|(l, r)| if peer { r } else { l }).map(|(ip, port)| (ip, port, 0)).ok_or(ENOTCONN),
             Kind::Tcp { conn: None, bound, .. } => if peer { Err(ENOTCONN) } else { Ok((any, *bound, 0)) },
@@ -987,7 +1173,7 @@ fn recv_bytes(s: &mut Socket, max: u64, flags: u64, retry: &mut Option<u64>) -> 
         (data, Some((p.from, p.port, p.scope)), Some(p.hops))
     };
     match &mut s.kind {
-        Kind::Tcp { conn: Some(c), .. } => match c.try_recv(max as usize) {
+        Kind::Tcp { conn: Some(c), .. } => match if flags & MSG_PEEK != 0 { c.try_peek(max as usize) } else { c.try_recv(max as usize) } {
             Ok(Recv::Data(d)) => {
                 *retry = None;
                 Ok((d, None, None))
@@ -1029,12 +1215,8 @@ pub fn send_buffer(table: &Table, fd: u64, data: &[u8], retry: &mut Option<u64>)
     let Some(desc) = table.desc(fd) else { return EBADF };
     let mut d = desc.borrow_mut();
     let Desc::Socket(s) = &mut *d else { return ENOTSOCK };
-    if let Kind::Pair { write, link, .. } = &s.kind {
-        let n = write.push(&data[..data.len().min(IO_MAX as usize)], s.nonblock);
-        if n > 0 {
-            link.out.borrow_mut().sent += n as u64;
-        }
-        return n;
+    if let Kind::Pair { write, .. } = &s.kind {
+        return write.push(&data[..data.len().min(IO_MAX as usize)], s.nonblock);
     }
     send_bytes(s, &data[..data.len().min(IO_MAX as usize)], None, false, retry)
 }
@@ -1048,16 +1230,13 @@ pub fn recv_buffer(table: &Table, fd: u64, max: u64, retry: &mut Option<u64>) ->
     }
     if let Kind::Pair { read, link, .. } = &s.kind {
         let mut r = link.inp.borrow_mut();
-        let here = r.read;
+        let here = read.taken();
         let next = r.queue.iter().map(|(p, _)| *p).find(|&p| p > here);
         let max = next.map_or(max, |p| max.min(p - here)).min(IO_MAX);
-        let data = read.peek(max as usize, s.nonblock)?;
-        read.drain(data.len());
-        if !data.is_empty() {
-            if r.queue.front().is_some_and(|(p, _)| *p <= here) {
-                r.queue.pop_front();
-            }
-            r.read += data.len() as u64;
+        let data = read.take(max as usize, s.nonblock)?;
+        if !data.is_empty() && r.queue.front().is_some_and(|(p, _)| *p <= here) {
+            r.queue.pop_front();
+            read.unmark();
         }
         return Ok(data);
     }
@@ -1103,15 +1282,26 @@ fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option
         };
     }
     if let Kind::Pair { write, link, .. } = &s.kind {
-        let Some(&(at, len)) = iov.iter().find(|(_, l)| *l > 0) else { return 0 };
-        let n = files::pipe_write(task, write, at, len.min(IO_MAX));
-        if n > 0 {
-            let mut r = link.out.borrow_mut();
-            if !fds.is_empty() {
-                let at = r.sent;
-                r.queue.push_back((at, fds));
+        let mark = (!fds.is_empty()).then(|| write.mark());
+        let mut n = 0i64;
+        for &(at, len) in iov.iter().filter(|(_, l)| *l > 0) {
+            let room = len.min(IO_MAX - n as u64);
+            let put = if room == 0 { 0 } else { files::pipe_write(task, write, at, room) };
+            if put <= 0 {
+                n = if n == 0 { put } else { n };
+                break;
             }
-            r.sent += n as u64;
+            n += put;
+            if (put as u64) < len {
+                break;
+            }
+        }
+        if let Some(at) = mark {
+            if n > 0 {
+                link.out.borrow_mut().queue.push_back((at, fds));
+            } else {
+                write.unmark();
+            }
         }
         return if n == BLOCK && nonblock { syscall::EAGAIN } else { n };
     }
@@ -1120,7 +1310,13 @@ fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option
         Some(Dest::Unix(_)) => return EINVAL,
         None => None,
     };
-    send_bytes(s, &data, to, flags & MSG_DONTWAIT != 0, retry)
+    let fresh = matches!(s.kind, Kind::Udp { sock: None, .. });
+    let r = send_bytes(s, &data, to, flags & MSG_DONTWAIT != 0, retry);
+    if fresh && matches!(s.kind, Kind::Udp { sock: Some(_), .. }) {
+        drop(d);
+        table.remirror(fd);
+    }
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1172,26 +1368,33 @@ fn recv_into(task: &mut Task, table: &Table, fd: u64, iov: &[(u64, u64)], flags:
             && let Some(m) = q.messages.pop_front()
         {
             q.bytes -= m.data.len();
+            q.publish();
             got.fds.extend(m.fds);
             drop(q);
-            files::wake();
+            files::stir(Rc::as_ptr(&p.inp) as usize);
         }
         return if flags & MSG_TRUNC != 0 { size as i64 } else { done as i64 };
     }
     if let Kind::Pair { read, link, .. } = &s.kind {
         let Some(&(at, len)) = iov.iter().find(|(_, l)| *l > 0) else { return 0 };
         let mut r = link.inp.borrow_mut();
-        let here = r.read;
+        let here = read.taken();
         let attached = r.queue.front().is_some_and(|(p, _)| *p <= here);
         let next = r.queue.iter().map(|(p, _)| *p).find(|&p| p > here);
         let len = next.map_or(len, |p| len.min(p - here));
+        if let Some(n) = super::streamrecv::before_read(task, read, at, len.min(IO_MAX), flags, nonblock) {
+            if n > 0 {
+                got.cred = Some(link.cred);
+            }
+            return n;
+        }
         let n = files::pipe_read(task, read, at, len.min(IO_MAX));
         if n > 0 {
             got.cred = Some(link.cred);
             if attached && let Some((_, fds)) = r.queue.pop_front() {
                 got.fds.extend(fds);
+                read.unmark();
             }
-            r.read += n as u64;
         }
         return if n == BLOCK && nonblock { syscall::EAGAIN } else { n };
     }
@@ -1236,9 +1439,23 @@ pub fn sendto(task: &Task, table: &Table, fd: u64, buf: u64, len: u64, flags: u6
     send_from(task, table, fd, &[(buf, len)], to, flags, retry, (Vec::new(), creds(table)))
 }
 
+static RECV_WHY: [core::sync::atomic::AtomicU64; 9] = [const { core::sync::atomic::AtomicU64::new(0) }; 9];
+
+pub fn recv_whys() -> [u64; 9] {
+    RECV_WHY.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn recvfrom(task: &mut Task, table: &Table, fd: u64, buf: u64, len: u64, flags: u64, at: u64, alen: u64, retry: &mut Option<u64>) -> i64 {
-    recv_into(task, table, fd, &[(buf, len)], flags, (at, alen), retry, &mut Got::default())
+    let class = match table.desc(fd).as_deref().map(|d| d.borrow().kind_of()) {
+        Some(5) => 0,
+        Some(6) => 1,
+        _ => 2,
+    };
+    let r = recv_into(task, table, fd, &[(buf, len)], flags, (at, alen), retry, &mut Got::default());
+    let outcome = if r > 0 { 0 } else if r == BLOCK || r == syscall::EAGAIN { 1 } else { 2 };
+    RECV_WHY[class * 3 + outcome].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    r
 }
 
 fn control(task: &Task, at: u64) -> Result<(u64, u64), i64> {
@@ -1516,6 +1733,11 @@ pub fn setsockopt(task: &Task, table: &Table, fd: u64, level: u64, name: u64, at
         },
         (SOL_SOCKET, SO_PASSCRED) => {
             s.passcred = flag;
+            if let Kind::Pair { read, .. } = &s.kind
+                && flag
+            {
+                read.keep_on_core0();
+            }
             0
         }
         (SOL_SOCKET, _) | (IPPROTO_TCP, _) | (IPPROTO_IP, _) | (IPPROTO_IPV6, _) => 0,
@@ -1653,7 +1875,7 @@ pub fn shutdown(table: &Table, fd: u64, how: u64) -> i64 {
     if how > 2 {
         return EINVAL;
     }
-    with(table, fd, |s| {
+    let r = with(table, fd, |s| {
         if how != SHUT_RD {
             match &mut s.kind {
                 Kind::Tcp { conn: Some(c), .. } => c.shutdown(),
@@ -1669,9 +1891,45 @@ pub fn shutdown(table: &Table, fd: u64, how: u64) -> i64 {
         }
         if how != 1 {
             s.shut_read = true;
+            if let Kind::Pair { read, .. } = &s.kind {
+                read.keep_on_core0();
+            }
         }
         files::wake();
         0
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(|e| e);
+    table.remirror_all();
+    r
+}
+
+pub fn put_stdio(s: &Socket, data: &[u8]) -> Option<usize> {
+    let Kind::Pair { write, .. } = &s.kind else { return None };
+    match write.push(&data[..data.len().min(IO_MAX as usize)], true) {
+        n if n > 0 => Some(n as usize),
+        n if n == 0 || n == syscall::EAGAIN => Some(0),
+        _ => None,
+    }
+}
+
+pub fn take_stdio(s: &Socket, max: usize) -> files::Got {
+    let Kind::Pair { read, link, .. } = &s.kind else { return files::Got::End };
+    if s.shut_read {
+        return files::Got::End;
+    }
+    let mut r = link.inp.borrow_mut();
+    let here = read.taken();
+    let next = r.queue.iter().map(|(p, _)| *p).find(|&p| p > here);
+    let max = next.map_or(max as u64, |p| (max as u64).min(p - here)).min(IO_MAX);
+    match read.take(max as usize, true) {
+        Ok(data) if data.is_empty() => files::Got::End,
+        Ok(data) => {
+            if r.queue.front().is_some_and(|(p, _)| *p <= here) {
+                r.queue.pop_front();
+                read.unmark();
+            }
+            files::Got::Data(data)
+        }
+        Err(_) => files::Got::Empty,
+    }
 }

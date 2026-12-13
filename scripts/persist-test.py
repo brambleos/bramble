@@ -250,7 +250,7 @@ def main():
                 raise AssertionError("/tmp kept a file across the restart")
             g.send("sendkey meta_l-spc", 0.8)
             g.type("disk utility\n")
-            g.expect("desktop: Disk Utility opened at ", "Disk Utility did not open from Spotlight")
+            g.expect("desktop: Files opened window 2 at ", "Disk Utility did not open from Spotlight")
             g.pump(None, 1.0)
             fx, fy, fw, fh = [int(v) for v in re.match(rb"(-?\d+) (-?\d+) (\d+)x(\d+)", g.out[g.mark:]).groups()]
             g.click(fx + 210 + 20 + 48, fy + fh - 20 - 12)

@@ -1,0 +1,14 @@
+[package]
+name = "player"
+version = "1.0.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+bramble-gui = { path = "../../crates/bramble-gui" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,6 +1,14 @@
 [build]
 target = "aarch64-unknown-none"
 
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z", "-C", "link-arg=max-page-size=4096",
+]
+
 [target.aarch64-unknown-none]
 rustflags = [
     "-C", "relocation-model=pie",

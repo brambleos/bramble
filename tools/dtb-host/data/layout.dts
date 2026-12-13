@@ -1,0 +1,58 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <1>;
+	interrupt-parent = <&gic>;
+
+	gic: interrupt-controller@ff841000 {
+		compatible = "arm,gic-400";
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		reg = <0x0 0xff841000 0x1000>;
+	};
+
+	l2: l2-controller@7c000000 {
+		compatible = "example,l2-intc";
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		reg = <0x0 0x7c000000 0x100>;
+	};
+
+	axi {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x10 0x0 0x10 0x0 0x1 0x0>;
+
+		host@1100000 {
+			reg = <0x10 0x01100000 0x0 0x260>, <0x10 0x01100400 0x0 0x200>;
+			interrupts = <0 0x55 4>;
+		};
+
+		quiet@1200000 {
+			reg = <0x10 0x01200000 0x0 0x100>;
+		};
+
+		routed@1300000 {
+			reg = <0x10 0x01300000 0x0 0x100>;
+			interrupt-parent = <&l2>;
+			interrupts = <7>;
+		};
+
+		extended@1400000 {
+			reg = <0x10 0x01400000 0x0 0x100>;
+			interrupts-extended = <&gic 1 9 4>;
+		};
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x7e000000 0x0 0xfe000000 0x01800000>;
+
+		serial@7e201000 {
+			reg = <0x7e201000 0x200>;
+			interrupts = <0 121 4>;
+		};
+	};
+};

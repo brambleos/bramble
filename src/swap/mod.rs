@@ -25,6 +25,7 @@ const FUTILE_US: u64 = 50_000;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const SMALLEST: u64 = 64 << 20;
+const YIELD_US: u64 = 10_000_000;
 
 struct Areas {
     list: [Option<Area>; AREAS],
@@ -39,6 +40,8 @@ static DYING: SpinLock<Option<(u32, u64)>> = SpinLock::new(None);
 static PROTECTED: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 static WARNED: AtomicBool = AtomicBool::new(false);
 static ASKING: AtomicU32 = AtomicU32::new(0);
+static IO: AtomicU64 = AtomicU64::new(0);
+static GATE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Setting {
@@ -75,6 +78,11 @@ pub fn marks() -> (u64, u64, u64) {
     (min, min * 2, min * 4)
 }
 
+pub fn roomy() -> bool {
+    let (total, free) = totals();
+    free * 2 > total
+}
+
 pub fn active() -> bool {
     LIST.lock().list.iter().flatten().any(Area::usable)
 }
@@ -91,6 +99,13 @@ pub fn list() -> Vec<Shown> {
         .flatten()
         .map(|a| Shown { name: a.name.clone(), partition: a.kind == Kind::Partition, size: (a.pages - 1) * PAGE, used: a.used * PAGE, priority: a.priority, failed: a.failed })
         .collect()
+}
+
+pub fn process_limit(free: u64) -> u64 {
+    match totals() {
+        (0, _) => free / 2,
+        (_, swap_free) => heap::usage().1 as u64 + swap_free,
+    }
 }
 
 pub fn holds(id: usize) -> bool {
@@ -129,10 +144,16 @@ pub fn dup(slot: u64) {
 }
 
 pub fn free(slot: u64) {
+    crate::task::pagein::forget_swap(slot);
     let (i, p) = split(slot);
     if let Some(Some(a)) = LIST.lock().list.get_mut(i) {
         a.put(p);
     }
+}
+
+pub fn span(slot: u64, count: u64) -> Option<(alloc::sync::Arc<block::Handle>, u64, u64, u64)> {
+    let (dev, lba, left, spp) = place(slot)?;
+    Some((dev, lba, count.min(left).max(1), spp))
 }
 
 pub fn count(slot: u64) -> u16 {
@@ -170,7 +191,42 @@ fn page_mut(frame: u64) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE as usize) }
 }
 
+fn timed<T>(f: impl FnOnce() -> T) -> T {
+    let began = timer::now();
+    let r = f();
+    IO.fetch_add(timer::now().saturating_sub(began), Ordering::Relaxed);
+    r
+}
+
+pub fn io_ticks() -> u64 {
+    IO.load(Ordering::Relaxed)
+}
+
+pub fn paged(spent: u64) {
+    if spent > 0 {
+        GATE.fetch_max(timer::now() + spent, Ordering::Relaxed);
+    }
+}
+
+pub fn gate() -> Option<u64> {
+    let (now, at) = (timer::now(), GATE.load(Ordering::Relaxed));
+    // The Wyse stack has no HID front yet (input reads the Pi USB pipes),
+    // so there is no "user active" signal: treated as idle, the safe
+    // direction for the swap yield.
+    // Stage 2: must read the x86 input (USB keyboard over xHCI PCI) once the
+    // HID front is wired, or idle-time swap will fight live typing.
+    #[cfg(feature = "wyse")]
+    let used = false;
+    #[cfg(not(feature = "wyse"))]
+    let used = crate::input::last_activity().is_some_and(|t| now.saturating_sub(t) < timer::us_to_ticks(YIELD_US));
+    (now < at && used).then_some(at)
+}
+
 pub fn write(slots: &[u64], frames: &[u64]) -> bool {
+    timed(|| write_runs(slots, frames))
+}
+
+fn write_runs(slots: &[u64], frames: &[u64]) -> bool {
     let mut stage = STAGE.take();
     let mut i = 0;
     while i < slots.len() {
@@ -198,6 +254,10 @@ pub fn write(slots: &[u64], frames: &[u64]) -> bool {
 }
 
 pub fn read(slot: u64, frame: u64) -> bool {
+    timed(|| read_one(slot, frame))
+}
+
+fn read_one(slot: u64, frame: u64) -> bool {
     let Some((dev, lba, _, _)) = place(slot) else { return false };
     match dev.read(lba, page_mut(frame)) {
         Ok(()) => true,
@@ -209,10 +269,14 @@ pub fn read(slot: u64, frame: u64) -> bool {
 }
 
 pub fn read_many(slot: u64, frames: &[u64]) -> usize {
+    timed(|| read_run(slot, frames))
+}
+
+fn read_run(slot: u64, frames: &[u64]) -> usize {
     let Some((dev, lba, left, _)) = place(slot) else { return 0 };
     let mut stage = STAGE.take();
     let Some(buf) = stage.as_mut().filter(|s| frames.len() > 1 && left > 1 && s.len() >= 2 * PAGE as usize) else {
-        return read(slot, frames[0]) as usize;
+        return read_one(slot, frames[0]) as usize;
     };
     let n = frames.len().min(left as usize).min(buf.len() / PAGE as usize);
     match dev.read(lba, &mut buf[..n * PAGE as usize]) {
@@ -257,7 +321,14 @@ pub fn poll() {
         BUSY.store(false, Ordering::Relaxed);
         return;
     }
-    if crate::task::reclaim(BATCH) == (0, false) {
+    if gate().is_some() {
+        BUSY.store(true, Ordering::Relaxed);
+        return;
+    }
+    let io = io_ticks();
+    let done = crate::task::reclaim(BATCH);
+    paged(io_ticks() - io);
+    if done == (0, false) {
         found_nothing();
         BUSY.store(false, Ordering::Relaxed);
     } else {
@@ -441,6 +512,40 @@ fn system(p: &Process, all: &[Process], protected: &[u32]) -> bool {
     matches!(p.kind, process::Kind::Kernel | process::Kind::Shell) || p.zombie || p.name == "launchd" || protected.contains(&p.pid) || (p.uid == 0 && launchd(p.ppid))
 }
 
+fn measure(all: &[Process], own: u64) {
+    let (used, size) = heap::usage();
+    let (largest, pages, kept, frames) = heap::holes();
+    let (min, low, high) = marks();
+    let (swap, swap_free) = totals();
+    let mut s = format!(
+        "swap: at the kill: {} KiB free of a {} MiB heap, {} MiB of RAM outside it (marks {}/{}/{} KiB), {} pages placeable, largest hole {} KiB, {} KiB on size lists, {} on the frame list; swap {} of {} MiB used, {} KiB swap-cached; page cache {} KiB; {}; the faulting program {} MiB;",
+        (size - used) >> 10,
+        size >> 20,
+        process::machine().1.saturating_sub(size as u64) >> 20,
+        min >> 10,
+        low >> 10,
+        high >> 10,
+        pages,
+        largest >> 10,
+        kept >> 10,
+        frames,
+        (swap - swap_free) >> 20,
+        swap >> 20,
+        crate::task::swap_cached() >> 10,
+        crate::task::cache_bytes() >> 10,
+        if futile() { "reclaim futile" } else { "reclaim not futile" },
+        own >> 20
+    );
+    let mut big: Vec<&Process> = all.iter().collect();
+    big.sort_unstable_by_key(|p| core::cmp::Reverse(p.mem));
+    for p in big.iter().take(8) {
+        let _ = write!(s, " {} {} {} MiB,", p.pid, p.name, p.mem >> 20);
+    }
+    let sum: u64 = all.iter().map(|p| p.mem).sum();
+    let _ = write!(s, " all processes {} MiB", sum >> 20);
+    println!("{s}");
+}
+
 pub fn oom(own: u64, exe: &str) -> bool {
     let now = timer::now();
     let pending = *DYING.lock();
@@ -452,6 +557,7 @@ pub fn oom(own: u64, exe: &str) -> bool {
     }
     let protected = PROTECTED.lock().clone();
     let all = process::list();
+    measure(&all, own);
     let victim = all.iter().filter(|p| !system(p, &all, &protected) && p.mem > own).max_by_key(|p| p.mem);
     if let Some(v) = victim {
         println!("swap: out of memory: killed {} ({}), {} MiB", v.pid, v.name, v.mem.div_ceil(MIB));

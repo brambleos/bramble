@@ -9,6 +9,7 @@ skip_completion="AIX BSD Cygwin Darwin Debian Mandriva openSUSE Redhat Solaris X
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -30,7 +31,7 @@ bramble_fetch "$work" "zsh-$version.tar.xz" "$sha256" \
 build=$(sh "$src/config.guess")
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 awk '
     /^    if \(\(fd = gettempfile\(NULL, 1, &s\)\) < 0\)$/ {
@@ -53,10 +54,10 @@ zsh_cv_rlim_t_is_longer=no zsh_cv_rlim_t_is_quad_t=no zsh_cv_type_rlim_t_is_unsi
 zsh_cv_sys_path_dev_fd=no zsh_cv_use_getcwd=yes zsh_cv_getcwd_malloc=yes zsh_cv_sys_fifo=yes zsh_cv_sys_lseek=yes \
 zsh_cv_sys_link=yes zsh_cv_sys_elf=yes zsh_cv_c_broken_wcwidth=no zsh_cv_c_broken_isprint=no \
 ac_cv_have_dev_ptmx=yes zsh_cv_sys_superroot=no \
-./configure --host=aarch64-linux-musl --build="$build" --prefix=/usr --sysconfdir=/etc --enable-etcdir=/etc \
+./configure --host=$PORT_HOST --build="$build" --prefix=/usr --sysconfdir=/etc --enable-etcdir=/etc \
     --disable-dynamic --disable-gdbm --disable-pcre --disable-cap --enable-multibyte --with-tcsetpgrp \
     --with-term-lib="ncursesw" --enable-readnullcmd=less --disable-restricted-r \
-    CPPFLAGS="-I$sysroot/include/ncursesw -I$sysroot/include" LDFLAGS="-static -Wl,--strip-all -L$sysroot/lib" \
+    CPPFLAGS="-I$sysroot/include/ncursesw -I$sysroot/include" LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$sysroot/lib")" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 awk -v skip=" $skip_modules " '
     /^name=/ {
@@ -70,7 +71,7 @@ mv config.modules.bramble config.modules
 grep -q 'name=zsh/zle .*link=static' config.modules || { echo "!! zle is not linked into zsh" >&2; exit 1; }
 make -j8 prep >make.log 2>&1 || { tail -40 make.log; exit 1; }
 make -j8 -C Src >>make.log 2>&1 || { tail -40 make.log; exit 1; }
-file Src/zsh | grep -q "ARM aarch64" || { echo "!! zsh is not an aarch64 binary" >&2; exit 1; }
+file Src/zsh | grep -q "$PORT_FILE_ARCH" || { echo "!! zsh is not an $PORT_ARCH binary" >&2; exit 1; }
 make install.fns DESTDIR="$stage" >>make.log 2>&1 || { tail -20 make.log; exit 1; }
 fns=$stage/usr/share/zsh/$version/functions
 [ -f "$fns/compinit" ] || { echo "!! the zsh function library was not installed" >&2; exit 1; }

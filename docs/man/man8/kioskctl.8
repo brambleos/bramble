@@ -1,0 +1,101 @@
+.Dd December 10, 2026
+.Dt KIOSKCTL 8
+.Os
+.Sh NAME
+.Nm kioskctl
+.Nd show or change kiosk mode
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm apps
+.Nm
+.Cm on | off
+.Nm
+.Cm app Ar name
+.Nm
+.Cm args Op Ar argument ...
+.Nm
+.Cm user Ar name
+.Nm
+.Cm screen on
+.Nm
+.Cm screen off Op Ar seconds
+.Sh DESCRIPTION
+In kiosk mode Bramble starts one app full screen when the computer starts,
+logged in as a chosen user, with no login window, menu bar, Dock,
+Launchpad, Spotlight, desktop icons or notification banners.
+If the app quits or crashes it is started again.
+.Pp
+.Nm
+shows and changes the kiosk settings.
+Anyone may show them; changing them is root only, so over SSH use
+.Xr sudo 8 .
+Changes take effect at the next start.
+.Bl -tag -width Ds
+.It Cm status
+Show whether kiosk mode is on, whether it runs at this start, the app,
+its arguments, the user and the screen setting.
+This is the default.
+.It Cm apps
+List the apps kiosk mode can start, one a line: the title, a tab and the
+path.
+These are the installed apps with windows and the Wayland clients shown
+in the Launchpad, such as the Browser.
+.It Cm on
+Turn kiosk mode on.
+An app and a user must be chosen first.
+.It Cm off
+Turn kiosk mode off; the login window comes back at the next start.
+.It Cm app Ar name
+Choose the app by its title, its file name or its full path, such as
+.Ql Browser
+or
+.Pa /Packages/cog.app .
+An app given by its full path need not be in the list; an app without
+the
+.Ql window
+permission is taken to be a Wayland client and is started through the
+Wayland bridge, with no Terminal window.
+.It Cm args Op Ar argument ...
+Give the app these arguments, such as a web address.
+With none, the app gets no arguments.
+.It Cm user Ar name
+Choose the user the app runs as.
+That user is logged in without a password.
+.It Cm screen on
+Keep the picture on all the time.
+This is the default.
+.It Cm screen off Op Ar seconds
+Turn the picture off after
+.Ar seconds
+without input, 600 if not given; any key, click or touch turns it back on.
+.El
+.Pp
+System Settings, Users & Groups, Kiosk Mode, sets the same things.
+.Pp
+To leave kiosk mode for one session, press Control-Option-Command-K and
+enter an administrator's name and password; the desktop opens until the
+next start.
+To start without kiosk mode, add
+.Ql kiosk=off
+to
+.Pa cmdline.txt
+on the SD card; it applies until it is taken out again.
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa bramble/kiosk.txt
+the settings, on the SD card's boot partition
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ kioskctl
+.Dl $ sudo kioskctl app Browser
+.Dl $ sudo kioskctl args https://example.com/board
+.Dl $ sudo kioskctl user display
+.Dl $ sudo kioskctl on
+.Dl $ sudo reboot
+.Sh SEE ALSO
+.Xr sshd 8 ,
+.Xr sudo 8

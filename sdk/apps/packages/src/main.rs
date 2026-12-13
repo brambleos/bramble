@@ -5,7 +5,7 @@ use bramble_draw::metrics::M;
 use bramble_draw::ui::{self, button_rect, button_state, ellipsize, human, wrap};
 use bramble_draw::{Face, Rect, Surface, font, rgb, theme};
 use bramble_gui::sys::{close, now_seconds, read, syscall, write};
-use bramble_gui::window::{CMD, Event, FULL, Key, Menu, MenuItem, Window};
+use bramble_gui::window::{self, CMD, Event, FULL, Key, Menu, MenuItem, Window};
 
 const DESK_CTL: u64 = 1039;
 const TERM_SHELL: u64 = 1036;
@@ -120,6 +120,12 @@ fn wipe(s: String) {
 fn capital(e: &str) -> String {
     let mut c = e.chars();
     c.next().map(|f| f.to_uppercase().to_string()).unwrap_or_default() + c.as_str()
+}
+
+fn shown(arg: &str) -> Option<String> {
+    let name = arg.strip_prefix("--show=")?;
+    let fine = !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-._".contains(&b));
+    fine.then(|| name.to_string())
 }
 
 fn list(field: &str) -> Vec<String> {
@@ -291,6 +297,7 @@ struct App {
     full: bool,
     active: bool,
     updates_told: Option<usize>,
+    wanted: Option<String>,
 }
 
 impl App {
@@ -321,6 +328,7 @@ impl App {
             full: false,
             active: true,
             updates_told: None,
+            wanted: None,
         }
     }
 
@@ -430,6 +438,23 @@ impl App {
             self.view = v;
             self.scroll = 0;
             println!("packages: view {}", self.view.title());
+        }
+    }
+
+    fn reveal_wanted(&mut self) {
+        let Some(name) = self.wanted.clone() else { return };
+        if self.st.pkgs.iter().any(|p| p.name == name && !p.version.is_empty()) {
+            self.query.clear();
+            self.searching = false;
+            self.show(View::All);
+            self.sel = Some(name.clone());
+            self.reveal = true;
+            self.wanted = None;
+            println!("packages: showing {name}");
+        } else if self.job.as_ref().is_none_or(|j| j.task != Task::Refresh) {
+            self.note = Some((false, format!("The repository has no package called {name}.")));
+            self.wanted = None;
+            println!("packages: no package called {name}");
         }
     }
 
@@ -608,6 +633,9 @@ impl App {
         };
         if let Some((good, text)) = &self.note {
             println!("packages: {} {text}", if *good { "done:" } else { "problem:" });
+        }
+        if job.task == Task::Refresh {
+            self.reveal_wanted();
         }
     }
 
@@ -853,10 +881,12 @@ impl App {
                         first_row = Some(n as i32);
                     }
                     let picked = self.sel.as_deref() == Some(p.name.as_str());
-                    if picked {
-                        s.fill(area, if self.active { theme::accent() } else { t.selection_off });
-                    } else if stripe % 2 == 1 {
+                    if stripe % 2 == 1 {
                         s.fill(area, t.stripe);
+                    }
+                    if picked {
+                        let hi = Rect::new(r.x + m.p(4.0), r.y, r.w - m.p(8.0), r.h).intersect(&main);
+                        s.rounded(hi, m.f(5.0), if self.active { theme::accent() } else { t.selection_off });
                     }
                     stripe += 1;
                     let ink = if picked && self.active { WHITE } else { t.text };
@@ -1201,6 +1231,12 @@ fn main() {
     read_desktop();
     let mut app = App::new();
     app.full = win.full();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    app.wanted = match args.as_slice() {
+        [flag, name] if flag == "--show" => shown(&format!("--show={name}")),
+        [one] => shown(one),
+        _ => None,
+    };
     println!(
         "packages: opened with {} packages (serial {}), {} installed, {} updates",
         app.st.pkgs.iter().filter(|p| !p.version.is_empty()).count(),
@@ -1211,9 +1247,11 @@ fn main() {
     if app.st.root {
         app.start(Task::Refresh, "", true);
     }
+    app.reveal_wanted();
     app.log_list();
     let mut menus_now = String::new();
     draw(&mut win, &mut app);
+    let mut dirty = false;
     while win.open {
         let shape = format!("{:?}{}{}", app.view, app.job.is_some(), app.updates());
         if shape != menus_now {
@@ -1233,6 +1271,19 @@ fn main() {
         let m = M::scaled(win.scale);
         let redraw = match e.shortcut() {
             Event::Close => break,
+            Event::Open => {
+                while let Some(arg) = window::opened() {
+                    if let Some(name) = shown(&arg) {
+                        app.wanted = Some(name);
+                    }
+                }
+                if app.wanted.is_some() && app.job.is_none() && app.st.root {
+                    app.start(Task::Refresh, "", true);
+                }
+                app.reveal_wanted();
+                app.log_list();
+                true
+            }
             Event::Resize { .. } => true,
             Event::Focus(f) => {
                 app.active = f;
@@ -1286,8 +1337,10 @@ fn main() {
             Event::Key { key, mods } if mods & CMD == 0 => app.key(key),
             _ => false,
         };
-        if redraw || app.job.is_some() {
+        dirty |= redraw || app.job.is_some();
+        if dirty && !win.more() {
             draw(&mut win, &mut app);
+            dirty = false;
         }
     }
     if let Some(job) = app.job.take() {

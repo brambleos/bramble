@@ -32,6 +32,15 @@ SECTIONS
         __bss_end = .;
     }
 
+    . = ALIGN(0x80000);
+
+    .core_stacks (NOLOAD) : {
+        __core_stacks = .;
+        . += 0x30000;
+        . += 0x4000;
+        __emergency_stack_top = .;
+    }
+
     . = ALIGN(. + 0x40000, 0x80000);
     __stack_guard = . - 0x40000;
 
@@ -39,17 +48,13 @@ SECTIONS
         __stack_bottom = .;
         . += 0x40000;
         __stack_top = .;
-        . += 0x4000;
-        __emergency_stack_top = .;
-        . = ALIGN(16);
-        __core_stacks = .;
-        . += 0x30000;
     }
 
     __kernel_end = .;
 
     ASSERT(__kernel_end - (__kernel_start & ~0x1FFFFF) <= 0xC00000, "kernel does not fit in its 12 MiB")
     ASSERT((__stack_bottom & 0x7FFFF) == 0, "stack must be 512 KiB aligned for overflow detection")
+    ASSERT((__core_stacks & 0x7FFFF) == 0 && __emergency_stack_top - __core_stacks <= 0x40000, "core stacks must sit in the low half of a 512 KiB block for overflow detection")
 
     /DISCARD/ : {
         *(.comment)

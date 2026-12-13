@@ -16,7 +16,7 @@ rm -rf "$work/wayland-protocols-$version"
 bramble_fetch "$work" "wayland-protocols-$version.tar.xz" "$sha256" \
     "https://gitlab.freedesktop.org/-/project/2891/uploads/b09ec29f7a671bffbfa8896065864a04/wayland-protocols-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start wayland-protocols "$version"
 cd "$work/wayland-protocols-$version"
 bramble_lib_meson -Dtests=false

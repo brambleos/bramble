@@ -59,6 +59,7 @@ static NEXT: AtomicU32 = AtomicU32::new(2);
 static CURRENT: AtomicU32 = AtomicU32::new(0);
 static BOOT: AtomicU64 = AtomicU64::new(0);
 static GONE_LOCAL: AtomicU64 = AtomicU64::new(0);
+static ENDS: AtomicU64 = AtomicU64::new(0);
 static MACHINE: SpinLock<(&str, u64)> = SpinLock::new(("", 0));
 
 pub fn set_machine(board: &'static str, ram: u64) {
@@ -151,7 +152,12 @@ pub fn start(ppid: u32, uid: u32, name: &str, kind: Kind) -> u32 {
     pid
 }
 
+pub fn ends() -> u64 {
+    ENDS.load(Ordering::Acquire)
+}
+
 pub fn end(pid: u32) {
+    ENDS.fetch_add(1, Ordering::AcqRel);
     crate::shell::process_gone(pid);
     let mut t = TABLE.lock();
     if let Some(i) = t.iter().position(|p| p.pid == pid) {
@@ -177,6 +183,7 @@ pub fn account(pid: u32, away: u64, local: u64, span: u64, mem: u64, core: Optio
 }
 
 pub fn zombie(pid: u32) {
+    ENDS.fetch_add(1, Ordering::AcqRel);
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.zombie = true;
         p.running = false;

@@ -1,0 +1,9 @@
+bash
+coreutils
+dash
+make
+gcc
+g++
+libc6-dev
+libpython3.13
+libpython3.13-dev

@@ -13,6 +13,15 @@
 # the ones Bramble computed from the canonical release. Info-ZIP is the exception with a mirror list,
 # because upstream has no script-fetchable download endpoint at all today - see sdk/ports/zip/README.md.
 
+# Set BRAMBLE_DRY_RUN=1 to print each command a port would run instead of running it. It is what
+# the aarch64 no-change check compares: the same port, run twice, with the expanded commands diffed.
+# It is a debugging aid only and a build never sets it.
+bramble_dry_run() {
+    [ -n "${BRAMBLE_DRY_RUN:-}" ] || return 1
+    printf '+ %s\n' "$*"
+    return 0
+}
+
 bramble_sha256() {
     if command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | cut -d' ' -f1
@@ -42,7 +51,7 @@ bramble_fetch() {
     mkdir -p "$_cache"
     if [ ! -f "$_cache/$_name" ] || [ "$(bramble_sha256 "$_cache/$_name")" != "$_sum" ]; then
         rm -f "$_cache/$_name"
-        for _u in "$@"; do
+        for _u in "$@" "${BRAMBLE_SOURCES:-http://62.31.7.76:8471/pool/src}/$_name"; do
             echo "==> fetching $_name from $_u" >&2
             if curl -fsSL --retry 3 --max-time 900 -o "$_cache/$_name.part" "$_u" \
                 && [ "$(bramble_sha256 "$_cache/$_name.part")" = "$_sum" ]; then
@@ -103,6 +112,9 @@ bramble_man() {
         [ "$_to" != "$_p" ] || _to=${_p##*/}
         _sec=${_to##*.}
         mkdir -p "$_man/man$_sec"
+        # The man pages stay readable to all, but a copy over an old one has to be allowed to replace
+        # it: a port that runs twice must not fail on its own read-only file from last time.
+        rm -f "$_man/man$_sec/$_to"
         cp "${_p%=*}" "$_man/man$_sec/$_to"
     done
 }

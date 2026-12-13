@@ -73,6 +73,10 @@ fn chrome() -> Chrome {
     Chrome { accent: ui::accent(), ..if ui::dark() { DARK } else { LIGHT } }
 }
 
+fn shown(scheme: usize) -> usize {
+    if scheme == 0 && ui::dark() { 1 } else { scheme }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Prefs {
     scheme: usize,
@@ -237,6 +241,7 @@ struct App {
     next_tab: u32,
     shell: String,
     checked: Instant,
+    buf: Vec<u8>,
 }
 
 fn set_size(fd: i32, cols: usize, rows: usize) {
@@ -326,7 +331,7 @@ impl App {
 
     fn layout(&mut self, k: usize) {
         let fi = self.faces.ensure(self.prefs.font);
-        let (scheme, alpha, size) = (self.prefs.scheme, self.prefs.alpha(), self.prefs.size);
+        let (scheme, alpha, size) = (shown(self.prefs.scheme), self.prefs.alpha(), self.prefs.size);
         let regular = &self.faces.sets[fi].as_ref().expect("terminal font")[0];
         let w = &mut self.wins[k];
         if w.win.screen.w <= 1 || w.tabs.is_empty() {
@@ -360,7 +365,7 @@ impl App {
             return;
         }
         let fi = self.faces.ensure(self.prefs.font);
-        let lay = Layout::new(self.prefs.size, &self.faces.sets[fi].as_ref().expect("terminal font")[0], self.prefs.scheme, self.prefs.alpha());
+        let lay = Layout::new(self.prefs.size, &self.faces.sets[fi].as_ref().expect("terminal font")[0], shown(self.prefs.scheme), self.prefs.alpha());
         let (w, h) = (lay.cell_w * 80 + lay.cell_w / 2 + 12, lay.cell_h * 24 + lay.cell_h / 2 + 12);
         let Ok(win) = Window::open("Terminal", w, h) else { return };
         win.accept_drops();
@@ -471,7 +476,7 @@ impl App {
     }
 
     fn pump(&mut self) {
-        let mut buf = vec![0u8; 64 << 10];
+        let mut buf = std::mem::take(&mut self.buf);
         let mut dead = Vec::new();
         for w in &mut self.wins {
             for t in &mut w.tabs {
@@ -494,6 +499,7 @@ impl App {
                 t.term.bell = false;
             }
         }
+        self.buf = buf;
         for id in dead {
             let found = self.wins.iter().enumerate().find_map(|(k, w)| w.tabs.iter().position(|t| t.id == id).map(|i| (k, i)));
             if let Some((k, i)) = found {
@@ -757,8 +763,9 @@ impl App {
             return;
         }
         println!("terminal: appearance {}", if ui::dark() { "dark" } else { "light" });
-        for w in &mut self.wins {
-            w.full = true;
+        for k in 0..self.wins.len() {
+            self.layout(k);
+            self.wins[k].full = true;
         }
         if let Some(st) = &mut self.settings {
             st.dirty = true;
@@ -801,7 +808,9 @@ impl App {
         s.text(&mut ui.bold, p(20.0), p(26.0), font, "Profile", c.text);
         let (tw, th, gap, per) = (p(116.0), p(70.0), p(14.0), 4usize);
         let mono = &mut faces.set(0)[0];
-        for (i, scm) in SCHEMES.iter().enumerate() {
+        for i in 0..SCHEMES.len() {
+            let scm = &SCHEMES[shown(i)];
+            let name = SCHEMES[i].name;
             let (col, row) = ((i % per) as i32, (i / per) as i32);
             let r = Rect::new(p(20.0) + col * (tw + gap), p(40.0) + row * (th + p(30.0)), tw, th);
             ui::rounded(s, ui::Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 7.0 * sc, if prefs.scheme == i { c.accent } else { c.line });
@@ -816,8 +825,8 @@ impl App {
             s.text(mono, x, r.y + p(18.0) + line, small, "a.txt", scm.fg);
             let x = s.text(mono, x0, r.y + p(18.0) + 2 * line, small, "ok ", scm.palette[2]);
             s.clear(x, r.y + p(10.0) + 2 * line, p(6.0), p(10.0), scm.cursor);
-            let lw = ui.regular.measure(small, scm.name);
-            s.text(&mut ui.regular, r.x + (r.w - lw) / 2, r.y + r.h + p(17.0), small, scm.name, c.text);
+            let lw = ui.regular.measure(small, name);
+            s.text(&mut ui.regular, r.x + (r.w - lw) / 2, r.y + r.h + p(17.0), small, name, c.text);
             st.hits.push((Rect::new(r.x, r.y, r.w, r.h + p(22.0)), Hit::Scheme(i)));
         }
         let fy = p(40.0) + 2 * (th + p(30.0)) + p(14.0);
@@ -926,7 +935,7 @@ fn main() {
         return;
     };
     ui::sync_appearance();
-    let mut app = App { wins: Vec::new(), settings: None, prefs: Prefs::load(), faces: Faces { sets: (0..FONTS.len()).map(|_| None).collect() }, ui, next_tab: 1, shell: shell_name(), checked: Instant::now() };
+    let mut app = App { wins: Vec::new(), settings: None, prefs: Prefs::load(), faces: Faces { sets: (0..FONTS.len()).map(|_| None).collect() }, ui, next_tab: 1, shell: shell_name(), checked: Instant::now(), buf: vec![0u8; 64 << 10] };
     if app.faces.ensure(0) != 0 || app.faces.sets[0].is_none() {
         println!("terminal: the terminal fonts are missing");
         return;
@@ -937,12 +946,17 @@ fn main() {
         None => app.new_window(None, None),
     }
     while !app.wins.is_empty() {
+        let mut since = app.checked.elapsed().as_millis();
+        if since >= APPEARANCE_MS {
+            app.appearance();
+            since = 0;
+        }
         for k in 0..app.wins.len() {
             app.draw(k);
         }
         app.draw_settings();
         let fds: Vec<i32> = app.wins.iter().flat_map(|w| w.tabs.iter().map(|t| t.fd)).collect();
-        let due = APPEARANCE_MS.saturating_sub(app.checked.elapsed().as_millis()) as i64;
+        let due = (APPEARANCE_MS - since) as i64;
         if let Wake::Event(wid, e) = window::wait(due.max(1), &fds) {
             app.event(wid, e);
             while let Wake::Event(wid, e) = window::wait(0, &[]) {
@@ -953,9 +967,6 @@ fn main() {
             }
         }
         app.pump();
-        if app.checked.elapsed().as_millis() >= APPEARANCE_MS {
-            app.appearance();
-        }
     }
     if let Some(mut st) = app.settings.take() {
         st.win.close();

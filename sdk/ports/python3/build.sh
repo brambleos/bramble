@@ -17,7 +17,7 @@ rm -rf "$work/Python-$version"
 bramble_fetch "$work" "Python-$version.tar.xz" "$sha256" \
     "https://www.python.org/ftp/python/$version/Python-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start python3 "$version"
 PKG_CONFIG_LIBDIR=$libs/usr/lib/pkgconfig
 PKG_CONFIG_SYSROOT_DIR=$libs

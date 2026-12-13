@@ -1,10 +1,26 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "wyse")]
+use core::sync::atomic::AtomicUsize;
 
 use crate::timer;
 
 static OFFSET: AtomicU64 = AtomicU64::new(0);
 const NANOS: u64 = 1_000_000_000;
+
+/// The Wyse wall-clock hook: one fn pointer, set once at boot by the RTC
+/// module and run on every wall-clock set, so the CMOS clock follows
+/// network time. No allocation, no lock: the store and the load are both
+/// atomic, and a set racing the install simply misses at most one
+/// write-back (the next set, or a reboot, corrects it).
+#[cfg(feature = "wyse")]
+static WALL_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the callback run after every wall-clock set (Wyse only).
+#[cfg(feature = "wyse")]
+pub fn set_wall_hook(hook: fn(u64)) {
+    WALL_HOOK.store(hook as usize, Ordering::Relaxed);
+}
 
 pub use bramble_draw::date::*;
 
@@ -41,6 +57,13 @@ pub fn set(epoch: u64) {
 
 pub fn set_ns(ns: u64) {
     OFFSET.store(ns.wrapping_sub(counter_nanos()), Ordering::Relaxed);
+    #[cfg(feature = "wyse")]
+    {
+        let hook = WALL_HOOK.load(Ordering::Relaxed);
+        if hook != 0 {
+            unsafe { (core::mem::transmute::<usize, fn(u64)>(hook))(ns / NANOS) };
+        }
+    }
 }
 
 pub fn parse(text: &str) -> Option<u64> {

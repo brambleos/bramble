@@ -39,14 +39,14 @@ fi
 
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 mkdir -p "$work/pgcc"
 cat > "$work/pgcc/cc" <<WRAP
 #!/bin/sh
 link=1
 for a in "\$@"; do
     case "\$a" in
-        -shared) exec zig cc -target aarch64-linux-musl -fPIC "\$@" ;;
+        -shared) exec zig cc -target $PORT_HOST -fPIC "\$@" ;;
         -c|-S|-E|-M|-MM) link= ;;
     esac
 done
@@ -65,10 +65,10 @@ without=
 for a in icu readline llvm perl python tcl zstd lz4 libxml libxslt gssapi ldap pam selinux systemd bonjour libcurl liburing libnuma; do
     without="$without --without-$a"
 done
-./configure --host=aarch64-linux-musl --build="$(sh config/config.guess)" --prefix=/usr --sysconfdir=/etc \
+./configure --host=$PORT_HOST --build="$(sh config/config.guess)" --prefix=/usr --sysconfdir=/etc \
     --with-openssl --with-zlib $without --disable-nls --disable-rpath \
     --with-includes="$libs/usr/include" --with-libraries="$libs/usr/lib" \
-    ac_cv_have_decl_preadv=no ac_cv_have_decl_pwritev=no CC=cc AR="$AR" RANLIB="$RANLIB" CFLAGS="-O2 -g0 -DBRAMBLE -DWAIT_USE_SELF_PIPE" CPPFLAGS= LDFLAGS= \
+    ac_cv_have_decl_preadv=no ac_cv_have_decl_pwritev=no CC=cc AR="$AR" RANLIB="$RANLIB" CFLAGS="${PORT_TUNE:+$PORT_TUNE }-O2 -g0 -DBRAMBLE -DWAIT_USE_SELF_PIPE" CPPFLAGS= LDFLAGS= \
     >configure.log 2>&1 || { tail -40 configure.log; exit 1; }
 sed -i.orig 's|^#define CONFIGURE_ARGS .*|#define CONFIGURE_ARGS " '"'"'--prefix=/usr'"'"' '"'"'--with-openssl'"'"' '"'"'--with-zlib'"'"'"|' src/include/pg_config.h
 sed -i.orig -e 's|-DVAL_CC="\\"$(CC)\\""|-DVAL_CC="\\"cc\\""|' \
@@ -88,9 +88,9 @@ rm -rf "$work/pg-install"
 make install DESTDIR="$work/pg-install" ZIC="$zic" LDFLAGS_EX_BE="$be $extra" >install.log 2>&1 || { tail -40 install.log; exit 1; }
 inst=$work/pg-install
 
-strip_tool=$(ls "$("$HOME/.cargo/bin/rustc" --print sysroot)"/lib/rustlib/*/bin/llvm-strip | head -1)
+strip_tool=$(bramble_strip)
 program() {
-    file -b "$inst/usr/bin/$1" | grep -q "ARM aarch64.*static" || { echo "!! $1 is not a static aarch64 program" >&2; exit 1; }
+    file -b "$inst/usr/bin/$1" | grep -q "$PORT_FILE_ARCH.*static" || { echo "!! $1 is not a static $PORT_ARCH program" >&2; exit 1; }
     "$strip_tool" --strip-all -o "$work/strip.tmp" "$inst/usr/bin/$1"
     mkdir -p "$2/usr/bin"
     "$pack" "$work/strip.tmp" "$2/usr/bin/$1" --name "$(echo "$1" | tr _ -)" --version "$version" --permissions home,drives,network,shell --launchpad no --stack 8M >/dev/null

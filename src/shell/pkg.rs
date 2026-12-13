@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -8,6 +9,9 @@ use super::net;
 use crate::vfs::{self, Error, Vfs};
 use crate::{app, ed25519, println, sha512};
 
+mod card;
+mod large;
+
 pub const KEY: &str = "54aa8fca2973245afe44ed59889ae4e40384d9d8473c93d18268b0e0f049a209";
 const DEFAULT_URL: &str = "http://62.31.7.76:8471/";
 const REPO: &str = ".repo";
@@ -17,7 +21,7 @@ const FILES: &str = "pkg";
 const LIST: &str = "list";
 const DEPTH: usize = 8;
 const INDEX_MAX: usize = 1 << 20;
-const APP_MAX: u64 = 64 << 20;
+const APP_MAX: u64 = 256 << 20;
 const FORMAT: &str = "bramble-repo 1";
 const BUNDLE: &str = "preinstall/";
 const SEEDED: &str = ".preinstalled";
@@ -58,7 +62,27 @@ struct Bundled {
     name: String,
     version: String,
     digest: [u8; 64],
+    tree: bool,
+    file: vfs::Packed,
+}
+
+struct Held {
+    name: String,
+    digest: [u8; 64],
     data: &'static [u8],
+}
+
+static HELD: crate::sync::SpinLock<Vec<Held>> = crate::sync::SpinLock::new(Vec::new());
+
+impl Bundled {
+    fn data(&self) -> &'static [u8] {
+        let data = self.file.data();
+        let mut held = HELD.lock();
+        if !data.is_empty() && !held.iter().any(|h| h.name == self.name && h.digest == self.digest) {
+            held.push(Held { name: self.name.clone(), digest: self.digest, data });
+        }
+        data
+    }
 }
 
 fn say(ctx: &mut Ctx, out: &mut Out, s: &str) {
@@ -181,7 +205,7 @@ fn forget_meta() {
 }
 
 fn update_meta(ctx: &mut Ctx, root: &str, key: &[u8; 32], serial: u64) {
-    let Ok(text) = net::fetch(ctx, &format!("{root}meta"), INDEX_MAX) else {
+    let Some((root, text)) = [format!("{root}pool/"), root.to_string()].into_iter().find_map(|at| net::fetch(ctx, &format!("{at}meta"), INDEX_MAX).ok().map(|t| (at, t))) else {
         forget_meta();
         return;
     };
@@ -197,7 +221,7 @@ fn update_meta(ctx: &mut Ctx, root: &str, key: &[u8; 32], serial: u64) {
 }
 
 fn kind_of(name: &str) -> &'static str {
-    if let Some(o) = owned(name) {
+    if let Some(o) = owned(name).filter(|o| !o.paths.is_empty()) {
         return if o.paths.iter().any(|p| p.starts_with("usr/bin/")) { "tool" } else { "library" };
     }
     let window = app::manifest_head(&format!("{}/{name}.app", vfs::PACKAGES))
@@ -305,12 +329,16 @@ fn remove(name: &str) -> Result<(), Error> {
     .unwrap_or(Err(Error::Busy))
 }
 
-fn recover() {
+fn recover(boot: bool) {
+    let images = card::on();
     vfs::with(|fs| {
         let Ok(dir) = fs.resolve(vfs::ROOT, vfs::PACKAGES) else { return };
         for c in fs.children(dir).unwrap_or_default() {
             let Some(n) = fs.node(c) else { continue };
             let Some(base) = n.name.strip_suffix(".new") else { continue };
+            if images && base.ends_with(&format!(".{FILES}")) {
+                continue;
+            }
             if fs.lookup(dir, base).is_ok() {
                 let _ = fs.remove(c, false);
             } else {
@@ -318,6 +346,9 @@ fn recover() {
             }
         }
     });
+    if images {
+        card::recover(boot);
+    }
 }
 
 pub(crate) fn repo() -> (String, [u8; 32]) {
@@ -334,7 +365,7 @@ pub(crate) fn repo() -> (String, [u8; 32]) {
 fn cached() -> Option<Index> {
     let data = read(INDEX)?;
     let text = core::str::from_utf8(&data).ok()?;
-    parse_index(text).ok()
+    parse_index(text).ok().map(large::with_kept)
 }
 
 fn installed() -> Vec<Installed> {
@@ -347,6 +378,25 @@ fn base(url: &str) -> String {
 
 fn kept(name: &str) -> Option<Vec<u8>> {
     read(&format!("{name}.app")).or_else(|| read(&format!("{name}.{FILES}")))
+}
+
+fn kept_len(name: &str) -> Option<u64> {
+    vfs::with(|fs| {
+        let dir = fs.resolve(vfs::ROOT, vfs::PACKAGES).ok()?;
+        let names = [format!("{name}.app"), format!("{name}.app.new"), format!("{name}.{FILES}"), format!("{name}.{FILES}.new")];
+        names.iter().find_map(|n| fs.lookup(dir, n).ok().and_then(|id| fs.node(id)).map(|n| n.len))
+    })
+    .flatten()
+}
+
+fn verified(i: &Installed) -> Option<Cow<'static, [u8]>> {
+    let held = HELD.lock().iter().find(|h| h.name == i.name && h.digest == i.digest).map(|h| h.data);
+    let data = match held {
+        Some(d) if kept_len(&i.name) == Some(d.len() as u64) => Cow::Borrowed(d),
+        Some(_) => return None,
+        None => Cow::Owned(kept(&i.name)?),
+    };
+    (sha512::digest(&data) == i.digest).then_some(data)
 }
 
 fn kept_tree(name: &str) -> Option<(app::Tree, Vec<u8>)> {
@@ -369,6 +419,9 @@ fn damaged_files(tree: &app::Tree, data: &[u8]) -> usize {
 }
 
 fn intact(name: &str, digest: &[u8; 64]) -> bool {
+    if let Some(r) = card::check(name, digest) {
+        return r.is_ok();
+    }
     let Some(data) = kept(name) else { return false };
     if sha512::digest(&data) != *digest {
         return false;
@@ -407,6 +460,22 @@ fn needs(from: &str, target: &str, depth: usize) -> bool {
     depth == 0 || owned(from).is_some_and(|o| o.needs.iter().any(|d| d == target || needs(d, target, depth - 1)))
 }
 
+fn needs_of(name: &str, db: &[Installed]) -> Vec<String> {
+    if let Some(o) = owned(name) {
+        return o.needs;
+    }
+    let Some(index) = cached() else { return Vec::new() };
+    let mine = db.iter().find(|i| i.name == name).map(|i| i.digest);
+    if !index.packages.iter().any(|p| p.name == name && Some(p.digest) == mine) {
+        return Vec::new();
+    }
+    cached_meta(index.serial).into_iter().find(|(n, _)| n == name).map(|(_, m)| m.needs).unwrap_or_default()
+}
+
+fn missing_needs(name: &str, db: &[Installed]) -> Vec<String> {
+    needs_of(name, db).into_iter().filter(|d| !db.iter().any(|i| i.name == *d)).collect()
+}
+
 fn owner(path: &str, db: &[Installed], except: &str) -> Option<String> {
     db.iter().filter(|i| i.name != except).find(|i| owned(&i.name).is_some_and(|o| o.paths.contains(path))).map(|i| i.name.clone())
 }
@@ -414,7 +483,11 @@ fn owner(path: &str, db: &[Installed], except: &str) -> Option<String> {
 fn clashes(tree: &app::Tree, mine: &BTreeSet<String>, db: &[Installed]) -> Result<(), String> {
     for e in tree.entries.iter().filter(|e| !mine.contains(&e.path)) {
         let full = format!("/{}", e.path);
-        if vfs::with(|fs| fs.resolve_link(vfs::ROOT, &full).is_ok_and(|id| !fs.lower(id))).unwrap_or(true) {
+        let found = vfs::with(|fs| fs.resolve_link(vfs::ROOT, &full).ok().map(|id| (fs.lower(id), fs.layer_of(id)))).unwrap_or(Some((false, None)));
+        if let Some((_, Some(o))) = found.as_ref().filter(|(_, o)| o.as_ref().is_some_and(|o| *o != tree.name)) {
+            return Err(format!("{}: {full} belongs to {o}; nothing was installed", tree.name));
+        }
+        if found.is_some_and(|(lower, _)| !lower) {
             return Err(match owner(&e.path, db, &tree.name) {
                 Some(o) => format!("{}: {full} belongs to {o}; nothing was installed", tree.name),
                 None => format!("{}: {full} is already there and pkg did not put it there; nothing was installed", tree.name),
@@ -498,17 +571,17 @@ fn unlay(paths: &BTreeSet<String>) -> Result<(), String> {
     .unwrap_or(Err(String::from("the file system is busy")))
 }
 
-fn bundle() -> (Option<&'static [u8]>, Vec<Bundled>) {
-    let mut files: Vec<(&'static str, &'static [u8])> = Vec::new();
-    crate::initrd::each(|name, data| {
-        if let Some(rest) = name.strip_prefix(BUNDLE) {
-            files.push((rest, data));
-        }
-    });
-    let find = |n: &str| files.iter().find(|(f, _)| *f == n).map(|&(_, d)| d);
-    let list = find("installed").map(|d| parse_db(&String::from_utf8_lossy(d))).unwrap_or_default();
-    let packages = list.into_iter().filter_map(|i| Some(Bundled { data: find(&format!("{}-{}.app", i.name, i.version))?, name: i.name, version: i.version, digest: i.digest })).collect();
-    (find("index"), packages)
+fn bundle() -> (Option<vfs::Packed>, Vec<Bundled>) {
+    let mut files = vfs::packed(BUNDLE);
+    let list = files.remove("installed").and_then(|f| f.read()).map(|d| parse_db(&String::from_utf8_lossy(&d))).unwrap_or_default();
+    let packages = list
+        .into_iter()
+        .filter_map(|i| {
+            let file = files.remove(&format!("{}-{}.app", i.name, i.version))?;
+            Some(Bundled { tree: app::is_tree(&file.head(4096)), file, name: i.name, version: i.version, digest: i.digest })
+        })
+        .collect();
+    (files.remove("index"), packages)
 }
 
 fn in_memory() -> bool {
@@ -554,12 +627,48 @@ fn put_back(tree: &app::Tree, data: &'static [u8], fresh: bool) -> Result<usize,
     placed
 }
 
+fn bundled_tree(b: &Bundled) -> Result<app::Tree, String> {
+    match b.file.span().filter(|_| card::on()) {
+        Some(span) => card::tree_of(&span),
+        None => app::tree(b.data()),
+    }
+}
+
+fn unpack_card(b: &Bundled, db: &mut Vec<Installed>) -> Result<(), String> {
+    let tree = bundled_tree(b).map_err(|why| format!("{}: {why}", b.name))?;
+    if tree.name != b.name {
+        return Err(format!("{}: the package calls itself {}; nothing was installed", b.name, tree.name));
+    }
+    let old = owned(&b.name).map(|o| o.paths).unwrap_or_default();
+    clashes(&tree, &old, db)?;
+    let new: BTreeSet<String> = tree.entries.iter().map(|e| e.path.clone()).collect();
+    own(&b.name, &tree.depends, &old.union(&new).cloned().collect()).map_err(|why| format!("{}: {why}", b.name))?;
+    let gone: Vec<&str> = old.difference(&new).map(String::as_str).collect();
+    if let Err(why) = card::put_packed(&tree, &b.file, &b.digest, &gone) {
+        println!("pkg: {}: {why}; its files are put in memory instead", b.name);
+        if sha512::digest(b.data()) != b.digest {
+            return Err(format!("{}: the copy in the card image does not match its checksum; nothing was installed", b.name));
+        }
+        let tree = app::tree(b.data()).map_err(|why| format!("{}: {why}", b.name))?;
+        unlay(&gone.iter().map(|g| String::from(*g)).collect()).map_err(|why| format!("{}: {why}", b.name))?;
+        put_back(&tree, b.data(), true).map_err(|why| format!("{}: {why}", b.name))?;
+    }
+    let _ = own(&b.name, &tree.depends, &new);
+    db.retain(|i| i.name != b.name);
+    db.push(Installed { name: b.name.clone(), version: b.version.clone(), digest: b.digest });
+    db.sort_by(|a, b| a.name.cmp(&b.name));
+    write(DB, db_text(db).as_bytes(), false).map_err(|e| format!("{}: cannot record the install: {}", b.name, e.text()))
+}
+
 fn unpack(b: &Bundled, db: &mut Vec<Installed>) -> Result<(), String> {
-    if sha512::digest(b.data) != b.digest {
+    if b.tree && card::on() {
+        return unpack_card(b, db);
+    }
+    if sha512::digest(b.data()) != b.digest {
         return Err(format!("{}: the copy in the card image does not match its checksum; nothing was installed", b.name));
     }
-    if app::is_tree(b.data) {
-        let tree = app::tree(b.data).map_err(|why| format!("{}: {why}", b.name))?;
+    if app::is_tree(b.data()) {
+        let tree = app::tree(b.data()).map_err(|why| format!("{}: {why}", b.name))?;
         if tree.name != b.name {
             return Err(format!("{}: the package calls itself {}; nothing was installed", b.name, tree.name));
         }
@@ -567,13 +676,13 @@ fn unpack(b: &Bundled, db: &mut Vec<Installed>) -> Result<(), String> {
         clashes(&tree, &old, db)?;
         let new: BTreeSet<String> = tree.entries.iter().map(|e| e.path.clone()).collect();
         own(&b.name, &tree.depends, &old.union(&new).cloned().collect()).map_err(|why| format!("{}: {why}", b.name))?;
-        write(&format!("{}.{FILES}", b.name), b.data, false).map_err(|e| format!("{}: cannot save: {}", b.name, e.text()))?;
+        write(&format!("{}.{FILES}", b.name), b.data(), false).map_err(|e| format!("{}: cannot save: {}", b.name, e.text()))?;
         unlay(&old.difference(&new).cloned().collect()).map_err(|why| format!("{}: {why}", b.name))?;
-        put_back(&tree, b.data, true).map_err(|why| format!("{}: {why}", b.name))?;
+        put_back(&tree, b.data(), true).map_err(|why| format!("{}: {why}", b.name))?;
         let _ = own(&b.name, &tree.depends, &new);
     } else {
-        app::parse(b.data).map_err(|why| format!("{}: not a Bramble app ({why})", b.name))?;
-        write(&format!("{}.app", b.name), b.data, true).map_err(|e| format!("{}: cannot save: {}", b.name, e.text()))?;
+        app::parse(b.data()).map_err(|why| format!("{}: not a Bramble app ({why})", b.name))?;
+        write(&format!("{}.app", b.name), b.data(), true).map_err(|e| format!("{}: cannot save: {}", b.name, e.text()))?;
     }
     db.retain(|i| i.name != b.name);
     db.push(Installed { name: b.name.clone(), version: b.version.clone(), digest: b.digest });
@@ -581,7 +690,7 @@ fn unpack(b: &Bundled, db: &mut Vec<Installed>) -> Result<(), String> {
     write(DB, db_text(db).as_bytes(), false).map_err(|e| format!("{}: cannot record the install: {}", b.name, e.text()))
 }
 
-fn seed(bundled: &[Bundled], index: Option<&[u8]>, db: &mut Vec<Installed>) {
+fn seed(bundled: &[Bundled], index: Option<&vfs::Packed>, db: &mut Vec<Installed>) {
     let done: Vec<String> = read(SEEDED).map(|d| String::from_utf8_lossy(&d).lines().map(String::from).collect()).unwrap_or_default();
     let mut todo: Vec<&Bundled> = bundled
         .iter()
@@ -598,21 +707,24 @@ fn seed(bundled: &[Bundled], index: Option<&[u8]>, db: &mut Vec<Installed>) {
         return;
     }
     println!("pkg: installing {} packages from the card image", todo.len());
-    if let Some(text) = index
-        && let Some(fresh) = core::str::from_utf8(text).ok().and_then(|t| parse_index(t).ok())
+    if let Some(text) = index.and_then(vfs::Packed::read)
+        && let Some(fresh) = core::str::from_utf8(&text).ok().and_then(|t| parse_index(t).ok())
         && cached().is_none_or(|old| old.serial < fresh.serial)
     {
-        let _ = write(INDEX, text, false);
+        let _ = write(INDEX, &text, false);
     }
     let (total, mut seeded, mut count) = (todo.len(), done, 0);
     loop {
         let before = todo.len();
         todo.retain(|b| {
-            let needs = app::tree(b.data).map(|t| t.depends).unwrap_or_default();
+            let needs = if b.tree { bundled_tree(b).map(|t| t.depends).unwrap_or_default() } else { Vec::new() };
             if !needs.iter().all(|d| db.iter().any(|i| i.name == *d)) {
                 return true;
             }
             crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
+            // The progress splash is out of the wyse build.
+            #[cfg(not(feature = "wyse"))]
+            crate::splash::installing(count, total);
             match unpack(b, db) {
                 Ok(()) => {
                     count += 1;
@@ -636,24 +748,65 @@ fn seed(bundled: &[Bundled], index: Option<&[u8]>, db: &mut Vec<Installed>) {
     if let Err(e) = write(SEEDED, text.as_bytes(), false) {
         println!("pkg: cannot record what came from the card image: {}", e.text());
     }
+    // The progress splash is out of the wyse build.
+    #[cfg(not(feature = "wyse"))]
+    crate::splash::installing(total, total);
     println!("pkg: installed {count} of {total} packages from the card image");
 }
 
+fn serve(i: &Installed, bundled: &[Bundled]) -> Option<Result<usize, String>> {
+    if vfs::with(|fs| fs.has_layer(&i.name)).unwrap_or(false) {
+        return Some(Ok(0));
+    }
+    let packed = bundled.iter().find(|b| b.name == i.name && b.digest == i.digest && b.tree).and_then(|b| b.file.span());
+    let from_pack = packed.map(|span| card::tree_of(&span).and_then(|t| if t.version == i.version { card::mount_packed(&t, span) } else { Err(String::from("the card image has another version")) }));
+    if let Some(Ok(n)) = from_pack {
+        return Some(Ok(n));
+    }
+    if !card::exists(&format!("{}.{FILES}", i.name)) {
+        return None;
+    }
+    match card::mount_kept(&i.name, &i.version, None) {
+        Ok(n) => Some(Ok(n)),
+        Err(why) => {
+            println!("pkg: {}: {why}; its files are put in memory instead", i.name);
+            None
+        }
+    }
+}
+
 pub fn restore() {
-    recover();
+    recover(true);
     let (index, bundled) = bundle();
     let mut db = installed();
     if !bundled.is_empty() {
-        seed(&bundled, index, &mut db);
+        seed(&bundled, index.as_ref(), &mut db);
     }
+    let images = card::on();
     let (mut files, mut packages, mut trouble) = (0, 0, Vec::new());
     for i in &db {
-        let put = match bundled.iter().find(|b| b.name == i.name && b.digest == i.digest && app::is_tree(b.data)) {
-            Some(b) => app::tree(b.data).and_then(|t| put_back(&t, b.data, false)),
+        if images {
+            match serve(i, &bundled) {
+                Some(Ok(_)) => continue,
+                Some(Err(why)) => {
+                    trouble.push(format!("{}: {why}", i.name));
+                    continue;
+                }
+                None => {}
+            }
+        }
+        let put = match bundled.iter().find(|b| b.name == i.name && b.digest == i.digest && b.tree) {
+            Some(b) => app::tree(b.data()).and_then(|t| put_back(&t, b.data(), false)),
             None => match owned(&i.name) {
                 Some(o) if missing(&o.paths) => kept_tree(&i.name)
                     .filter(|(_, d)| sha512::digest(d) == i.digest)
-                    .ok_or_else(|| String::from("its kept copy is missing or damaged; run pkg install again"))
+                    .ok_or_else(|| {
+                        if images && !card::exists(&format!("{}.{FILES}", i.name)) {
+                            format!("it was read from {} on the card, which is gone; run pkg install again", vfs::PACKS)
+                        } else {
+                            String::from("its kept copy is missing or damaged; run pkg install again")
+                        }
+                    })
                     .and_then(|(t, d)| lay_out(&t, &d, &[]).map(|()| t.entries.len())),
                 _ => Ok(0),
             },
@@ -670,23 +823,30 @@ pub fn restore() {
     if files > 0 {
         println!("pkg: put {files} files of {packages} packages back in /usr");
     }
+    card::report();
     if let Some(first) = trouble.first() {
         println!("pkg: the files of {} packages could not be put back in /usr; {first}", trouble.len());
     }
+    super::pkgetc::settle();
     super::link_programs();
 }
 
-pub fn check(path: &str, data: &[u8]) -> Result<(), String> {
+pub fn check(path: &str, data: &crate::app::Program) -> Result<(), String> {
     let Some(file) = path.strip_prefix(vfs::PACKAGES).and_then(|p| p.strip_prefix('/')) else { return Ok(()) };
     let name = file.strip_suffix(".app").unwrap_or(file);
     let db = installed();
     let Some(entry) = db.iter().find(|i| i.name == name) else {
         return Err(format!("{file} was not installed by pkg, so it will not run"));
     };
-    if sha512::digest(data) != entry.digest {
+    if data.digest().is_none_or(|d| d != entry.digest) {
         return Err(format!("{file} has changed since it was installed (a damaged card?); run pkg install {name} to fetch it again"));
     }
-    Ok(())
+    let missing = missing_needs(name, &db);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let (verb, them) = if missing.len() == 1 { ("is", "it") } else { ("are", "them") };
+    Err(format!("{file} needs {}, which {verb} not installed; run pkg install {name} to add {them}", missing.join(", ")))
 }
 
 fn need_root(ctx: &Ctx, what: &str) -> bool {
@@ -717,15 +877,33 @@ fn update(ctx: &mut Ctx, out: &mut Out) -> Result<Index, String> {
         return Err(String::from("the index signature does not match the repository key; nothing was changed"));
     }
     let text = core::str::from_utf8(&index).map_err(|_| String::from("the index is not text"))?;
-    let fresh = parse_index(text)?;
+    let mut fresh = parse_index(text)?;
     if let Some(old) = cached()
         && fresh.serial < old.serial
     {
         return Err(format!("the repository sent an older index (serial {} after {}); refusing it", fresh.serial, old.serial));
     }
     write(INDEX, &index, false).map_err(|e| format!("cannot save the index: {}", e.text()))?;
+    large::update(ctx, &root, &key, &mut fresh)?;
     update_meta(ctx, &root, &key, fresh.serial);
     Ok(fresh)
+}
+
+fn install_needs(ctx: &mut Ctx, out: &mut Out, name: &str, wanted: &[String], index: &Index, db: &mut Vec<Installed>, busy: &mut Vec<String>) -> Result<(), String> {
+    for d in wanted {
+        if db.iter().any(|i| i.name == *d) {
+            if needs(d, name, DEPTH) {
+                return Err(format!("{name}: {d} already needs {name}, so they would need each other; nothing was installed"));
+            }
+            continue;
+        }
+        let Some(dep) = index.packages.iter().find(|x| x.name == *d) else {
+            return Err(format!("{name} needs {d}, which the repository does not have; nothing was installed"));
+        };
+        say(ctx, out, &format!("{name} needs {d}.\n"));
+        install_one(ctx, out, dep, index, db, busy)?;
+    }
+    Ok(())
 }
 
 fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mut Vec<Installed>, busy: &mut Vec<String>) -> Result<(), String> {
@@ -756,12 +934,20 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
             return Err(format!("{}: not a Bramble app ({why})", p.name));
         }
         say(ctx, out, " verified.\n");
+        let wanted = cached_meta(index.serial).into_iter().find(|(n, _)| *n == p.name).map(|(_, m)| m.needs).unwrap_or_default();
+        busy.push(p.name.clone());
+        let done = install_needs(ctx, out, &p.name, &wanted, index, db, busy);
+        busy.pop();
+        done?;
         write(&format!("{}.app", p.name), &data, true).map_err(|e| format!("{}: cannot save: {}", p.name, e.text()))?;
         if let Some(old) = owned(&p.name) {
             unlay(&old.paths).map_err(|why| format!("{}: {why}; run pkg install {} again", p.name, p.name))?;
         }
         let _ = remove(&format!("{}.{FILES}", p.name));
         let _ = remove(&format!("{}.{LIST}", p.name));
+        if !wanted.is_empty() {
+            own(&p.name, &wanted, &BTreeSet::new()).map_err(|why| format!("{}: {why}", p.name))?;
+        }
         return record(ctx, out, p, db, "");
     }
     let tree = app::tree(&data).map_err(|why| format!("{}: {why}", p.name));
@@ -771,32 +957,20 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
         return Err(format!("{}: the package calls itself {} {}; nothing was installed", p.name, tree.name, tree.version));
     }
     busy.push(p.name.clone());
-    for d in &tree.depends {
-        if db.iter().any(|i| i.name == *d) {
-            if needs(d, &p.name, DEPTH) {
-                busy.pop();
-                return Err(format!("{}: {d} already needs {}, so they would need each other; nothing was installed", p.name, p.name));
-            }
-            continue;
-        }
-        let Some(dep) = index.packages.iter().find(|x| x.name == *d) else {
-            busy.pop();
-            return Err(format!("{} needs {d}, which the repository does not have; nothing was installed", p.name));
-        };
-        say(ctx, out, &format!("{} needs {d}.\n", p.name));
-        if let Err(why) = install_one(ctx, out, dep, index, db, busy) {
-            busy.pop();
-            return Err(why);
-        }
-    }
+    let done = install_needs(ctx, out, &p.name, &tree.depends, index, db, busy);
     busy.pop();
+    done?;
     let old = owned(&p.name).map(|o| o.paths).unwrap_or_default();
     clashes(&tree, &old, db)?;
     let new: BTreeSet<String> = tree.entries.iter().map(|e| e.path.clone()).collect();
     let fresh = old.is_empty();
+    let images = card::on();
     let undo = |why: String| {
         if !fresh {
             return format!("{}: {why}; run pkg install {} again", p.name, p.name);
+        }
+        if images {
+            let _ = card::unmount(&p.name);
         }
         let _ = unlay(&new);
         let _ = remove(&format!("{}.{FILES}", p.name));
@@ -804,9 +978,13 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
         format!("{}: {why}; nothing was installed", p.name)
     };
     own(&p.name, &tree.depends, &old.union(&new).cloned().collect()).map_err(&undo)?;
-    write(&format!("{}.{FILES}", p.name), &data, false).map_err(|e| undo(format!("cannot save: {}", e.text())))?;
     let gone: Vec<&str> = old.difference(&new).map(String::as_str).collect();
-    lay_out(&tree, &data, &gone).map_err(&undo)?;
+    if images {
+        card::put(&tree, &data, &gone).map_err(&undo)?;
+    } else {
+        write(&format!("{}.{FILES}", p.name), &data, false).map_err(|e| undo(format!("cannot save: {}", e.text())))?;
+        lay_out(&tree, &data, &gone).map_err(&undo)?;
+    }
     let _ = own(&p.name, &tree.depends, &new);
     let _ = remove(&format!("{}.app", p.name));
     record(ctx, out, p, db, &format!(" ({} files in /usr)", tree.entries.len()))
@@ -830,6 +1008,7 @@ fn index_or_update(ctx: &mut Ctx, out: &mut Out) -> Result<Index, String> {
 
 pub fn pkg(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
     let code = run(ctx, a, input, out);
+    super::pkgetc::settle();
     super::link_programs();
     code
 }
@@ -840,7 +1019,7 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
         return 2;
     };
     let rest = &a[1..];
-    recover();
+    recover(false);
     let fail = |ctx: &Ctx, why: &str| {
         if !why.is_empty() && why != "interrupted" {
             println!("pkg: {why}");
@@ -938,7 +1117,7 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
             let have = installed().into_iter().find(|i| i.name == p.name).map_or(String::from("no"), |i| i.version);
             let mut text = format!("Name: {}\nVersion: {}\nSize: {}\nInstalled: {have}\nSHA-512: {}\nAbout: {}\n", p.name, p.version, human(p.size), hex(&p.digest), p.summary);
             if let Some((_, m)) = cached_meta(index.serial).into_iter().find(|(n, _)| *n == p.name) {
-                for (label, value) in [("Licence", m.licence), ("Needs", m.needs.join(", ")), ("Commands", m.commands.join(", "))] {
+                for (label, value) in [("Category", m.category), ("Licence", m.licence), ("Needs", m.needs.join(", ")), ("Commands", m.commands.join(", "))] {
                     if !value.is_empty() {
                         text.push_str(&format!("{label}: {value}\n"));
                     }
@@ -978,7 +1157,7 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
                     continue;
                 };
                 let current = db.iter().find(|i| i.name == p.name);
-                if current.is_some_and(|i| i.version == p.version && i.digest == p.digest) && intact(&p.name, &p.digest) {
+                if current.is_some_and(|i| i.version == p.version && i.digest == p.digest) && intact(&p.name, &p.digest) && missing_needs(&p.name, &db).is_empty() {
                     say(ctx, out, &format!("{} {} is already installed.\n", p.name, p.version));
                     continue;
                 }
@@ -1016,6 +1195,18 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
                     status = 1;
                     continue;
                 }
+                let images = card::on();
+                if images && let Some(at) = db.iter().position(|i| i.name == *name) {
+                    let was = db.remove(at);
+                    if let Err(e) = write(DB, db_text(&db).as_bytes(), false) {
+                        db.insert(at, was);
+                        println!("pkg: cannot record the removal: {}", e.text());
+                        return 1;
+                    }
+                    if let Err(why) = card::unmount(name) {
+                        println!("pkg: {name}: {why}");
+                    }
+                }
                 if let Some(o) = owned(name)
                     && let Err(why) = unlay(&o.paths)
                 {
@@ -1037,10 +1228,12 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
                     status = 1;
                     continue;
                 }
-                db.retain(|i| i.name != *name);
-                if let Err(e) = write(DB, db_text(&db).as_bytes(), false) {
-                    println!("pkg: cannot record the removal: {}", e.text());
-                    return 1;
+                if !images {
+                    db.retain(|i| i.name != *name);
+                    if let Err(e) = write(DB, db_text(&db).as_bytes(), false) {
+                        println!("pkg: cannot record the removal: {}", e.text());
+                        return 1;
+                    }
                 }
                 say(ctx, out, &format!("Removed {name}.\n"));
             }
@@ -1050,12 +1243,19 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
             let db = installed();
             let mut bad = 0;
             for i in &db {
-                let data = kept(&i.name).filter(|d| sha512::digest(d) == i.digest);
-                let files = data.as_ref().filter(|d| app::is_tree(d)).map(|d| app::tree(d).map_or(1, |t| damaged_files(&t, d)));
-                let state = match (data.is_some(), files) {
-                    (false, _) => String::from("DAMAGED or missing; run pkg install again"),
-                    (true, Some(n)) if n > 0 => format!("{n} files changed or missing; run pkg install {} again", i.name),
-                    _ => String::from("ok"),
+                let state = match card::check(&i.name, &i.digest) {
+                    Some(Ok(())) => String::from("ok"),
+                    Some(Err(0)) => String::from("DAMAGED or missing; run pkg install again"),
+                    Some(Err(n)) => format!("{n} files changed or missing; run pkg install {} again", i.name),
+                    None => {
+                        let data = verified(i);
+                        let files = data.as_deref().filter(|d| app::is_tree(d)).map(|d| app::tree(d).map_or(1, |t| damaged_files(&t, d)));
+                        match (data.is_some(), files) {
+                            (false, _) => String::from("DAMAGED or missing; run pkg install again"),
+                            (true, Some(n)) if n > 0 => format!("{n} files changed or missing; run pkg install {} again", i.name),
+                            _ => String::from("ok"),
+                        }
+                    }
                 };
                 say(ctx, out, &format!("{} {}: {state}\n", i.name, i.version));
                 if state != "ok" {

@@ -6,7 +6,7 @@ use bramble_draw::metrics::M;
 use bramble_draw::ui::{Group, button, button_rect, ellipsize, human};
 use bramble_draw::{Face, Rect, Surface, font, rgb, rgba, theme};
 use bramble_gui::sys::now_seconds;
-use bramble_gui::window::{self, CMD, Event, Key, Menu, MenuItem, Window};
+use bramble_gui::window::{self, CMD, Event, FULL, Key, Menu, MenuItem, Window};
 
 const FONT_DIR: &str = "/System/Library/Fonts/";
 const FONTS: [&str; 4] = ["UI-Regular.ttf", "UI-Bold.ttf", "Mono-Regular.ttf", "Mono-Bold.ttf"];
@@ -61,6 +61,7 @@ struct App {
     note: Option<(String, u64)>,
     size: (i32, i32),
     active: bool,
+    full: bool,
 }
 
 fn load_fonts() -> bool {
@@ -83,7 +84,7 @@ fn read_theme() -> bool {
         match k {
             "dark" => changed |= theme::set_dark(v == "1"),
             "accent" => {
-                let c = u32::from_str_radix(v, 16).unwrap_or(0x007A_FF) | 0xFF00_0000;
+                let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;
                 theme::set_accent(c);
             }
@@ -133,7 +134,7 @@ fn home() -> String {
 
 impl App {
     fn new() -> Self {
-        let mut a = App { section: 0, raw: String::new(), facts: Facts::default(), hits: Vec::new(), scroll: 0, content_h: 0, view_h: 0, note: None, size: (0, 0), active: true };
+        let mut a = App { section: 0, raw: String::new(), facts: Facts::default(), hits: Vec::new(), scroll: 0, content_h: 0, view_h: 0, note: None, size: (0, 0), active: true, full: false };
         a.refresh();
         a
     }
@@ -209,6 +210,14 @@ impl App {
         self.select(next)
     }
 
+    fn band(&self, m: &M) -> i32 {
+        if self.full { m.toolbar_h } else { m.p(TOOLBAR) }
+    }
+
+    fn in_band(&self, m: &M, x: i32, y: i32) -> bool {
+        self.full && y < self.band(m) && !self.hits.iter().any(|(r, _)| r.contains(x, y)) && (x >= m.p(SIDE) || y < m.toolbar_h - m.p(4.0))
+    }
+
     fn wheel(&mut self, m: &M, d: i32) -> bool {
         let max = (self.content_h - self.view_h).max(0);
         let next = (self.scroll - d * m.p(24.0)).clamp(0, max);
@@ -228,7 +237,7 @@ impl App {
         let t = theme::get();
         let active = self.active;
         let side = m.p(SIDE);
-        let tb = m.p(TOOLBAR);
+        let tb = self.band(m);
         let clip = s.bounds();
         s.fill(b, t.window);
         let cx = side + m.p(20.0);
@@ -237,7 +246,7 @@ impl App {
         self.view_h = b.h - tb - m.p(FOOT);
         if self.size != (b.w, b.h) {
             self.size = (b.w, b.h);
-            announce(m, b);
+            announce(m, b, self.full);
         }
         let cards = self.facts.sections.get(self.section).cloned().unwrap_or_default();
         let mut g = Group { s, m, x: cx, w: cw, y: top - self.scroll };
@@ -258,7 +267,9 @@ impl App {
         }
         s.fill(Rect::new(side, 0, b.w - side, tb), t.window);
         font::draw(s, cx as f32, tb / 2 + m.p(6.0), Face::Bold, m.f(15.0), SECTIONS[self.section], t.text, clip);
-        s.fill(Rect::new(side, tb - 1, b.w - side, 1), t.line);
+        if self.scroll > 0 || !self.full {
+            s.fill(Rect::new(side, tb - 1, b.w - side, 1), t.line);
+        }
         let foot = Rect::new(side, b.h - m.p(FOOT), b.w - side, m.p(FOOT));
         s.fill(foot, t.window);
         s.fill(Rect::new(side, foot.y, b.w - side, 1), t.line);
@@ -276,7 +287,7 @@ impl App {
         s.fill(Rect::new(0, 0, side, b.h), if active { t.sidebar } else { t.sidebar_off });
         s.fill(Rect::new(side - 1, 0, 1, b.h), t.divider);
         let (asc, desc) = font::metrics(Face::Regular, m.font);
-        for (i, r) in section_rects(m).into_iter().enumerate() {
+        for (i, r) in section_rects(m, self.full).into_iter().enumerate() {
             let picked = i == self.section;
             if picked {
                 s.rounded(r, m.f(6.0), if active { theme::accent() } else { t.selection_off });
@@ -291,13 +302,14 @@ impl App {
     }
 }
 
-fn announce(m: &M, b: Rect) {
-    for (i, r) in section_rects(m).into_iter().enumerate() {
-        println!("sysinfo: {} at {} {} {} {}", SECTIONS[i], r.x, r.y, r.w, r.h);
+fn announce(m: &M, b: Rect, full: bool) {
+    let lift = if full { m.title_h } else { 0 };
+    for (i, r) in section_rects(m, full).into_iter().enumerate() {
+        println!("sysinfo: {} at {} {} {} {}", SECTIONS[i], r.x, r.y - lift, r.w, r.h);
     }
     let (copy, save) = buttons(m, b);
     for (name, r) in [("copy", copy), ("save", save)] {
-        println!("sysinfo: {name} at {} {} {} {}", r.x, r.y, r.w, r.h);
+        println!("sysinfo: {name} at {} {} {} {}", r.x, r.y - lift, r.w, r.h);
     }
 }
 
@@ -309,10 +321,10 @@ fn buttons(m: &M, b: Rect) -> (Rect, Rect) {
     (copy, save)
 }
 
-fn section_rects(m: &M) -> Vec<Rect> {
+fn section_rects(m: &M, full: bool) -> Vec<Rect> {
     let side = m.p(SIDE);
     let h = m.p(26.0);
-    let mut y = m.p(12.0);
+    let mut y = if full { m.toolbar_h } else { m.p(12.0) };
     let mut out = Vec::new();
     for _ in 0..SECTIONS.len() {
         out.push(Rect::new(m.p(10.0), y, side - m.p(18.0), h));
@@ -461,9 +473,12 @@ fn main() {
         }
     };
     win.set_menus(&menus());
+    win.set_style(FULL);
     let mut app = App::new();
+    app.full = win.full();
     println!("sysinfo: opened in window {}", win.id);
     draw(&mut win, &mut app);
+    let mut dirty = false;
     while win.open {
         let Some(e) = win.next(REFRESH_MS) else {
             let expired = app.note.as_ref().is_some_and(|&(_, at)| now_seconds().saturating_sub(at) > NOTE_S);
@@ -480,6 +495,14 @@ fn main() {
                 app.active = on;
                 app.refresh();
                 true
+            }
+            Event::Down { x, y, clicks, .. } if app.in_band(&M::scaled(win.scale), x, y) => {
+                if clicks >= 2 {
+                    win.zoom();
+                } else {
+                    win.begin_move();
+                }
+                false
             }
             Event::Down { x, y, .. } => app.click(x, y),
             Event::Wheel { dy, .. } => {
@@ -499,8 +522,10 @@ fn main() {
             },
             _ => false,
         };
-        if redraw {
+        dirty |= redraw;
+        if dirty && !win.more() {
             draw(&mut win, &mut app);
+            dirty = false;
         }
     }
     win.close();

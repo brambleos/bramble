@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -66,6 +67,8 @@ const FRAME_MAX: usize = 16 << 20;
 const CHUNK: u32 = 65536;
 pub const IO_MAX: u32 = 1 << 20;
 const WANT_CREDITS: u16 = 256;
+const WINDOW: usize = 4;
+const STASH: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cipher {
@@ -132,6 +135,7 @@ pub struct Smb {
     nonce: u64,
     salt: [u8; 4],
     server: String,
+    stash: Vec<(u64, Vec<u8>, bool)>,
 }
 
 pub fn path_of(path: &str) -> String {
@@ -171,6 +175,7 @@ impl Smb {
             nonce: 0,
             salt,
             server: String::from(server),
+            stash: Vec::new(),
         };
         s.negotiate(max, w)?;
         match login {
@@ -525,19 +530,37 @@ impl Smb {
 
     fn wait_for(&mut self, id: u64, w: Wait) -> Result<Vec<u8>, Fail> {
         loop {
-            let (m, sealed) = self.receive(w)?;
+            if crate::fiber::due() && w(crate::timer::now()) {
+                return Err(Fail::Interrupted);
+            }
+            let (m, sealed) = match self.stash.iter().position(|s| s.0 == id) {
+                Some(i) => {
+                    let (_, m, sealed) = self.stash.remove(i);
+                    (m, sealed)
+                }
+                None => {
+                    let (m, sealed) = self.receive(w)?;
+                    let flags = le32(&m, 16);
+                    if flags & RESPONSE == 0 {
+                        continue;
+                    }
+                    self.credits = self.credits.saturating_add(le16(&m, 14) as u32);
+                    if le32(&m, 8) == PENDING && flags & ASYNC != 0 {
+                        continue;
+                    }
+                    let mid = le64(&m, 24);
+                    if mid != id {
+                        if self.stash.len() >= STASH {
+                            self.stash.remove(0);
+                        }
+                        self.stash.push((mid, m, sealed));
+                        continue;
+                    }
+                    (m, sealed)
+                }
+            };
             let flags = le32(&m, 16);
-            if flags & RESPONSE == 0 {
-                continue;
-            }
-            self.credits = self.credits.saturating_add(le16(&m, 14) as u32);
-            if le64(&m, 24) != id {
-                continue;
-            }
             let status = le32(&m, 8);
-            if status == PENDING && flags & ASYNC != 0 {
-                continue;
-            }
             if !sealed && self.signing {
                 if flags & SIGNED != 0 {
                     if !self.verify(&m) {
@@ -637,6 +660,49 @@ impl Smb {
 
     pub fn read(&mut self, t: &Tree, f: &Fid, off: u64, len: u32, w: Wait) -> Result<Vec<u8>, Fail> {
         let len = len.min(self.max_read).min(self.room()).max(1);
+        let b = Self::read_body(f, off, len);
+        let charge = self.charge(len);
+        let (status, m) = self.call(READ, Some(t), &b, charge, w)?;
+        Self::read_reply(status, m)
+    }
+
+    pub fn read_many(&mut self, t: &Tree, f: &Fid, off: u64, len: usize, w: Wait) -> Result<Vec<u8>, Fail> {
+        let mut out = Vec::new();
+        out.try_reserve(len).map_err(|_| Fail::Proto("a reply is too big for memory"))?;
+        let mut flight: VecDeque<(u64, usize)> = VecDeque::new();
+        let (mut asked, mut end, mut failed) = (0usize, false, None);
+        loop {
+            while !end && failed.is_none() && asked < len && flight.len() < WINDOW {
+                let n = ((len - asked).min(u32::MAX as usize) as u32).min(self.max_read).min(self.room()).max(1);
+                if !flight.is_empty() && self.credits < self.charge(n) as u32 {
+                    break;
+                }
+                let b = Self::read_body(f, off + asked as u64, n);
+                let charge = self.charge(n);
+                let (_, id) = self.send(READ, Some(t), &b, charge, w)?;
+                flight.push_back((id, n as usize));
+                asked += n as usize;
+            }
+            let Some((id, n)) = flight.pop_front() else { break };
+            let m = self.wait_for(id, w)?;
+            if end || failed.is_some() {
+                continue;
+            }
+            match Self::read_reply(le32(&m, 8), m) {
+                Ok(d) => {
+                    end = d.len() < n;
+                    out.extend_from_slice(&d);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+
+    fn read_body(f: &Fid, off: u64, len: u32) -> Vec<u8> {
         let mut b = Vec::with_capacity(49);
         b.extend_from_slice(&49u16.to_le_bytes());
         b.push(0x50);
@@ -650,9 +716,12 @@ impl Smb {
         b.extend_from_slice(&0u16.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
         b.push(0);
-        let charge = self.charge(len);
-        match self.call(READ, Some(t), &b, charge, w)? {
-            (0, mut m) => {
+        b
+    }
+
+    fn read_reply(status: u32, mut m: Vec<u8>) -> Result<Vec<u8>, Fail> {
+        match status {
+            0 => {
                 let r = &m[64..];
                 let at = r.get(2).copied().unwrap_or(0) as usize;
                 let n = le32(r, 4) as usize;
@@ -663,8 +732,8 @@ impl Smb {
                 m.drain(..at);
                 Ok(m)
             }
-            (END_OF_FILE, _) => Ok(Vec::new()),
-            (s, _) => Err(Fail::Status(s)),
+            END_OF_FILE => Ok(Vec::new()),
+            s => Err(Fail::Status(s)),
         }
     }
 

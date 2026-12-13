@@ -115,6 +115,10 @@ pub struct Local {
 }
 
 impl Local {
+    pub fn sched(&self) -> (u64, u64, bool) {
+        (self.policy, self.priority, self.reset)
+    }
+
     pub fn exec(&mut self) {
         self.caps = None;
         self.locked = 0;
@@ -889,7 +893,7 @@ pub fn mount(task: &Task, table: &Table, local: &Local, [src, target, kind, flag
     }
 }
 
-pub fn umount(task: &Task, table: &Table, local: &Local, at: u64, flags: u64) -> i64 {
+pub fn umount(task: &mut Task, table: &Table, local: &Local, at: u64, flags: u64) -> i64 {
     if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
         return EINVAL;
     }
@@ -947,6 +951,15 @@ pub fn umount(task: &Task, table: &Table, local: &Local, at: u64, flags: u64) ->
             return EAGAIN;
         }
         e.retain(|&r| r != root);
+    }
+    let seen = crate::block::completions();
+    match vfs::with(|v| v.unmount_ready(root)) {
+        None => return crate::shell::files::BLOCK,
+        Some(Some(until)) => {
+            task.defer((until, seen));
+            return crate::shell::files::BLOCK;
+        }
+        Some(None) => {}
     }
     match vfs::with(|v| v.unmount(root, flags & MNT_DETACH != 0)) {
         Some(Ok(_)) => {

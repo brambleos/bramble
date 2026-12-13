@@ -2116,6 +2116,7 @@ fn main() {
         app.scan_path(arg);
     }
     present(&mut win, &mut app);
+    let mut pending = false;
     while win.open {
         let event = win.next(app.timeout());
         let mut redraw = app.poll();
@@ -2176,8 +2177,10 @@ fn main() {
         if redraw {
             app.dirty = true;
         }
-        if redraw || overlay {
+        pending |= redraw || overlay;
+        if pending && !win.more() {
             present(&mut win, &mut app);
+            pending = false;
         }
         win.set_menus(&app.menus());
     }

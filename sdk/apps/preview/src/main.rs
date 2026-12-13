@@ -1,13 +1,15 @@
+mod pages;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use bramble_gui::ui::{self, Fonts, Rect, rounded, text_centered};
 use bramble_gui::window::{ALT, CMD, Event, Key, Menu, MenuItem, SEAMLESS, Window};
-use bramble_gui::{Screen, image, rgb};
-use hayro::hayro_interpret::InterpreterSettings;
+use bramble_gui::{Face, Screen, image, rgb};
 use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use pages::{Job, Kind};
 
 const MAX_FILE: u64 = 64 << 20;
 const MAX_SIDE: u32 = 4096;
@@ -18,6 +20,11 @@ const SIDEBAR: f32 = 150.0;
 const INSPECTOR: f32 = 240.0;
 const THUMB: f32 = 104.0;
 const CELL: f32 = 150.0;
+const FULL_PIXELS: f32 = 4_200_000.0;
+const POLL: i64 = 15;
+const SETTLE_MS: u128 = 200;
+const WHITE_PAGE: u32 = 0;
+const THUMB_PAGE: u32 = 1;
 
 struct Pal {
     backdrop: u32,
@@ -54,9 +61,19 @@ struct Picture {
 }
 
 struct Doc {
-    pdf: Pdf,
     page: usize,
     pages: usize,
+    sizes: Vec<(f32, f32)>,
+    work: pages::Renderer,
+    store: pages::Store,
+    tile: Option<(Job, Screen)>,
+    asked_tile: Option<Job>,
+    shown: Option<(usize, u32)>,
+    told: usize,
+    opened: Option<Instant>,
+    settle: (u32, Instant),
+    holding: bool,
+    broken: Vec<(usize, String)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -81,22 +98,12 @@ enum Ctl {
     Inspector,
 }
 
-fn render_page(pdf: &Pdf, index: usize, scale: f32) -> Result<(Screen, (u32, u32)), String> {
-    let pages = pdf.pages();
-    let page = pages.get(index).ok_or("the page is missing")?;
-    let (w, h) = page.render_dimensions();
-    if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
-        return Err(String::from("the page has no size"));
-    }
-    let k = scale.min(MAX_SIDE as f32 / w.max(h));
-    let settings = PixmapSettings { x_scale: k, y_scale: k, bg_color: WHITE };
-    let pix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hayro::render(page, &RenderCache::new(), &InterpreterSettings::default(), &RenderSettings::default(), &settings)))
-        .map_err(|_| String::from("the page could not be drawn"))?;
-    let mut shot = Screen::new(pix.width() as i32, pix.height() as i32, 0xFFFF_FFFF);
-    for (d, p) in shot.px.iter_mut().zip(pix.data()) {
-        *d = 0xFF00_0000 | (p.r as u32) << 16 | (p.g as u32) << 8 | p.b as u32;
-    }
-    Ok((shot, (w.round() as u32, h.round() as u32)))
+fn full_scale((w, h): (f32, f32), s: f32) -> f32 {
+    s.min((FULL_PIXELS / (w * h)).sqrt()).min((pages::MAX_SIDE - 2) as f32 / w.max(h))
+}
+
+fn page_px((w, h): (f32, f32), s: f32) -> (i32, i32) {
+    (((w * s).round() as i32).max(1), ((h * s).round() as i32).max(1))
 }
 
 fn load_pdf(path: &Path, data: Vec<u8>) -> Result<Picture, String> {
@@ -106,8 +113,15 @@ fn load_pdf(path: &Path, data: Vec<u8>) -> Result<Picture, String> {
     if pages == 0 {
         return Err(format!("{} has no pages", path.display()));
     }
-    let (shot, source) = render_page(&pdf, 0, PDF_SCALE).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Picture { path: path.to_path_buf(), shot, source, format: "PDF document", bytes, doc: Some(Doc { pdf, page: 0, pages }) })
+    let first = pages::size(pdf.pages(), 0).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sizes = (0..pages).map(|i| pages::size(pdf.pages(), i).unwrap_or(first)).collect();
+    let doc = Doc { page: 0, pages, sizes, work: pages::Renderer::new(Arc::new(pdf)), store: pages::Store::default(), tile: None, asked_tile: None, shown: None, told: usize::MAX, opened: Some(Instant::now()), settle: (0, Instant::now()), holding: false, broken: Vec::new() };
+    let source = (first.0.round() as u32, first.1.round() as u32);
+    Ok(Picture { path: path.to_path_buf(), shot: Screen::new(1, 1, 0xFFFF_FFFF), source, format: "PDF document", bytes, doc: Some(doc) })
+}
+
+fn memory() -> String {
+    fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:").map(|m| format!(", {} in use", m.trim())))).unwrap_or_default()
 }
 
 fn is_image(p: &Path) -> bool {
@@ -232,8 +246,12 @@ struct Viewer {
 
 impl Viewer {
     fn open(&mut self, path: &Path) {
+        let asked = Instant::now();
         match load(path) {
-            Ok(p) => {
+            Ok(mut p) => {
+                if let Some(d) = &mut p.doc {
+                    d.opened = Some(asked);
+                }
                 let same_folder = self.pic.as_ref().is_some_and(|q| q.doc.is_none() && p.doc.is_none() && q.path.parent() == p.path.parent());
                 self.pic = Some(p);
                 self.error.clear();
@@ -300,10 +318,38 @@ impl Viewer {
         if self.pic.as_ref().is_some_and(|p| p.doc.is_some()) { win.px(18.0) } else { win.px(8.0) }
     }
 
+    fn size(&self) -> (f32, f32) {
+        let Some(p) = &self.pic else { return (1.0, 1.0) };
+        let Some(d) = &p.doc else { return (p.shot.w as f32, p.shot.h as f32) };
+        self.logical(d.sizes[d.page])
+    }
+
+    fn logical(&self, (w, h): (f32, f32)) -> (f32, f32) {
+        if self.turns % 2 == 1 { (h * PDF_SCALE, w * PDF_SCALE) } else { (w * PDF_SCALE, h * PDF_SCALE) }
+    }
+
+    fn fit_to(&self, win: &Window, area: Rect, (w, h): (f32, f32), doc: bool) -> f32 {
+        let m = 2 * self.margin(win);
+        ((area.w - m).max(16) as f32 / w).min((area.h - m).max(16) as f32 / h).min(if doc { 4.0 } else { 1.0 })
+    }
+
     fn fit(&self, win: &Window, area: Rect) -> f32 {
         let Some(p) = &self.pic else { return 1.0 };
-        let m = 2 * self.margin(win);
-        ((area.w - m).max(16) as f32 / p.shot.w as f32).min((area.h - m).max(16) as f32 / p.shot.h as f32).min(if p.doc.is_some() { 4.0 } else { 1.0 })
+        self.fit_to(win, area, self.size(), p.doc.is_some())
+    }
+
+    fn targets(&self, win: &Window, area: Rect, size: (f32, f32)) -> (f32, f32) {
+        let s = PDF_SCALE * self.scale(win, area);
+        let full = full_scale(size, s);
+        if full < s { (full_scale(size, PDF_SCALE * self.fit(win, area)), s) } else { (s, s) }
+    }
+
+    fn place(&self, win: &Window, area: Rect) -> Rect {
+        let k = self.scale(win, area);
+        let (w, h) = self.size();
+        let dw = (w * k).max(1.0) as i32;
+        let dh = (h * k).max(1.0) as i32;
+        Rect::new(area.x + (area.w - dw) / 2 + self.pan.0 as i32, area.y + (area.h - dh) / 2 + self.pan.1 as i32, dw, dh)
     }
 
     fn scale(&self, win: &Window, area: Rect) -> f32 {
@@ -336,22 +382,17 @@ impl Viewer {
     }
 
     fn goto(&mut self, index: usize) {
-        let turns = self.turns;
         let Some(p) = &mut self.pic else { return };
         let Some(d) = &mut p.doc else { return };
         let index = index.min(d.pages - 1);
         if index == d.page {
             return;
         }
-        match render_page(&d.pdf, index, PDF_SCALE) {
-            Ok((shot, source)) => {
-                d.page = index;
-                p.shot = turn(&shot, turns);
-                p.source = source;
-                self.error.clear();
-            }
-            Err(e) => self.error = format!("page {}: {e}", index + 1),
-        }
+        d.page = index;
+        d.tile = None;
+        d.asked_tile = None;
+        p.source = (d.sizes[index].0.round() as u32, d.sizes[index].1.round() as u32);
+        self.error = d.broken.iter().find(|b| b.0 == index).map_or_else(String::new, |b| format!("page {}: {}", index + 1, b.1));
         self.zoom = None;
         self.pan = (0.0, 0.0);
     }
@@ -359,6 +400,9 @@ impl Viewer {
     fn rotate(&mut self, quarters: u8) {
         if let Some(p) = &mut self.pic {
             p.shot = turn(&p.shot, quarters);
+            if let Some((_, t)) = p.doc.as_mut().and_then(|d| d.tile.as_mut()) {
+                *t = turn(t, quarters);
+            }
             self.turns = (self.turns + quarters) % 4;
             self.pan = (0.0, 0.0);
             for it in &mut self.items {
@@ -384,35 +428,232 @@ impl Viewer {
 
     fn thumb_for(&self, it: &Item, w: i32, h: i32) -> Option<Screen> {
         let p = self.pic.as_ref()?;
-        let shot = match &it.target {
-            Target::Page(n) => {
-                let d = p.doc.as_ref()?;
-                if *n == d.page {
-                    return Some(fit_into(&p.shot, w, h));
-                }
-                let (pw, _) = d.pdf.pages().get(*n)?.render_dimensions();
-                let (shot, _) = render_page(&d.pdf, *n, (w as f32 / pw.max(1.0)).clamp(0.05, 1.0)).ok()?;
-                turn(&shot, self.turns)
-            }
-            Target::File(f) => {
-                if *f == p.path {
-                    return Some(fit_into(&p.shot, w, h));
-                }
-                let data = read(f).ok()?;
-                decode(f, &data, (w.max(h) * 2) as u32).ok()?.0
-            }
-        };
-        Some(fit_into(&shot, w, h))
+        let Target::File(f) = &it.target else { return None };
+        if *f == p.path {
+            return Some(fit_into(&p.shot, w, h));
+        }
+        let data = read(f).ok()?;
+        Some(fit_into(&decode(f, &data, (w.max(h) * 2) as u32).ok()?.0, w, h))
+    }
+
+    fn visible(&self, win: &Window) -> std::ops::Range<usize> {
+        let cell = win.px(CELL);
+        let top = self.side_scroll / cell;
+        let rows = (win.screen.h - win.px(TOOLBAR)) / cell + 2;
+        top.max(0) as usize..(top + rows).max(0) as usize
     }
 
     fn missing_thumb(&self, win: &Window) -> Option<usize> {
         if !self.sidebar {
             return None;
         }
-        let cell = win.px(CELL);
-        let top = self.side_scroll / cell;
-        let rows = (win.screen.h - win.px(TOOLBAR)) / cell + 2;
-        (top.max(0) as usize..(top + rows).max(0) as usize).find(|&i| self.items.get(i).is_some_and(|it| it.thumb.is_none() && !it.failed))
+        self.visible(win).find(|&i| self.items.get(i).is_some_and(|it| matches!(it.target, Target::File(_)) && it.thumb.is_none() && !it.failed))
+    }
+
+    fn rendering(&self) -> bool {
+        self.pic.as_ref().and_then(|p| p.doc.as_ref()).is_some_and(|d| d.holding || d.work.busy())
+    }
+
+    fn sync(&mut self, win: &Window) -> bool {
+        if self.pic.as_ref().is_none_or(|p| p.doc.is_none()) || win.screen.w < 16 || win.screen.h < 16 {
+            return false;
+        }
+        let mut changed = self.collect(win);
+        changed |= self.thumbs_from_store(win);
+        let jobs = self.ask(win);
+        if let Some(d) = self.pic.as_ref().and_then(|p| p.doc.as_ref()) {
+            d.work.want(jobs);
+        }
+        self.show(win) || changed
+    }
+
+    fn collect(&mut self, win: &Window) -> bool {
+        let tb = win.px(THUMB);
+        let turns = self.turns;
+        let Some(d) = self.pic.as_mut().and_then(|p| p.doc.as_mut()) else { return false };
+        let mut changed = false;
+        for done in d.work.take() {
+            let j = done.job;
+            let item = self.items.get_mut(j.page).filter(|it| it.target == Target::Page(j.page));
+            let shot = match done.shot {
+                Ok(s) => s,
+                Err(e) => {
+                    if j.kind == Kind::Thumb {
+                        if let Some(it) = item {
+                            it.failed = true;
+                        }
+                    } else {
+                        println!("preview: page {} could not be drawn: {e}", j.page + 1);
+                        if j.page == d.page {
+                            self.error = format!("page {}: {e}", j.page + 1);
+                        }
+                        if !d.broken.iter().any(|b| b.0 == j.page) {
+                            d.broken.push((j.page, e));
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+            };
+            match j.kind {
+                Kind::Page => {
+                    println!("preview: page {} drawn in {} ms at {}x{}{}{}", j.page + 1, done.ms, shot.w, shot.h, if j.page == d.page { "" } else { " ahead" }, memory());
+                    if let Some(it) = item.filter(|it| it.thumb.is_none()) {
+                        it.thumb = Some(turn(&fit_into(&shot, tb, tb), turns));
+                        changed |= self.sidebar;
+                    }
+                    changed |= j.page == d.page;
+                    d.store.put(j.page, j.scale, shot, d.page);
+                }
+                Kind::Thumb => {
+                    if let Some(it) = item {
+                        it.thumb = Some(turn(&fit_into(&shot, tb, tb), turns));
+                        changed |= self.sidebar;
+                    }
+                }
+                Kind::Area(_) => {
+                    println!("preview: page {} detail drawn in {} ms at {}x{}{}", j.page + 1, done.ms, shot.w, shot.h, memory());
+                    if j.page == d.page {
+                        d.tile = Some((j, turn(&shot, turns)));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn thumbs_from_store(&mut self, win: &Window) -> bool {
+        if !self.sidebar {
+            return false;
+        }
+        let tb = win.px(THUMB);
+        let turns = self.turns;
+        let range = self.visible(win);
+        let Some(d) = self.pic.as_mut().and_then(|p| p.doc.as_mut()) else { return false };
+        let mut changed = false;
+        for i in range {
+            let Some(it) = self.items.get_mut(i) else { break };
+            let Target::Page(n) = it.target else { continue };
+            if it.thumb.is_none()
+                && let Some(k) = d.store.best(n, 0.0)
+            {
+                it.thumb = Some(turn(&fit_into(&k.shot, tb, tb), turns));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn ask(&mut self, win: &Window) -> Vec<Job> {
+        let (_, _, content, _) = areas(win, self);
+        let Some(size) = self.pic.as_ref().and_then(|p| p.doc.as_ref()).map(|d| d.sizes[d.page]) else { return Vec::new() };
+        let (full, s) = self.targets(win, content, size);
+        let place = self.place(win, content);
+        let tb = win.px(THUMB) as f32;
+        let turns = self.turns;
+        let range = if self.sidebar { self.visible(win) } else { 0..0 };
+        let Some(d) = self.pic.as_mut().and_then(|p| p.doc.as_mut()) else { return Vec::new() };
+        if d.settle.0 != s.to_bits() {
+            d.settle = (s.to_bits(), Instant::now());
+        }
+        d.holding = d.settle.1.elapsed().as_millis() < SETTLE_MS && d.store.any(d.page);
+        let hold = d.holding;
+        let Some(d) = self.pic.as_ref().and_then(|p| p.doc.as_ref()) else { return Vec::new() };
+        let mut jobs = Vec::new();
+        let broken = |n: usize| d.broken.iter().any(|b| b.0 == n);
+        if !hold && !broken(d.page) && !d.store.has(d.page, full) {
+            jobs.push(Job { page: d.page, scale: full, kind: Kind::Page, urgent: true });
+        }
+        let mut tile = None;
+        if !hold && !broken(d.page) && full < s {
+            let (pw, ph) = page_px(size, s);
+            let dims = if turns % 2 == 1 { (ph, pw) } else { (pw, ph) };
+            let (x0, y0) = ((content.x - place.x).clamp(0, dims.0), (content.y - place.y).clamp(0, dims.1));
+            let (x1, y1) = ((content.x + content.w - place.x).clamp(0, dims.0), (content.y + content.h - place.y).clamp(0, dims.1));
+            let covers = |j: &Job| {
+                let Kind::Area(a) = j.kind else { return false };
+                let r = pages::turn_rect(a, (pw, ph), turns);
+                j.page == d.page && j.scale.to_bits() == s.to_bits() && r[0] <= x0 && r[1] <= y0 && r[0] + r[2] >= x1 && r[1] + r[3] >= y1
+            };
+            if x1 > x0 && y1 > y0 && !d.tile.as_ref().is_some_and(|(j, _)| covers(j)) {
+                let j = match d.asked_tile.filter(|j| covers(j)) {
+                    Some(j) => j,
+                    None => {
+                        let (mx, my) = (content.w / 4, content.h / 4);
+                        let (ax, ay) = ((x0 - mx).max(0), (y0 - my).max(0));
+                        let (aw, ah) = ((x1 + mx).min(dims.0) - ax, (y1 + my).min(dims.1) - ay);
+                        let area = pages::unturn([ax, ay, aw.min(pages::MAX_SIDE), ah.min(pages::MAX_SIDE)], dims, turns);
+                        Job { page: d.page, scale: s, kind: Kind::Area(area), urgent: true }
+                    }
+                };
+                jobs.push(j);
+                tile = Some(j);
+            }
+        }
+        for n in [d.page + 1, d.page.wrapping_sub(1)] {
+            let Some(&sz) = d.sizes.get(n).filter(|_| !hold && !broken(n)) else { continue };
+            let f = full_scale(sz, PDF_SCALE * self.fit_to(win, content, self.logical(sz), true));
+            if !d.store.has(n, f) {
+                jobs.push(Job { page: n, scale: f, kind: Kind::Page, urgent: false });
+            }
+        }
+        for i in range {
+            let Some(it) = self.items.get(i) else { break };
+            if let Target::Page(n) = it.target
+                && it.thumb.is_none()
+                && !it.failed
+            {
+                let (w, h) = d.sizes[n];
+                jobs.push(Job { page: n, scale: (tb / w).min(tb / h), kind: Kind::Thumb, urgent: false });
+            }
+        }
+        if let Some(d) = self.pic.as_mut().and_then(|p| p.doc.as_mut())
+            && tile.is_some()
+        {
+            d.asked_tile = tile;
+        }
+        jobs
+    }
+
+    fn show(&mut self, win: &Window) -> bool {
+        let (_, _, content, _) = areas(win, self);
+        let Some(size) = self.pic.as_ref().and_then(|p| p.doc.as_ref()).map(|d| d.sizes[d.page]) else { return false };
+        let (full, _) = self.targets(win, content, size);
+        let turns = self.turns;
+        let Some(p) = self.pic.as_mut() else { return false };
+        let Some(d) = p.doc.as_mut() else { return false };
+        if d.told != d.page {
+            println!("preview: page {} of {}{}", d.page + 1, d.pages, if d.store.has(d.page, full) { " (ready)" } else { "" });
+            d.told = d.page;
+        }
+        let key = match d.store.best(d.page, full) {
+            Some(k) => {
+                let key = (d.page, k.scale.to_bits());
+                if d.shown == Some(key) {
+                    return false;
+                }
+                p.shot = turn(&k.shot, turns);
+                key
+            }
+            None => {
+                let thumb = self.items.get(d.page).filter(|it| it.target == Target::Page(d.page)).and_then(|it| it.thumb.as_ref());
+                let key = (d.page, if thumb.is_some() { THUMB_PAGE } else { WHITE_PAGE });
+                if d.shown == Some(key) {
+                    return false;
+                }
+                p.shot = thumb.map_or_else(|| Screen::new(1, 1, 0xFFFF_FFFF), |t| Screen { w: t.w, h: t.h, px: t.px.clone() });
+                key
+            }
+        };
+        d.shown = Some(key);
+        if key.1 > THUMB_PAGE
+            && let Some(t) = d.opened.take()
+        {
+            let name = p.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            println!("preview: opened {name} ({} pages) and showed page {} in {} ms", d.pages, d.page + 1, t.elapsed().as_millis());
+        }
+        true
     }
 
     fn make_thumb(&mut self, win: &Window, i: usize) {
@@ -524,22 +765,35 @@ fn draw_shot(s: &mut Screen, shot: &Screen, x: i32, y: i32, k: f32, clip: Rect) 
     }
 }
 
+fn fit(face: &Face, size: f32, text: &str, width: i32) -> String {
+    if face.measure(size, text) <= width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t = format!("{}…", chars.iter().collect::<String>().trim_end());
+        if face.measure(size, &t) <= width {
+            return t;
+        }
+    }
+    String::new()
+}
+
 fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
     let u = win.scale;
     let px = |p: f32| (p * u + 0.5) as i32;
     let (bar, side, content, info) = areas(win, v);
     let ctl = controls(win);
     let k = v.scale(win, content);
+    let place = v.place(win, content);
     let t = ui::theme();
     let s = &mut win.screen;
     let is_doc = v.pic.as_ref().is_some_and(|p| p.doc.is_some());
     s.fill(content.x, content.y, content.w, content.h, if is_doc { pal().backdrop } else if ui::dark() { rgb(30, 30, 32) } else { rgb(236, 236, 238) });
     match &v.pic {
         Some(p) => {
-            let dw = (p.shot.w as f32 * k).max(1.0) as i32;
-            let dh = (p.shot.h as f32 * k).max(1.0) as i32;
-            let x = content.x + (content.w - dw) / 2 + v.pan.0 as i32;
-            let y = content.y + (content.h - dh) / 2 + v.pan.1 as i32;
+            let (x, y, dw, dh) = (place.x, place.y, place.w, place.h);
             if is_doc || dw < content.w || dh < content.h {
                 let (x0, y0) = ((x - 1).max(content.x), (y - 1).max(content.y));
                 let (x1, y1) = ((x + dw + 1).min(content.x + content.w), (y + dh + 2).min(content.y + content.h));
@@ -547,7 +801,31 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
                     s.fill(x0, y0, x1 - x0, y1 - y0, pal().shadow);
                 }
             }
-            draw_shot(s, &p.shot, x, y, k, content);
+            if p.shot.w <= 1 && is_doc {
+                let (x0, y0) = (x.max(content.x), y.max(content.y));
+                let (x1, y1) = ((x + dw).min(content.x + content.w), (y + dh).min(content.y + content.h));
+                if x1 > x0 && y1 > y0 {
+                    s.fill(x0, y0, x1 - x0, y1 - y0, rgb(255, 255, 255));
+                }
+            } else {
+                let kb = if !is_doc {
+                    k
+                } else if (p.shot.w - dw).abs() <= 1 && (p.shot.h - dh).abs() <= 1 {
+                    1.0
+                } else {
+                    dw as f32 / p.shot.w as f32
+                };
+                draw_shot(s, &p.shot, x, y, kb, content);
+            }
+            if let Some(d) = &p.doc
+                && let Some((j, tile)) = &d.tile
+                && let Kind::Area(a) = j.kind
+                && j.page == d.page
+                && j.scale.to_bits() == (PDF_SCALE * k).to_bits()
+            {
+                let r = pages::turn_rect(a, page_px(d.sizes[d.page], j.scale), v.turns);
+                draw_shot(s, tile, x + r[0], y + r[1], 1.0, content);
+            }
         }
         None => {
             let msg = if v.error.is_empty() { "Open a picture or PDF from Files, or put one in your Pictures folder" } else { &v.error };
@@ -606,7 +884,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
             }
             let label_y = box_.y + tb + px(8.0);
             if label_y >= side.y {
-                let label = ui::wrap(&fonts.regular, small, &it.label, side.w - px(16.0)).into_iter().next().unwrap_or_default();
+                let label = fit(&fonts.regular, small, &it.label, side.w - px(28.0));
                 let lw = fonts.regular.measure(small, &label) + px(12.0);
                 let lr = Rect::new(side.x + (side.w - lw) / 2, label_y, lw, px(17.0));
                 if on {
@@ -663,7 +941,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
     let right = ctl.iter().filter(|(c, _)| *c != Ctl::Sidebar).map(|(_, r)| r.x).min().unwrap_or(bar.w) - px(12.0);
     if let Some(p) = &v.pic {
         let name = p.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let name = ui::wrap(&fonts.bold, 12.5 * u, &name, right - left).into_iter().next().unwrap_or_default();
+        let name = fit(&fonts.bold, 12.5 * u, &name, right - left);
         s.text(&mut fonts.bold, left, px(19.0), 12.5 * u, &name, t.text);
         s.text(&mut fonts.regular, left, px(35.0), 10.5 * u, &v.subtitle(), t.dim);
     }
@@ -677,7 +955,8 @@ fn main() {
     }
     let extra = if v.sidebar { SIDEBAR as i32 } else { 0 };
     let (iw, ih) = v.pic.as_ref().map_or((640, 440), |p| {
-        let (w, h) = if p.doc.is_some() { (p.shot.w / 2, p.shot.h / 2) } else { (p.shot.w, p.shot.h) };
+        let (w, h) = v.size();
+        let (w, h) = if p.doc.is_some() { (w as i32 / 2, h as i32 / 2) } else { (w as i32, h as i32) };
         ((w + 40 + extra).clamp(360, 900), (h + 40 + TOOLBAR as i32).clamp(260, 640))
     });
     let mut win = match Window::open(&v.title(), iw, ih) {
@@ -696,14 +975,30 @@ fn main() {
     win.set_style(SEAMLESS);
     ui::sync_appearance();
     let mut side_drag: Option<(usize, i32, i32)> = None;
+    let mut dirty = false;
     while win.open {
-        let wait = if v.missing_thumb(&win).is_some() { 0 } else { -1 };
+        dirty |= v.sync(&win);
+        if dirty && !win.more() {
+            if v.title() != title {
+                title = v.title();
+                win.set_title(&title);
+            }
+            draw(&mut win, &mut fonts, &v);
+            win.present();
+            dirty = false;
+        }
+        let wait = if v.missing_thumb(&win).is_some() {
+            0
+        } else if v.rendering() {
+            POLL
+        } else {
+            -1
+        };
         win.set_menus(&menus(&v));
         let Some(e) = win.next(wait).map(Event::shortcut) else {
             if let Some(i) = v.missing_thumb(&win) {
                 v.make_thumb(&win, i);
-                draw(&mut win, &mut fonts, &v);
-                win.present();
+                dirty = true;
             }
             continue;
         };
@@ -761,7 +1056,7 @@ fn main() {
                     v.side_scroll = (v.side_scroll - dy * win.px(40.0)).clamp(0, max);
                 } else {
                     let k = v.scale(&win, content);
-                    let tall = v.pic.as_ref().is_some_and(|p| p.shot.h as f32 * k > content.h as f32);
+                    let tall = v.pic.is_some() && v.size().1 * k > content.h as f32;
                     if tall {
                         v.pan.1 += dy as f32 * win.px(40.0) as f32;
                     } else if v.pic.as_ref().is_some_and(|p| p.doc.is_some()) {
@@ -820,12 +1115,7 @@ fn main() {
             }
             _ => continue,
         }
-        if v.title() != title {
-            title = v.title();
-            win.set_title(&title);
-        }
-        draw(&mut win, &mut fonts, &v);
-        win.present();
+        dirty = true;
     }
 }
 

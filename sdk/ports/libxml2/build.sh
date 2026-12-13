@@ -15,10 +15,10 @@ rm -rf "$work/libxml2-$version"
 bramble_fetch "$work" "libxml2-$version.tar.xz" "$sha256" \
     "https://download.gnome.org/sources/libxml2/${version%.*}/libxml2-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libxml2 "$version"
 cd "$work/libxml2-$version"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static --with-pic --without-python \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static --with-pic --without-python \
     --without-modules --without-zlib --without-icu --without-readline --without-history --without-docs >configure.log 2>&1 \
     || { tail -40 configure.log; exit 1; }
 make -j4 libxml2.la >make.log 2>&1 || { tail -40 make.log; exit 1; }

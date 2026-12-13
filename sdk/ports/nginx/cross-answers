@@ -1,0 +1,22 @@
+C compiler	runs
+gcc builtin atomic operations	runs
+C99 variadic macros	runs
+gcc variadic macros	runs
+sizeof int	4
+sizeof long	8
+sizeof long long	8
+sizeof void *	8
+sizeof sig_atomic_t	4
+little endian	runs
+sizeof size_t	8
+sizeof off_t	8
+sizeof time_t	8
+epoll	runs
+sendfile()	runs
+sendfile64()	runs
+prctl(PR_SET_DUMPABLE)	runs
+prctl(PR_SET_KEEPCAPS)	fails
+mmap(MAP_ANON|MAP_SHARED)	runs
+mmap("/dev/zero", MAP_SHARED)	fails
+System V shared memory	runs
+POSIX semaphores	runs

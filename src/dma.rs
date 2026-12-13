@@ -1,5 +1,6 @@
 use core::ptr::{copy_nonoverlapping, read_volatile, write_bytes, write_volatile};
 
+use crate::cpu;
 use crate::sync::SpinLock;
 
 pub const POOL_SIZE: u64 = 2 << 20;
@@ -81,5 +82,5 @@ pub fn copy_out(addr: usize, out: &mut [u8]) {
 
 #[inline(always)]
 pub fn publish() {
-    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    cpu::dsb_sy();
 }

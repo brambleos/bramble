@@ -11,8 +11,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 START = 2048
-CARD = 1 << 30
+CARD = 2 << 30
+PACKS = "bramble-packages.cpio"
+BROWSER = ("webkit-libs", "icu", "wpewebkit", "web-fonts", "cog", "browser")
 TICK = "✓"
+PUT = rb"pkg: put (\d+) files of (\d+) packages back in /usr|pkg: (\d+) packages are read in place from the card \((\d+) files in /usr"
 
 
 def load(name, file):
@@ -45,6 +48,16 @@ def make_card(path, files):
         subprocess.run([sys.executable, "-I", os.path.join(HERE, "fatput.py"), path, str(START), os.path.abspath(source), name], check=True, capture_output=True)
 
 
+def upstream(version):
+    parts = version.split(".")
+    return ".".join(parts[:3]) if len(parts) > 3 else version
+
+
+def remove(path, name):
+    if not load("fatput", "fatput.py").remove(path, START, name):
+        raise SystemExit(f"FAIL: {name} is not on the card image")
+
+
 def fsck(path, work):
     part = os.path.join(work, "check.img")
     with open(path, "rb") as f, open(part, "wb") as out:
@@ -56,9 +69,22 @@ def fsck(path, work):
         raise SystemExit(f"FAIL: fsck_msdos found problems on the card:\n{done.stdout}{done.stderr}")
 
 
+def memory(r):
+    text = r.ok("free -m", ["Mem:"])
+    used, free = re.search(r"Mem:\s+\d+\s+(\d+)\s+(\d+)", text).groups()
+    return f"{used} MB used, {free} MB free"
+
+
+def ramfs(r):
+    size, used = re.search(r"\nramfs\s+(\d+)\s+(\d+)", r.ok("df")).groups()
+    return f"the RAM file system holds {int(size) >> 10} MB, {int(used) >> 10} MB used"
+
+
 def main():
     pre, cpio, config, qemu = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), sys.argv[4:]
-    bundle, cache = os.path.join(pre, "bundle"), os.path.join(pre, "cache")
+    bundle, cache, packs = os.path.join(pre, "bundle"), os.path.join(pre, "cache"), os.path.join(pre, PACKS)
+    if not os.path.isfile(packs):
+        raise SystemExit(f"FAIL: {packs} is missing; run make preinstall")
     wanted = [line.split("\t")[:2] for line in open(os.path.join(bundle, "installed")).read().splitlines() if line]
     serial = re.search(r"^serial (\d+)$", open(os.path.join(bundle, "index")).read(), re.M)[1]
     listed = len(re.findall(r"^package ", open(os.path.join(cache, "index")).read(), re.M))
@@ -71,17 +97,22 @@ def main():
     os.symlink(os.path.join(cache, "pool"), os.path.join(www, "pool"))
     httpd = net.serve(www)
     url = f"http://10.0.2.2:{httpd.server_address[1]}/"
-    sd = os.path.join(work, "sd.img")
-    make_card(sd, [("bramble-firmware.cpio", cpio), ("config.txt", config)])
-    qemu = qemu + ["-drive", f"if=sd,format=raw,file={sd}", "-netdev", "user,id=n0", "-device", "usb-net,netdev=n0,mac=52:54:00:12:34:56"]
+    sd, bare = os.path.join(work, "sd.img"), os.path.join(work, "bare.img")
+    make_card(sd, [("bramble-firmware.cpio", cpio), ("config.txt", config), (PACKS, packs)])
+    make_card(bare, [("bramble-firmware.cpio", cpio), ("config.txt", config)])
+    machine = qemu + ["-netdev", "user,id=n0", "-device", "usb-net,netdev=n0,mac=52:54:00:12:34:56"]
     results = []
 
-    def boot(name, body, first=False):
-        g = net.Guest(qemu)
+    def boot(name, body, first=False, card=sd, packed=True):
+        g = net.Guest(machine + ["-drive", f"if=sd,format=raw,file={card}"])
         g.deadline = time.time() + 900
         r = lt.Run(g)
         start = time.time()
         try:
+            if packed and not g.pump(f"{PACKS} holds {len(wanted)} packages", 300):
+                g.fail(f"the card's {PACKS} was not opened")
+            if not packed and not g.pump(f"no {PACKS} on the card, so it brings no packages to install", 300):
+                g.fail(f"no word that the card has no {PACKS}")
             if first:
                 if not g.pump(f"pkg: installing {len(wanted)} packages from the card image", 300):
                     g.fail("the first start did not install the packages in the card image")
@@ -123,16 +154,30 @@ def main():
         if "available)" in text:
             r.g.fail("pkg list offers an upgrade the repository does not have")
 
+    def without(g, r):
+        if b"from the card image" in g.out or b"back in /usr" in g.out:
+            g.fail("a card without the packages file installed or put back packages")
+        r.ok("pkg installed", ["No packages are installed."])
+        r.ok("test -e /usr/bin/python3", status=1)
+        r.ok("ls /Packages | wc -l", ["\n0"])
+        results.append(f"memory with no packages: {memory(r)}; {ramfs(r)}")
+        results.append(f"a card without {PACKS} started to the login prompt with one line saying so, and nothing installed")
+
     def first(g, r):
         ticks(r, names)
         r.ok("pkg installed | wc -l", [f"\n{len(wanted)}"])
         r.ok("cat /usr/share/licenses/preinstalled-sources.txt", ["pool/src/"])
         r.ok("head -3 /usr/share/licenses/openssl/LICENSE.txt && head -1 /usr/share/licenses/postgresql/COPYRIGHT", ["Apache License", "PostgreSQL Database Management System"])
         r.ok("df /Packages", ["/Packages"])
+        if "cog" in names:
+            r.ok("cog --version", [upstream(names["cog"]) + " ("], seconds=60)
+            r.ok("ls /usr/lib/libWPEWebKit-2.0.so.1 /usr/lib/libicuuc.so.79 /usr/libexec/wpe-webkit-2.0/WPEWebProcess", ["WPEWebProcess"])
+            results.append(f"the browser set ({', '.join(n for n in BROWSER if n in names)}) is ticked and cog --version loaded its libraries")
+        results.append(f"memory after the first start: {memory(r)}")
         results.append(f"pkg list ticked all {len(wanted)} packages at the versions in the card image ({listed} in the repository index), with their licences and the sources notice in /usr/share/licenses")
 
     def smoke(g, r):
-        if not re.search(rb"pkg: put \d+ files of \d+ packages back in /usr", g.out):
+        if not re.search(PUT, g.out):
             g.fail("a later start did not put the package files back in /usr")
         r.ok("python3 -c 'import sys, json, zlib; print(\"py\", sys.version.split()[0], json.dumps([zlib.crc32(b\"bramble\")]))'", ["py 3.15.3 [", "]"], seconds=60)
         r.ok("erl -noshell -eval 'io:format(\"erl ~s ~s~n\", [erlang:system_info(otp_release), binary:encode_hex(crypto:hash(sha256, <<\"bramble\">>))]), halt().'",
@@ -141,6 +186,7 @@ def main():
         r.ok("sqlite3 -list /root/preinstall.db 'create table t(a); insert into t values(6*7); select a from t;' && rm /root/preinstall.db", ["\n42"])
         r.ok("pkg-config --modversion zlib libpng openssl libavcodec harfbuzz", ["\n1.4", "\n1.6.59", "\n3.5.10", "\n15.2.0"])
         r.ok("nano --version && bsdtar --version", ["GNU nano, version 9.3", "bsdtar 3.8.11"])
+        results.append(f"memory after a later start: {memory(r)}")
         results.append("python3 -c, erl -eval with crypto, psql and postgres --version, sqlite3, pkg-config over the library packages, nano and bsdtar ran")
 
     def manage(g, r):
@@ -160,16 +206,34 @@ def main():
         ticks(r, [n for n in names if n != "libwebp"], ("libwebp",))
         r.ok("test -e /usr/lib/libwebp.a", status=1)
         r.ok("test -x /usr/bin/elixir && test -x /usr/bin/erl && test -x /usr/bin/python3")
-        r.ok("pkg verify", [f"{len(wanted) - 1} checked, 0 damaged."], seconds=80)
-        results.append("after a restart libwebp stayed removed, the reinstalled elixir was back in /usr and pkg verify passed every package")
+        results.append("after a restart libwebp stayed removed and the reinstalled elixir was back in /usr")
+
+    def verify(g, r):
+        start = time.time()
+        r.ok("pkg verify", [f"{len(wanted) - 1} checked, 0 damaged."], seconds=88)
+        results.append(f"pkg verify passed all {len(wanted) - 1} packages in {time.time() - start:.0f} s")
+
+    def gone(g, r):
+        if b"from the card image" in g.out:
+            g.fail("a start without the packages file installed packages")
+        trouble = re.search(rb"pkg: the files of (\d+) packages could not be put back in /usr; ([^:]+): it was read from " + PACKS.encode() + rb" on the card, which is gone; run pkg install again", g.out)
+        if not trouble:
+            g.fail(f"the start did not say which packages need pkg install again now that {PACKS} is gone")
+        r.ok("pkg installed | wc -l", [f"\n{len(wanted) - 1}"])
+        r.ok("test -x /usr/bin/elixir")
+        r.ok("test -e /usr/bin/python3", status=1)
+        results.append(f"with {PACKS} deleted from the card afterwards, the start said {int(trouble[1])} packages read in place from it need pkg install again (first {trouble[2].decode()}); elixir, installed from the repository, stayed")
 
     try:
         only = os.environ.get("ROUNDS")
-        for name, body, is_first in (("first", first, True), ("smoke", smoke, False), ("manage", manage, False), ("after", after, False)):
+        for name, body, is_first, card, packed in (("bare", without, False, bare, False), ("first", first, True, sd, True), ("smoke", smoke, False, sd, True), ("manage", manage, False, sd, True), ("after", after, False, sd, True), ("verify", verify, False, sd, True), ("gone", gone, False, sd, False)):
             if only and name not in only.split(","):
                 continue
-            boot(name, body, is_first)
+            if not packed and card == sd:
+                remove(sd, PACKS)
+            boot(name, body, is_first, card, packed)
         fsck(sd, work)
+        fsck(bare, work)
     finally:
         httpd.shutdown()
         shutil.rmtree(work, ignore_errors=True)

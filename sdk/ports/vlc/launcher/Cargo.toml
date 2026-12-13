@@ -1,0 +1,13 @@
+[package]
+name = "vlc"
+version = "3.0.24"
+edition = "2024"
+
+[dependencies]
+bramble-gui = { path = "../../../crates/bramble-gui" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

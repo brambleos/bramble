@@ -13,6 +13,8 @@ const F1: u8 = 1;
 const F2: u8 = 2;
 const F1_BLOCK: usize = 64;
 pub const F2_BLOCK: usize = 512;
+#[cfg(feature = "pi5")]
+const HS_TEST: usize = 8192;
 const WINDOW: u32 = 0x8000;
 const ACCESS_32: u32 = 0x8000;
 
@@ -122,6 +124,10 @@ impl Bus {
             bus.ram_size >> 10,
             bus.ram_base
         );
+        #[cfg(feature = "pi5")]
+        bus.try_high_speed();
+        #[cfg(feature = "pi5")]
+        bus.try_dma();
         bus.attach_tail()?;
         Ok(bus)
     }
@@ -178,6 +184,90 @@ impl Bus {
             power::watchdog_pet(crate::WATCHDOG_SECONDS);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "pi5")]
+    fn ram_read(&mut self, mut addr: u32, buf: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            self.set_window(addr)?;
+            let off = addr & (WINDOW - 1);
+            let n = ((WINDOW - off) as usize).min(buf.len() - done);
+            io(self.sd.read(F1, off | ACCESS_32, true, &mut buf[done..done + n]))?;
+            done += n;
+            addr += n as u32;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "pi5")]
+    fn try_high_speed(&mut self) {
+        if crate::sdio::slowed() {
+            println!("wifi: staying at 25 MHz after a restart");
+            return;
+        }
+        let n = HS_TEST.min(self.ram_size as usize & !3);
+        if n == 0 {
+            println!("wifi: no chip RAM to test 50 MHz with; staying at 25 MHz");
+            return;
+        }
+        let pattern = pattern(n, 0x9E37_79B1);
+        let mut back = alloc::vec![0u8; n];
+        let base = self.ram_base;
+        let result = self.sd.set_high_speed(true).and_then(|_| self.ram_write(base, &pattern)).and_then(|_| self.ram_read(base, &mut back));
+        let why = match result {
+            Ok(()) if back == pattern => {
+                println!("wifi: bus at {} MHz (High Speed); {n} bytes written to the chip and read back intact", self.sd.clock() / 1_000_000);
+                return;
+            }
+            Ok(()) => format!("{} of {n} bytes came back different", diff(&back, &pattern)),
+            Err(e) => e,
+        };
+        self.window = u32::MAX;
+        let back_down = self.sd.set_high_speed(false);
+        match (back_down, self.read32(ENUM_BASE)) {
+            (Ok(()), Ok(id)) if id as u16 == self.chip => println!("wifi: 50 MHz did not work ({why}); staying at 25 MHz"),
+            (r, _) => println!("wifi: 50 MHz did not work ({why}), and going back to 25 MHz {}", if r.is_err() { "failed" } else { "left the chip silent" }),
+        }
+    }
+
+    #[cfg(feature = "pi5")]
+    fn try_dma(&mut self) {
+        if let Err(why) = self.sd.dma_start() {
+            println!("wifi: SDIO DMA is off ({why}); using programmed I/O");
+            return;
+        }
+        let n = HS_TEST.min(self.ram_size as usize & !3);
+        let (a, b) = (pattern(n, 0x85EB_CA6B), pattern(n, 0xC2B2_AE35));
+        let mut back = alloc::vec![0u8; n];
+        let base = self.ram_base;
+        let mut check = || -> Result<()> {
+            self.sd.set_dma(true);
+            self.ram_write(base, &a)?;
+            self.sd.set_dma(false);
+            self.ram_read(base, &mut back)?;
+            if back != a {
+                return Err(format!("{} of {n} bytes written by DMA came back different", diff(&back, &a)));
+            }
+            self.ram_write(base, &b)?;
+            self.sd.set_dma(true);
+            self.ram_read(base, &mut back)?;
+            if back != b {
+                return Err(format!("{} of {n} bytes read by DMA came back different", diff(&back, &b)));
+            }
+            Ok(())
+        };
+        match if n == 0 { Err(String::from("no chip RAM to test it with")) } else { check() } {
+            Ok(()) => {
+                self.sd.set_dma(true);
+                println!("wifi: SDIO DMA (ADMA2) on; {n} bytes checked each way");
+            }
+            Err(e) => {
+                self.sd.dma_stop();
+                self.window = u32::MAX;
+                println!("wifi: SDIO DMA did not work ({e}); using programmed I/O");
+            }
+        }
     }
 
     pub fn f2_read(&mut self, buf: &mut [u8]) -> Result<()> {
@@ -491,4 +581,14 @@ impl Bus {
         }
         Ok(timer::ticks_to_us(timer::now() - start) / 1000)
     }
+}
+
+#[cfg(feature = "pi5")]
+fn pattern(n: usize, mul: u32) -> Vec<u8> {
+    (0..n as u32).map(|i| (i.wrapping_mul(mul) >> 24) as u8 ^ i as u8).collect()
+}
+
+#[cfg(feature = "pi5")]
+fn diff(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
 }

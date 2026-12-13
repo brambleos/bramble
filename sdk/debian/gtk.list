@@ -1,0 +1,9 @@
+gtk-3-examples
+libgtk-3-bin
+adwaita-icon-theme
+hicolor-icon-theme
+fonts-dejavu-core
+shared-mime-info
+librsvg2-common
+libc-bin
+!dconf-gsettings-backend

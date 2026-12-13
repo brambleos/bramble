@@ -6,6 +6,7 @@ curses_version=6.6
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -26,9 +27,9 @@ bramble_fetch "$work" "nano-$nano_version.tar.xz" "$nano_sha256" "https://ftp.gn
 build=$(sh "$work/ncurses-cross-$curses_version/config.guess")
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-./configure --host=aarch64-linux-musl --build="$build" --prefix=/usr --sysconfdir=/etc \
+./configure --host=$PORT_HOST --build="$build" --prefix=/usr --sysconfdir=/etc \
     --disable-nls --disable-libmagic --enable-utf8 \
     NCURSESW_CFLAGS="-I$sysroot/include/ncursesw -I$sysroot/include" NCURSESW_LIBS="$sysroot/lib/libncursesw.a" \
     CPPFLAGS="-I$sysroot/include/ncursesw -I$sysroot/include" LDFLAGS="-L$sysroot/lib" >configure.log 2>&1 || { tail -20 configure.log; exit 1; }

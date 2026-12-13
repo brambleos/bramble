@@ -23,7 +23,7 @@ struct Owned {
 pub struct Display {
     owned: Vec<Owned>,
     shown: Vec<Rc<Object>>,
-    retired: Vec<Rc<Object>>,
+    retired: Vec<(u64, Rc<Object>)>,
     next: u32,
     backing: Option<u32>,
     planes: Vec<Rect>,
@@ -47,10 +47,7 @@ impl Blit {
             let src = (self.src + y as usize * self.stride + r.x as usize * 4) as *const u32;
             let dst = (self.dst + y as usize * self.pitch + r.x as usize * 4) as *mut u32;
             if self.swap {
-                for i in 0..r.w as usize {
-                    let p = unsafe { src.add(i).read() };
-                    unsafe { dst.add(i).write_volatile((p & 0x0000_FF00) | (p >> 16 & 0xFF) | (p & 0xFF) << 16) };
-                }
+                swap_row(src, dst, r.w as usize);
             } else {
                 unsafe { core::ptr::copy_nonoverlapping(src, dst, r.w as usize) };
             }
@@ -58,8 +55,46 @@ impl Blit {
     }
 }
 
+// The RB swap of one row. Where the hardware lets the scanout read our byte
+// order the swap never runs; where it does not, four pixels go through one
+// pshufb instead of four multiply-shift chains.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+fn swap_row(src: *const u32, dst: *mut u32, n: usize) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let map = _mm_setr_epi8(2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128);
+        let mut i = 0;
+        while i + 4 <= n {
+            let v = _mm_shuffle_epi8(_mm_loadu_si128(src.add(i) as *const __m128i), map);
+            (dst.add(i).write_volatile(_mm_cvtsi128_si32(v) as u32));
+            (dst.add(i + 1).write_volatile(_mm_extract_epi32(v, 1) as u32));
+            (dst.add(i + 2).write_volatile(_mm_extract_epi32(v, 2) as u32));
+            (dst.add(i + 3).write_volatile(_mm_extract_epi32(v, 3) as u32));
+            i += 4;
+        }
+        while i < n {
+            let p = src.add(i).read();
+            dst.add(i).write_volatile((p & 0x0000_FF00) | (p >> 16 & 0xFF) | (p & 0xFF) << 16);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+fn swap_row(src: *const u32, dst: *mut u32, n: usize) {
+    for i in 0..n {
+        let p = unsafe { src.add(i).read() };
+        unsafe { dst.add(i).write_volatile((p & 0x0000_FF00) | (p >> 16 & 0xFF) | (p & 0xFF) << 16) };
+    }
+}
+
+/// One band of the shadow surface into the framebuffer. `copy_rects` already
+/// splits damage over the online cores; this gives the same split to the
+/// whole-screen path, and it stays serial while the cores are not up yet.
 pub fn blit(src: usize, stride: usize, fb: &Framebuffer, r: Rect) {
-    Blit { src, stride, dst: fb.base, pitch: fb.pitch as usize, swap: fb.swap_rb }.rows(r);
+    let blit = Blit { src, stride, dst: fb.base, pitch: fb.pitch as usize, swap: fb.swap_rb };
+    let jobs = bands(&[r], crate::smp::online());
+    crate::smp::parallel(jobs.len(), &|i| blit.rows(jobs[i]));
 }
 
 fn bands(rects: &[Rect], cores: usize) -> Vec<Rect> {
@@ -100,6 +135,7 @@ impl Display {
         let Some(object) = Object::contiguous(size) else { return ENOMEM };
         let Some(base) = object.base() else { return ENOMEM };
         let Ok(at) = task.map_object(0, size, PROT_RW, MAP_SHARED, (object.clone(), 0, true)) else { return ENOMEM };
+        task.lock(at, size.next_multiple_of(4096), true, true);
         if !task.write(id_at, &id.to_le_bytes()) {
             let _ = task.munmap(at, size);
             return EFAULT;
@@ -116,8 +152,21 @@ impl Display {
             self.backing = None;
             cursor::set_backing(None);
         }
-        self.retired.push(o.object);
+        self.retired.push((gpu::made() + 1, o.object));
+        self.prune();
         0
+    }
+
+    fn prune(&mut self) {
+        match gpu::live() {
+            Ok(live) => self.retired.retain(|(after, _)| *after > live),
+            Err(_) => self.retired.clear(),
+        }
+    }
+
+    pub fn live(&mut self) -> i64 {
+        self.prune();
+        gpu::live().map_or(ENODEV, |n| n as i64)
     }
 
     pub fn flush(&mut self, task: &Task, id: u32, rects_at: u64, n: u64) -> i64 {
@@ -168,20 +217,21 @@ impl Display {
                 return EPERM;
             }
         };
-        if !self.retired.is_empty() && gpu::wait().is_ok() {
-            self.retired.clear();
-        }
         for p in placed.iter().filter(|p| p.fresh) {
             gpu::clean(p.addr, p.len);
         }
         let planes: Vec<gpu::Plane> = placed.iter().map(plane).collect();
-        if let Err(why) = gpu::show(&planes) {
-            crate::println!("windowserver: the display engine refused the planes: {why}");
-            return EINVAL;
-        }
+        let seq = match gpu::show(&planes) {
+            Ok(seq) => seq,
+            Err(why) => {
+                crate::println!("windowserver: the display engine refused the planes: {why}");
+                return EINVAL;
+            }
+        };
         let keep: Vec<Rc<Object>> = placed.iter().filter_map(|p| self.owned.iter().find(|o| o.info.id == p.buffer)).map(|o| o.object.clone()).collect();
         let old = core::mem::replace(&mut self.shown, keep);
-        self.retired.extend(old);
+        self.retired.extend(old.into_iter().map(|o| (seq, o)));
+        self.prune();
         let now: Vec<Rect> = placed.iter().map(|p| Rect::new(p.x, p.y, p.w, p.h)).collect();
         #[cfg(feature = "gpu-sim")]
         {
@@ -190,11 +240,12 @@ impl Display {
             gpu::scanout(&all);
         }
         self.planes = now;
-        placed.len() as i64
+        seq as i64
     }
 
     pub fn orphan(&mut self) {
-        let old: Vec<Rc<Object>> = self.owned.drain(..).map(|o| o.object).collect();
+        let after = gpu::made() + 1;
+        let old: Vec<(u64, Rc<Object>)> = self.owned.drain(..).map(|o| (after, o.object)).collect();
         self.retired.extend(old);
     }
 
@@ -261,7 +312,7 @@ impl Display {
 }
 
 fn plane(p: &Placed) -> gpu::Plane {
-    gpu::Plane { addr: p.addr, stride: p.stride, x: p.x, y: p.y, w: p.w, h: p.h, opaque: p.opaque }
+    gpu::Plane { addr: p.addr, stride: p.stride, x: p.x, y: p.y, w: p.w, h: p.h, opaque: p.opaque, alpha: p.alpha }
 }
 
 fn copy_rects(b: &Buffer, fb: &Framebuffer, target: usize, rects: &[(i32, i32, i32, i32)]) {

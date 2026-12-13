@@ -33,8 +33,8 @@ pkg_config_libdir = '$root/usr/lib/pkgconfig'
 
 [host_machine]
 system = 'linux'
-cpu_family = 'aarch64'
-cpu = 'armv8-a'
+cpu_family = '$PORT_CPU_FAMILY'
+cpu = '$PORT_CPU_MODEL'
 endian = 'little'
 CROSS
     $MESON setup build-bramble --cross-file cross.txt --prefix=/usr --libdir=lib --buildtype=release \

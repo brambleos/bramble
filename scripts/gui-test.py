@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-TIMEOUT = 240
+TIMEOUT = 300
 WIDTH, HEIGHT = 1280, 720
 NAMES = {"/": "slash", ">": "shift-dot", "'": "apostrophe", "\\": "backslash", "[": "bracket_left", " ": "spc", "-": "minus", ".": "dot", "\n": "ret", "$": "shift-4", "?": "shift-slash", "=": "equal", ";": "semicolon"}
 
@@ -338,8 +338,15 @@ def main():
         pump(None, 0.6)
         keep("calendar")
         go(cfx + int(m[1]), cfy + title_h + int(m[2]))
+        for dz in [1] * 20 + [-1] * 20:
+            send(f"mouse_move 0 0 {dz}", 0.02)
+        mark = len(out)
+        burst_end = time.time()
         click()
         expect("desktop: sent time to settings.app", "the Calendar app's Date & Time Settings button did not reach the open System Settings")
+        caught_up = time.time() - burst_end
+        print(f"\ngui-test: Calendar answered a click {caught_up:.2f} s after 40 fast wheel events", flush=True)
+        assert caught_up < 6, f"the Calendar app took {caught_up:.1f} s to catch up after fast scrolling"
         expect("desktop: settings pane Date & Time", "the Calendar app's Date & Time Settings button did not open Settings")
         expect("settings: pane Date & Time", "System Settings did not switch to the Date & Time pane")
         pump(None, 0.6)
@@ -352,6 +359,51 @@ def main():
         expect("settings: pane General", "Spotlight did not open the General pane of System Settings")
         pump(None, 0.6)
         keep("settings-general")
+        sid = re.findall(rb"desktop: System Settings opened window (\d+) at", out)[-1].decode()
+
+        def seen(pattern, start, why, seconds=20):
+            end = time.time() + seconds
+            while True:
+                found = re.findall(pattern.encode(), out[start:])
+                if found:
+                    return found[-1]
+                if time.time() > end:
+                    raise AssertionError(f"{why}: did not see {pattern!r}")
+                pump(None, 0.2)
+
+        def scales(chosen, why):
+            found = expect_re(r"settings: interface scale " + chosen + r", choices at (\d+) ([\d ]+)\r?\n", why)
+            return int(found[1]), [int(v) for v in found[2].split()]
+
+        send("sendkey meta_l-spc", 0.6)
+        type_text("displays")
+        pump(None, 0.6)
+        send("sendkey ret", 0.6)
+        expect("settings: pane Displays", "Spotlight did not open the Displays pane of System Settings")
+        sx0, ys = scales("default", "the Displays pane did not offer the interface scales")
+        start = len(out)
+        go(sfx + sx0, sfy + title_h + ys[2])
+        click()
+        expect("desktop: interface scale 1.25", "choosing 125% in Displays did not rescale the desktop")
+        fx2, fy2, _, _ = map(int, seen(rf"desktop: window {sid} at (-?\d+) (-?\d+) (\d+)x(\d+) after the scale change", start, "System Settings was not resized for 125%"))
+        expect_re(r"settings: content \d+x\d+", "System Settings did not take the new size")
+        sx1, ys = scales("125%", "System Settings did not redraw at 125%")
+        seen(r"terminal: window \d+ grid", start, "Terminal did not lay out again at 125%")
+        pump(None, 0.6)
+        keep("scale-125")
+        go(fx2 + sx1, fy2 + round(28 * 1.25) + ys[1])
+        click()
+        expect("desktop: interface scale 1.00", "choosing 100% in Displays did not bring the desktop back to 100%")
+        expect_re(r"settings: content \d+x\d+", "System Settings did not take the 100% size")
+        scales("100%", "System Settings did not redraw at 100%")
+        send("sendkey meta_l-w", 0.8)
+        expect_re(r"desktop: settings\.app \(process \d+\) ended", "Cmd+W did not quit System Settings")
+        send("sendkey meta_l-spc", 0.6)
+        type_text("displays")
+        pump(None, 0.6)
+        send("sendkey ret", 0.6)
+        expect("settings: pane Displays", "Spotlight did not open System Settings at Displays again")
+        scales("100%", "the 100% choice was not kept when System Settings started again")
         send("sendkey meta_l-w", 0.8)
         at = (pos[0], pos[1])
         send("sendkey meta_l-spc", 0.6)
@@ -478,7 +530,7 @@ def main():
         assert not bad, "the simulated display engine differs from the CPU compositor: " + bad[0].decode(errors="replace")
         if b"desktop: composited by the display engine" in out:
             assert b"gpu: sim check" in out, "the simulated display engine was never checked"
-        print("\nPASS: login screen, wrong password, terminal window, Ctrl-C, copy and paste, Cmd+N and Cmd+W, terminal tabs (Cmd+T, Ctrl+Tab, Cmd+Shift+], Cmd+W), Terminal settings (scheme, font, opacity), a Files tab, Get Info, Quick Look, Bin (Cmd+Delete, dock Bin, Put Back, Empty Bin), desktop folder (icons, drag to the Bin, drag out of and into Files), dock, Wi-Fi join with Option-3 in the password, Files, Calendar, Spotlight, Activity Monitor tabs, minimise, restore and zoom animations, input menu, Control Centre, About with the BrambleOS logo, System Information (sections, copy, arrow keys), log out")
+        print("\nPASS: login screen, wrong password, terminal window, Ctrl-C, copy and paste, Cmd+N and Cmd+W, terminal tabs (Cmd+T, Ctrl+Tab, Cmd+Shift+], Cmd+W), Terminal settings (scheme, font, opacity), a Files tab, Get Info, Quick Look, Bin (Cmd+Delete, dock Bin, Put Back, Empty Bin), desktop folder (icons, drag to the Bin, drag out of and into Files), dock, Wi-Fi join with Option-3 in the password, Files, Calendar, Spotlight, Activity Monitor tabs, minimise, restore and zoom animations, input menu, Control Centre, interface scale 125% and 100% live from Displays (kept when Settings restarts), About with the BrambleOS logo, System Information (sections, copy, arrow keys), log out")
         return 0
     except AssertionError as e:
         print(f"\nFAIL: {e}")

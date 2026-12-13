@@ -14,6 +14,8 @@ use crate::sync::SpinLock;
 use crate::task::{Start, Task, Trap};
 use crate::{println, timer, vfs};
 
+mod seccomp;
+
 pub const WIN_OPEN: u64 = 1025;
 pub const WIN_PRESENT: u64 = 1026;
 pub const WIN_EVENT: u64 = 1027;
@@ -49,6 +51,7 @@ const OPENS_MAX: usize = 64;
 pub const EV_RESIZE: u32 = 1;
 pub const EV_CLOSE: u32 = 2;
 pub const EV_MOVE: u32 = 3;
+const EV_WHEEL: u32 = 6;
 pub const EV_OPEN: u32 = 9;
 pub const EV_DROP: u32 = 11;
 const DRAG_MAX: u64 = 16 << 10;
@@ -110,6 +113,7 @@ const MENU_ITEMS: usize = 40;
 const CLIP_MAX: u64 = 1 << 20;
 const LOG_MAX: usize = 32 << 10;
 const HOLD_US: u64 = 2_000_000;
+const SHOWN_US: u64 = 100_000;
 const HOLD_MAX: usize = 64 << 10;
 const POLLFD: usize = 8;
 const POLLIN: u16 = 1;
@@ -261,12 +265,13 @@ enum Wait {
     Event(u64, Option<u64>),
     Job(u64, u64),
     Futex(u64, Option<u64>, u64),
-    Child(i64, u64),
+    Child(i64),
+    Shown(u64, u64),
 }
 
 impl Wait {
     fn interruptible(&self) -> bool {
-        !matches!(self, Wait::Event(..) | Wait::Job(..))
+        !matches!(self, Wait::Event(..) | Wait::Job(..) | Wait::Shown(..))
     }
 }
 
@@ -284,6 +289,7 @@ struct Thread {
     sigmask: [u8; 8],
     suspend: Option<[u8; 8]>,
     actions: Option<Vec<(u64, [u8; 32])>>,
+    seccomp: super::seccomp::Seccomp,
 }
 
 pub enum Decoded {
@@ -413,7 +419,7 @@ impl Proc {
         let file = commands::read_program(&ctx, path).map_err(|e| format!("{name}: {}", e.text()))?;
         let full = vfs::with(|fs| fs.resolve(vfs::ROOT, path).ok().map(|id| fs.path(id))).flatten().unwrap_or_else(|| String::from(path));
         super::pkg::check(&full, &file).map_err(|why| format!("{name}: {why}"))?;
-        let parsed = app::parse(&file).map_err(|why| format!("{name}: {why}"))?;
+        let parsed = app::parse_program(&file).map_err(|why| format!("{name}: {why}"))?;
         let permissions = if decoder { PERM_SEALED } else { parsed.permissions };
         let vars = host::environment(&ctx);
         let mut argv = Vec::with_capacity(args.len() + 1);
@@ -426,10 +432,11 @@ impl Proc {
         let task = Task::load(&parsed, &file, &start, random, limit).map_err(|why| format!("{name}: {why}"))?;
         let mut table = files::Table::new(&ctx, permissions);
         table.exe = full.clone();
-        let display = app::display_name(&file, &full);
+        let display = app::display_name(file.head(), &full);
         let pid = if given != 0 { given } else { crate::process::start(1, user.uid, &name, crate::process::Kind::Window) };
         if full.starts_with("/System/") {
             crate::swap::protect(pid);
+            task.page_out_last();
         }
         Ok(Proc {
             id,
@@ -518,6 +525,16 @@ impl Proc {
             *last = e;
             return;
         }
+        if e.kind == EV_WHEEL
+            && let Some(last) = self.events.back_mut()
+            && last.kind == EV_WHEEL
+            && last.window == e.window
+            && (last.d < 0) == (e.d < 0)
+        {
+            let d = last.d.saturating_add(e.d);
+            *last = Event { d, ..e };
+            return;
+        }
         self.events.push_back(e);
     }
 
@@ -543,6 +560,8 @@ impl Proc {
             Wait::Futex(key, _, seen) if super::shm::futex_moved(*key, *seen) => Some(0),
             Wait::Futex(_, deadline, _) => *deadline,
             Wait::Child(..) => Some(0),
+            Wait::Shown(seq, _) if super::surface::taken(*seq) => Some(0),
+            Wait::Shown(_, deadline) => Some(*deadline),
         };
         let due = |tid: u32, wait: &Wait, mask: [u8; 8]| self.due(tid, mask).is_some() && wait.interruptible();
         let first = if due(self.tid, &self.wait, self.state.sigmask) && !self.gone { Some(0) } else { one(&self.wait, self.gone) };
@@ -599,16 +618,23 @@ impl Proc {
             let restart = u64::from_le_bytes(act[8..16].try_into().unwrap()) & SA_RESTART != 0;
             let waiting = matches!(syscall::call(self.task.regs().x[8]), Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2));
             let resume = match self.wait {
-                Wait::Child(want, _) => restart || self.zombie(want).is_some(),
+                Wait::Child(want) => restart || self.zombie(want).is_some(),
                 Wait::Until(_) => restart && !waiting,
                 _ => false,
             };
+            let held = matches!(self.wait, Wait::Until(_)).then(|| self.task.held_write()).flatten();
             match self.wait {
+                Wait::Until(_) if held.is_some() => {
+                    self.task.drop_sync();
+                    self.poll_until = None;
+                    self.task.regs().pc += 4;
+                    self.task.regs().x[0] = held.unwrap_or(0) as u64;
+                }
                 Wait::Child(..) | Wait::Until(_) if resume => {}
                 Wait::Child(..) | Wait::Until(_) => {
                     self.poll_until = None;
                     self.task.regs().pc += 4;
-                    self.task.regs().x[0] = syscall::EINTR as u64;
+                    self.task.regs().x[0] = self.task.drop_sync().unwrap_or(syscall::EINTR) as u64;
                 }
                 Wait::Sleep(_) | Wait::Futex(..) | Wait::Suspend => self.task.regs().x[0] = syscall::EINTR as u64,
                 _ => {}
@@ -641,6 +667,10 @@ impl Proc {
         self.on_core.is_some() || self.others.iter().any(|t| t.on_core.is_some())
     }
 
+    pub fn cores(&self) -> u64 {
+        self.on_core.into_iter().chain(self.others.iter().filter_map(|t| t.on_core)).fold(0, |mask, c| mask | 1 << c)
+    }
+
     fn swap(&mut self, i: usize) {
         let t = &mut self.others[i];
         core::mem::swap(&mut self.task, &mut t.task);
@@ -660,6 +690,7 @@ impl Proc {
         if let Some(actions) = &mut t.actions {
             core::mem::swap(&mut self.state.sigactions, actions);
         }
+        core::mem::swap(&mut self.state.seccomp, &mut t.seccomp);
     }
 
     fn each(&mut self, f: &mut dyn FnMut(&mut Proc)) {
@@ -710,8 +741,8 @@ impl Proc {
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.set_tid_address(ctid);
         }
-        let (parent, sigmask) = (self.parent, self.state.sigmask);
-        self.others.push(Thread { tid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: false, table: None, parent, sigmask, suspend: None, actions: None });
+        let (parent, sigmask, seccomp) = (self.parent, self.state.sigmask, self.state.seccomp.clone());
+        self.others.push(Thread { tid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: false, table: None, parent, sigmask, suspend: None, actions: None, seccomp });
         self.made += 1;
         if self.made == 1 {
             println!("desktop: {} started a second thread", self.name);
@@ -745,8 +776,9 @@ impl Proc {
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.set_tid_address(ctid);
         }
-        let (parent, sigmask, actions) = (self.me(), self.state.sigmask, Some(self.state.sigactions.clone()));
-        self.others.push(Thread { tid: pid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: true, table: Some(self.table.fork()), parent, sigmask, suspend: None, actions });
+        let (parent, sigmask, actions, seccomp) = (self.me(), self.state.sigmask, Some(self.state.sigactions.clone()), self.state.seccomp.clone());
+        super::seccomp::inherit(pid, &seccomp);
+        self.others.push(Thread { tid: pid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: true, table: Some(self.table.fork()), parent, sigmask, suspend: None, actions, seccomp });
         self.made += 1;
         pid as i64
     }
@@ -802,10 +834,13 @@ impl Proc {
         if !self.table.may(&full, false) {
             return Some(EACCES);
         }
+        if let Err(e) = self.table.may_exec(&full) {
+            return Some(files::code(e));
+        }
         let (fresh, permissions, name, exe) = {
-            let Proc { task, state, table, cwd, oldpwd, env: table_env, history, info, user, pid, .. } = self;
+            let Proc { table, cwd, oldpwd, env: table_env, history, info, user, pid, .. } = self;
             let mut tick = idle_tick;
-            let mut ctx = Ctx {
+            let ctx = Ctx {
                 pid: *pid,
                 user: *user,
                 cwd,
@@ -849,9 +884,12 @@ impl Proc {
                 Ok(t) => t,
                 Err(_) => return Some(syscall::ENOMEM),
             };
+            if real.starts_with("/System/") {
+                fresh.page_out_last();
+            }
             (fresh, parsed.permissions, String::from(real.rsplit('/').next().unwrap_or(&real)), app::program_path(&real, &argv, &table.cwd))
         };
-        self.task = alloc::boxed::Box::new(fresh);
+        *self.task = fresh;
         self.table.exec(permissions);
         self.table.exe = exe;
         self.state.sigactions.retain(|(_, a)| u64::from_le_bytes(a[..8].try_into().unwrap()) == SIG_IGN);
@@ -906,7 +944,7 @@ impl Proc {
         if !pending {
             return Some(syscall::ECHILD);
         }
-        self.wait = Wait::Child(want, status_at);
+        self.wait = Wait::Child(want);
         self.task.regs().pc -= 4;
         None
     }
@@ -929,7 +967,7 @@ impl Proc {
                 return Some(if info == 0 || self.task.write(info, &[0u8; super::group::SIGINFO]) { 0 } else { EFAULT });
             }
             None => {
-                self.wait = Wait::Child(want, info);
+                self.wait = Wait::Child(want);
                 self.task.regs().pc -= 4;
                 return None;
             }
@@ -977,6 +1015,9 @@ impl Proc {
         };
         if targets.is_empty() {
             return super::procfs::signal(&self.display, self.table.uid(), pid, sig as i64);
+        }
+        if sig == SIGKILL as u64 && !self.decoder && self.slot_of(self.pid).is_some_and(|t| targets.contains(&t)) {
+            println!("desktop: {} force quitting {}", self.display, self.name);
         }
         if sig != 0 {
             let info = super::group::sent_info(sig as u32, SI_USER, self.me(), self.table.uid());
@@ -1151,12 +1192,14 @@ impl Proc {
                 self.wait = Wait::None;
             }
             Wait::Futex(..) => return false,
-            Wait::Child(want, _) => {
+            Wait::Child(want) => {
                 if self.zombie(want).is_none() && self.children(want) {
                     return false;
                 }
                 self.wait = Wait::None;
             }
+            Wait::Shown(seq, deadline) if !super::surface::taken(seq) && now < deadline => return false,
+            Wait::Shown(..) => self.wait = Wait::None,
         }
         true
     }
@@ -1221,7 +1264,9 @@ impl Proc {
             Trap::Svc => {
                 let number = self.task.regs().x[8];
                 let before = host.barrier();
-                let result = self.call(number, host);
+                let began = timer::now();
+                let result = if let Some(r) = self.seccomp_entry() { r } else { self.call(number, host) };
+                super::speed::call(if self.tid == 1 { self.pid } else { self.tid }, self.pid, true, number, timer::now() - began, false, false);
                 if let Some(b) = host.barrier()
                     && before != Some(b)
                 {
@@ -1240,7 +1285,7 @@ impl Proc {
                 }
                 true
             }
-            Trap::Fault(kind) if { crate::swap::asking(if self.forked { self.tid } else { self.pid }); self.task.resolve(kind) } => timer::now() < self.slice_end,
+            Trap::Fault(kind) if { crate::swap::asking(if self.forked { self.tid } else { self.pid }); self.task.resolve(kind) } => self.task.deferred().is_none() && timer::now() < self.slice_end,
             Trap::Fault(kind) => {
                 let (what, signal) = host::fault(&mut self.task, kind);
                 println!("{} crashed: {what} at pc {:#x}", self.name, self.task.regs().pc);
@@ -1304,7 +1349,7 @@ impl Proc {
         let mut all = true;
         self.each(&mut |p| {
             if p.want && p.on_core.is_none() {
-                p.on_core = crate::smp::post(&mut p.task, p.slice_end);
+                p.on_core = crate::smp::post(&mut p.task, p.slice_end, false);
                 if p.on_core.is_some() {
                     p.want = false;
                 } else {
@@ -1321,6 +1366,8 @@ impl Proc {
             if let Some(core) = p.on_core
                 && let Some((trap, busy)) = crate::smp::poll(core)
             {
+                let (wait, lag) = crate::smp::waited(core);
+                super::speed::slice(if p.tid == 1 { p.pid } else { p.tid }, p.pid, true, busy, wait, lag);
                 finished = true;
                 p.on_core = None;
                 p.busy_ticks += busy;
@@ -1365,7 +1412,13 @@ impl Proc {
             WIN_PRESENT => return Some(self.present(host, a0, a1, (a2, a3), a4, a5)),
             WIN_SURFACE | WIN_SWAP if !self.windows.contains(&(a0 as u32)) => return Some(EINVAL),
             WIN_SURFACE => return Some(super::surface::open(&mut self.task, host, self.id, a0 as u32, (a1, a2, a3))),
-            WIN_SWAP => return Some(super::surface::swap(&self.task, host, self.id, a0 as u32, a1, (a2, a3), a4)),
+            WIN_SWAP => {
+                let next = super::surface::swap(&self.task, host, self.id, a0 as u32, a1, (a2, a3), a4);
+                let Some(seq) = host.barrier().filter(|_| next >= 0) else { return Some(next) };
+                self.task.regs().x[0] = next as u64;
+                self.wait = Wait::Shown(seq, timer::deadline_us(SHOWN_US));
+                return None;
+            }
             WIN_EVENT => return self.next_event(a0, a1 as i64, a2, a3),
             WIN_CLOSE => {
                 let ok = self.windows.contains(&(a0 as u32)) && host.close(self.id, a0 as u32);
@@ -1470,6 +1523,8 @@ impl Proc {
                 return Some(0);
             }
             Call::Clone => return Some(self.clone_thread(a0, a1, a2, a3, a4)),
+            Call::Seccomp => return Some(self.seccomp_call([a0, a1, a2])),
+            Call::Prctl if super::seccomp::prctl_option(a0) => return Some(self.seccomp_prctl([a0, a1, a2, a3, a4])),
             Call::GetTid => return Some(self.tid as i64),
             Call::SetTidAddress => {
                 self.task.set_tid_address(a0);
@@ -1498,12 +1553,11 @@ impl Proc {
                 return Some(if self.task.write(a0, &mine.to_le_bytes()[..a1.min(8) as usize]) { 0 } else { EFAULT });
             }
             Call::Waitid => return self.waitid(a0, a1, a2, a3, a4),
-            Call::Nanosleep => return self.sleep(a0),
+            Call::Nanosleep => return self.sleep(a0, 0),
             Call::ClockNanosleep => {
-                if syscall::clock(a0).is_none() {
-                    return Some(EINVAL);
-                }
-                return self.sleep(a2);
+                let Some(now) = syscall::clock(a0) else { return Some(EINVAL) };
+                let since = if a1 & 1 != 0 { syscall::duration_us(&now).unwrap_or(0) } else { 0 };
+                return self.sleep(a2, since);
             }
             Call::Ppoll => return self.ppoll(a0, a1, a2),
             Call::Futex => return self.futex(a0, a1, a2, a3, a4, a5),
@@ -1517,6 +1571,7 @@ impl Proc {
             _ => {}
         }
         super::admin::set_caller(self.pid, self.tid);
+        let gate = crate::netfs::enter(((self.pid as u64) << 32) | self.tid as u64, crate::netfs::signature(number, &[a0, a1, a2, a3, a4, a5], self.task.regs().pc));
         let Proc { task, state, table, cwd, oldpwd, env, history, info, user, out, pid, .. } = self;
         let mut tick = idle_tick;
         let mut ctx = Ctx {
@@ -1537,6 +1592,7 @@ impl Proc {
         };
         let mut buffer = Out::Buffer(core::mem::take(out));
         let result = host::run_call(&mut ctx, task, &mut buffer, state, table, call);
+        let result = if crate::netfs::leave(gate, matches!(result, Ok(v) if v != files::BLOCK)) { Ok(files::BLOCK) } else { result };
         if let Some(action) = ctx.action.take() {
             super::request_action(&action);
         }
@@ -1546,7 +1602,7 @@ impl Proc {
         match result {
             Ok(v) if v == files::BLOCK => {
                 self.task.regs().pc -= 4;
-                self.wait = Wait::Until(timer::deadline_us(RETRY_US));
+                self.wait = Wait::Until(self.task.deferred().map_or_else(|| timer::deadline_us(RETRY_US), |(t, _)| t));
                 None
             }
             Ok(v) => Some(v),
@@ -1557,11 +1613,11 @@ impl Proc {
         }
     }
 
-    fn sleep(&mut self, req: u64) -> Option<i64> {
+    fn sleep(&mut self, req: u64, since: u64) -> Option<i64> {
         let Some(spec) = self.task.read(req, TIMESPEC) else { return Some(EFAULT) };
         let Some(us) = syscall::duration_us(&spec) else { return Some(EINVAL) };
         self.task.regs().x[0] = 0;
-        self.wait = Wait::Sleep(timer::deadline_us(us));
+        self.wait = Wait::Sleep(timer::deadline_us(us.saturating_sub(since)));
         None
     }
 
@@ -1586,6 +1642,7 @@ impl Proc {
                     files::Desc::Pipe(p) => Some(p.poll()),
                     files::Desc::Pty(p) => Some(p.poll()),
                     files::Desc::Event(e) => Some((e.poll().0, e.poll().1, false)),
+                    #[cfg(not(feature = "wyse"))]
                     files::Desc::Sound(s) => Some(s.poll()),
                     _ => None,
                 }) {

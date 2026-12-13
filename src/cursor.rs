@@ -7,7 +7,7 @@ use crate::gpu;
 use crate::sync::SpinLock;
 
 pub const SIDE: i32 = 128;
-const BUFFERS: usize = 2;
+const BUFFERS: usize = 3;
 
 struct State {
     on: bool,
@@ -74,10 +74,10 @@ impl State {
         let stride = SIDE as usize * 4;
         if !self.visible() {
             let last = buf.as_ptr() as usize + buf.len() * 4 - 4;
-            return Some(gpu::Plane { addr: last, stride, x: 0, y: 0, w: 1, h: 1, opaque: false });
+            return Some(gpu::Plane { addr: last, stride, x: 0, y: 0, w: 1, h: 1, opaque: false, alpha: 255 });
         }
         let r = self.rect();
-        Some(gpu::Plane { addr: buf.as_ptr() as usize, stride, x: r.x, y: r.y, w: r.w, h: r.h, opaque: false })
+        Some(gpu::Plane { addr: buf.as_ptr() as usize, stride, x: r.x, y: r.y, w: r.w, h: r.h, opaque: false, alpha: 255 })
     }
 
     fn restore(&mut self) {
@@ -198,7 +198,8 @@ pub fn set_image(key: u64, px: &[u32], w: i32, h: i32, hot: (i32, i32)) -> bool 
     if !gpu::active() && s.frozen == 0 {
         s.restore();
     }
-    let next = (s.front + 1) % BUFFERS;
+    let len = (SIDE * SIDE * 4) as usize;
+    let next = (1..BUFFERS).map(|k| (s.front + k) % BUFFERS).find(|&i| !gpu::showing_cursor(s.buffers[i].as_ptr() as usize, len)).unwrap_or((s.front + 1) % BUFFERS);
     let buf = &mut s.buffers[next];
     buf.fill(0);
     for y in 0..h as usize {

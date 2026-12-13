@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 bramble-gui = { path = "../../crates/bramble-gui" }
 hayro = "0.10"
+vello_cpu = { version = "0.4", features = ["multithreading"] }
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = "fat"
+codegen-units = 1

@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::sync::SpinLock;
+use crate::sync::{SpinGuard, SpinLock};
 use crate::timer;
 
 mod dhcp;
@@ -20,8 +20,10 @@ pub mod pf;
 mod route;
 pub mod sntp;
 mod tcp;
-#[cfg(feature = "virt")]
+#[cfg(any(feature = "virt", feature = "wyse"))]
 mod virtio;
+#[cfg(feature = "wyse")]
+mod virtio_pci;
 mod wire;
 
 use wire::{be16, broadcast_of, in_subnet, ip_at};
@@ -62,6 +64,9 @@ const ECHO_KEEP_US: u64 = 30_000_000;
 const BUSY_US: u64 = 2_000_000;
 const BUSY_POLL_US: u64 = 1_000;
 const BOOT_WAIT_US: u64 = 500_000;
+const TX_BACKLOG: usize = 512;
+const TX_STUCK_US: u64 = 50_000;
+const TX_RETRY_US: u64 = 200;
 
 pub trait Device: Send {
     fn name(&self) -> &str;
@@ -72,6 +77,9 @@ pub trait Device: Send {
     fn poll(&mut self, now: u64);
     fn next_wake(&self, now: u64) -> u64 {
         now.saturating_add(crate::timer::us_to_ticks(10_000))
+    }
+    fn quiet(&self, _now: u64) -> bool {
+        false
     }
     fn speed(&self) -> Option<mii::Link> {
         None
@@ -218,6 +226,8 @@ struct Iface {
     manual: Option<Manual>,
     arp: Vec<Arp>,
     waiting: VecDeque<(Ip, Vec<u8>)>,
+    txq: VecDeque<Vec<u8>>,
+    tx_since: u64,
     stats: Stats,
     v6: ipv6::V6,
 }
@@ -236,8 +246,26 @@ impl Iface {
         self.gateway = None;
         self.dns.clear();
         self.arp.clear();
-        self.stats.dropped += self.waiting.len() as u64;
+        self.stats.dropped += (self.waiting.len() + self.txq.len()) as u64;
         self.waiting.clear();
+        self.txq.clear();
+    }
+
+    fn send_backlog(&mut self, now: u64) {
+        while let Some(frame) = self.txq.front() {
+            if self.dev.transmit(frame) {
+                self.stats.tx_packets += 1;
+                self.stats.tx_bytes += frame.len() as u64;
+                self.txq.pop_front();
+                self.tx_since = now;
+            } else if now.saturating_sub(self.tx_since) > timer::us_to_ticks(TX_STUCK_US) {
+                self.txq.pop_front();
+                self.stats.dropped += 1;
+                self.tx_since = now;
+            } else {
+                return;
+            }
+        }
     }
 
     fn lookup(&self, ip: Ip) -> Option<Mac> {
@@ -247,8 +275,10 @@ impl Iface {
 
 struct UdpPort {
     port: u16,
+    id: u64,
     v4: bool,
     v6: bool,
+    addr: Option<Ip6>,
     queue: VecDeque<Packet>,
     ttl: u8,
     refused: Option<(Ip, u16)>,
@@ -276,9 +306,80 @@ struct Stack {
     seed: u64,
     backlog: bool,
     busy_until: u64,
+    due: u64,
+    seen: u64,
 }
 
-static NET: SpinLock<Stack> = SpinLock::new(Stack::new());
+struct Net(SpinLock<Stack>);
+
+struct Held<'a>(SpinGuard<'a, Stack>);
+
+struct Look<'a>(SpinGuard<'a, Stack>);
+
+impl Net {
+    fn lock(&self) -> Held<'_> {
+        Held(self.0.lock())
+    }
+
+    fn read(&self) -> Look<'_> {
+        Look(self.0.lock())
+    }
+
+    fn try_read(&self) -> Option<Look<'_>> {
+        self.0.try_lock().map(Look)
+    }
+}
+
+impl core::ops::Deref for Held<'_> {
+    type Target = Stack;
+    fn deref(&self) -> &Stack {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Stack {
+        &mut self.0
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        TOUCHED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl core::ops::Deref for Look<'_> {
+    type Target = Stack;
+    fn deref(&self) -> &Stack {
+        &self.0
+    }
+}
+
+static NET: Net = Net(SpinLock::new(Stack::new()));
+static TOUCHED: AtomicU64 = AtomicU64::new(0);
+static LAP: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const LAP_TURNS: usize = 0;
+const LAP_QUIET: usize = 1;
+const LAP_FULL: usize = 2;
+const LAP_TOUCHED: usize = 3;
+const LAP_DUE: usize = 4;
+const LAP_DEVICE: usize = 5;
+const LAP_LOCKED: usize = 6;
+const LAP_FRAMES: usize = 7;
+const LAP_FULL_TICKS: usize = 8;
+static RESOLV_RETRY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn lap_add(k: usize, n: u64) {
+    LAP[k].fetch_add(n, Ordering::Relaxed);
+}
+
+pub fn lap_counts() -> [u64; 9] {
+    let mut c = LAP.each_ref().map(|c| c.load(Ordering::Relaxed));
+    c[LAP_TURNS] = c[LAP_QUIET] + c[LAP_FULL] + c[LAP_LOCKED];
+    c[LAP_FULL_TICKS] = timer::ticks_to_us(c[LAP_FULL_TICKS]);
+    c
+}
 static MANUAL: SpinLock<Vec<(String, Manual)>> = SpinLock::new(Vec::new());
 const CONFIG_FILE: &str = "network.conf";
 static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -308,6 +409,8 @@ pub fn register(dev: Box<dyn Device>) {
         manual,
         arp: Vec::new(),
         waiting: VecDeque::new(),
+        txq: VecDeque::new(),
+        tx_since: 0,
         stats: Stats::default(),
         v6: ipv6::V6::new(),
     });
@@ -324,7 +427,7 @@ pub fn init() {
     loop {
         let now = timer::now();
         poll(now);
-        let s = NET.lock();
+        let s = NET.read();
         let waiting = s.ifaces.iter().any(|f| f.up && f.addr.is_none());
         if !waiting || now >= end {
             break;
@@ -343,40 +446,37 @@ pub fn init() {
 }
 
 pub fn poll(now: u64) {
-    if let Some(mut s) = NET.try_lock() {
-        s.poll(now);
+    let mut names = None;
+    match NET.0.try_lock() {
+        Some(mut s) => {
+            if (s.poll(now) || RESOLV_RETRY.load(Ordering::Relaxed)) && COUNT.load(Ordering::Relaxed) != 0 {
+                names = s.resolv();
+            }
+        }
+        None => lap_add(LAP_LOCKED, 1),
     }
     if COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
+    if let Some((sign, text)) = names {
+        let saved = crate::ramfs::put_etc("resolv.conf", &text);
+        if saved {
+            RESOLV.store(sign, Ordering::Relaxed);
+        }
+        RESOLV_RETRY.store(!saved, Ordering::Relaxed);
+    }
     sntp::tick(now);
-    resolv();
     crate::netfs::poll(now);
 }
 
 static RESOLV: AtomicU64 = AtomicU64::new(0);
 
-fn resolv() {
-    let Some(s) = NET.try_lock() else { return };
-    let servers = s.name_servers();
-    drop(s);
-    let mut sign = 0xcbf2_9ce4_8422_2325u64;
-    for (ip, scope) in &servers {
-        for b in ip.iter().chain(&scope.to_be_bytes()) {
-            sign = (sign ^ *b as u64).wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    if RESOLV.load(Ordering::Relaxed) == sign {
-        return;
-    }
-    let text: String = servers.iter().map(|(ip, scope)| alloc::format!("nameserver {}\n", show_scoped(*ip, *scope))).collect();
-    if crate::ramfs::put_etc("resolv.conf", &text) {
-        RESOLV.store(sign, Ordering::Relaxed);
-    }
+pub fn has_address() -> bool {
+    NET.try_read().is_some_and(|s| s.ifaces.iter().any(|f| f.addr.is_some()))
 }
 
 pub fn next_wake(now: u64) -> u64 {
-    match NET.try_lock() {
+    match NET.try_read() {
         Some(s) => s.next_wake(now),
         None => now.saturating_add(timer::us_to_ticks(BUSY_POLL_US)),
     }
@@ -388,7 +488,7 @@ pub fn link_text(l: &mii::Link) -> String {
 
 pub fn interfaces() -> Vec<Info> {
     let now = timer::now();
-    let s = NET.lock();
+    let s = NET.read();
     s.ranked()
         .map(|k| (k, &s.ifaces[k]))
         .map(|(k, f)| Info {
@@ -420,11 +520,11 @@ pub fn interfaces() -> Vec<Info> {
 }
 
 pub fn tcp_listening(port: u16) -> bool {
-    NET.lock().tcp.listens(port)
+    NET.read().tcp.listens(port)
 }
 
 pub fn index_of(name: &str) -> Option<u32> {
-    let s = NET.lock();
+    let s = NET.read();
     s.ifaces.iter().position(|f| f.dev.name() == name).map(|k| k as u32 + 1)
 }
 
@@ -434,21 +534,30 @@ pub fn wired(name: &str) -> bool {
 
 pub fn free_name() -> &'static str {
     const NAMES: [&str; 4] = ["eth0", "eth1", "eth2", "eth3"];
-    let s = NET.lock();
+    let s = NET.read();
     NAMES.iter().copied().find(|n| !s.ifaces.iter().any(|f| f.dev.name() == *n)).unwrap_or("eth9")
 }
 
 pub fn pick_mac(found: Option<Mac>, board: bool, port: u8) -> (Mac, &'static str) {
+    #[cfg(feature = "wyse")]
+    let _ = (board, port);
     if let Some(m) = found.filter(hwaddr::usable) {
         return (m, "from the adapter");
     }
+    // The firmware MAC and the serial-derived address come from the Pi
+    // mailbox; the Wyse has no mailbox service, so only the adapter's own
+    // address (or the fixed fallback) is available here.
+    #[cfg(not(feature = "wyse"))]
     if board && let Some(m) = crate::mailbox::board_mac() {
         return (m, "from the firmware");
     }
+    #[cfg(not(feature = "wyse"))]
     match crate::mailbox::board_serial().and_then(|s| hwaddr::from_serial(s, port)) {
         Some(m) => (m, "made from the board serial"),
         None => (hwaddr::FALLBACK, "fixed"),
     }
+    #[cfg(feature = "wyse")]
+    (hwaddr::FALLBACK, "fixed")
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -570,7 +679,7 @@ pub fn load_config() {
 }
 
 pub fn dns_servers() -> Vec<Ip> {
-    let s = NET.lock();
+    let s = NET.read();
     let mut v: Vec<Ip> = Vec::new();
     for ip in s.preferred().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
         if !v.contains(ip) {
@@ -613,11 +722,15 @@ pub fn parse_any(s: &str) -> Option<(Ip6, u32)> {
 }
 
 pub fn name_servers() -> Vec<(Ip6, u32)> {
-    NET.lock().name_servers()
+    NET.read().name_servers()
 }
 
 pub fn source_for(dst: Ip6, scope: u32) -> Option<Ip6> {
-    NET.lock().source(dst, scope).ok()
+    NET.read().source(dst, scope).ok()
+}
+
+pub fn is_local(ip: Ip6) -> bool {
+    NET.read().local(&ip)
 }
 
 pub fn parse_ip(s: &str) -> Option<Ip> {
@@ -634,7 +747,7 @@ pub fn parse_ip(s: &str) -> Option<Ip> {
 }
 
 pub fn random() -> u32 {
-    NET.lock().rand()
+    crate::random::u32()
 }
 
 pub fn ping(dst: Ip, id: u16, seq: u16, size: usize) -> Result<(), Error> {
@@ -714,7 +827,7 @@ impl Udp {
             port = if port < 49152 { 49152 + (s.rand() % 16384) as u16 } else { port.wrapping_add(1) };
         }
         s.next_port = port.wrapping_add(1);
-        s.udp.push(UdpPort { port, v4, v6, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
+        s.udp.push(UdpPort { port, id: udp_id(), v4, v6, addr: None, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
         Ok(Udp(port))
     }
 
@@ -761,23 +874,22 @@ impl Udp {
     }
 
     pub fn bind(port: u16) -> Result<Self, Error> {
-        Self::bind_as(port, true, false)
+        Self::bind_on((None, port), (true, false))
     }
 
-    pub fn bind6(port: u16, v6only: bool) -> Result<Self, Error> {
-        Self::bind_as(port, !v6only, true)
-    }
-
-    fn bind_as(port: u16, v4: bool, v6: bool) -> Result<Self, Error> {
-        if port == 0 {
-            return Self::open_as(v4, v6);
+    pub fn bind_on((addr, port): (Option<Ip6>, u16), (v4, v6): (bool, bool)) -> Result<Self, Error> {
+        let u = if port == 0 { Self::open_as(v4, v6)? } else {
+            let mut s = NET.lock();
+            if s.udp.len() >= UDP_SOCKETS || s.udp.iter().any(|u| u.port == port) {
+                return Err(Error::Busy);
+            }
+            s.udp.push(UdpPort { port, id: udp_id(), v4, v6, addr, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
+            return Ok(Udp(port));
+        };
+        if let Some(p) = NET.lock().udp.iter_mut().find(|p| p.port == u.0) {
+            p.addr = addr;
         }
-        let mut s = NET.lock();
-        if s.udp.len() >= UDP_SOCKETS || s.udp.iter().any(|u| u.port == port) {
-            return Err(Error::Busy);
-        }
-        s.udp.push(UdpPort { port, v4, v6, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
-        Ok(Udp(port))
+        Ok(u)
     }
 
     pub fn set_ttl(&self, ttl: u8) {
@@ -789,11 +901,12 @@ impl Udp {
     pub fn refused(&self, peer: Ip, port: u16, take: bool) -> bool {
         let mut s = NET.lock();
         let Some(u) = s.udp.iter_mut().find(|u| u.port == self.0) else { return false };
-        let hit = u.refused == Some((peer, port));
-        if take || u.refused.is_some_and(|r| r != (peer, port)) {
-            u.refused = None;
-        }
-        hit
+        u.refused_by((peer, port), take)
+    }
+
+    pub fn quick(&self, peer: Option<(Ip, u16)>) -> Option<UdpRef> {
+        let id = NET.read().udp.iter().find(|u| u.port == self.0)?.id;
+        Some(UdpRef(self.0, id, peer))
     }
 
     pub fn port(&self) -> u16 {
@@ -806,11 +919,11 @@ impl Udp {
     }
 
     pub fn peek6(&self) -> Option<Packet> {
-        NET.lock().udp.iter().find(|u| u.port == self.0)?.queue.front().cloned()
+        NET.read().udp.iter().find(|u| u.port == self.0)?.queue.front().cloned()
     }
 
     pub fn source_for(dst: Ip) -> Option<Ip> {
-        NET.lock().source4(dst).ok()
+        NET.read().source4(dst).ok()
     }
 }
 
@@ -902,7 +1015,7 @@ impl Raw {
     }
 
     pub fn peek(&self) -> Option<Packet> {
-        NET.lock().raws.iter().find(|r| r.id == self.0)?.queue.front().cloned()
+        NET.read().raws.iter().find(|r| r.id == self.0)?.queue.front().cloned()
     }
 }
 
@@ -973,6 +1086,14 @@ impl Tcp {
         self.with(|s, _| s.tcp.recv(self.0, max))
     }
 
+    pub fn quick(&self) -> TcpRef {
+        TcpRef(self.0)
+    }
+
+    pub fn try_peek(&self, max: usize) -> Result<Recv, Error> {
+        NET.read().tcp.peek(self.0, max)
+    }
+
     pub fn shutdown(&self) {
         self.with(|s, now| s.tcp.close(self.0, now));
     }
@@ -983,23 +1104,23 @@ impl Tcp {
     }
 
     pub fn ends6(&self) -> Option<((Ip6, u16), (Ip6, u16))> {
-        NET.lock().tcp.ends(self.0)
+        NET.read().tcp.ends(self.0)
     }
 
     pub fn readable(&self) -> bool {
-        NET.lock().tcp.readable(self.0)
+        NET.read().tcp.readable(self.0)
     }
 
     pub fn info(&self) -> Option<TcpInfo> {
-        NET.lock().tcp.info(self.0)
+        NET.read().tcp.info(self.0)
     }
 
     pub fn queued(&self) -> usize {
-        NET.lock().tcp.queued(self.0)
+        NET.read().tcp.queued(self.0)
     }
 
     pub fn writable(&self) -> bool {
-        NET.lock().tcp.writable(self.0)
+        NET.read().tcp.writable(self.0)
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Stack, u64) -> R) -> R {
@@ -1037,18 +1158,71 @@ impl Tcp {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct TcpRef(tcp::Handle);
+
+static UDP_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn udp_id() -> u64 {
+    UDP_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+impl UdpPort {
+    fn refused_by(&mut self, peer: (Ip, u16), take: bool) -> bool {
+        let hit = self.refused == Some(peer);
+        if take || self.refused.is_some_and(|r| r != peer) {
+            self.refused = None;
+        }
+        hit
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct UdpRef(u16, u64, Option<(Ip, u16)>);
+
+impl UdpRef {
+    pub fn poll(&self) -> Option<(bool, bool, bool)> {
+        let mut s = NET.lock();
+        let u = s.udp.iter_mut().find(|u| u.port == self.0 && u.id == self.1)?;
+        let readable = !u.queue.is_empty() || self.2.is_some_and(|p| u.refused_by(p, false));
+        Some((readable, true, false))
+    }
+}
+
+impl TcpRef {
+    pub fn recv_with(&self, max: usize, copy: impl FnOnce(&[u8], &[u8]) -> bool) -> Option<usize> {
+        let mut s = NET.lock();
+        let n = s.tcp.recv_with(self.0, max, copy)?;
+        s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
+        Some(n)
+    }
+
+    pub fn poll(&self) -> Option<(bool, bool, bool)> {
+        NET.read().tcp.poll(self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ListenRef(u32);
+
+impl ListenRef {
+    pub fn pending(&self) -> Option<bool> {
+        NET.read().tcp.waiting(self.0)
+    }
+}
+
 pub struct Listener(u16, bool);
 
 impl Listener {
     pub fn bind(port: u16, backlog: usize) -> Result<Self, Error> {
-        Self::bind6(port, backlog, (true, false))
+        Self::bind6((None, port), backlog, (true, false))
     }
 
-    pub fn bind6(port: u16, backlog: usize, families: (bool, bool)) -> Result<Self, Error> {
+    pub fn bind6(at: (Option<Ip6>, u16), backlog: usize, families: (bool, bool)) -> Result<Self, Error> {
         let bound = {
             let mut s = NET.lock();
             let rnd = s.rand();
-            s.tcp.listen(port, backlog, rnd, families).map(|p| Listener(p, families.1))
+            s.tcp.listen(at, backlog, rnd, families).map(|p| Listener(p, families.1))
         };
         if bound.is_ok() {
             pf::follow_sshd();
@@ -1060,12 +1234,16 @@ impl Listener {
         self.0
     }
 
+    pub fn quick(&self) -> Option<ListenRef> {
+        NET.read().tcp.listener_id(self.0, self.1).map(ListenRef)
+    }
+
     pub fn accept(&self) -> Option<Tcp> {
         NET.lock().tcp.accept(self.0, self.1).map(Tcp)
     }
 
     pub fn pending(&self) -> bool {
-        NET.lock().tcp.pending(self.0, self.1)
+        NET.read().tcp.pending(self.0, self.1)
     }
 }
 
@@ -1098,36 +1276,57 @@ impl Stack {
             seed: 0x2545_F491_4F6C_DD1D,
             backlog: false,
             busy_until: 0,
+            due: 0,
+            seen: 0,
         }
     }
 
     fn rand(&mut self) -> u32 {
-        let mut x = self.seed ^ timer::now().rotate_left(29);
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.seed = x;
-        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+        crate::random::u32()
     }
 
-    fn poll(&mut self, now: u64) {
+    fn busy_why(&self, now: u64) -> Option<usize> {
+        if TOUCHED.load(Ordering::Relaxed) != self.seen {
+            return Some(LAP_TOUCHED);
+        }
+        if now >= self.due {
+            return Some(LAP_DUE);
+        }
+        if self.ifaces.iter().any(|f| f.dev.link_up() != f.up || !f.dev.quiet(now)) {
+            return Some(LAP_DEVICE);
+        }
+        None
+    }
+
+    fn poll(&mut self, now: u64) -> bool {
+        let Some(why) = self.busy_why(now) else {
+            lap_add(LAP_QUIET, 1);
+            return false;
+        };
+        lap_add(LAP_FULL, 1);
+        lap_add(why, 1);
         self.backlog = false;
+        let mut frames = 0;
         for i in 0..self.ifaces.len() {
             self.link(i, now);
+            self.ifaces[i].send_backlog(now);
             let mut budget = RX_BUDGET;
             while let Some(frame) = self.ifaces[i].dev.receive() {
                 self.input(i, &frame, now);
+                frames += 1;
                 budget -= 1;
                 if budget == 0 {
                     self.backlog = true;
                     break;
                 }
             }
-            if self.ifaces[i].up {
+            if self.ifaces[i].up && self.ifaces[i].dhcp.deadline().is_some_and(|t| now >= t) {
                 let xid = self.rand();
                 let f = &mut self.ifaces[i];
                 let (event, send) = f.dhcp.tick(now, f.mac, xid);
                 self.dhcp_result(i, event, send, now);
+            }
+            if self.ifaces[i].up {
                 self.arp_tick(i, now);
                 self.v6_tick(i, now);
             }
@@ -1136,28 +1335,43 @@ impl Stack {
             happened();
         }
         self.flush(now);
+        self.due = self.timers_due(now);
+        self.seen = TOUCHED.load(Ordering::Relaxed);
+        lap_add(LAP_FRAMES, frames);
+        lap_add(LAP_FULL_TICKS, timer::now().saturating_sub(now));
+        true
     }
 
-    fn next_wake(&self, now: u64) -> u64 {
+    fn timers_due(&self, now: u64) -> u64 {
         if self.backlog || !self.tcp.out.is_empty() {
             return now;
         }
-        let mut wake = u64::MAX;
-        let retry = timer::us_to_ticks(ARP_RETRY_US);
+        let mut due = u64::MAX;
+        let (retry, ttl) = (timer::us_to_ticks(ARP_RETRY_US), timer::us_to_ticks(ARP_TTL_US));
         for f in &self.ifaces {
-            wake = wake.min(f.dev.next_wake(now));
-            if let Some(t) = f.dhcp.deadline() {
-                wake = wake.min(t);
+            if !f.txq.is_empty() {
+                due = due.min(now + timer::us_to_ticks(TX_RETRY_US));
             }
-            for e in f.arp.iter().filter(|e| e.mac.is_none()) {
-                wake = wake.min(e.at + retry);
+            if let Some(t) = f.dhcp.deadline() {
+                due = due.min(t);
             }
             if f.up {
-                wake = wake.min(f.v6.wake());
+                for e in &f.arp {
+                    due = due.min(e.at + if e.mac.is_some() { ttl } else { retry });
+                }
+                due = due.min(f.v6.wake());
             }
         }
         if let Some(t) = self.tcp.next_wake() {
-            wake = wake.min(t);
+            due = due.min(t);
+        }
+        due
+    }
+
+    fn next_wake(&self, now: u64) -> u64 {
+        let mut wake = if TOUCHED.load(Ordering::Relaxed) == self.seen { self.due } else { self.timers_due(now) };
+        for f in &self.ifaces {
+            wake = wake.min(f.dev.next_wake(now));
         }
         if now < self.busy_until && !self.ifaces.is_empty() {
             wake = wake.min(now + timer::us_to_ticks(BUSY_POLL_US));
@@ -1165,14 +1379,29 @@ impl Stack {
         wake.max(now)
     }
 
+    fn resolv(&self) -> Option<(u64, String)> {
+        let servers = self.name_servers();
+        let mut sign = 0xcbf2_9ce4_8422_2325u64;
+        for (ip, scope) in &servers {
+            for b in ip.iter().chain(&scope.to_be_bytes()) {
+                sign = (sign ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        if RESOLV.load(Ordering::Relaxed) == sign {
+            return None;
+        }
+        Some((sign, servers.iter().map(|(ip, scope)| alloc::format!("nameserver {}\n", show_scoped(*ip, *scope))).collect()))
+    }
+
     fn link(&mut self, i: usize, now: u64) {
-        let xid = self.rand();
         let f = &mut self.ifaces[i];
         f.dev.poll(now);
         let up = f.dev.link_up();
         if up == f.up {
             return;
         }
+        let xid = self.rand();
+        let f = &mut self.ifaces[i];
         f.up = up;
         f.forget();
         if up {
@@ -1271,7 +1500,7 @@ impl Stack {
                 self.icmp_input((src, dst), 64, payload, &whole, now);
             }
             6 => self.loop_tcp(ipv6::mapped(src), ipv6::mapped(dst), payload, now),
-            17 => self.loop_udp(ipv6::mapped(src), payload),
+            17 => self.loop_udp((ipv6::mapped(src), ipv6::mapped(dst)), payload),
             _ => {}
         }
     }
@@ -1282,9 +1511,9 @@ impl Stack {
         happened();
     }
 
-    fn loop_udp(&mut self, from: Ip6, u: &[u8]) {
+    fn loop_udp(&mut self, (from, to): (Ip6, Ip6), u: &[u8]) {
         if u.len() >= 8
-            && !self.udp_deliver(be16(u, 2), Packet { from, port: be16(u, 0), scope: 0, hops: 64, data: u[8..].to_vec() })
+            && !self.udp_deliver((to, be16(u, 2)), Packet { from, port: be16(u, 0), scope: 0, hops: 64, data: u[8..].to_vec() })
             && let Some(ip) = ipv6::v4(&from)
         {
             self.udp_refused(be16(u, 0), (ip, be16(u, 2)));
@@ -1357,9 +1586,9 @@ impl Stack {
         }
     }
 
-    fn udp_deliver(&mut self, port: u16, got: Packet) -> bool {
+    fn udp_deliver(&mut self, (to, port): (Ip6, u16), got: Packet) -> bool {
         let v4 = ipv6::v4(&got.from).is_some();
-        let Some(u) = self.udp.iter_mut().find(|u| u.port == port && if v4 { u.v4 } else { u.v6 }) else { return false };
+        let Some(u) = self.udp.iter_mut().find(|u| u.port == port && u.addr.is_none_or(|a| a == to) && if v4 { u.v4 } else { u.v6 }) else { return false };
         if u.queue.len() >= UDP_QUEUE {
             u.queue.pop_front();
         }
@@ -1459,9 +1688,16 @@ impl Stack {
         frame.extend_from_slice(&kind.to_be_bytes());
         frame.extend_from_slice(payload);
         frame.resize(frame.len().max(60), 0);
-        if f.dev.transmit(&frame) {
+        let now = timer::now();
+        f.send_backlog(now);
+        if f.txq.is_empty() && f.dev.transmit(&frame) {
             f.stats.tx_packets += 1;
             f.stats.tx_bytes += frame.len() as u64;
+        } else if f.up && f.txq.len() < TX_BACKLOG {
+            if f.txq.is_empty() {
+                f.tx_since = now;
+            }
+            f.txq.push_back(frame);
         } else {
             f.stats.dropped += 1;
         }
@@ -1670,11 +1906,12 @@ impl Stack {
         if self.ifaces[i].addr.is_none() {
             return;
         }
-        self.udp_deliver(dport, Packet { from: ipv6::mapped(src), port: sport, scope: 0, hops: 0, data: u[8..].to_vec() });
+        self.udp_deliver((ipv6::mapped(dst), dport), Packet { from: ipv6::mapped(src), port: sport, scope: 0, hops: 0, data: u[8..].to_vec() });
     }
 
     fn flush(&mut self, now: u64) {
         for _ in 0..LOOP_ROUNDS {
+            self.tcp.send_owed();
             if self.tcp.out.is_empty() {
                 return;
             }

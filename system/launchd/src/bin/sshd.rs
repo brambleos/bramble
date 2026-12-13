@@ -14,8 +14,12 @@ const PLIST: &str = "/System/Library/LaunchDaemons/com.bramble.sshd.plist";
 const DROPBEAR: &str = "/Applications/dropbear.app";
 const KEYS: &str = "/root/.dropbear";
 const PORT_FILE: &str = "/root/.dropbear/port";
+const PIDFILE: &str = "/root/.dropbear/dropbear.pid";
+const RANDOM_MARK: &str = "/root/.dropbear/random";
+const RANDOM_GENERATOR: &str = "2";
 const FAILED: &str = "/var/run/com.bramble.sshd.error";
 const WAIT: Duration = Duration::from_secs(5);
+const LISTEN_WAIT: Duration = Duration::from_secs(30);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -160,6 +164,7 @@ fn start(port: Option<&str>, enable: bool) -> i32 {
             return 0;
         }
     }
+    let _ = fs::remove_file(PIDFILE);
     let asked = if moved {
         ask(&["kickstart", "-k", TARGET])
     } else if loaded() {
@@ -171,17 +176,35 @@ fn start(port: Option<&str>, enable: bool) -> i32 {
         return failed(true, &e);
     }
     let end = Instant::now() + WAIT;
+    let mut pid = None;
+    while pid.is_none() && Instant::now() < end {
+        pid = running().ok().flatten().filter(|&p| Some(p) != now);
+        if pid.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let Some(mut pid) = pid else {
+        return failed(true, &format!("the SSH server did not start; see log show --process {LABEL}"));
+    };
+    let end = Instant::now() + LISTEN_WAIT;
     while Instant::now() < end {
-        if let Ok(Some(pid)) = running()
-            && Some(pid) != now
-        {
+        if listening(pid) {
             println!("sshd started on port {port}; its log is in /var/log/system.log");
             succeeded();
             return 0;
         }
         std::thread::sleep(Duration::from_millis(50));
+        match running() {
+            Ok(Some(p)) => pid = p,
+            Ok(None) => return failed(true, &format!("the SSH server stopped before it took connections on port {port}; see log show --process {LABEL}")),
+            Err(_) => {}
+        }
     }
-    failed(true, &format!("the SSH server did not start; see log show --process {LABEL}"))
+    failed(true, &format!("the SSH server did not take connections on port {port} within {} s; see log show --process {LABEL}", LISTEN_WAIT.as_secs()))
+}
+
+fn listening(pid: i32) -> bool {
+    fs::read_to_string(PIDFILE).ok().and_then(|t| t.trim().parse::<i32>().ok()) == Some(pid)
 }
 
 fn end_server() -> Result<(), String> {
@@ -268,6 +291,30 @@ fn off(port: &str) -> i32 {
     0
 }
 
+fn renew_weak_keys() {
+    if fs::read_to_string(RANDOM_MARK).is_ok_and(|v| v.trim() == RANDOM_GENERATOR) {
+        return;
+    }
+    let mut gone = Vec::new();
+    let mut kept = Vec::new();
+    for e in fs::read_dir(KEYS).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("dropbear_") && name.ends_with("_host_key") {
+            if fs::remove_file(e.path()).is_ok() { gone.push(name) } else { kept.push(name) }
+        }
+    }
+    if !kept.is_empty() {
+        eprintln!("sshd: cannot remove host keys made by the old random generator: {}", kept.join(", "));
+        return;
+    }
+    if fs::write(RANDOM_MARK, format!("{RANDOM_GENERATOR}\n")).and_then(|_| fs::set_permissions(RANDOM_MARK, fs::Permissions::from_mode(0o600))).is_err() {
+        eprintln!("sshd: cannot write {RANDOM_MARK}; host keys will be checked again at the next start");
+    }
+    if !gone.is_empty() {
+        eprintln!("sshd: removed host keys made before random generator {RANDOM_GENERATOR} ({}); dropbear makes new ones, so clients will see a new host key", gone.join(", "));
+    }
+}
+
 fn daemon() -> i32 {
     if fs::metadata(DROPBEAR).is_err() {
         eprintln!("sshd: {DROPBEAR} is not installed; the SSH server stays off");
@@ -279,6 +326,7 @@ fn daemon() -> i32 {
         note(true, &format!("cannot create {KEYS}"));
         return 1;
     }
+    renew_weak_keys();
     let port = saved_port();
     if taken(port) {
         let why = format!("port {port} is already in use by another program");

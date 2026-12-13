@@ -3,18 +3,26 @@ arm_64bit=1
 kernel_address=0x80000
 enable_uart=1
 disable_overscan=1
+disable_splash=1
 initramfs bramble-firmware.cpio 0x20000000
 
 [pi3]
 kernel=bramble-pi3.img
+avoid_warnings=1
 
 [pi4]
 kernel=bramble-pi4.img
 
 [pi5]
 kernel=bramble-pi5.img
+hdmi_group=1
+hdmi_mode=95
+hdmi_drive=2
 framebuffer_depth=32
 framebuffer_ignore_alpha=1
+max_framebuffer_width=4096
+max_framebuffer_height=2160
+disable_fw_kms_setup=0
 os_check=0
 pciex4_reset=0
 usb_max_current_enable=1

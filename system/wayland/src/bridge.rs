@@ -6,6 +6,7 @@ use bramble_gui::sys::{syscall, syscall6};
 use crate::client::{Buffer, Client, Data, GLOBALS, Iface, Obj, Pool, Positioner};
 use crate::draw::{self, Rect, Src};
 use crate::keymap::{self, Keymap};
+use crate::shared::Shared;
 use crate::surface::{self, Pending, Popup, Role, Sub, Surface, Top, join};
 use crate::sys;
 use crate::wire::Reader;
@@ -28,6 +29,24 @@ const CLOSE_WAIT_MS: u64 = 1500;
 const FRAME_MS: u64 = 16;
 const CLIP_MAX: usize = 1 << 20;
 const MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
+
+fn show(top: &mut Top, win: u32, px: &[u32], stride: i32, (w, h): (i32, i32), (cw, ch): (i32, i32), damage: Rect) {
+    let mut damage = damage;
+    if !top.unshared {
+        if top.shared.as_ref().is_none_or(|s| !s.fits(cw, ch)) {
+            top.shared = None;
+            top.shared = Shared::open(win, cw, ch);
+        }
+        if top.shared.as_mut().is_some_and(|s| s.swap(win, px, stride, (w, h), damage)) {
+            return;
+        }
+        top.shared = None;
+        top.unshared = true;
+        damage = Rect::new(0, 0, w, h);
+    }
+    let rect = [damage.x as u32, damage.y as u32, damage.w as u32, damage.h as u32];
+    syscall6(WIN_PRESENT, win as u64, px.as_ptr() as u64, w as u64, h as u64, stride as u64, rect.as_ptr() as u64);
+}
 
 struct Item {
     sid: u32,
@@ -69,6 +88,7 @@ pub struct Bridge {
     writes: Vec<Write>,
     selection: Option<(u32, u32)>,
     epoch: u64,
+    pub run: String,
 }
 
 fn clipboard() -> Vec<u8> {
@@ -115,6 +135,7 @@ impl Bridge {
             writes: Vec::new(),
             selection: None,
             epoch: sys::now_ms(),
+            run: String::new(),
         };
         b.load_desktop();
         b
@@ -143,7 +164,8 @@ impl Bridge {
             {
                 self.screen = (w, h);
                 if self.windows.is_empty() {
-                    self.scale = bramble_draw::metrics::M::new(h).s as f64;
+                    let chosen = desk.lines().find_map(|l| l.strip_prefix("scale=")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                    self.scale = bramble_draw::metrics::M::chosen_for(w, h, chosen).s as f64;
                 }
             }
         }
@@ -158,8 +180,25 @@ impl Bridge {
         (sys::now_ms() - self.epoch) as u32
     }
 
-    fn int_scale(&self) -> i32 {
-        (self.scale.round() as i32).max(1)
+    fn scale_of(&self, cid: u32) -> f64 {
+        if self.clients.get(&cid).is_some_and(|c| c.low) { 1.0 } else { self.scale }
+    }
+
+    fn screen_of(&self, cid: u32) -> (i32, i32) {
+        if self.clients.get(&cid).is_some_and(|c| c.low) { self.low_screen() } else { self.screen }
+    }
+
+    fn go_low(&mut self, cid: u32) {
+        let screen = self.low_screen();
+        let c = self.clients.get_mut(&cid).unwrap();
+        if core::mem::take(&mut c.low_due) {
+            c.low = true;
+            send_scale(c, screen, 1.0);
+        }
+    }
+
+    fn low_screen(&self) -> (i32, i32) {
+        ((self.screen.0 as f64 / self.scale).round() as i32, (self.screen.1 as f64 / self.scale).round() as i32)
     }
 
     fn bg(&self) -> u32 {
@@ -380,7 +419,7 @@ impl Bridge {
             self.clients.get_mut(&cid).unwrap().error(1, 0, &format!("cannot bind {iface} version {ver}"));
             return;
         }
-        let (screen, int_scale) = (self.screen, self.int_scale());
+        let (screen, int_scale) = (self.screen_of(cid), (self.scale_of(cid).round() as i32).max(1));
         let c = self.clients.get_mut(&cid).unwrap();
         c.add(new, kind, ver, Data::None);
         match kind {
@@ -400,7 +439,7 @@ impl Bridge {
     }
 
     fn compositor(&mut self, cid: u32, _id: u32, op: u16, r: &mut Reader) {
-        let int_scale = self.int_scale();
+        let int_scale = (self.scale_of(cid).round() as i32).max(1);
         let c = self.clients.get_mut(&cid).unwrap();
         let new = r.uint();
         let ver = c.ver(_id);
@@ -621,10 +660,14 @@ impl Bridge {
         let (w, h) = s.size();
         let full = Rect::new(0, 0, w.ceil() as i32, h.ceil() as i32);
         if (s.size(), s.geometry) != before || p.attach.is_some() {
-            let k = s.scale.max(1);
+            let k = 1.0 / s.scale.max(1) as f64;
+            let (kx, ky) = match s.dst {
+                Some((dw, dh)) => (dw as f64 / s.iw.max(1) as f64, dh as f64 / s.ih.max(1) as f64),
+                None => (k, k),
+            };
             let d = match (p.damage, p.bdamage) {
-                _ if (s.size(), s.geometry) != before || s.src.is_some() || s.dst.is_some() => full,
-                (a, b) => join(a, b.map(|b| Rect::new(b.x / k, b.y / k, b.w / k + 2, b.h / k + 2))).unwrap_or_default(),
+                _ if (s.size(), s.geometry) != before || s.src.is_some() => full,
+                (a, b) => join(a, b.map(|b| Rect::new((b.x as f64 * kx) as i32, (b.y as f64 * ky) as i32, (b.w as f64 * kx) as i32 + 2, (b.h as f64 * ky) as i32 + 2))).unwrap_or_default(),
             };
             s.dirty = Some(s.dirty.map_or(d, |o| o.union(&d)));
         }
@@ -730,7 +773,10 @@ impl Bridge {
         }
         let (window, hidden) = (top.window, top.hidden);
         match (mapped, window) {
-            (true, None) if !hidden => self.open_window(cid, sid),
+            (true, None) if !hidden => {
+                self.open_window(cid, sid);
+                self.go_low(cid);
+            }
             (false, None) if hidden => {
                 c.tops.get_mut(&sid).unwrap().hidden = false;
                 c.surfaces.get_mut(&sid).unwrap().configured = false;
@@ -745,8 +791,13 @@ impl Bridge {
             }
             (true, Some(win)) => {
                 let (lw, lh) = s.window_size();
+                let buffer = (s.iw, s.ih);
                 let want = ((lw as f64 * scale).round() as i32, (lh as f64 * scale).round() as i32);
                 let top = c.tops.get_mut(&sid).unwrap();
+                if top.buffer != buffer {
+                    top.buffer = buffer;
+                    println!("wayland: client {cid} window {win} buffer {}x{} in {}x{} at scale {scale:.2}", buffer.0, buffer.1, top.px.0, top.px.1);
+                }
                 if acked == sent && want != top.px && top.asked != Some(want) && !top.zoomed && !top.full {
                     top.asked = Some(want);
                     syscall(WIN_STYLE, win as u64, STYLE_SIZE, want.0 as u64, want.1 as u64);
@@ -778,6 +829,7 @@ impl Bridge {
         let id = id as u32;
         top.window = Some(id);
         top.px = ((lw as f64 * scale).round() as i32, (lh as f64 * scale).round() as i32);
+        top.buffer = (0, 0);
         top.asked = None;
         top.close_at = None;
         top.damage = Some(Rect::new(0, 0, top.px.0, top.px.1));
@@ -798,6 +850,7 @@ impl Bridge {
         top.activated = false;
         top.close_at = None;
         top.canvas = Vec::new();
+        top.shared = None;
         syscall(WIN_CLOSE, win as u64, 0, 0, 0);
         self.windows.remove(&win);
         for s in c.surfaces.values_mut() {
@@ -1269,6 +1322,7 @@ impl Bridge {
             c.destroyed(id);
             return;
         }
+        let run = &self.run;
         let c = self.clients.get_mut(&cid).unwrap();
         let Some(top) = c.tops.get_mut(&sid) else { return };
         let win = top.window;
@@ -1286,6 +1340,10 @@ impl Bridge {
                     && !app.is_empty()
                 {
                     syscall(WIN_TITLE, w as u64, app.as_ptr() as u64, app.len() as u64, TITLE_APP);
+                }
+                if !c.low && !c.low_due && low_res(run, &top.app_id) {
+                    println!("wayland: client {cid} ({}) draws at low resolution", top.app_id);
+                    c.low_due = true;
                 }
             }
             5 => {
@@ -1483,7 +1541,7 @@ impl Bridge {
         }
         let new = r.uint();
         let target = r.uint();
-        let scale = self.scale;
+        let scale = self.scale_of(cid);
         let c = self.clients.get_mut(&cid).unwrap();
         match iface {
             Iface::DecoManager => {
@@ -1634,20 +1692,41 @@ impl Bridge {
                 let (w, h) = ((s.iw - ox).min(cw), (s.ih - oy).min(ch));
                 if w > 0 && h > 0 {
                     let d = damage.intersect(&Rect::new(0, 0, w, h));
-                    let rect = [d.x as u32, d.y as u32, d.w as u32, d.h as u32];
-                    let ptr = s.img[(oy * s.iw + ox) as usize..].as_ptr();
-                    if d.w > 0 && d.h > 0 {
-                        syscall6(WIN_PRESENT, win as u64, ptr as u64, w as u64, h as u64, s.iw as u64, rect.as_ptr() as u64);
-                    }
-                    if w < cw || h < ch {
-                        let full = [0u32, 0, w as u32, h as u32];
-                        syscall6(WIN_PRESENT, win as u64, ptr as u64, w as u64, h as u64, s.iw as u64, full.as_ptr() as u64);
+                    let d = if w < cw || h < ch { Rect::new(0, 0, w, h) } else { d };
+                    let top = c.tops.get_mut(&top_sid).unwrap();
+                    top.canvas = Vec::new();
+                    top.composed = false;
+                    if !d.empty() {
+                        show(top, win, &s.img[(oy * s.iw + ox) as usize..], s.iw, (w, h), (cw, ch), d);
                     }
                     return;
                 }
             }
         }
         let top = c.tops.get_mut(&top_sid).unwrap();
+        if !top.unshared {
+            if top.shared.as_ref().is_none_or(|s| !s.fits(cw, ch)) {
+                top.shared = None;
+                top.shared = Shared::open(win, cw, ch);
+            }
+            let surfaces = &c.surfaces;
+            let damage = if top.composed { damage } else { Rect::new(0, 0, cw, ch) };
+            let drawn = top.shared.as_mut().is_some_and(|sh| {
+                sh.render(win, (cw, ch), damage, |buf, r| {
+                    draw::fill(buf, cw, ch, r, bg);
+                    for (it, rect) in items.iter().zip(&rects) {
+                        let s = &surfaces[&it.sid];
+                        let src = Src { px: &s.img, w: s.iw, h: s.ih, area: s.area() };
+                        draw::blit(buf, cw, ch, *rect, r, &src, s.alpha);
+                    }
+                })
+            });
+            top.composed = drawn;
+            if drawn {
+                top.canvas = Vec::new();
+                return;
+            }
+        }
         let mut canvas = std::mem::take(&mut top.canvas);
         let damage = if canvas.len() != (cw * ch) as usize {
             canvas = vec![bg; (cw * ch) as usize];
@@ -1661,9 +1740,9 @@ impl Bridge {
             let src = Src { px: &s.img, w: s.iw, h: s.ih, area: s.area() };
             draw::blit(&mut canvas, cw, ch, *rect, damage, &src, s.alpha);
         }
-        let rect = [damage.x as u32, damage.y as u32, damage.w as u32, damage.h as u32];
-        syscall6(WIN_PRESENT, win as u64, canvas.as_ptr() as u64, cw as u64, ch as u64, cw as u64, rect.as_ptr() as u64);
-        c.tops.get_mut(&top_sid).unwrap().canvas = canvas;
+        let top = c.tops.get_mut(&top_sid).unwrap();
+        show(top, win, &canvas, cw, (cw, ch), (cw, ch), damage);
+        top.canvas = canvas;
     }
 
     pub fn tick(&mut self, now: u64) {
@@ -1704,8 +1783,10 @@ impl Bridge {
             self.set_scale(scale);
         }
         let Some(&(cid, sid)) = self.windows.get(&win) else { return };
+        let own = self.scale_of(cid);
         let c = self.clients.get_mut(&cid).unwrap();
         let client = c.surfaces[&sid].window_size();
+        let fractional = c.surfaces[&sid].fractional.is_some();
         let top = c.tops.get_mut(&sid).unwrap();
         if top.asked != Some((w, h)) {
             top.asked = None;
@@ -1713,6 +1794,7 @@ impl Bridge {
         top.px = (w, h);
         top.damage = Some(Rect::new(0, 0, w, h));
         let logical = ((w as f64 / self.scale).round() as i32, (h as f64 / self.scale).round() as i32);
+        let logical = if fractional { whole_pixels(logical, own) } else { logical };
         self.dirty.insert((cid, sid));
         if logical != client && logical != top.cfg {
             self.configure_top(cid, sid, logical);
@@ -1721,19 +1803,12 @@ impl Bridge {
 
     fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
-        let int_scale = self.int_scale();
-        let screen = self.screen;
+        let (screen, low) = (self.screen, self.low_screen());
         for c in self.clients.values_mut() {
-            for (out, ver) in c.all(Iface::Output) {
-                send_output(c, out, ver, screen, int_scale);
-            }
-            for (f, _) in c.all(Iface::Fractional) {
-                c.ev(f, 0).uint((scale * 120.0).round() as u32);
-            }
-            for (s, ver) in c.all(Iface::Surface) {
-                if ver >= 6 {
-                    c.ev(s, 2).int(int_scale);
-                }
+            if c.low {
+                send_scale(c, low, 1.0);
+            } else {
+                send_scale(c, screen, scale);
             }
         }
     }
@@ -1961,6 +2036,49 @@ fn send_keymap(c: &mut Client, id: u32, text: &str) {
     }
 }
 
+fn whole_pixels((w, h): (i32, i32), scale: f64) -> (i32, i32) {
+    let n = ((scale * 120.0).round() as i32).max(1);
+    let (mut a, mut b) = (n, 120);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let step = 120 / a;
+    let snap = |v: i32| if v > step { v - v % step } else { v };
+    (snap(w), snap(h))
+}
+
+fn send_scale(c: &mut Client, screen: (i32, i32), scale: f64) {
+    let whole = (scale.round() as i32).max(1);
+    for (out, ver) in c.all(Iface::Output) {
+        send_output(c, out, ver, screen, whole);
+    }
+    for (f, _) in c.all(Iface::Fractional) {
+        c.ev(f, 0).uint((scale * 120.0).round() as u32);
+    }
+    for (s, ver) in c.all(Iface::Surface) {
+        if ver >= 6 {
+            c.ev(s, 2).int(whole);
+        }
+    }
+}
+
+const LOW: &str = "wayland-low";
+const SEEN: &str = "wayland-seen";
+
+fn low_res(run: &str, app_id: &str) -> bool {
+    if run.is_empty() || app_id.is_empty() || app_id.len() > 200 || app_id.contains(['\n', '\r']) {
+        return false;
+    }
+    let seen = format!("{run}/{SEEN}");
+    if !std::fs::read_to_string(&seen).unwrap_or_default().lines().any(|l| l == app_id) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&seen) {
+            let _ = writeln!(f, "{app_id}");
+        }
+    }
+    std::fs::read_to_string(format!("{run}/{LOW}")).unwrap_or_default().lines().any(|l| l == app_id)
+}
+
 fn send_output(c: &mut Client, id: u32, ver: u32, (w, h): (i32, i32), scale: i32) {
     c.ev(id, 0).int(0).int(0).int(w * 254 / 960).int(h * 254 / 960).int(0).string("Bramble").string("Display").int(0);
     c.ev(id, 1).uint(3).int(w).int(h).int(60000);
@@ -1978,7 +2096,7 @@ fn send_output(c: &mut Client, id: u32, ver: u32, (w, h): (i32, i32), scale: i32
 
 #[cfg(test)]
 mod tests {
-    use super::pretty;
+    use super::{pretty, whole_pixels};
 
     #[test]
     fn app_names() {
@@ -1986,5 +2104,13 @@ mod tests {
         assert_eq!(pretty("testsprite2"), "Testsprite2");
         assert_eq!(pretty("testdraw2.app"), "Testdraw2");
         assert_eq!(pretty(""), "");
+    }
+
+    #[test]
+    fn fractional_sizes() {
+        assert_eq!(whole_pixels((1023, 813), 1.25), (1020, 812));
+        assert_eq!(whole_pixels((1023, 813), 1.5), (1022, 812));
+        assert_eq!(whole_pixels((1023, 813), 2.0), (1023, 813));
+        assert_eq!(whole_pixels((3, 2), 1.25), (3, 2));
     }
 }

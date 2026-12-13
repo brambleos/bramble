@@ -9,4 +9,6 @@ bramble-draw = { path = "../../crates/bramble-draw" }
 bramble-tz = { path = "../../crates/bramble-tz", features = ["std"] }
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = true
+codegen-units = 1

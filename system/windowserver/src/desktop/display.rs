@@ -7,7 +7,11 @@ use crate::gfx::{Rect, Surface};
 use crate::sys;
 
 pub const OPAQUE: u32 = 1;
-pub const FRESH: u32 = 2;
+pub const FADE: u32 = 4;
+
+pub fn fade(alpha: u32) -> u32 {
+    FADE | (alpha.min(255) << 8)
+}
 
 pub struct Buffer {
     pub id: u32,
@@ -65,10 +69,15 @@ pub struct Plane {
     pub rect: Rect,
 }
 
-pub fn show(planes: &[Plane]) -> Result<(), String> {
+pub fn show(planes: &[Plane]) -> Result<u64, String> {
     let raw: Vec<u32> = planes.iter().flat_map(|p| [p.buffer, p.flags, p.rect.x as u32, p.rect.y as u32, p.rect.w as u32, p.rect.h as u32, 0, 0]).collect();
     let r = sys::call(sys::WS_DISPLAY, [sys::D_PLANES, raw.as_ptr() as u64, planes.len() as u64, 0, 0, 0]);
-    if r < 0 { Err(reason().unwrap_or_else(|| alloc::format!("the kernel refused the planes ({r})"))) } else { Ok(()) }
+    if r < 0 { Err(reason().unwrap_or_else(|| alloc::format!("the kernel refused the planes ({r})"))) } else { Ok(r as u64) }
+}
+
+pub fn live() -> Option<u64> {
+    let r = sys::call(sys::WS_DISPLAY, [sys::D_LIVE, 0, 0, 0, 0, 0]);
+    (r >= 0).then_some(r as u64)
 }
 
 pub fn reason() -> Option<String> {
@@ -92,6 +101,34 @@ pub fn engine_health() -> Result<(), String> {
 pub fn engine_off() {
     sys::call(sys::WS_DISPLAY, [sys::D_ENGINE, 2, 0, 0, 0, 0]);
 }
+
+#[cfg(target_arch = "aarch64")]
+pub fn clean(s: &Surface, r: Rect) {
+    let r = r.intersect(&Rect::new(0, 0, s.w, s.h));
+    if r.is_empty() {
+        return;
+    }
+    let ctr: u64;
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << ((ctr >> 16) & 0xF);
+    let base = s.px.as_ptr() as usize;
+    for y in r.y..r.bottom() {
+        let start = base + (y as usize * s.w as usize + r.x as usize) * 4;
+        let end = start + r.w as usize * 4;
+        let mut a = start & !(line - 1);
+        while a < end {
+            unsafe { core::arch::asm!("dc cvac, {}", in(reg) a, options(nostack, preserves_flags)) };
+            a += line;
+        }
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+// x86_64 hardware keeps the caches coherent with DMA, so there is no
+// line-by-line maintenance to do on Intel; the shared surface is already
+// visible to the kernel and the card.
+#[cfg(target_arch = "x86_64")]
+pub fn clean(_: &Surface, _: Rect) {}
 
 pub fn sim_check(b: &Buffer) {
     sys::call(sys::WS_DISPLAY, [sys::D_SIM_CHECK, b.id as u64, 0, 0, 0, 0]);

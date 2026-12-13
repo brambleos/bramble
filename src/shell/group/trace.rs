@@ -3,10 +3,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{bit, cld, files, raise, raise_info, siginfo, word, Ctx, Done, Group, Info, Out, Park, NSIG, SIGCHLD, SIGINFO, SIGKILL, SIGSTOP, SIG_IGN, SI_KERNEL, SI_USER};
+use super::{bit, cld, files, raise, raise_info, siginfo, touch, word, Ctx, Done, Group, Info, Out, Park, NSIG, SIGCHLD, SIGINFO, SIGKILL, SIGSTOP, SIG_IGN, SI_KERNEL, SI_USER};
 use crate::process;
 use crate::sync::SpinLock;
 use crate::syscall::{EFAULT, EINVAL, EIO, EPERM, ESRCH};
+#[cfg(target_arch = "x86_64")]
+use crate::user_regs;
 
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_PEEKTEXT: u64 = 1;
@@ -50,12 +52,28 @@ const EVENT_STOP: u32 = 128;
 
 const NT_PRSTATUS: u64 = 1;
 const NT_FPREGSET: u64 = 2;
+#[cfg(target_arch = "aarch64")]
 const NT_ARM_TLS: u64 = 0x401;
+#[cfg(target_arch = "aarch64")]
 const NT_ARM_HW_BREAK: u64 = 0x402;
+#[cfg(target_arch = "aarch64")]
 const NT_ARM_HW_WATCH: u64 = 0x403;
+#[cfg(target_arch = "aarch64")]
 const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+#[cfg(target_arch = "aarch64")]
 const DEBUG_ARCH_V8: u32 = 6;
+#[cfg(target_arch = "aarch64")]
 const HW_DEBUG: usize = 8 + 16 * 16;
+// coredumps name the floating-point regset NT_PRFPREG on x86; both spellings
+// carry the same FXSAVE image. musl's elf.h numbers it NT_FPREGSET 2.
+#[cfg(target_arch = "x86_64")]
+const NT_PRFPREG: u64 = 0x100;
+/// The length, in bytes, of the instruction an entered-syscall stop rewinds
+/// over when it is resumed: 4 for arm64 `svc`, 2 for x86 `syscall`.
+#[cfg(target_arch = "aarch64")]
+const SVC_LEN: u64 = 4;
+#[cfg(target_arch = "x86_64")]
+const SVC_LEN: u64 = 2;
 
 pub(super) const SIGTRAP: u32 = 5;
 const TRAP_BRKPT: i32 = 1;
@@ -360,9 +378,16 @@ impl Group {
         let task = m.task.as_mut().unwrap();
         let r = task.regs();
         let sig = signal as u32;
+        // A breakpoint stop reports the faulting instruction itself: on x86
+        // the saved rip is one past the INT3, so the address is rip - 1; on
+        // arm64 the saved pc already points at the BRK.
+        #[cfg(target_arch = "x86_64")]
+        let brk_addr = user_regs::report_rip(r);
+        #[cfg(target_arch = "aarch64")]
+        let brk_addr = r.pc;
         let info = match r.esr >> 26 {
             EC_SOFTWARE_STEP if sig == SIGTRAP => Info { code: TRAP_TRACE, addr: r.pc, ..Info::default() },
-            EC_BRK if sig == SIGTRAP => Info { code: TRAP_BRKPT, addr: r.pc, ..Info::default() },
+            EC_BRK if sig == SIGTRAP => Info { code: TRAP_BRKPT, addr: brk_addr, ..Info::default() },
             _ => Info { code: SI_KERNEL, addr: r.far, ..Info::default() },
         };
         if t.mode == Mode::Step {
@@ -408,6 +433,7 @@ impl Group {
             let m = &mut self.members[k];
             if m.park == Park::Vfork(child) {
                 m.park = Park::Run;
+                touch(m);
                 if let Some(t) = m.debug.trace.as_mut()
                     && t.options & O_TRACEVFORKDONE != 0
                 {
@@ -521,6 +547,7 @@ impl Group {
 
     fn detach(&mut self, k: usize, sig: u32) {
         let m = &mut self.members[k];
+        touch(m);
         let Some(t) = m.debug.trace.take() else { return };
         if let Some(status) = t.leaving {
             m.park = Park::Run;
@@ -534,7 +561,7 @@ impl Group {
                 task.regs().x[0] = x0;
             }
             if t.entered && m.park == Park::Traced {
-                task.regs().pc -= 4;
+                task.regs().pc -= SVC_LEN;
             }
         }
         if m.park == Park::Traced {
@@ -558,6 +585,7 @@ impl Group {
             return EIO;
         }
         let m = &mut self.members[k];
+        touch(m);
         let refused = word(&m.action(sig), 0) <= SIG_IGN || m.blocked() & bit(sig) != 0;
         let Some(t) = m.debug.trace.as_mut() else { return ESRCH };
         if let Some(status) = t.leaving.take() {
@@ -573,7 +601,7 @@ impl Group {
             task.regs().x[0] = x0;
         }
         if t.entered {
-            task.regs().pc -= 4;
+            task.regs().pc -= SVC_LEN;
         }
         task.set_step(mode == Mode::Step);
         m.park = t.resume;
@@ -740,6 +768,7 @@ impl Group {
                 let Some(b) = self.members[i].task.as_ref().unwrap().read(data, 8) else { return EFAULT };
                 let mask = word(&b, 0) & !(bit(SIGKILL) | bit(SIGSTOP));
                 self.members[k].state.sigmask = mask.to_le_bytes();
+                touch(&mut self.members[k]);
                 0
             }
             _ => EIO,
@@ -751,19 +780,29 @@ impl Group {
         let (base, len) = (word(&raw, 0), word(&raw, 8));
         let task = self.members[k].task.as_mut().unwrap();
         let mut b = match kind {
+            #[cfg(target_arch = "aarch64")]
             NT_PRSTATUS => prstatus(task.regs()),
+            #[cfg(target_arch = "x86_64")]
+            NT_PRSTATUS => user_regs::user_regs_bytes(task.regs()),
+            #[cfg(target_arch = "aarch64")]
             NT_FPREGSET => fpregs(task.regs()),
+            #[cfg(target_arch = "x86_64")]
+            NT_FPREGSET | NT_PRFPREG => user_regs::fxsave(task.regs()).to_vec(),
+            #[cfg(target_arch = "aarch64")]
             NT_ARM_TLS => task.tls().to_le_bytes().to_vec(),
+            #[cfg(target_arch = "aarch64")]
             NT_ARM_HW_BREAK | NT_ARM_HW_WATCH => {
                 let mut d = alloc::vec![0u8; HW_DEBUG];
                 d[..4].copy_from_slice(&(DEBUG_ARCH_V8 << 8).to_le_bytes());
                 d
             }
+            #[cfg(target_arch = "aarch64")]
             NT_ARM_SYSTEM_CALL => (task.regs().x[8] as u32).to_le_bytes().to_vec(),
             _ => return EINVAL,
         };
         let n = (len as usize).min(b.len());
         if set {
+            #[cfg(target_arch = "aarch64")]
             if matches!(kind, NT_ARM_HW_BREAK | NT_ARM_HW_WATCH) {
                 return EINVAL;
             }
@@ -771,6 +810,7 @@ impl Group {
             b[..n].copy_from_slice(&src);
             let task = self.members[k].task.as_mut().unwrap();
             match kind {
+                #[cfg(target_arch = "aarch64")]
                 NT_PRSTATUS => {
                     let r = task.regs();
                     for (j, x) in r.x.iter_mut().enumerate() {
@@ -780,6 +820,15 @@ impl Group {
                     r.pc = word(&b, 256);
                     r.spsr = (r.spsr & !NZCV) | (word(&b, 264) & NZCV);
                 }
+                #[cfg(target_arch = "x86_64")]
+                NT_PRSTATUS => {
+                    let mut words = [0u64; user_regs::NGREG];
+                    for j in 0..user_regs::NGREG {
+                        words[j] = word(&b, j * 8);
+                    }
+                    user_regs::set_user_regs(task.regs(), &words);
+                }
+                #[cfg(target_arch = "aarch64")]
                 NT_FPREGSET => {
                     let r = task.regs();
                     for (j, q) in r.q.iter_mut().enumerate() {
@@ -788,8 +837,18 @@ impl Group {
                     r.fpsr = u32::from_le_bytes(b[512..516].try_into().unwrap()) as u64;
                     r.fpcr = u32::from_le_bytes(b[516..520].try_into().unwrap()) as u64;
                 }
+                #[cfg(target_arch = "x86_64")]
+                NT_FPREGSET | NT_PRFPREG => {
+                    let mut img = [0u8; user_regs::FXSAVE_SIZE];
+                    img[..n].copy_from_slice(&b[..n]);
+                    user_regs::fxrestore(task.regs(), &img);
+                }
+                #[cfg(target_arch = "aarch64")]
                 NT_ARM_TLS => task.set_tls(word(&b, 0)),
+                #[cfg(target_arch = "aarch64")]
                 _ => task.regs().x[8] = i32::from_le_bytes(b[..4].try_into().unwrap()) as i64 as u64,
+                #[cfg(target_arch = "x86_64")]
+                _ => {}
             }
             return 0;
         }
@@ -887,6 +946,7 @@ impl Group {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(super) fn prstatus(r: &crate::exception::Regs) -> Vec<u8> {
     let mut b = Vec::with_capacity(272);
     for x in r.x.iter() {
@@ -898,6 +958,15 @@ pub(super) fn prstatus(r: &crate::exception::Regs) -> Vec<u8> {
     b
 }
 
+// The x86_64 NT_PRSTATUS payload is musl's user_regs_struct: the 27-word
+// register area, in the same order the regset serves it. A coredump is a trap
+// stop, so RAX carries the return value and orig_rax the syscall number.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn prstatus(r: &crate::exception::Regs) -> Vec<u8> {
+    user_regs::user_regs_bytes(r)
+}
+
+#[cfg(target_arch = "aarch64")]
 pub(super) fn fpregs(r: &crate::exception::Regs) -> Vec<u8> {
     let mut b = Vec::with_capacity(528);
     for q in r.q.iter() {
@@ -907,4 +976,11 @@ pub(super) fn fpregs(r: &crate::exception::Regs) -> Vec<u8> {
     b.extend_from_slice(&(r.fpcr as u32).to_le_bytes());
     b.extend_from_slice(&[0u8; 8]);
     b
+}
+
+// The x86_64 floating-point note is the 512-byte FXSAVE image; Q holds the
+// XMM registers.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn fpregs(r: &crate::exception::Regs) -> Vec<u8> {
+    user_regs::fxsave(r).to_vec()
 }

@@ -3,6 +3,7 @@ mod check;
 pub mod decoder;
 mod display;
 mod ending;
+mod kiosk;
 mod login;
 mod picture;
 mod relay;
@@ -14,7 +15,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::app::PERM_SERVER;
 use crate::shell::{self, Action, Info};
@@ -24,6 +25,7 @@ use crate::task::{Object, Task};
 use crate::{console, cursor, gpu, input, println, process, timer};
 
 pub use check::granted;
+pub use display::blit;
 pub use ending::Ending;
 
 pub const ENODEV: i64 = -19;
@@ -54,6 +56,7 @@ const D_ENGINE: u64 = 4;
 const D_REASON: u64 = 5;
 #[cfg(feature = "gpu-sim")]
 const D_SIM_CHECK: u64 = 6;
+const D_LIVE: u64 = 7;
 
 const C_IMAGE: u64 = 0;
 const C_SHOW: u64 = 1;
@@ -67,6 +70,7 @@ const L_CHECK: u64 = 1;
 const L_LOGOUT: u64 = 2;
 const L_USER: u64 = 3;
 const L_WAIT: u64 = 4;
+const L_UNLOCK: u64 = 8;
 
 const R_TAKE: u64 = 0;
 const R_EVENT: u64 = 1;
@@ -123,6 +127,7 @@ struct State {
     input_gen: Option<u64>,
     watched: (u64, u64),
     ending: bool,
+    splash: bool,
 }
 
 struct Slot(Option<State>);
@@ -132,8 +137,37 @@ unsafe impl Send for Slot {}
 static STATE: Owned<Slot> = Owned::new(Slot(None));
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let r = quiet(f);
+    WAKE.store(true, Ordering::Release);
+    r
+}
+
+fn quiet<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     let mut g = STATE.take()?;
     Some(f(g.0.get_or_insert_with(State::default)))
+}
+
+const POLL_US: u64 = 20_000;
+
+static WAKE: AtomicBool = AtomicBool::new(true);
+static AWAY: AtomicBool = AtomicBool::new(false);
+static NEXT: AtomicU64 = AtomicU64::new(0);
+static SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn marks() -> [u64; 5] {
+    [process::ends(), shell::file_events(), crate::smp::finished(), shell::futex_posts(), process::posts()]
+}
+
+fn due(at: u64, holder: u32, marks: &[u64; 5]) -> bool {
+    let moved = |i: usize| SEEN[i].load(Ordering::Relaxed) != marks[i];
+    WAKE.swap(false, Ordering::AcqRel)
+        || at >= NEXT.load(Ordering::Acquire)
+        || moved(0)
+        || moved(1)
+        || moved(3)
+        || moved(4)
+        || (AWAY.load(Ordering::Acquire) && moved(2))
+        || (holder != 0 && (input::has_input() || input::events_waiting()))
 }
 
 const PLIST: &str = "/System/Library/LaunchDaemons/com.bramble.windowserver.plist";
@@ -151,7 +185,7 @@ pub fn owns_input() -> bool {
 }
 
 pub fn next_wake() -> Option<u64> {
-    with(|st| {
+    quiet(|st| {
         let lost = st.lost;
         let procs = if st.relay.hosting() { st.relay.next_wake() } else { None };
         [lost, procs].into_iter().flatten().min()
@@ -167,9 +201,20 @@ fn ring(st: &mut State) {
 }
 
 pub fn poll(now: u64) {
+    crate::splash::poll(now);
+    let at = timer::now();
     let holder = SERVER.load(Ordering::Acquire);
-    with(|st| {
-        if holder != 0 && !process::alive(holder) {
+    let marks = marks();
+    if !due(at, holder, &marks) {
+        stats::lap(false, 0);
+        return;
+    }
+    let check = at >= NEXT.load(Ordering::Acquire) || SEEN[0].load(Ordering::Relaxed) != marks[0];
+    for (s, &m) in SEEN.iter().zip(&marks) {
+        s.store(m, Ordering::Relaxed);
+    }
+    let ran = quiet(|st| {
+        if holder != 0 && check && !process::alive(holder) {
             println!("windowserver: the window server (process {holder}) stopped");
             lose(st);
         }
@@ -197,7 +242,15 @@ pub fn poll(now: u64) {
         if core::mem::take(&mut st.relay.dirty) {
             ring(st);
         }
+        let procs = if st.relay.hosting() { st.relay.next_wake() } else { None };
+        let next = [st.lost, procs].into_iter().flatten().min().unwrap_or(u64::MAX);
+        NEXT.store(next.min(timer::now().saturating_add(timer::us_to_ticks(POLL_US))), Ordering::Release);
+        AWAY.store(st.relay.away() || crate::winserver::decoder::working(), Ordering::Release);
     });
+    if ran.is_none() {
+        WAKE.store(true, Ordering::Release);
+    }
+    stats::lap(true, timer::now() - at);
 }
 
 fn apply_input(st: &mut State) {
@@ -279,7 +332,12 @@ fn call(task: &mut Task, permissions: u32, n: u64, a: [u64; 6]) -> i64 {
     }
     let done = with(|st| {
         let r = match n {
-            WS_HELLO => hello_op(st, task, a),
+            WS_HELLO => {
+                let began = timer::now();
+                let r = hello_op(st, task, a);
+                stats::hello(a[0], timer::now() - began);
+                r
+            }
             WS_DISPLAY => display_op(st, task, a),
             WS_CURSOR => cursor_op(task, a),
             WS_INPUT if a[0] == I_TAKE => take_input(task, a[1], a[2]),
@@ -319,12 +377,14 @@ fn hello(task: &mut Task, caller: u32, permitted: bool, info_at: u64, info_len: 
                 lose(st);
             }
             let object = Object::new(PAGE);
+            object.pin(true);
             object.write(0, &0u32.to_le_bytes());
             let Ok(at) = task.map_object(0, PAGE, 1, 1, (object.clone(), 0, false)) else { return crate::syscall::ENOMEM };
             let Some(key) = task.futex_key(at) else { return EFAULT };
             st.bell = Some(Bell { object, at, key, seq: 0 });
             SERVER.store(caller, Ordering::Release);
             st.lost = None;
+            st.splash = crate::splash::hand_off();
             if let Some(fb) = gpu::framebuffer() {
                 if !st.screen {
                     console::detach_screen();
@@ -353,13 +413,15 @@ fn info_text(st: &State) -> String {
     let fb = gpu::framebuffer();
     let (board, ram, boot) = st.relay.info.map_or(("", 0, 0), |i| (i.board, i.ram_bytes, i.boot));
     let mut t = format!(
-        "width={}\nheight={}\nengine={}\nsim={}\nqemu={}\nboard={board}\nram={ram}\nboot={}\n",
+        "width={}\nheight={}\nengine={}\nsim={}\nqemu={}\nboard={board}\nram={ram}\nboot={}\nsplash={}\ncores={}\n",
         fb.map_or(0, |f| f.width),
         fb.map_or(0, |f| f.height),
         gpu::engine().unwrap_or(""),
         u8::from(cfg!(feature = "gpu-sim")),
         u8::from(cfg!(feature = "qemu")),
         timer::ticks_to_us(boot),
+        u8::from(st.splash),
+        crate::smp::runners(),
     );
     if let Some(u) = st.relay.user {
         t.push_str(&format!("user={}\n", u.name));
@@ -419,7 +481,7 @@ fn hello_op(st: &mut State, task: &mut Task, a: [u64; 6]) -> i64 {
         H_STATUS => {
             let uid = st.relay.user.map(|u| u.uid);
             if a[3] != 0 {
-                let need = status::text(uid, 0).len() + STATUS_SPARE;
+                let need = STATUS_SPARE;
                 if (a[2] as usize) < need {
                     return need as i64;
                 }
@@ -497,6 +559,7 @@ fn display_op(st: &mut State, task: &mut Task, a: [u64; 6]) -> i64 {
         }
         #[cfg(feature = "gpu-sim")]
         D_SIM_CHECK => st.display.sim_check(a[1] as u32),
+        D_LIVE => st.display.live(),
         _ => EINVAL,
     }
 }
@@ -517,12 +580,13 @@ fn save_gpu_report() {
 
 pub fn ending(s: &crate::shutdown::Shutdown) -> Option<Ending> {
     let fb = gpu::framebuffer()?;
+    let booting = crate::splash::end();
     let (screen, holder) = with(|st| {
         st.ending = true;
         st.lost = None;
         (st.screen, SERVER.load(Ordering::Acquire))
     })?;
-    if !screen || !crate::gfx::font::available() {
+    if !(screen || booting) || !crate::gfx::font::available() {
         return None;
     }
     if holder != 0 {
@@ -675,6 +739,24 @@ fn login_op(st: &mut State, task: &mut Task, a: [u64; 6]) -> i64 {
             text.len() as i64
         }
         L_WAIT => st.login.wait_us() as i64,
+        L_UNLOCK => {
+            let Some(current) = st.relay.user else { return EINVAL };
+            let Some(name) = read_text(task, a[1], a[2], NAME_MAX) else { return EFAULT };
+            if name != current.name {
+                return EBUSY;
+            }
+            if a[4] > PASSWORD_MAX {
+                return EINVAL;
+            }
+            let Some(mut password) = task.read(a[3], a[4]) else { return EFAULT };
+            let result = st.login.check(&name, &password);
+            password.iter_mut().for_each(|b| *b = 0);
+            match result {
+                Ok(user) => user.uid as i64,
+                Err(e) => e,
+            }
+        }
+        kiosk::L_KIOSK..=kiosk::L_ESCAPE => kiosk::op(st, task, a),
         _ => EINVAL,
     }
 }

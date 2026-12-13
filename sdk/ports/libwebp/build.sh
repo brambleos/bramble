@@ -14,7 +14,7 @@ rm -rf "$work/libwebp-$version"
 bramble_fetch "$work" "libwebp-$version.tar.gz" "$sha256" \
     "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libwebp "$version"
 cd "$work/libwebp-$version"
 bramble_lib_configure --with-pic --enable-libwebpmux --enable-libwebpdemux --disable-libwebpdecoder \

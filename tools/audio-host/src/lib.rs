@@ -18,8 +18,16 @@ pub mod pwmfmt;
 pub mod oss;
 #[path = "../../../src/usb/uac.rs"]
 pub mod uac;
+#[path = "../../../src/sound/fdt.rs"]
+pub mod fdt;
+#[path = "../../../src/sound/bcm2712.rs"]
+pub mod bcm2712;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod oss_tests;
+#[cfg(test)]
+mod uac2_tests;
+#[cfg(test)]
+mod hdmi5_tests;

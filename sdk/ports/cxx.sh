@@ -1,7 +1,10 @@
 bramble_lib_cxx() {
     gcc_usr=${BRAMBLE_GCC:-$dir/../../../build/gcc/out/usr}
-    if [ ! -f "$gcc_usr/include/c++/16.2.0/string" ]; then
-        echo "!! $lib_name compiles against Bramble's libstdc++; run make devtools first ($gcc_usr)" >&2
+    # Bramble's devtools are built for aarch64, so an x86_64 port needs a devtools tree of its own:
+    # the headers and the libgcc for this arch have to sit beside each other under the same prefix.
+    if [ ! -f "$gcc_usr/include/c++/16.2.0/string" ] \
+        || { [ "$PORT_ARCH" != aarch64 ] && [ ! -f "$gcc_usr/lib/gcc/$PORT_HOST/16.2.0/libgcc.a" ]; }; then
+        echo "!! $lib_name compiles against Bramble's libstdc++ for $PORT_ARCH; run make devtools for that arch first ($gcc_usr)" >&2
         exit 1
     fi
     gcc_usr=$(bramble_abs "$gcc_usr")
@@ -10,11 +13,11 @@ bramble_lib_cxx() {
 #!/bin/sh
 link=-pie
 for a in "\$@"; do case "\$a" in -c|-S|-E|-M|-MM) link= ;; esac; done
-inc="-nostdinc++ -isystem $gcc_usr/include/c++/16.2.0 -isystem $gcc_usr/include/c++/16.2.0/aarch64-linux-musl -isystem $gcc_usr/include/c++/16.2.0/backward -isystem $gcc_usr/include"
+inc="-nostdinc++ -isystem $gcc_usr/include/c++/16.2.0 -isystem $gcc_usr/include/c++/16.2.0/$PORT_HOST -isystem $gcc_usr/include/c++/16.2.0/backward -isystem $gcc_usr/include"
 if [ -z "\$link" ]; then
-    exec zig c++ -target aarch64-linux-musl -fPIE \$inc "\$@"
+    exec zig c++ -target $PORT_HOST -fPIE \$inc "\$@"
 fi
-exec zig c++ -target aarch64-linux-musl -fPIE -pie -nostdlib++ \$inc "\$@" $gcc_usr/lib64/libstdc++.a $gcc_usr/lib/gcc/aarch64-linux-musl/16.2.0/libgcc.a
+exec zig c++ -target $PORT_HOST -fPIE -pie -nostdlib++ \$inc "\$@" $gcc_usr/lib64/libstdc++.a $gcc_usr/lib/gcc/$PORT_HOST/16.2.0/libgcc.a
 WRAP
     chmod 755 "$work/cxx/g++"
     CXX=$work/cxx/g++

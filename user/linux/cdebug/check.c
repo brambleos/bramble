@@ -55,7 +55,11 @@ static int regs_of(pid_t pid, struct user_regs_struct *regs)
 static unsigned long pc_of(pid_t pid)
 {
     struct user_regs_struct regs;
+#if defined(__aarch64__)
     return regs_of(pid, &regs) ? regs.pc : 0;
+#else
+    return regs_of(pid, &regs) ? regs.rip : 0;
+#endif
 }
 
 static int code_of(pid_t pid)
@@ -104,7 +108,12 @@ static void seized(void)
     check(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP && st >> 16 == PTRACE_EVENT_STOP, "the interrupt stop is PTRACE_EVENT_STOP");
 
     struct user_regs_struct regs;
+#if defined(__aarch64__)
     check(regs_of(c, &regs) && regs.pc != 0 && regs.sp != 0, "PTRACE_GETREGSET NT_PRSTATUS");
+#else
+    check(regs_of(c, &regs) && regs.rip != 0 && regs.rsp != 0, "PTRACE_GETREGSET NT_PRSTATUS");
+#endif
+#if defined(__aarch64__)
     unsigned char fp[528];
     struct iovec iov = { fp, sizeof fp };
     check(ptrace(PTRACE_GETREGSET, c, NT_FPREGSET, &iov) == 0 && iov.iov_len == sizeof fp, "PTRACE_GETREGSET NT_FPREGSET");
@@ -114,6 +123,17 @@ static void seized(void)
     iov.iov_len = sizeof regs;
     check(ptrace(PTRACE_SETREGSET, c, NT_PRSTATUS, &iov) == 0 && regs_of(c, &regs) && regs.regs[19] == 0x1919, "PTRACE_SETREGSET NT_PRSTATUS");
     regs.regs[19] = x19;
+#else
+    unsigned char fp[2048];
+    struct iovec iov = { fp, sizeof fp };
+    check(ptrace(PTRACE_GETREGSET, c, NT_FPREGSET, &iov) == 0 && iov.iov_len > 0 && iov.iov_len <= sizeof fp, "PTRACE_GETREGSET NT_FPREGSET");
+    unsigned long x12 = regs.r12;
+    regs.r12 = 0x1212;
+    iov.iov_base = &regs;
+    iov.iov_len = sizeof regs;
+    check(ptrace(PTRACE_SETREGSET, c, NT_PRSTATUS, &iov) == 0 && regs_of(c, &regs) && regs.r12 == 0x1212, "PTRACE_SETREGSET NT_PRSTATUS");
+    regs.r12 = x12;
+#endif
     iov.iov_base = &regs;
     iov.iov_len = sizeof regs;
     ptrace(PTRACE_SETREGSET, c, NT_PRSTATUS, &iov);
@@ -133,21 +153,40 @@ static void seized(void)
     check(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP && code_of(c) == TRAP_TRACE && pc_of(c) != before, "PTRACE_SINGLESTEP moves one instruction and stops with TRAP_TRACE");
 
     long text = ptrace(PTRACE_PEEKTEXT, c, (void *)probe, 0);
+#if defined(__aarch64__)
     long brk = (text & ~0xffffffffL) | 0xd4200000L;
+#else
+    // int3 is one byte on x86; only the first byte of the word changes
+    long brk = (text & ~0xffL) | 0xCC;
+#endif
     check(ptrace(PTRACE_POKETEXT, c, (void *)probe, brk) == 0 && ptrace(PTRACE_PEEKTEXT, c, (void *)probe, 0) == brk, "PTRACE_POKETEXT writes into the read-only text");
     long word = ptrace(PTRACE_PEEKDATA, c, (void *)&go, 0);
     check(ptrace(PTRACE_POKEDATA, c, (void *)&go, (word & ~0xffffffffL) | 1) == 0, "PTRACE_POKEDATA");
     ptrace(PTRACE_CONT, c, 0, 0);
     st = wait_for(c);
+#ifndef TRAP_BRKPT
+#define TRAP_BRKPT 0 // the x86 int3 stop has no si_code
+#endif
+#if defined(__aarch64__)
     check(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP && code_of(c) == TRAP_BRKPT && pc_of(c) == (unsigned long)probe, "the planted brk stops with TRAP_BRKPT at the function");
+#else
+    check(WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP && code_of(c) == TRAP_BRKPT && pc_of(c) == (unsigned long)probe, "the planted int3 stops with SIGTRAP at the function");
+#endif
     ptrace(PTRACE_POKETEXT, c, (void *)probe, text);
 
     ptrace(PTRACE_SYSCALL, c, 0, 0);
     st = wait_for(c);
+#if defined(__aarch64__)
     check(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80) && regs_of(c, &regs) && regs.regs[8] == SYS_getpid, "PTRACE_SYSCALL entry stop with PTRACE_O_TRACESYSGOOD");
     ptrace(PTRACE_SYSCALL, c, 0, 0);
     st = wait_for(c);
     check(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80) && regs_of(c, &regs) && regs.regs[0] == (unsigned long)c, "PTRACE_SYSCALL exit stop with the result");
+#else
+    check(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80) && regs_of(c, &regs) && regs.orig_rax == SYS_getpid, "PTRACE_SYSCALL entry stop with PTRACE_O_TRACESYSGOOD");
+    ptrace(PTRACE_SYSCALL, c, 0, 0);
+    st = wait_for(c);
+    check(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80) && regs_of(c, &regs) && regs.rax == (unsigned long)c, "PTRACE_SYSCALL exit stop with the result");
+#endif
 
     ptrace(PTRACE_CONT, c, 0, 0);
     st = next_event(c);
@@ -273,11 +312,15 @@ static void signals(void)
 
     pid_t h = fork();
     if (h == 0) {
+#if defined(__aarch64__)
         __asm__ volatile("brk #0");
+#else
+        __asm__ volatile("int3");
+#endif
         _exit(0);
     }
     st = wait_for(h);
-    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGTRAP && !WCOREDUMP(st), "brk raises SIGTRAP, and no core with RLIMIT_CORE 0");
+    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGTRAP && !WCOREDUMP(st), "the illegal instruction raises SIGTRAP, and no core with RLIMIT_CORE 0");
 }
 
 int main(void)

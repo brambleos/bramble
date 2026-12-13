@@ -15,7 +15,7 @@ rm -rf "$work/opus-$version"
 bramble_fetch "$work" "opus-$version.tar.gz" "$sha256" \
     "https://downloads.xiph.org/releases/opus/opus-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start opus "$version"
 cd "$work/opus-$version"
 bramble_lib_configure --with-pic --disable-doc --disable-extra-programs

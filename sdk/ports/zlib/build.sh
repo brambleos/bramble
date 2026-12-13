@@ -13,6 +13,7 @@ url=https://github.com/madler/zlib/releases/download/v${version}/zlib-${version}
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -21,7 +22,7 @@ inst=$work/libz-$version
 bramble_stamp "$work" zlib "$0" "$inst/lib/libz.a"
 
 bramble_fetch "$work" "zlib-$version.tar.gz" "$sha256" "$url"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 
 # zlib's configure is hand-written rather than autoconf, and its CHOST variable means a tool prefix,
@@ -35,11 +36,11 @@ make -j4 libz.a AR="$AR" ARFLAGS=rcs RANLIB="$RANLIB" >/dev/null
 
 # A libz.a of nothing does not fail here, it fails as undefined symbols in whatever links it next.
 member=$(mktemp -d)
-( cd "$member" && "$AR" x "$src/libz.a" adler32.o && file adler32.o ) | grep -q "ARM aarch64" \
-    || { echo "!! libz.a holds no aarch64 objects" >&2; exit 1; }
+( cd "$member" && "$(bramble_ar "$src/libz.a")" x "$src/libz.a" adler32.o && file adler32.o ) | grep -q "$PORT_FILE_OBJECT" \
+    || { echo "!! libz.a holds no $PORT_ARCH objects" >&2; exit 1; }
 rm -rf "$member"
 mkdir -p "$inst/lib" "$inst/include"
 cp -p "$src/libz.a" "$inst/lib/"
 cp -p "$src/zlib.h" "$src/zconf.h" "$inst/include/"
 echo "$bramble_new_stamp" > "$bramble_stamp_file"
-echo "built static libz $version for aarch64"
+echo "built static libz $version for $PORT_ARCH"

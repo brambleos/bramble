@@ -10,6 +10,7 @@ const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
+const GICD_ISPENDR: usize = 0x200;
 const GICD_ICPENDR: usize = 0x280;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
@@ -29,6 +30,13 @@ const TARGET_CPU0: u32 = 0x0101_0101;
 
 static UART_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 static MAIN_TARGET: AtomicU32 = AtomicU32::new(1);
+static SD_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "pi5")]
+static WIFI_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "pi5")]
+static AUDIO_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+static OWN: [AtomicU32; crate::smp::MAX_CORES] = [const { AtomicU32::new(0) }; crate::smp::MAX_CORES];
+pub const LINES: usize = 1024;
 #[cfg(feature = "pi4")]
 const V3D_IDS: [u32; 1] = [32 + 74];
 #[cfg(feature = "pi5")]
@@ -58,7 +66,10 @@ pub fn init() {
     GICC.write(GICC_CTLR, 1);
 }
 
-pub fn init_core(_core: usize) {
+pub fn init_core(core: usize) {
+    if let Some(own) = OWN.get(core) {
+        own.store(GICD.read(GICD_ITARGETSR) & 0xff, Ordering::Relaxed);
+    }
     GICD.write(GICD_IPRIORITYR + (TIMER_ID as usize & !3), PRIORITY);
     GICD.write(GICD_ISENABLER, 1 << TIMER_ID);
     GICC.write(GICC_PMR, 0xF0);
@@ -70,6 +81,11 @@ pub fn enable(source: Source) {
         Source::Timer => TIMER_ID,
         Source::Uart => UART_ID.load(Ordering::Relaxed),
         Source::Wake => WAKE_ID,
+        Source::Sd => SD_ID.load(Ordering::Relaxed),
+        #[cfg(feature = "pi5")]
+        Source::Wifi => WIFI_ID.load(Ordering::Relaxed),
+        #[cfg(feature = "pi5")]
+        Source::Audio => AUDIO_ID.load(Ordering::Relaxed),
         #[cfg(not(feature = "virt"))]
         Source::V3d => {
             for id in V3D_IDS {
@@ -78,15 +94,72 @@ pub fn enable(source: Source) {
             return;
         }
     } as usize;
-    GICD.write(GICD_ISENABLER + (id / 32) * 4, 1 << (id % 32));
+    if id < 1020 {
+        GICD.write(GICD_ISENABLER + (id / 32) * 4, 1 << (id % 32));
+    }
 }
 
-#[cfg(any(feature = "pi4", feature = "pi5"))]
 pub fn disable(source: Source) {
-    if let Source::V3d = source {
-        for id in V3D_IDS {
-            GICD.write(GICD_ICENABLER + (id as usize / 32) * 4, 1 << (id % 32));
+    match source {
+        #[cfg(not(feature = "virt"))]
+        Source::V3d => {
+            for id in V3D_IDS {
+                GICD.write(GICD_ICENABLER + (id as usize / 32) * 4, 1 << (id % 32));
+            }
         }
+        Source::Sd => {
+            let id = SD_ID.load(Ordering::Relaxed) as usize;
+            if id < 1020 {
+                GICD.write(GICD_ICENABLER + (id / 32) * 4, 1 << (id % 32));
+            }
+        }
+        #[cfg(feature = "pi5")]
+        Source::Wifi => {
+            let id = WIFI_ID.load(Ordering::Relaxed) as usize;
+            if id < 1020 {
+                GICD.write(GICD_ICENABLER + (id / 32) * 4, 1 << (id % 32));
+            }
+        }
+        #[cfg(feature = "pi5")]
+        Source::Audio => {
+            let id = AUDIO_ID.load(Ordering::Relaxed) as usize;
+            if id < 1020 {
+                GICD.write(GICD_ICENABLER + (id / 32) * 4, 1 << (id % 32));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn set_sd_line(id: u32) {
+    SD_ID.store(id, Ordering::Relaxed);
+}
+
+#[cfg(feature = "pi5")]
+pub fn set_wifi_line(id: u32) {
+    WIFI_ID.store(id, Ordering::Relaxed);
+}
+
+#[cfg(feature = "pi5")]
+pub fn route_audio(id: u32, core: usize) -> Option<u32> {
+    if !(32..1020).contains(&id) {
+        return None;
+    }
+    let own = OWN.get(core).map_or(0, |o| o.load(Ordering::Relaxed));
+    let target = if core == 0 || own == 0 { MAIN_TARGET.load(Ordering::Relaxed) } else { own } & 0xff;
+    let word = GICD_ITARGETSR + (id as usize & !3);
+    let shift = 8 * (id % 4);
+    GICD.write(word, (GICD.read(word) & !(0xff << shift)) | target << shift);
+    let cfg = GICD_ICFGR + (id as usize / 16) * 4;
+    GICD.write(cfg, GICD.read(cfg) & !(2 << (2 * (id % 16))));
+    AUDIO_ID.store(id, Ordering::Relaxed);
+    Some(target)
+}
+
+pub fn pending(out: &mut [u32; LINES / 32]) {
+    let lines = (((GICD.read(GICD_TYPER) & 0x1f) as usize + 1) * 32).min(LINES);
+    for (i, w) in out.iter_mut().enumerate() {
+        *w = if i == 0 || i * 32 >= lines { 0 } else { GICD.read(GICD_ISPENDR + i * 4) };
     }
 }
 
@@ -116,10 +189,21 @@ pub fn handle(mut dispatch: impl FnMut(Option<Source>)) {
 
 #[cfg(not(feature = "virt"))]
 fn other(id: u32) -> Option<Source> {
+    if id == SD_ID.load(Ordering::Relaxed) {
+        return Some(Source::Sd);
+    }
+    #[cfg(feature = "pi5")]
+    if id == WIFI_ID.load(Ordering::Relaxed) {
+        return Some(Source::Wifi);
+    }
+    #[cfg(feature = "pi5")]
+    if id == AUDIO_ID.load(Ordering::Relaxed) {
+        return Some(Source::Audio);
+    }
     V3D_IDS.contains(&id).then_some(Source::V3d)
 }
 
 #[cfg(feature = "virt")]
-fn other(_id: u32) -> Option<Source> {
-    None
+fn other(id: u32) -> Option<Source> {
+    (id == SD_ID.load(Ordering::Relaxed)).then_some(Source::Sd)
 }

@@ -96,7 +96,10 @@ fn report(out: &mut String) {
     out.push_str(&format!("volume {}%{}\n", percent(s.volume), if s.muted { ", muted" } else { "" }));
     match outputs.iter().find(|o| Some(o.id) == active) {
         Some(o) => out.push_str(&format!("output {} ({}, {} Hz){}\n", o.name, o.key, o.rate, if s.output.is_empty() { ", chosen automatically" } else { "" })),
-        None => out.push_str("output none: sound is mixed and dropped\n"),
+        None => out.push_str(&format!("output none: sound is mixed and dropped. {} {}\n", sound::why_none(), sound::PLUG_IN)),
+    }
+    for d in sound::declined() {
+        out.push_str(&format!("  {d}\n"));
     }
     for o in &outputs {
         out.push_str(&format!("  {} {:<24} {:<20} {} Hz\n", if Some(o.id) == active { '*' } else { ' ' }, o.name, o.key, o.rate));
@@ -155,6 +158,124 @@ fn test_tone(ctx: &mut Ctx, args: &[&str]) -> i32 {
         Ok(()) => ctx.end(0),
         Err(code) => ctx.end(code),
     }
+}
+
+#[cfg(feature = "pi5")]
+fn hdmi_test(ctx: &mut Ctx, args: &[&str], out: &mut Out) -> i32 {
+    use crate::sound::hdmi5;
+    let rate = match args {
+        [] => None,
+        [r] => match r.parse::<u32>() {
+            Ok(v @ (44_100 | 48_000)) => Some(v),
+            _ => {
+                usage_error("sound", "test hdmi takes [44100|48000]");
+                return 1;
+            }
+        },
+        _ => {
+            usage_error("sound", "test hdmi takes [44100|48000]");
+            return 1;
+        }
+    };
+    let Some(id) = hdmi5::output() else {
+        println!("sound: HDMI audio is off: {}", hdmi5::why());
+        return 1;
+    };
+    let restore = match rate {
+        Some(r) => match hdmi5::set_rate(r) {
+            Ok(old) => (old != r).then_some(old),
+            Err(e) => {
+                println!("sound: HDMI could not switch to {r} Hz: {e}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    sound::pin(Some(id));
+    let before = hdmi5::counters().unwrap_or_default();
+    let served = crate::smp::served(before.core);
+    println!("sound: playing 440 Hz for 2 s on {}", hdmi5::describe().unwrap_or_default());
+    let samples = synth::tone(440.0, 2.0, sound::MIX_RATE, 0.5);
+    let mut positions: Vec<usize> = Vec::new();
+    let code = match sound::open(sound::MIX_RATE, 2) {
+        None => {
+            println!("sound: too many sounds are playing");
+            1
+        }
+        Some(sid) => {
+            let mut at = 0;
+            let mut code = 0;
+            let deadline = timer::now() + timer::us_to_ticks(4_000_000);
+            loop {
+                if at < samples.len() {
+                    match sound::write_samples(sid, &samples[at..]) {
+                        Some(n) => at += n,
+                        None => at = samples.len(),
+                    }
+                    if at >= samples.len() {
+                        sound::close(sid, true);
+                    }
+                }
+                if let Some(p) = hdmi5::position()
+                    && positions.len() < 64
+                {
+                    positions.push(p);
+                }
+                if at >= samples.len() && !sound::playing(sid) {
+                    break;
+                }
+                if timer::now() > deadline {
+                    sound::close(sid, false);
+                    println!("sound: the tone did not finish within 4 s; the mixer is not being drained");
+                    code = 1;
+                    break;
+                }
+                if wait(ctx, 100_000) {
+                    sound::close(sid, false);
+                    code = 130;
+                    break;
+                }
+            }
+            code
+        }
+    };
+    wait(ctx, 100_000);
+    sound::pin(None);
+    let after = hdmi5::counters().unwrap_or_default();
+    let mut distinct = positions.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let shown: Vec<String> = positions.iter().take(12).map(|p| format!("{p}")).collect();
+    let text = format!(
+        "periods refilled {} (mixed {}), DMA interrupts {} on core {} ({} picked up after an app slice or while parked, the rest while idle), MAI underruns {}, MAI overflows {}, MAI late {}, DMA errors {}, DMA starts {}\nDMA read position (bytes into the ring) moved through {} distinct values: {}\n{}",
+        after.periods - before.periods,
+        after.mixed - before.mixed,
+        after.irqs - before.irqs,
+        after.last_core,
+        crate::smp::served(before.core).saturating_sub(served),
+        after.underruns - before.underruns,
+        after.overflows - before.overflows,
+        after.late - before.late,
+        after.dma_errors - before.dma_errors,
+        after.starts - before.starts,
+        distinct.len(),
+        shown.join(" "),
+        hdmi5::status()
+    );
+    ctx.emit(out, text.as_bytes());
+    if let Some(old) = restore
+        && let Err(e) = hdmi5::set_rate(old)
+    {
+        println!("sound: HDMI could not go back to {old} Hz: {e}");
+    }
+    let ok = code == 0 && after.irqs > before.irqs && distinct.len() > 1;
+    ctx.end(if code != 0 { code } else if ok { 0 } else { 1 })
+}
+
+#[cfg(not(feature = "pi5"))]
+fn hdmi_test(_: &mut Ctx, _: &[&str], _: &mut Out) -> i32 {
+    println!("sound: 'sound test hdmi' checks the Raspberry Pi 5's own HDMI audio driver; this board plays HDMI through the firmware");
+    1
 }
 
 pub fn command(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
@@ -241,6 +362,7 @@ pub fn command(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) 
             println!("sound: startup sound {v}");
             0
         }
+        ["test", "hdmi", rest @ ..] => hdmi_test(ctx, rest, out),
         ["test", rest @ ..] => test_tone(ctx, rest),
         _ => {
             usage_error("sound", "unknown request");

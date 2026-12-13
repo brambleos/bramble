@@ -15,7 +15,7 @@ rm -rf "$work/libvorbis-$version"
 bramble_fetch "$work" "libvorbis-$version.tar.xz" "$sha256" \
     "https://downloads.xiph.org/releases/vorbis/libvorbis-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libvorbis "$version" libogg
 cd "$work/libvorbis-$version"
 bramble_lib_configure --with-pic --disable-docs --disable-examples --disable-oggtest

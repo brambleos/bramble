@@ -6,7 +6,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 pub use crate::ramfs::{Error, ROOT};
 use crate::fs::part::{self, PartKind};
@@ -17,7 +18,15 @@ use crate::{block, clock, notify, println, ramfs, timer};
 
 pub type Id = usize;
 
+mod grow;
+mod layers;
+pub mod names;
 mod overlay;
+mod packs;
+
+pub use layers::usage as layers;
+pub use names::{Attrs, Entry};
+pub use packs::{PACKS, Packed, packed};
 
 const VOL_SHIFT: u32 = 40;
 const LOCAL: usize = (1 << VOL_SHIFT) - 1;
@@ -27,8 +36,14 @@ const MAX_HOPS: usize = 40;
 const COPY_CHUNK: usize = 1 << 20;
 const CHECK_BUDGET_US: u64 = 2_000;
 const SYNC_AFTER_US: u64 = 5_000_000;
+const SOON_US: u64 = 1_000_000;
+const GROUP_US: u64 = 2_000;
 const FLUSH_EVERY_US: u64 = 1_000_000;
 const FLUSH_PAGES: usize = 64;
+const WRITE_ROOM: u64 = 64 << 20;
+const QUICK_ROOM_PAGES: u64 = 256;
+const QUICK_WINDOW_PAGES: u64 = 256;
+pub const SYNC_PATIENCE_US: u64 = 2_000_000;
 const MAX_SAVED: u64 = 1 << 20;
 pub const VOLUMES: &str = "/Volumes";
 pub const SYSTEM_DIR: &str = "bramble";
@@ -84,17 +99,31 @@ impl Node {
     }
 
     pub fn allows(&self, uid: u32, gid: u32, bit: u16) -> bool {
-        if uid == 0 {
-            return bit != 1 || self.is_dir() || self.mode & 0o111 != 0;
-        }
-        let shift = if self.uid == uid {
-            6
-        } else if self.gid == gid {
-            3
-        } else {
-            0
-        };
-        (self.mode >> shift) & bit != 0
+        permits(self.is_dir(), self.mode, (self.uid, self.gid), (uid, gid, &[]), bit)
+    }
+
+    pub fn allows_in(&self, uid: u32, gid: u32, groups: &[u32], bit: u16) -> bool {
+        permits(self.is_dir(), self.mode, (self.uid, self.gid), (uid, gid, groups), bit)
+    }
+}
+
+fn permits(dir: bool, mode: u16, (owner, group): (u32, u32), (uid, gid, groups): (u32, u32, &[u32]), bit: u16) -> bool {
+    if uid == 0 {
+        return bit != 1 || dir || mode & 0o111 != 0;
+    }
+    let shift = if owner == uid {
+        6
+    } else if group == gid || groups.contains(&group) {
+        3
+    } else {
+        0
+    };
+    (mode >> shift) & bit != 0
+}
+
+impl Attrs {
+    pub fn allows_in(&self, uid: u32, gid: u32, groups: &[u32], bit: u16) -> bool {
+        permits(self.kind == Kind::Dir, self.mode, (self.uid, self.gid), (uid, gid, groups), bit)
     }
 }
 
@@ -177,6 +206,30 @@ impl FileSystem for Sub {
     fn health(&self) -> Option<String> {
         self.fs.take().and_then(|f| f.health())
     }
+    fn block_map(&mut self, ino: Ino, offset: u64, len: usize) -> Option<fs::Map> {
+        self.fs.take()?.block_map(ino, offset, len)
+    }
+    fn verify(&mut self, ino: Ino, offset: u64, data: &[u8]) -> bool {
+        self.fs.take().is_some_and(|mut f| f.verify(ino, offset, data))
+    }
+    fn queued(&mut self) -> Option<u64> {
+        self.fs.take()?.queued()
+    }
+    fn settled(&mut self, ino: Ino) -> Result<bool, Error> {
+        self.fs.take().map_or(Ok(false), |mut f| f.settled(ino))
+    }
+    fn ticket(&mut self, ino: Ino) -> Option<u64> {
+        self.fs.take()?.ticket(ino)
+    }
+    fn room(&mut self) -> Option<usize> {
+        self.fs.take()?.room()
+    }
+    fn durable(&mut self) -> Result<u64, Error> {
+        self.fs.take().ok_or(Error::Busy)?.durable()
+    }
+    fn start_sync(&mut self) -> Result<fs::Started, Error> {
+        self.fs.take().map_or(Ok(fs::Started::Later), |mut f| f.start_sync())
+    }
     fn extents(&mut self, ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
         self.fs.take().ok_or(Error::Busy)?.extents(ino)
     }
@@ -204,6 +257,7 @@ struct System {
     info: block::Info,
     label: String,
     bound: Vec<&'static str>,
+    subs: Vec<usize>,
     block: u32,
     read_only: bool,
 }
@@ -394,10 +448,14 @@ fn open_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
         let _ = fat.remove(dir, STORE_NEW);
         let _ = fat.sync();
     }
+    let mut made = false;
     let ino = match fat.lookup(dir, STORE) {
         Ok(ino) => ino,
         Err(Error::NotFound) if !read_only => match make_store(fat, dir, homes, dev, device) {
-            Ok(ino) => ino,
+            Ok(ino) => {
+                made = true;
+                ino
+            }
             Err(e) => {
                 println!("mount: {device}: no store could be made ({}), so only home folders are kept on the card", e.text());
                 return None;
@@ -408,7 +466,12 @@ fn open_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
             return None;
         }
     };
-    let opened = fat.extents(ino).and_then(|ext| fs::bfs::Dev::new(dev.clone(), &ext)).and_then(|d| fs::bfs::mount(d, read_only));
+    let opened = fat.extents(ino).and_then(|ext| fs::bfs::Dev::new(dev.clone(), &ext)).and_then(|d| fs::bfs::Bfs::open(d, read_only));
+    let opened = match opened {
+        Ok(f) if !read_only && !made => grow::grow(fat, ino, dev, device, f),
+        Ok(f) => Ok(Box::new(f) as Box<dyn FileSystem>),
+        Err(e) => Err(e),
+    };
     match opened {
         Ok(f) => Some(f),
         Err(e) => {
@@ -455,6 +518,15 @@ struct Mount {
     made: bool,
     fstype: Option<&'static str>,
     dirty: Option<u64>,
+    soon: Option<u64>,
+    want: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Synced {
+    Done(Result<(), Error>),
+    Wait(u64),
+    Ticket(u64, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -489,6 +561,7 @@ impl Mount {
     }
 
     fn forget(&mut self, id: Id) {
+        names::forget_dir(id);
         if let Some(slot) = self.dents.get_mut(id & LOCAL)
             && let Some(d) = slot.take()
         {
@@ -504,8 +577,12 @@ impl Mount {
         Ok(())
     }
 
-    fn sync(&mut self) -> Result<(), Error> {
-        if self.union { Ok(()) } else { self.fs.sync() }
+    fn later(&mut self) -> Result<(), Error> {
+        if !self.union {
+            let due = timer::now() + timer::us_to_ticks(SOON_US);
+            self.soon = Some(self.soon.map_or(due, |s| s.min(due)));
+        }
+        Ok(())
     }
 
     fn move_aside(&mut self, id: Id, dir: Ino, name: &str) -> Result<(), Error> {
@@ -520,6 +597,8 @@ impl Mount {
         self.fs.rename(dir, name, hide, &to)?;
         let at = self.register(hide, self.root(), HIDDEN);
         self.register(ino, at, &to);
+        names::forget_name(self.root(), HIDDEN);
+        names::forget_dir(at);
         Ok(())
     }
 
@@ -535,6 +614,8 @@ impl Mount {
 
     fn sync_now(&mut self) -> Result<(), Error> {
         self.dirty = None;
+        self.soon = None;
+        self.want = false;
         self.fs.sync()
     }
 }
@@ -554,6 +635,8 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 static NEXT_FLUSH: AtomicU64 = AtomicU64::new(0);
 static HELD: SpinLock<BTreeMap<Id, (u32, Option<Gone>)>> = SpinLock::new(BTreeMap::new());
 static DROPS: SpinLock<Vec<(Id, Gone)>> = SpinLock::new(Vec::new());
+static REMOTE: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
+static NAMED: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Gone {
@@ -586,9 +669,151 @@ pub fn release(id: Id) {
         }
     };
     if let Some(g) = gone {
+        names::forget_attrs(id);
         DROPS.lock().push((id, g));
         with(|v| v.drop_orphans());
     }
+}
+
+static FSYNCS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+static WPARTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+fn wpart(i: usize, since: u64) -> u64 {
+    let now = timer::now();
+    WPARTS[i].fetch_add(1, Ordering::Relaxed);
+    WPARTS[i + 1].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
+static LOOK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static APPLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn applied() -> [u64; 3] {
+    [APPLY[0].load(Ordering::Relaxed), APPLY[1].load(Ordering::Relaxed), timer::ticks_to_us(APPLY[2].load(Ordering::Relaxed))]
+}
+static UNCACHED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn uncached(i: usize) -> Option<Result<(), Error>> {
+    UNCACHED[i].fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+pub fn uncached_whys() -> [u64; 6] {
+    UNCACHED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+pub fn write_lookup() -> [u64; 5] {
+    [LOOK[0].load(Ordering::Relaxed), timer::ticks_to_us(LOOK[1].load(Ordering::Relaxed)), timer::ticks_to_us(LOOK[2].load(Ordering::Relaxed)), LOOK[3].load(Ordering::Relaxed), timer::ticks_to_us(LOOK[4].load(Ordering::Relaxed))]
+}
+
+struct Timed<'a>(&'a AtomicU64, u64);
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(timer::now().saturating_sub(self.1), Ordering::Relaxed);
+    }
+}
+
+pub fn write_parts() -> [u64; 11] {
+    core::array::from_fn(|i| if i % 2 == 1 && i < 10 { timer::ticks_to_us(WPARTS[i].load(Ordering::Relaxed)) } else { WPARTS[i].load(Ordering::Relaxed) })
+}
+static TIMED: AtomicU64 = AtomicU64::new(0);
+static PPARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static SHARE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PARKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+static DIRECTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static FLUSHING: AtomicUsize = AtomicUsize::new(7);
+
+struct Flushing(usize);
+
+impl Flushing {
+    fn at(k: usize) -> Flushing {
+        Flushing(FLUSHING.swap(k, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Flushing {
+    fn drop(&mut self) {
+        FLUSHING.store(self.0, Ordering::Relaxed);
+    }
+}
+
+pub fn direct_whys() -> [u64; 8] {
+    core::array::from_fn(|i| DIRECTS[i].load(Ordering::Relaxed))
+}
+
+pub fn queue_parks() -> [u64; 3] {
+    core::array::from_fn(|i| PARKS[i].load(Ordering::Relaxed))
+}
+
+fn park(i: usize) {
+    PARKS[i].fetch_add(1, Ordering::Relaxed);
+    task::pagein::retry_soon();
+}
+
+pub fn device_share() -> [u64; 3] {
+    core::array::from_fn(|i| timer::ticks_to_us(SHARE[i].load(Ordering::Relaxed)))
+}
+
+fn ppart(i: usize, since: u64) -> u64 {
+    let now = timer::now();
+    PPARTS[i].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
+pub fn poll_parts() -> [u64; 8] {
+    core::array::from_fn(|i| timer::ticks_to_us(PPARTS[i].load(Ordering::Relaxed)))
+}
+
+pub fn timed_commits() -> u64 {
+    TIMED.load(Ordering::Relaxed)
+}
+
+fn fsync_part(i: usize, since: u64) -> u64 {
+    let now = timer::now();
+    FSYNCS[i].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
+pub fn fsync_parts() -> [u64; 8] {
+    core::array::from_fn(|i| match i {
+        2 | 3 => timer::ticks_to_us(FSYNCS[i].load(Ordering::Relaxed)),
+        7 => GROUPS.load(Ordering::Relaxed),
+        _ => FSYNCS[i].load(Ordering::Relaxed),
+    })
+}
+
+pub fn local(id: Id) -> bool {
+    vol_of(id) == 0 || cacheable(id)
+}
+
+pub fn layered(id: Id) -> bool {
+    vol_of(id) != 0 && layers::active(vol_of(id))
+}
+
+pub fn cacheable(id: Id) -> bool {
+    let vol = vol_of(id);
+    vol != 0 && !REMOTE.lock().contains(&vol) && !layers::retired(vol)
+}
+
+fn stale(e: Error, id: Id) {
+    names::clear();
+    if e != Error::ReadOnly {
+        task::forget_files(|f| f == id);
+    }
+}
+
+fn named_kind(kind: &str) -> bool {
+    matches!(kind, "bramblefs" | "cpio" | "pkg")
+}
+
+fn forget_vol(vol: usize) {
+    REMOTE.lock().retain(|&v| v != vol);
+    NAMED.lock().retain(|&v| v != vol);
+    names::clear();
+    task::forget_files(|f| vol_of(f) == vol);
 }
 
 fn held(id: Id) -> bool {
@@ -603,15 +828,63 @@ fn orphaned(id: Id, how: Gone) {
     if let Some(h) = HELD.lock().get_mut(&id) {
         h.1 = Some(how);
     }
+    names::forget_attrs(id);
 }
 
 pub fn take_pulled() -> Vec<String> {
     core::mem::take(&mut *PULLED.lock())
 }
 
+static HOLDER: AtomicPtr<Location<'static>> = AtomicPtr::new(core::ptr::null_mut());
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static MISSED: AtomicBool = AtomicBool::new(false);
+static BUSY_SAID: AtomicU64 = AtomicU64::new(0);
+const BUSY_SAY_US: u64 = 1_000_000;
+
+#[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Vfs) -> R) -> Option<R> {
-    let mut guard = VFS.take()?;
-    Some(f(&mut guard))
+    let at = Location::caller();
+    let Some(mut guard) = VFS.take() else {
+        busy(at);
+        return None;
+    };
+    let outer = HOLDER.swap(at as *const Location<'static> as *mut Location<'static>, Ordering::Relaxed);
+    let r = f(&mut guard);
+    HOLDER.store(outer, Ordering::Relaxed);
+    Some(r)
+}
+
+pub fn missed() -> bool {
+    MISSED.swap(false, Ordering::Relaxed)
+}
+
+pub fn taken() -> bool {
+    VFS.take().is_none()
+}
+
+fn busy(at: &'static Location<'static>) {
+    if crate::smp::core_id() == 0 {
+        MISSED.store(true, Ordering::Relaxed);
+    }
+    let n = BUSY.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = timer::now().max(1);
+    let last = BUSY_SAID.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < timer::us_to_ticks(BUSY_SAY_US) {
+        return;
+    }
+    BUSY_SAID.store(now, Ordering::Relaxed);
+    let holder = HOLDER.load(Ordering::Relaxed);
+    let core = crate::smp::core_id();
+    if holder.is_null() {
+        println!("vfs: {at} found the file system in use on core {core} ({n} so far)");
+    } else {
+        let by: &'static Location<'static> = unsafe { &*holder };
+        println!("vfs: {at} found the file system in use by {by} on core {core} ({n} so far)");
+    }
+}
+
+pub fn busy_count() -> u64 {
+    BUSY.load(Ordering::Relaxed)
 }
 
 pub fn generation() -> u64 {
@@ -637,7 +910,7 @@ fn cached(id: Id) -> Option<alloc::rc::Rc<Object>> {
     task::cached(inode(id))
 }
 
-fn from_ramfs(entry: &ramfs::Node, n: &ramfs::Node) -> Node {
+fn ramfs_kind(n: &ramfs::Node) -> (Kind, u32) {
     let kind = match n.kind {
         ramfs::Kind::Dir(_) => Kind::Dir,
         ramfs::Kind::File(_) | ramfs::Kind::Static(_) | ramfs::Kind::Hard(_) => Kind::File,
@@ -647,6 +920,11 @@ fn from_ramfs(entry: &ramfs::Node, n: &ramfs::Node) -> Node {
         ramfs::Kind::Socket => Kind::Socket,
     };
     let nlink = if kind == Kind::Dir { 2 } else if n.orphan { n.links } else { n.links.max(1) };
+    (kind, nlink)
+}
+
+fn from_ramfs(entry: &ramfs::Node, n: &ramfs::Node) -> Node {
+    let (kind, nlink) = ramfs_kind(n);
     Node { name: entry.name.clone(), parent: entry.parent, kind, mode: n.mode, uid: n.uid, gid: n.gid, mtime: n.mtime, len: n.size() as u64, nlink }
 }
 
@@ -655,6 +933,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Vfs {
+    fn queue_pages(&self, id: Id) -> Option<usize> {
+        if vol_of(id) == 0 {
+            return None;
+        }
+        self.on(id, |m| Ok(m.fs.room())).ok().flatten().map(|r| r * task::JOB_PAGES)
+    }
+
     fn on<R>(&self, id: Id, f: impl FnOnce(&mut Mount) -> Result<R, Error>) -> Result<R, Error> {
         let vol = vol_of(id);
         let mut mounts = self.mounts.borrow_mut();
@@ -727,13 +1012,110 @@ impl Vfs {
             return ramfs::with(|fs| fs.node(id).map(|n| from_ramfs(n, fs.node(fs.real(id)).unwrap_or(n)))).flatten();
         }
         let parent = self.parent_of(id).ok()?;
+        let name = self.on(id, |m| Ok(if id & LOCAL == 0 { m.name.clone() } else { m.dent(id)?.name.clone() })).ok()?;
+        let a = self.attrs(id)?;
+        Some(Node { name, parent, kind: a.kind, mode: a.mode, uid: a.uid, gid: a.gid, mtime: a.mtime, len: a.size, nlink: a.nlink })
+    }
+
+    pub fn apply_touched(&self) {
+        if !task::touched_any() {
+            return;
+        }
+        let began = timer::now();
+        let ids = task::take_touched();
+        APPLY[0].fetch_add(1, Ordering::Relaxed);
+        APPLY[1].fetch_add(ids.len() as u64, Ordering::Relaxed);
+        let _t = Timed(&APPLY[2], began);
+        for id in ids {
+            let Some(p) = task::file_pages(id) else { continue };
+            let (when, grown) = p.take_touch();
+            if when == 0 && grown.is_none() {
+                continue;
+            }
+            names::forget_attrs(id);
+            let room = self.on(id, |m| {
+                m.writable()?;
+                let ino = self.ino(m, id)?;
+                if let Some(size) = grown
+                    && m.fs.meta(ino)?.size < size
+                {
+                    m.fs.truncate(ino, size)?;
+                }
+                if when != 0 {
+                    m.fs.set_mtime(ino, when)?;
+                }
+                Ok(m.fs.usage()?.1)
+            });
+            if let Ok(room) = room
+                && room >= 2 * WRITE_ROOM
+            {
+                p.top_up(((room - 2 * WRITE_ROOM) / task::PAGE).min(QUICK_ROOM_PAGES));
+            }
+            if grown.is_some()
+                && let Some(o) = cached(id)
+            {
+                o.grant_window(QUICK_WINDOW_PAGES);
+            }
+        }
+    }
+
+    pub fn attrs(&self, id: Id) -> Option<Attrs> {
+        self.apply_touched();
+        if let Some(a) = names::attrs(id) {
+            return Some(a);
+        }
+        let stamp = names::stamp();
+        let a = self.fresh_attrs(id)?;
+        if self.names_ok(id) && (vol_of(id) != 0 || inode(id) == id) && !task::touched_any() {
+            names::put_attrs(stamp, a);
+        }
+        Some(a)
+    }
+
+    fn aliases(&self, dir: Id) -> [Option<Id>; 2] {
+        let sr = self.store_root();
+        let also = if dir == ROOT { sr } else if sr == Some(dir) { Some(ROOT) } else { None };
+        [Some(dir), also]
+    }
+
+    fn named(&self, dir: Id, name: &str) -> names::Named {
+        names::Named::new(self.aliases(dir), name)
+    }
+
+    fn after_names(&self, dir: Id, name: &str) {
+        if name == HIDDEN {
+            return;
+        }
+        for d in self.aliases(dir).into_iter().flatten().filter(|&d| self.names_ok(d)) {
+            let _ = self.attrs(d);
+            if let Ok(id) = self.lookup(d, name) {
+                let _ = self.attrs(id);
+            }
+        }
+    }
+
+    fn named_at(&self, id: Id) -> Option<(Id, String)> {
+        self.names_ok(id).then(|| self.node(id).map(|n| (n.parent, n.name))).flatten()
+    }
+
+    fn names_ok(&self, id: Id) -> bool {
+        let vol = vol_of(id);
+        vol == 0 || NAMED.lock().contains(&vol)
+    }
+
+    fn fresh_attrs(&self, id: Id) -> Option<Attrs> {
+        let crosses = (vol_of(id) != 0 && id & LOCAL == 0) || self.binds.borrow().iter().any(|b| b.1 == id);
+        if vol_of(id) == 0 {
+            return ramfs::with(|fs| {
+                let e = fs.node(id)?;
+                let n = fs.node(fs.real(id)).unwrap_or(e);
+                let (kind, nlink) = ramfs_kind(n);
+                Some(Attrs { id, kind, mode: n.mode, uid: n.uid, gid: n.gid, nlink, size: n.size() as u64, mtime: n.mtime, ctime: n.mtime, crosses })
+            })
+            .flatten();
+        }
         self.on(id, |m| {
-            let (ino, name) = if id & LOCAL == 0 {
-                (m.fs.root(), m.name.clone())
-            } else {
-                let d = m.dent(id)?;
-                (d.ino, d.name.clone())
-            };
+            let ino = self.ino(m, id)?;
             let meta = m.fs.meta(ino)?;
             let ro = m.read_only || m.fs.read_only() || meta.read_only;
             let mode = match (meta.dir, ro) {
@@ -756,7 +1138,8 @@ impl Vfs {
                 _ => Kind::File,
             };
             let nlink = if gone(id) { 0 } else { meta.posix.map_or(if meta.dir { 2 } else { 1 }, |p| p.nlink.max(1)) };
-            Ok(Node { name, parent, kind, mode, uid, gid, mtime: meta.mtime, len: meta.size, nlink })
+            let ctime = meta.posix.map_or(meta.mtime, |p| p.ctime_ns / 1_000_000_000);
+            Ok(Attrs { id, kind, mode, uid, gid, nlink, size: meta.size, mtime: meta.mtime, ctime, crosses })
         })
         .ok()
     }
@@ -794,14 +1177,32 @@ impl Vfs {
     }
 
     pub fn lookup(&self, dir: Id, name: &str) -> Result<Id, Error> {
-        let found = self.lookup_raw(dir, name)?;
-        Ok(if matches!(name, "" | "." | "..") { found } else { self.translate(found) })
+        if matches!(name, "" | "." | "..") {
+            return self.lookup_raw(dir, name);
+        }
+        let keep = self.names_ok(dir) && name != HIDDEN;
+        if keep && let Some(hit) = names::find(dir, name) {
+            if let Some(id) = hit {
+                self.refresh(dir, name, id, self.attrs(id));
+            }
+            return hit.ok_or(Error::NotFound);
+        }
+        let stamp = names::stamp();
+        let r = self.lookup_raw(dir, name).map(|found| self.translate(found));
+        if keep {
+            match r {
+                Ok(id) => names::put_name(stamp, dir, name, Some(id)),
+                Err(Error::NotFound) => names::put_name(stamp, dir, name, None),
+                Err(_) => {}
+            }
+        }
+        r
     }
 
     fn lookup_raw(&self, dir: Id, name: &str) -> Result<Id, Error> {
         match name {
             "" | "." => {
-                if self.node(dir).ok_or(Error::NotFound)?.is_dir() {
+                if self.attrs(dir).ok_or(Error::NotFound)?.kind == Kind::Dir {
                     return Ok(dir);
                 }
                 return Err(Error::NotDirectory);
@@ -836,25 +1237,62 @@ impl Vfs {
         self.walk(cwd, path, path.ends_with('/'))
     }
 
-    pub fn resolve_under(&self, top: Id, cwd: Id, path: &str, follow: bool) -> Result<Id, Error> {
-        self.walk_in(Some(top), cwd, path, follow || path.ends_with('/'))
+    pub fn resolve_as(&self, who: (u32, u32, &[u32]), top: Option<Id>, cwd: Id, path: &str, follow: bool) -> Result<Id, Error> {
+        self.walk_in(top, cwd, path, follow || path.ends_with('/'), Some(who).filter(|w| w.0 != 0))
     }
 
     fn walk(&self, cwd: Id, path: &str, follow_last: bool) -> Result<Id, Error> {
-        self.walk_in(None, cwd, path, follow_last)
+        self.walk_in(None, cwd, path, follow_last, None)
     }
 
-    fn walk_in(&self, top: Option<Id>, cwd: Id, path: &str, follow_last: bool) -> Result<Id, Error> {
+    fn refresh(&self, dir: Id, name: &str, id: Id, a: Option<Attrs>) {
+        if vol_of(id) == 0 || id & LOCAL == 0 || a.is_none_or(|a| a.nlink <= 1 || a.crosses) {
+            return;
+        }
+        let _ = self.on(id, |m| {
+            if let Some(Some(d)) = m.dents.get_mut(id & LOCAL)
+                && (d.parent != dir || d.name != name)
+            {
+                d.parent = dir;
+                d.name = name.to_string();
+            }
+            Ok(())
+        });
+    }
+
+    fn lookup_attrs(&self, dir: Id, name: &str) -> Result<(Id, Option<Attrs>), Error> {
+        if !matches!(name, "" | "." | "..") && name != HIDDEN && self.names_ok(dir) {
+            match names::lookup(dir, name) {
+                Some(Entry::Found(a)) => {
+                    self.refresh(dir, name, a.id, Some(a));
+                    return Ok((a.id, Some(a)));
+                }
+                Some(Entry::Missing) => return Err(Error::NotFound),
+                None => {}
+            }
+        }
+        self.lookup(dir, name).map(|id| (id, None))
+    }
+
+    fn walk_in(&self, top: Option<Id>, cwd: Id, path: &str, follow_last: bool, who: Option<(u32, u32, &[u32])>) -> Result<Id, Error> {
         let root = top.unwrap_or(ROOT);
         let mut at = if path.starts_with('/') { root } else { cwd };
         let mut todo: Vec<String> = path.split('/').filter(|p| !p.is_empty()).rev().map(String::from).collect();
         let mut hops = 0;
+        let mut here = None;
         while let Some(part) = todo.pop() {
             if part == ".." && top == Some(at) {
                 continue;
             }
-            let next = self.lookup(at, &part)?;
-            if (follow_last || !todo.is_empty()) && self.is_link(next) {
+            if let Some((uid, gid, groups)) = who
+                && let Some(a) = here.or_else(|| self.attrs(at))
+                && a.kind == Kind::Dir
+                && !a.allows_in(uid, gid, groups, 1)
+            {
+                return Err(Error::Permission);
+            }
+            let (next, known) = self.lookup_attrs(at, &part)?;
+            if (follow_last || !todo.is_empty()) && known.map_or_else(|| self.is_link(next), |a| a.kind == Kind::Link) {
                 hops += 1;
                 if hops > MAX_HOPS {
                     return Err(Error::Loop);
@@ -862,23 +1300,22 @@ impl Vfs {
                 let target = self.readlink(next)?;
                 if target.starts_with('/') {
                     at = root;
+                    here = None;
                 }
                 todo.extend(target.split('/').filter(|p| !p.is_empty()).rev().map(String::from));
                 continue;
             }
             at = next;
+            here = known;
         }
-        if path.ends_with('/') && !self.node(at).is_some_and(|n| n.is_dir()) {
+        if path.ends_with('/') && !self.attrs(at).is_some_and(|a| a.kind == Kind::Dir) {
             return Err(Error::NotDirectory);
         }
         Ok(at)
     }
 
     pub fn is_link(&self, id: Id) -> bool {
-        if vol_of(id) == 0 {
-            return ramfs::with(|fs| fs.node(fs.real(id)).is_some_and(|n| matches!(n.kind, ramfs::Kind::Link(_)))).unwrap_or(false);
-        }
-        id & LOCAL != 0 && self.on(id, |m| Ok(m.fs.meta(m.dent(id)?.ino)?.posix.is_some_and(|p| p.mode & fs::S_IFMT == fs::S_IFLNK))).unwrap_or(false)
+        self.attrs(id).is_some_and(|a| a.kind == Kind::Link)
     }
 
     pub fn readlink(&self, id: Id) -> Result<String, Error> {
@@ -896,6 +1333,7 @@ impl Vfs {
     }
 
     fn symlink_quiet(&self, parent: Id, name: &str, target: &str, uid: u32, gid: u32) -> Result<Id, Error> {
+        let _named = self.named(parent, name);
         if target.is_empty() || target.len() > ramfs::LINK_MAX {
             return Err(Error::InvalidName);
         }
@@ -916,7 +1354,7 @@ impl Vfs {
             let ino = self.ino(m, parent)?;
             let made = m.fs.symlink(ino, name, target, uid, gid)?;
             let id = m.register(made, parent, name);
-            m.sync()?;
+            m.later()?;
             Ok(id)
         })
     }
@@ -930,6 +1368,8 @@ impl Vfs {
     }
 
     fn link_quiet(&self, id: Id, parent: Id, name: &str) -> Result<Id, Error> {
+        let _named = self.named(parent, name);
+        let _stale = names::Stale(id);
         if !valid_name(name) {
             return Err(Error::InvalidName);
         }
@@ -955,7 +1395,7 @@ impl Vfs {
             let ino = self.ino(m, id)?;
             let dir = if store { m.fs.root() } else { self.ino(m, parent)? };
             m.fs.link(ino, dir, name)?;
-            m.sync()?;
+            m.later()?;
             Ok(())
         })?;
         Ok(id)
@@ -1005,6 +1445,7 @@ impl Vfs {
     }
 
     fn create_quiet(&self, parent: Id, name: &str, dir: bool, uid: u32, gid: u32) -> Result<Id, Error> {
+        let _named = self.named(parent, name);
         let store = parent == ROOT && self.store.get().is_some();
         if vol_of(parent) == 0 && !store {
             self.free_below(parent, name)?;
@@ -1023,7 +1464,7 @@ impl Vfs {
             let mode = if dir { fs::S_IFDIR | 0o755 } else { fs::S_IFREG | 0o644 };
             let made = m.fs.create_node(ino, name, mode, uid, gid)?;
             let id = m.register(made, parent, name);
-            m.sync()?;
+            m.later()?;
             Ok(id)
         })
     }
@@ -1033,6 +1474,7 @@ impl Vfs {
     }
 
     fn mknod_quiet(&self, parent: Id, name: &str, kind: Kind, mode: u16, uid: u32, gid: u32) -> Result<Id, Error> {
+        let _named = self.named(parent, name);
         let fifo = match kind {
             Kind::Fifo => true,
             Kind::Socket => false,
@@ -1055,7 +1497,7 @@ impl Vfs {
             let ino = self.ino(m, parent)?;
             let made = m.fs.create_node(ino, name, if fifo { S_IFIFO } else { S_IFSOCK } | (mode as u32 & 0o7777), uid, gid)?;
             let id = m.register(made, parent, name);
-            m.sync()?;
+            m.later()?;
             Ok(id)
         })
     }
@@ -1109,26 +1551,75 @@ impl Vfs {
         Ok(buf)
     }
 
+    pub fn block_map(&self, id: Id, offset: u64, len: usize) -> Option<fs::Map> {
+        if vol_of(id) == 0 {
+            return None;
+        }
+        self.on(id, |m| {
+            let ino = self.ino(m, id)?;
+            Ok(m.fs.block_map(ino, offset, len))
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn verify(&self, id: Id, offset: u64, data: &[u8]) -> bool {
+        self.on(id, |m| {
+            let ino = self.ino(m, id)?;
+            Ok(m.fs.verify(ino, offset, data))
+        })
+        .unwrap_or(false)
+    }
+
     pub fn read_at(&self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let n = if vol_of(id) == 0 {
-            ramfs::with(|fs| {
+        if let Some(r) = self.read_cached(id, offset, buf) {
+            return r;
+        }
+        let n = self.read_raw(id, offset, buf)?;
+        if let Some(o) = cached(id) {
+            o.overlay(offset, &mut buf[..n]);
+        }
+        Ok(n)
+    }
+
+    pub fn read_raw(&self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if vol_of(id) == 0 {
+            return ramfs::with(|fs| {
                 let data = fs.read(id)?;
                 let start = (offset as usize).min(data.len());
                 let n = (data.len() - start).min(buf.len());
                 buf[..n].copy_from_slice(&data[start..start + n]);
                 Ok(n)
             })
-            .unwrap_or(Err(Error::NotFound))?
-        } else {
-            self.on(id, |m| {
-                let ino = self.ino(m, id)?;
-                m.fs.read(ino, offset, buf)
-            })?
-        };
-        if let Some(o) = cached(id) {
-            o.overlay(offset, &mut buf[..n]);
+            .unwrap_or(Err(Error::NotFound));
         }
-        Ok(n)
+        self.on(id, |m| {
+            let ino = self.ino(m, id)?;
+            m.fs.read(ino, offset, buf)
+        })
+    }
+
+    fn read_cached(&self, id: Id, offset: u64, buf: &mut [u8]) -> Option<Result<usize, Error>> {
+        if buf.is_empty() || !cacheable(id) || crate::swap::holds(id) {
+            return None;
+        }
+        if let Some(p) = task::file_pages(id) {
+            let mut done = 0;
+            let quick = p.quick_read(offset, buf.len(), &mut |piece| {
+                buf[done..done + piece.len()].copy_from_slice(piece);
+                done += piece.len();
+                true
+            });
+            if let Some(n) = quick {
+                return Some(Ok(n));
+            }
+        }
+        let n = self.node(id).filter(|n| n.kind == Kind::File)?;
+        if cached(id).is_none() && !task::cache_fits(n.len) {
+            return None;
+        }
+        let o = task::file_object(id, n.len).filter(|o| o.fits(n.len))?;
+        o.read_through(offset, buf, &mut |at, page| self.read_raw(id, at, page), &mut |at, want| self.block_map(id, at, want), &mut |j, page| self.verify(id, j * task::PAGE, page))
     }
 
     pub fn write(&self, id: Id, data: &[u8], append: bool) -> Result<(), Error> {
@@ -1138,6 +1629,7 @@ impl Vfs {
     }
 
     fn write_quiet(&self, id: Id, data: &[u8], append: bool) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if crate::swap::holds(id) {
             return Err(Error::Busy);
         }
@@ -1172,8 +1664,9 @@ impl Vfs {
                 }
                 done += wrote;
             }
-            m.sync()
-        })?;
+            m.later()
+        })
+        .inspect_err(|&e| stale(e, id))?;
         if let Some(o) = object {
             o.wrote(start, data);
             if !append {
@@ -1188,29 +1681,142 @@ impl Vfs {
     }
 
     fn write_at_quiet(&self, id: Id, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.store_at(id, offset, data)?;
+        WPARTS[10].fetch_add(data.len() as u64, Ordering::Relaxed);
+        if let Some(r) = self.write_cached(id, offset, data) {
+            return r;
+        }
+        let t = timer::now();
+        let r = self.store_at(id, offset, data).inspect_err(|&e| stale(e, inode(id)));
+        wpart(8, t);
+        r?;
         if let Some(o) = cached(id) {
             o.wrote(offset, data);
         }
         Ok(())
     }
 
+    fn write_cached(&self, id: Id, offset: u64, data: &[u8]) -> Option<Result<(), Error>> {
+        if data.is_empty() {
+            return uncached(0);
+        }
+        if !cacheable(id) {
+            return uncached(if vol_of(id) == 0 { 1 } else { 2 });
+        }
+        if crate::swap::holds(id) {
+            return uncached(3);
+        }
+        if task::file_pages(id).is_some_and(|p| p.quick_write(offset, data).is_some()) {
+            wpart(0, timer::now());
+            return Some(Ok(()));
+        }
+        let (t0, a0) = (timer::now(), APPLY[2].load(Ordering::Relaxed));
+        let len = self.attrs(id).filter(|a| a.kind == Kind::File && self.parent_of(id).is_ok())?.size;
+        let end = offset.checked_add(data.len() as u64)?;
+        if cached(id).is_none() && !task::cache_fits(len.max(end)) {
+            return uncached(4);
+        }
+        let Some(o) = task::file_object(id, len).filter(|o| o.fits(len)) else { return uncached(5) };
+        let t = timer::now();
+        LOOK[0].fetch_add(1, Ordering::Relaxed);
+        LOOK[1].fetch_add(t.saturating_sub(t0), Ordering::Relaxed);
+        LOOK[3].fetch_add(data.len() as u64, Ordering::Relaxed);
+        LOOK[4].fetch_add(APPLY[2].load(Ordering::Relaxed).saturating_sub(a0), Ordering::Relaxed);
+        let d = block::device_ticks();
+        let _g = Flushing::at(0);
+        if o.crowded() {
+            match self.queue_pages(id).filter(|_| task::pagein::allowed()) {
+                None => {
+                    if !task::flush_file(id, &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+                        return None;
+                    }
+                }
+                Some(pages) => {
+                    if pages > 0 && task::flush_file_some(id, pages, &mut |f, at, d| self.store_at(f, at, d).is_ok()).is_none() {
+                        return None;
+                    }
+                    if o.swamped() {
+                        park(0);
+                        return Some(Err(Error::Busy));
+                    }
+                }
+            }
+        }
+        SHARE[0].fetch_add(block::device_ticks().saturating_sub(d), Ordering::Relaxed);
+        let t = wpart(2, t);
+        let fresh = o.clean();
+        let _stale = names::Stale(id);
+        let room = self
+            .on(id, |m| {
+                m.writable()?;
+                let room = m.fs.usage()?.1;
+                if room < WRITE_ROOM {
+                    return Err(Error::NoSpace);
+                }
+                let ino = self.ino(m, id)?;
+                if end > len {
+                    m.fs.truncate(ino, end)?;
+                } else if fresh {
+                    m.fs.set_mtime(ino, clock::now())?;
+                }
+                Ok(room)
+            })
+            .inspect_err(|_| o.quick_writes(false, 0))
+            .ok()?;
+        let t = wpart(4, t);
+        let d = block::device_ticks();
+        let r = o.buffer(offset, data, &mut |at, page| self.read_raw(id, at, page));
+        SHARE[2].fetch_add(block::device_ticks().saturating_sub(d), Ordering::Relaxed);
+        let t = wpart(6, t);
+        o.quick_writes(matches!(r, Some(Ok(()))) && room >= 2 * WRITE_ROOM, (room.saturating_sub(2 * WRITE_ROOM) / task::PAGE).min(QUICK_ROOM_PAGES));
+        if matches!(r, Some(Err(_))) && end > o.size() {
+            o.resize(end);
+        }
+        if matches!(r, Some(Ok(()))) && end > len {
+            o.grant_window(QUICK_WINDOW_PAGES);
+        }
+        drop(_stale);
+        LOOK[2].fetch_add(timer::now().saturating_sub(t), Ordering::Relaxed);
+        r
+    }
+
+    pub fn ready_writes(&self, id: Id) {
+        if !cacheable(id) || crate::swap::holds(id) {
+            return;
+        }
+        let Some(n) = self.node(id).filter(|n| n.kind == Kind::File) else { return };
+        if cached(id).is_none() && !task::cache_fits(n.len) {
+            return;
+        }
+        let Some(o) = task::file_object(id, n.len).filter(|o| o.fits(n.len)) else { return };
+        let Ok(room) = self.on(id, |m| {
+            m.writable()?;
+            Ok(m.fs.usage()?.1)
+        }) else {
+            return;
+        };
+        if room >= 2 * WRITE_ROOM {
+            o.quick_writes(true, ((room - 2 * WRITE_ROOM) / task::PAGE).min(QUICK_ROOM_PAGES));
+            o.grant_window(QUICK_WINDOW_PAGES);
+        }
+    }
+
     pub fn store_at(&self, id: Id, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let d0 = crate::fs::bfs::data_writes()[1];
+        let r = self.store_at_inner(id, offset, data);
+        let d1 = crate::fs::bfs::data_writes()[1];
+        if d1 > d0 {
+            DIRECTS[FLUSHING.load(Ordering::Relaxed).min(7)].fetch_add(d1 - d0, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn store_at_inner(&self, id: Id, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if crate::swap::holds(id) {
             return Err(Error::Busy);
         }
         if vol_of(id) == 0 {
-            ramfs::with(|fs| {
-                let mut all = fs.read(id)?.to_vec();
-                let end = offset as usize + data.len();
-                if all.len() < end {
-                    all.try_reserve(end - all.len()).map_err(|_| Error::NoSpace)?;
-                    all.resize(end, 0);
-                }
-                all[offset as usize..end].copy_from_slice(data);
-                fs.write(id, &all, false)
-            })
-            .unwrap_or(Err(Error::NotFound))?;
+            ramfs::with(|fs| fs.write_at(id, offset, data)).unwrap_or(Err(Error::NotFound))?;
         } else {
             self.on(id, |m| {
                 m.writable()?;
@@ -1229,11 +1835,101 @@ impl Vfs {
         Ok(())
     }
 
+    pub fn closed(&self, id: Id) -> Result<(), Error> {
+        self.apply_touched();
+        let vol = self.vol_at(id);
+        if vol != 0 && self.mounts.borrow().iter().any(|m| m.vol == vol && m.system) {
+            return Ok(());
+        }
+        if vol_of(id) == 0 {
+            return self.flush(id);
+        }
+        let g = Flushing::at(3);
+        if !task::flush_file(id, &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+            return Err(Error::Io);
+        }
+        drop(g);
+        self.on(id, |m| {
+            let ino = self.ino(m, id)?;
+            if m.fs.settled(ino)? { Ok(()) } else { m.later() }
+        })
+    }
+
     pub fn flush(&self, id: Id) -> Result<(), Error> {
+        self.apply_touched();
+        let g = Flushing::at(4);
+        if vol_of(id) != 0 && !task::flush_file(id, &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+            return Err(Error::Io);
+        }
+        drop(g);
         match self.store_root() {
             Some(sr) if id == ROOT => self.on(sr, Mount::sync_now),
             _ if vol_of(id) == 0 => Ok(()),
             _ => self.on(id, Mount::sync_now),
+        }
+    }
+
+    pub fn fsync(&self, id: Id, ticket: u64) -> Synced {
+        let t = timer::now();
+        FSYNCS[0].fetch_add(1, Ordering::Relaxed);
+        if ticket != 0 && vol_of(id) != 0 {
+            FSYNCS[1].fetch_add(1, Ordering::Relaxed);
+            let r = self.on(id, |m| {
+                if m.fs.durable()? >= ticket {
+                    return Ok(true);
+                }
+                m.want = true;
+                Ok(false)
+            });
+            return match r {
+                Ok(true) => Synced::Done(Ok(())),
+                Ok(false) => Synced::Ticket(timer::now() + timer::us_to_ticks(GROUP_US), ticket),
+                Err(e) => Synced::Done(Err(e)),
+            };
+        }
+        self.apply_touched();
+        let d = block::device_ticks();
+        let _g = Flushing::at(1);
+        let flushed = match self.queue_pages(id) {
+            None => task::flush_file(inode(id), &mut |f, at, d| self.store_at(f, at, d).is_ok()).then_some(true),
+            Some(pages) => task::flush_file_some(inode(id), pages, &mut |f, at, d| self.store_at(f, at, d).is_ok()),
+        };
+        match flushed {
+            None => return Synced::Done(Err(Error::Io)),
+            Some(false) => {
+                PARKS[1].fetch_add(1, Ordering::Relaxed);
+                return Synced::Wait(timer::now() + timer::us_to_ticks(GROUP_US));
+            }
+            Some(true) => {}
+        }
+        SHARE[1].fetch_add(block::device_ticks().saturating_sub(d), Ordering::Relaxed);
+        let t = fsync_part(2, t);
+        if vol_of(id) == 0 {
+            return Synced::Done(self.flush(id));
+        }
+        let r = self.on(id, |m| {
+            let ino = self.ino(m, id)?;
+            if m.fs.settled(ino)? {
+                FSYNCS[4].fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            match m.fs.ticket(ino) {
+                Some(k) => {
+                    m.want = true;
+                    FSYNCS[5].fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(k))
+                }
+                None => {
+                    FSYNCS[6].fetch_add(1, Ordering::Relaxed);
+                    m.sync_now().map(|_| None)
+                }
+            }
+        });
+        fsync_part(3, t);
+        match r {
+            Ok(Some(k)) => Synced::Ticket(timer::now() + timer::us_to_ticks(GROUP_US), k),
+            Ok(None) => Synced::Done(Ok(())),
+            Err(e) => Synced::Done(Err(e)),
         }
     }
 
@@ -1243,6 +1939,7 @@ impl Vfs {
     }
 
     fn touch_quiet(&self, id: Id) {
+        let _stale = names::Stale(id);
         if vol_of(id) == 0 {
             ramfs::with(|fs| fs.touch(id));
             return;
@@ -1251,7 +1948,7 @@ impl Vfs {
             m.writable()?;
             let ino = self.ino(m, id)?;
             m.fs.set_mtime(ino, clock::now())?;
-            m.sync()
+            m.later()
         });
     }
 
@@ -1263,6 +1960,7 @@ impl Vfs {
     }
 
     fn set_mtime_quiet(&self, id: Id, when: u64) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if vol_of(id) == 0 {
             return ramfs::with(|fs| {
                 fs.set_mtime(id, when);
@@ -1274,7 +1972,7 @@ impl Vfs {
             m.writable()?;
             let ino = self.ino(m, id)?;
             m.fs.set_mtime(ino, when)?;
-            m.sync()
+            m.later()
         })
     }
 
@@ -1301,6 +1999,7 @@ impl Vfs {
     }
 
     fn set_mode_quiet(&self, id: Id, mode: u16) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if vol_of(id) == 0 {
             return ramfs::with(|fs| fs.set_mode(id, mode)).unwrap_or(Err(Error::NotFound));
         }
@@ -1308,7 +2007,7 @@ impl Vfs {
             let ino = self.ino(m, id)?;
             match m.fs.set_mode(ino, mode as u32 & 0o7777) {
                 Err(Error::Unsupported) => Ok(()),
-                r => r.and_then(|_| m.sync()),
+                r => r.and_then(|_| m.later()),
             }
         })
     }
@@ -1318,6 +2017,7 @@ impl Vfs {
     }
 
     fn set_owner_quiet(&self, id: Id, uid: u32, gid: u32) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if vol_of(id) == 0 {
             return ramfs::with(|fs| fs.set_owner(id, uid, gid)).ok_or(Error::NotFound);
         }
@@ -1325,7 +2025,7 @@ impl Vfs {
             let ino = self.ino(m, id)?;
             match m.fs.set_owner(ino, uid, gid) {
                 Err(Error::Unsupported) => Ok(()),
-                r => r.and_then(|_| m.sync()),
+                r => r.and_then(|_| m.later()),
             }
         })
     }
@@ -1335,25 +2035,26 @@ impl Vfs {
     }
 
     fn truncate_quiet(&self, id: Id, len: u64) -> Result<(), Error> {
+        let _stale = names::Stale(id);
         if crate::swap::holds(id) {
             return Err(Error::Busy);
         }
         if vol_of(id) == 0 {
-            let mut data = self.read(id)?;
-            if len as usize > data.len() {
-                if len > RAM_FILE_MAX {
-                    return Err(Error::TooBig);
-                }
-                data.try_reserve(len as usize - data.len()).map_err(|_| Error::NoSpace)?;
+            if len > RAM_FILE_MAX && self.node(id).is_some_and(|n| len > n.len) {
+                return Err(Error::TooBig);
             }
-            data.resize(len as usize, 0);
-            return self.write_quiet(id, &data, false);
+            ramfs::with(|fs| fs.set_len(id, len)).unwrap_or(Err(Error::NotFound))?;
+            if let Some(o) = cached(id) {
+                o.resize(len);
+            }
+            return Ok(());
         }
         self.on(id, |m| {
             m.writable()?;
             let ino = self.ino(m, id)?;
             m.fs.truncate(ino, len)
-        })?;
+        })
+        .inspect_err(|&e| stale(e, id))?;
         if let Some(o) = cached(id) {
             o.resize(len);
         }
@@ -1443,6 +2144,17 @@ impl Vfs {
     }
 
     pub fn remove(&self, id: Id, recursive: bool) -> Result<(), Error> {
+        let at = self.named_at(id);
+        let r = self.remove_told(id, recursive);
+        if r.is_ok()
+            && let Some((parent, name)) = at
+        {
+            self.after_names(parent, &name);
+        }
+        r
+    }
+
+    fn remove_told(&self, id: Id, recursive: bool) -> Result<(), Error> {
         let Some(n) = notify::active().then(|| self.node(id)).flatten() else { return self.remove_quiet(id, recursive) };
         let (own, inside) = (inode(id), self.inside(id, &n));
         let heir = (vol_of(id) == 0 && !n.is_dir() && n.nlink > 1 && own == id).then(|| ramfs::with(|fs| fs.heir(id))).flatten().flatten();
@@ -1454,6 +2166,8 @@ impl Vfs {
     }
 
     fn remove_quiet(&self, id: Id, recursive: bool) -> Result<(), Error> {
+        let _named = (vol_of(id) != 0).then(|| self.node(id).map(|n| self.named(n.parent, &n.name))).flatten();
+        let _removed = names::Removed(id);
         if self.sealed(id) {
             return Err(Error::Permission);
         }
@@ -1485,6 +2199,12 @@ impl Vfs {
             }
         }
         let parent = n.parent;
+        if !n.is_dir() {
+            if n.nlink > 1 || !task::only_cached(id) || HELD.lock().get(&id).is_some_and(|h| h.0 > 1) {
+                task::flush_file(id, &mut |f, at, d| self.store_at(f, at, d).is_ok());
+            }
+            task::forget_files(|f| f == id);
+        }
         self.on(id, |m| {
             m.writable()?;
             let dir = self.ino(m, parent)?;
@@ -1495,12 +2215,12 @@ impl Vfs {
                         if kept {
                             orphaned(id, Gone::Kept);
                         }
-                        return m.sync();
+                        return m.later();
                     }
                     Err(Error::Unsupported) if !m.system && matches!(m.fs.kind(), "vfat" | "exfat") => {
                         m.move_aside(id, dir, &name)?;
                         orphaned(id, Gone::Moved);
-                        return m.sync();
+                        return m.later();
                     }
                     Err(Error::Unsupported) => {}
                     Err(e) => return Err(e),
@@ -1510,7 +2230,7 @@ impl Vfs {
             if n.is_dir() || n.nlink <= 1 {
                 m.forget(id);
             }
-            m.sync()
+            m.later()
         })?;
         self.prune();
         Ok(())
@@ -1525,6 +2245,8 @@ impl Vfs {
                     Gone::Kept => m.fs.drop_kept(ino),
                     Gone::Moved => {
                         let d = m.dent(id)?;
+                        names::forget_name(m.root(), HIDDEN);
+                        names::forget_dir(d.parent);
                         let (name, hide) = (d.name.clone(), m.dent(d.parent).map(|h| h.ino));
                         let hide = hide?;
                         let r = m.fs.remove(hide, &name);
@@ -1534,18 +2256,37 @@ impl Vfs {
                     }
                 };
                 m.forget(id);
-                r.and_then(|_| m.sync())
+                r.and_then(|_| m.later())
             });
         }
     }
 
     fn prune(&self) {
         if task::caching() {
-            task::prune_files(|id| self.node(id).is_some_and(|n| !n.is_dir()));
+            task::prune_files(|id| self.known(id));
         }
     }
 
+    fn known(&self, id: Id) -> bool {
+        if vol_of(id) == 0 {
+            return self.node(id).is_some_and(|n| !n.is_dir());
+        }
+        self.mounts.borrow().iter().find(|m| m.vol == vol_of(id)).is_some_and(|m| m.dent(id).is_ok())
+    }
+
     pub fn rename(&self, id: Id, parent: Id, name: &str) -> Result<(), Error> {
+        let at = self.named_at(id);
+        let r = self.rename_told(id, parent, name);
+        if r.is_ok() {
+            if let Some((from, old)) = at {
+                self.after_names(from, &old);
+            }
+            self.after_names(parent, name);
+        }
+        r
+    }
+
+    fn rename_told(&self, id: Id, parent: Id, name: &str) -> Result<(), Error> {
         let before = notify::active().then(|| (self.node(id), self.lookup(parent, name).ok().filter(|&t| inode(t) != inode(id)).and_then(|t| self.node(t).map(|n| (inode(t), n)))));
         let r = self.rename_quiet(id, parent, name);
         if r.is_ok()
@@ -1557,6 +2298,9 @@ impl Vfs {
     }
 
     fn rename_quiet(&self, id: Id, parent: Id, name: &str) -> Result<(), Error> {
+        let _from = (vol_of(id) != 0).then(|| self.node(id).map(|n| self.named(n.parent, &n.name))).flatten();
+        let _to = self.named(parent, name);
+        let _stale = names::Stale(id);
         if self.sealed(id) || self.lookup(parent, name).is_ok_and(|t| t != id && self.sealed(t)) {
             return Err(Error::Permission);
         }
@@ -1584,6 +2328,24 @@ impl Vfs {
             return Err(Error::InvalidName);
         }
         let n = self.node(id).ok_or(Error::NotFound)?;
+        if !n.is_dir() {
+            let _g = Flushing::at(2);
+            match self.queue_pages(id).filter(|_| task::pagein::allowed()) {
+                None => {
+                    if !task::flush_file(inode(id), &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+                        return Err(Error::Io);
+                    }
+                }
+                Some(pages) => match task::flush_file_some(inode(id), pages, &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+                    None => return Err(Error::Io),
+                    Some(false) => {
+                        park(2);
+                        return Err(Error::Busy);
+                    }
+                    Some(true) => {}
+                },
+            }
+        }
         if let Ok(existing) = self.lookup(parent, name)
             && existing != id
         {
@@ -1608,7 +2370,7 @@ impl Vfs {
             }
             let ino = m.dent(id)?.ino;
             m.register(ino, parent, name);
-            m.sync()
+            m.later()
         })
     }
 
@@ -1625,7 +2387,7 @@ impl Vfs {
         let mut out = Vec::new();
         let mut points = Vec::new();
         let mut mounts = self.mounts.borrow_mut();
-        for m in mounts.iter_mut() {
+        for m in mounts.iter_mut().filter(|m| m.fs.kind() != fs::pkgimg::KIND) {
             let (total, free) = m.fs.usage().unwrap_or((0, 0));
             let path = if vol_of(m.point) == 0 { ramfs::with(|fs| fs.path(m.point)).unwrap_or_default() } else { String::new() };
             points.push(m.point);
@@ -1660,6 +2422,26 @@ impl Vfs {
         if parts.is_empty() {
             println!("mount: {}: no partitions found", info.name);
         }
+        #[cfg(feature = "wyse")]
+        if let Some(p) = Self::boot_partition(&info, &parts) {
+            // The stick is the saved volume. Either the firmware's record
+            // named this exact partition, or the table says the loader
+            // booted from it (the ESP, or an MBR stick's first FAT
+            // partition). p is the partition's own geometry, so every
+            // write this mount does lands inside it and cannot reach any
+            // other partition of the stick.
+            debug_assert!(
+                !crate::saved::known()
+                    || (p.start == crate::saved::range().0 && p.blocks == crate::saved::range().1)
+            );
+            match fs::mount_any(dev.clone(), p.start, p.blocks, info.read_only) {
+                Ok(f) => {
+                    self.finish_system(dev, &info, f);
+                    return;
+                }
+                Err(e) => println!("mount: {}: boot partition {}: {}", info.name, p.index, e.text()),
+            }
+        }
         if info.system {
             self.attach_system(dev, &info, parts);
             return;
@@ -1689,6 +2471,31 @@ impl Vfs {
         }
     }
 
+    /// The Wyse boot volume: the partition the firmware started from.
+    /// First the BootInfo record, when it was handed over (`saved::known`):
+    /// an exact LBA-range match, with the GPT number as a cross-check.
+    /// Otherwise the derivation: the UEFI loader's default path
+    /// `EFI/BOOT/BOOTX64.EFI` sits, by the UEFI spec, in the EFI System
+    /// partition, so the ESP is the boot volume; a stick without a GPT has
+    /// no type table and its first FAT partition is what firmware reads.
+    /// Only a removable device can be the stick, so a fixed device is
+    /// never claimed here, and a device with no table at all is not.
+    /// Returns a copy: the caller only needs the geometry.
+    #[cfg(feature = "wyse")]
+    fn boot_partition(info: &block::Info, parts: &[part::Partition]) -> Option<part::Partition> {
+        if let Some(i) = crate::saved::match_partition(parts) {
+            return parts.get(i).cloned();
+        }
+        if !info.removable {
+            return None;
+        }
+        parts
+            .iter()
+            .find(|p| p.kind == PartKind::Efi)
+            .or_else(|| parts.iter().find(|p| matches!(p.kind, PartKind::Fat | PartKind::Exfat)))
+            .cloned()
+    }
+
     fn attach_system(&self, dev: block::Handle, info: &block::Info, parts: Vec<part::Partition>) {
         let mut found = None;
         for p in parts {
@@ -1700,10 +2507,17 @@ impl Vfs {
                 Err(e) => println!("mount: {} partition {}: {}", info.name, p.index, e.text()),
             }
         }
-        let Some(mut fs) = found else {
+        let Some(fs) = found else {
             println!("mount: {}: no FAT partition, so settings and home folders are not saved", info.name);
             return;
         };
+        self.finish_system(dev, info, fs);
+    }
+
+    /// Everything after the system partition is mounted, the same whether it
+    /// was chosen as the first FAT partition (the Pi card) or as the boot
+    /// partition the firmware started from (the Wyse stick).
+    fn finish_system(&self, dev: block::Handle, info: &block::Info, mut fs: Box<dyn FileSystem>) {
         let read_only = info.read_only || fs.read_only();
         let root = fs.root();
         let dir = ensure_dir(&mut *fs, root, SYSTEM_DIR, read_only);
@@ -1722,6 +2536,7 @@ impl Vfs {
             Err(_) => None,
         };
         let devtools = open_devtools(&mut *fs, root, &dev, &info.name);
+        packs::open(&mut *fs, root, &dev, &info.name);
         if !read_only && let Err(e) = fs.sync() {
             println!("mount: {}: {}", info.name, e.text());
         }
@@ -1743,6 +2558,7 @@ impl Vfs {
             info: info.clone(),
             label: label.trim().to_string(),
             bound: Vec::new(),
+            subs: Vec::new(),
             block: info.id,
             read_only,
         });
@@ -1821,6 +2637,7 @@ impl Vfs {
         if let Some(m) = self.mounts.borrow_mut().last_mut() {
             m.exec = true;
         }
+        self.note_sub();
         GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1891,6 +2708,7 @@ impl Vfs {
             let Some(Ok(point)) = point else { continue };
             let sub = Box::new(Sub { fs: shared.clone(), root: ino });
             self.add_mount(sub, point, label.clone(), &info, true, Some((uid, gid)), read_only);
+            self.note_sub();
             kept.push(home);
         }
         if let Some(s) = self.system.borrow_mut().as_mut() {
@@ -1924,6 +2742,8 @@ impl Vfs {
             made: false,
             fstype: None,
             dirty: None,
+            soon: None,
+            want: false,
         };
         let root = m.fs.root();
         m.dents.push(None);
@@ -1931,6 +2751,10 @@ impl Vfs {
         if !system && !read_only && matches!(m.fs.kind(), "vfat" | "exfat") {
             m.sweep_aside();
         }
+        if named_kind(m.fs.kind()) {
+            NAMED.lock().push(vol);
+        }
+        names::clear();
         self.mounts.borrow_mut().push(m);
     }
 
@@ -1954,6 +2778,7 @@ impl Vfs {
     }
 
     pub fn swap_extents(&self, id: Id) -> Placed<u64> {
+        names::clear();
         if vol_of(id) == 0 {
             return Err(Error::Unsupported);
         }
@@ -1972,6 +2797,7 @@ impl Vfs {
     }
 
     pub fn system_swap(&self, bytes: u64, exact: bool, fresh: bool, smallest: u64) -> Placed<String> {
+        names::clear();
         let sys = self.system.borrow();
         let s = sys.as_ref().ok_or(Error::NotFound)?;
         if s.read_only {
@@ -1980,7 +2806,9 @@ impl Vfs {
         let dev = block::open(s.block).ok_or(Error::Gone)?;
         let mut fs = s.fs.take().ok_or(Error::Busy)?;
         let _ = fs.remove(s.dir, SWAPFILE_NEW);
-        let found = fs.lookup(s.dir, SWAPFILE).ok().filter(|&i| !fresh && fs.meta(i).is_ok_and(|m| if exact { m.size == bytes } else { m.size >= smallest }));
+        let free = fs.usage().map_or(0, |u| u.1);
+        let fits = |size: u64| size == bytes || (size >= smallest && size < bytes && size >= bytes.min((free + size) / 4) & !((1 << 20) - 1));
+        let found = fs.lookup(s.dir, SWAPFILE).ok().filter(|&i| !fresh && fs.meta(i).is_ok_and(|m| if exact { fits(m.size) } else { m.size >= smallest }));
         let ino = match found {
             Some(ino) => ino,
             None => {
@@ -2009,21 +2837,50 @@ impl Vfs {
     }
 
     pub fn save(&self, name: &str, data: &[u8]) -> Result<(), Error> {
-        let sys = self.system.borrow();
-        let s = sys.as_ref().ok_or(Error::NotFound)?;
-        if s.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let mut fs = s.fs.take().ok_or(Error::Busy)?;
-        write_whole(&mut **fs, s.dir, name, data)
+        let r = {
+            let sys = self.system.borrow();
+            let s = sys.as_ref().ok_or(Error::NotFound)?;
+            if s.read_only {
+                return Err(Error::ReadOnly);
+            }
+            let mut fs = s.fs.take().ok_or(Error::Busy)?;
+            write_whole(&mut **fs, s.dir, name, data)
+        };
+        self.after_raw();
+        r
     }
 
     pub fn boot_files<R>(&self, f: impl FnOnce(&mut dyn FileSystem, Ino, bool) -> R) -> Option<R> {
-        let sys = self.system.borrow();
-        let s = sys.as_ref()?;
-        let mut fs = s.fs.take()?;
-        let root = fs.root();
-        Some(f(&mut **fs, root, s.read_only))
+        let r = {
+            let sys = self.system.borrow();
+            let s = sys.as_ref()?;
+            let mut fs = s.fs.take()?;
+            let root = fs.root();
+            f(&mut **fs, root, s.read_only)
+        };
+        self.after_raw();
+        Some(r)
+    }
+
+    fn note_sub(&self) {
+        let vol = self.mounts.borrow().last().map(|m| m.vol);
+        if let Some(vol) = vol
+            && let Some(s) = self.system.borrow_mut().as_mut()
+        {
+            s.subs.push(vol);
+        }
+    }
+
+    fn after_raw(&self) {
+        names::clear();
+        let vols = self.system.borrow().as_ref().map(|s| s.subs.clone()).unwrap_or_default();
+        if vols.is_empty() {
+            return;
+        }
+        let pick = |f: usize| vols.contains(&vol_of(f));
+        task::flush_files(pick, &mut |f, at, d| self.store_at(f, at, d).is_ok());
+        task::unmirror_files(pick);
+        task::forget_files(|f| pick(f) && cached(f).is_none_or(|o| o.settle_clean()));
     }
 
     fn mount(&self, mut fs: Box<dyn FileSystem>, info: &block::Info) {
@@ -2083,7 +2940,9 @@ impl Vfs {
         }
         for mut m in gone {
             let vol = m.vol;
+            forget_vol(vol);
             overlay::forget(vol);
+            layers::forget(vol);
             notify::unmount(|id| vol_of(id) == vol);
             let _ = m.fs.sync();
             if m.made {
@@ -2161,6 +3020,7 @@ impl Vfs {
         })
         .ok_or(Error::Busy)??;
         let info = block::Info { id: block, name: device.to_string(), model: model.to_string(), removable: true, system: false, block_size: 512, blocks: 0, read_only };
+        REMOTE.lock().push(self.next.get());
         self.add_mount(fs, point, name.clone(), &info, false, None, read_only);
         if let Some(m) = self.mounts.borrow_mut().last_mut() {
             m.made = true;
@@ -2178,8 +3038,46 @@ impl Vfs {
         let _ = self.sync_everything();
     }
 
+    fn queued_on(&self, pick: impl Fn(usize) -> bool) -> Option<u64> {
+        let mut until = None;
+        for m in self.mounts.borrow_mut().iter_mut().filter(|m| pick(m.vol)) {
+            if let Some(t) = m.fs.queued() {
+                until = Some(until.map_or(t, |u: u64| u.max(t)));
+            }
+        }
+        if pick(0)
+            && let Some(s) = self.system.borrow().as_ref()
+            && let Some(mut fs) = s.fs.take()
+            && let Some(t) = fs.queued()
+        {
+            until = Some(until.map_or(t, |u: u64| u.max(t)));
+        }
+        until
+    }
+
+    pub fn sync_parked(&self) -> Synced {
+        self.apply_touched();
+        if !self.flush_volumes(|_| true) {
+            return Synced::Done(Err(Error::Io));
+        }
+        match self.queued_on(|_| true) {
+            Some(until) => Synced::Wait(until),
+            None => Synced::Done(self.sync_everything()),
+        }
+    }
+
+    pub fn unmount_ready(&self, root: Id) -> Option<u64> {
+        self.apply_touched();
+        let vol = vol_of(root);
+        self.flush_volumes(|v| v == vol);
+        self.queued_on(|v| v == vol)
+    }
+
     pub fn sync_everything(&self) -> Result<(), Error> {
+        self.apply_touched();
+        let g = Flushing::at(5);
         let mut r = if task::flush_files(|_| true, &mut |id, at, data| self.store_at(id, at, data).is_ok()) { Ok(()) } else { Err(Error::Io) };
+        drop(g);
         for m in self.mounts.borrow_mut().iter_mut() {
             if let Err(e) = m.sync_now() {
                 r = r.and(Err(e));
@@ -2196,7 +3094,26 @@ impl Vfs {
     }
 
     fn flush_volumes(&self, pick: impl Fn(usize) -> bool) -> bool {
+        let _g = Flushing::at(5);
         task::flush_files(|id| pick(vol_of(id)), &mut |id, at, data| self.store_at(id, at, data).is_ok())
+    }
+
+    fn commit_wanted(&self) {
+        let mut done = false;
+        for m in self.mounts.borrow_mut().iter_mut().filter(|m| m.want) {
+            match m.fs.start_sync() {
+                Ok(fs::Started::Later) => continue,
+                Ok(fs::Started::Done) | Err(_) => done = true,
+                Ok(fs::Started::Flying) => {}
+            }
+            GROUPS.fetch_add(1, Ordering::Relaxed);
+            m.want = false;
+            m.dirty = None;
+            m.soon = None;
+        }
+        if done {
+            block::nudge();
+        }
     }
 
     fn writeback(&self) {
@@ -2204,7 +3121,14 @@ impl Vfs {
         if now < NEXT_FLUSH.load(Ordering::Relaxed) {
             return;
         }
-        let more = task::flush_due(FLUSH_PAGES, |id| vol_of(id) != 0, &mut |id, at, data| self.store_at(id, at, data).is_ok());
+        let room = self.mounts.borrow_mut().iter_mut().filter_map(|m| m.fs.room()).min();
+        let budget = room.map_or(FLUSH_PAGES, |r| FLUSH_PAGES.min(r * task::JOB_PAGES));
+        if budget == 0 {
+            return;
+        }
+        let charge = if room.is_some() { task::JOB_PAGES } else { 0 };
+        let _g = Flushing::at(6);
+        let more = task::flush_due(budget, charge, |id| vol_of(id) != 0, &mut |id, at, data| self.store_at(id, at, data).is_ok());
         NEXT_FLUSH.store(if more { now } else { now + timer::us_to_ticks(FLUSH_EVERY_US) }, Ordering::Relaxed);
     }
 
@@ -2291,6 +3215,7 @@ impl Vfs {
     }
 
     pub fn unmount(&self, root: Id, lazy: bool) -> Result<String, Error> {
+        self.apply_touched();
         let vol = vol_of(root);
         let (made, system) = {
             let mounts = self.mounts.borrow();
@@ -2321,6 +3246,7 @@ impl Vfs {
             let at = mounts.iter().position(|m| m.vol == vol).ok_or(Error::NotFound)?;
             mounts.remove(at)
         };
+        forget_vol(vol);
         if made {
             ramfs::with(|r| r.remove(m.point, true));
         }
@@ -2360,7 +3286,16 @@ pub fn sync_all() {
 }
 
 pub fn sync() -> Result<(), Error> {
-    with(|fs: &mut Vfs| fs.sync_everything()).unwrap_or(Err(Error::Busy))
+    let start = timer::now();
+    loop {
+        let late = timer::ticks_to_us(timer::now().saturating_sub(start)) > SYNC_PATIENCE_US;
+        match with(|fs: &mut Vfs| if late { Synced::Done(fs.sync_everything()) } else { fs.sync_parked() }) {
+            None => return Err(Error::Busy),
+            Some(Synced::Done(r)) => return r,
+            Some(Synced::Wait(until) | Synced::Ticket(until, _)) if crate::fiber::wait(until) => {}
+            Some(Synced::Wait(_) | Synced::Ticket(..)) => return with(|fs: &mut Vfs| fs.sync_everything()).unwrap_or(Err(Error::Busy)),
+        }
+    }
 }
 
 pub fn human(bytes: u64) -> String {
@@ -2382,8 +3317,69 @@ pub fn init() {
     });
 }
 
+/// The Wyse storage slot, called from `devices::after_ready` on core 0
+/// once, after the ready line. `shell::wyse::ready` has already brought
+/// the shared file roots up (`ramfs::init`, `vfs::init`) and has not
+/// loaded the settings yet, so this slot only: processes the queued
+/// block events, which mounts the stick's boot partition as the system
+/// volume through `Vfs::attach` (the stick is a block device with a
+/// queued `Added` event when present), then loads the settings and
+/// saves the boot log if a system volume came up.
+///
+/// Cost: the partition scan (a handful of sector reads), the mount and
+/// the first BFS-store touch, once per boot, all after the ready line;
+/// a boot with no stick does one scan per device and mounts nothing.
+#[cfg(feature = "wyse")]
+pub fn after_ready() {
+    poll();
+    if with(|v| v.can_save()).unwrap_or(false) {
+        crate::prefs::load();
+        #[cfg(feature = "wyse-savetest")]
+        {
+            // The persistence check, in two phases on the serial line.
+            // First this boot reports the value the load above read from
+            // the stick (on the second boot of the check that is the value
+            // the first boot wrote). Then it changes the setting, saves it,
+            // forces the layer commit the clean-shutdown path takes
+            // (`sync_everything`, the same call `power::poweroff` runs),
+            // and reads the file back through the VFS before saying it is
+            // on the stick — so the line is a durability proof, and a
+            // power cut right after it cannot leave a half-written file
+            // being reported as saved.
+            crate::println!("savetest: after load, dock_size {}",
+                            crate::prefs::get().dock_size);
+            crate::prefs::update(|p| p.dock_size = 0.8);
+            crate::prefs::save_at_exit();
+            let committed =
+                with(|v| v.sync_everything()).is_some_and(|r| r.is_ok());
+            // "settings.txt" is the prefs module's private FILE.
+            let readback = with(|v| v.load_saved("settings.txt", |d| {
+                core::str::from_utf8(d).is_ok_and(|t| {
+                    t.lines().any(|l| l.trim() == "end")
+                })
+            }))
+            .flatten()
+            .and_then(|d| {
+                let t = core::str::from_utf8(&d).ok()?;
+                Some(crate::prefs::from_text(t).0.dock_size)
+            });
+            if committed && readback.is_some_and(|v| (v - 0.8).abs() < f32::EPSILON) {
+                crate::println!("savetest: dock_size 0.8 written to the stick");
+            } else {
+                crate::println!("savetest: save FAILED (commit or readback)");
+            }
+        }
+        crate::save_log();
+    }
+}
+
 pub fn poll() {
+    let t = timer::now();
+    block::poll();
+    let t = ppart(0, t);
     crate::swap::poll();
+    task::trim_files();
+    let t = ppart(1, t);
     let Some(v) = VFS.take() else { return };
     for e in block::take_events() {
         match e {
@@ -2392,8 +3388,18 @@ pub fn poll() {
         }
     }
     v.drop_orphans();
+    v.sweep_layers();
+    let t = ppart(2, t);
+    if timer::now() >= NEXT_FLUSH.load(Ordering::Relaxed) {
+        v.apply_touched();
+    }
+    let t = ppart(3, t);
+    v.commit_wanted();
+    let t = ppart(4, t);
     v.writeback();
+    let t = ppart(5, t);
     v.check();
+    ppart(6, t);
 }
 
 type Inside = (Id, Vec<(String, bool)>);
@@ -2430,6 +3436,9 @@ impl Vfs {
     }
 
     fn made(&self, r: Result<Id, Error>, parent: Id, name: &str) -> Result<Id, Error> {
+        if r.is_ok() {
+            self.after_names(parent, name);
+        }
         if let Ok(id) = r
             && notify::active()
         {
@@ -2504,12 +3513,15 @@ impl Vfs {
         if let Some(s) = self.system.borrow().as_ref()
             && let Some(mut fs) = s.fs.take()
         {
+            let t = timer::now();
             more |= fs.background(CHECK_BUDGET_US);
+            ppart(7, t);
         }
         let after = timer::us_to_ticks(SYNC_AFTER_US);
         let now = timer::now();
         for m in self.mounts.borrow_mut().iter_mut() {
-            if m.dirty.is_some_and(|t| now.saturating_sub(t) >= after) {
+            if m.dirty.is_some_and(|t| now.saturating_sub(t) >= after) || m.soon.is_some_and(|d| now >= d) {
+                TIMED.fetch_add(1, Ordering::Relaxed);
                 let _ = m.sync_now();
             }
         }
@@ -2518,6 +3530,8 @@ impl Vfs {
         }
         if CHECKING.swap(more, Ordering::Relaxed) && !more {
             GENERATION.fetch_add(1, Ordering::AcqRel);
+            #[cfg(feature = "qemu-exit")]
+            println!("vfs: background checks finished");
         }
     }
 }

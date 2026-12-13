@@ -468,3 +468,65 @@ pub fn cross_links(work: &Path, rep: &mut Report) {
     })();
     rep.check("fat16: cross-linked pair: writes refused, removing either one keeps the other intact, fsck clean", r);
 }
+
+pub fn saved_suite(rep: &mut Report) {
+    use crate::saved;
+
+    // The stick, as mkstick.py lays it out: one GPT EFI partition from
+    // 2048 to the end.
+    let n = 1_048_576u64;
+    // GPT partitions are start-to-last-inclusive: from 2048 to n-2 is
+    // n - 2049 blocks.
+    let size = n - 2049;
+    let parts = scan(gpt(512, n, &[(EFI, 2048, n - 2, "BRAMBLE")]), 512);
+    rep.check("saved: the stick scans to its one partition", if parts.len() == 1 && parts[0].start == 2048 && parts[0].blocks == size {
+        Ok(())
+    } else {
+        Err(format!("{parts:?}"))
+    });
+
+    saved::set(saved::KIND_GPT, 1, 2048, size, &[7; 16]);
+    rep.check("saved: the GPT boot partition is known and matches", if saved::known() && saved::range() == (2048, size) && saved::match_partition(&parts) == Some(0) {
+        Ok(())
+    } else {
+        Err("no match".into())
+    });
+
+    saved::set(saved::KIND_GPT, 1, 2049, size, &[7; 16]);
+    rep.check("saved: a shifted start is not the boot partition", if saved::match_partition(&parts).is_none() {
+        Ok(())
+    } else {
+        Err("matched".into())
+    });
+    saved::set(saved::KIND_GPT, 1, 2048, size - 1, &[7; 16]);
+    rep.check("saved: a different size is not the boot partition", if saved::match_partition(&parts).is_none() {
+        Ok(())
+    } else {
+        Err("matched".into())
+    });
+
+    saved::set(saved::KIND_NONE, 0, 0, 0, &[0; 16]);
+    rep.check("saved: an unknown boot never claims a device", if !saved::known() && saved::match_partition(&parts).is_none() {
+        Ok(())
+    } else {
+        Err("matched".into())
+    });
+
+    // An MBR stick: the firmware numbers table entries, the scanner
+    // numbers partitions, so the match is by range only.
+    let m = 200_000u64;
+    let mut d = vec![0u8; m as usize * 512];
+    mbr_entry(&mut d, 0, 3, 0x0C, 2048, m as u32 - 2048);
+    let parts = scan(d, 512);
+    rep.check("saved: the MBR stick scans to its one partition", if parts.len() == 1 && parts[0].start == 2048 && parts[0].blocks == m - 2048 {
+        Ok(())
+    } else {
+        Err(format!("{parts:?}"))
+    });
+    saved::set(saved::KIND_MBR, 3, 2048, m - 2048, &[0; 16]);
+    rep.check("saved: the MBR boot partition matches by range", if saved::match_partition(&parts) == Some(0) {
+        Ok(())
+    } else {
+        Err("no match".into())
+    });
+}

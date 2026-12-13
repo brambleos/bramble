@@ -49,6 +49,7 @@ netcat=nc:$files,network
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 script=$dir/build.sh
 
 work=$(bramble_abs "$1")
@@ -103,12 +104,12 @@ for i in $(prereq/toybox); do
 done
 
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 PATH=$src/prereq:$PATH
 HOSTCC=$(PATH=/usr/bin:/bin command -v cc)
 LDOPTIMIZE=-Wl,--gc-sections
-LDFLAGS="-static -Wl,--strip-all"
+LDFLAGS="$(bramble_program_ldflags -Wl,--strip-all)"
 NOSTRIP=1
 CPUS=4
 PREFIX=$bins/
@@ -121,7 +122,7 @@ export PATH HOSTCC LDOPTIMIZE LDFLAGS NOSTRIP CPUS PREFIX OPTIMIZE
 make defconfig >config.log 2>&1 || { tail -20 config.log; exit 1; }
 bash scripts/single.sh $(for t in $tools; do toy "$t"; done) >make.log 2>&1 || { tail -40 make.log; exit 1; }
 for t in $tools; do
-    file "$bins/$(toy "$t")" | grep -q "ARM aarch64" || { echo "!! toybox $(toy "$t") is not an aarch64 binary" >&2; exit 1; }
+    file "$bins/$(toy "$t")" | grep -q "$PORT_FILE_ARCH" || { echo "!! toybox $(toy "$t") is not an $PORT_ARCH binary" >&2; exit 1; }
 done
 pack_all
 bramble_built "$work" toybox "$script"

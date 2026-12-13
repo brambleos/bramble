@@ -1,5 +1,6 @@
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
+use crate::sync::SpinLock;
 use crate::{board, cpu, mailbox, mmio::Mmio};
 
 const UART: Mmio = unsafe { Mmio::new(board::UART_BASE) };
@@ -29,6 +30,19 @@ static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
 static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
 static RX_PAUSED: AtomicBool = AtomicBool::new(false);
 
+const TX_LEN: usize = 16 << 10;
+
+struct Tx {
+    buf: [u8; TX_LEN],
+    head: usize,
+    len: usize,
+}
+
+static TX: SpinLock<Tx> = SpinLock::new(Tx { buf: [0; TX_LEN], head: 0, len: 0 });
+static QUEUED: AtomicBool = AtomicBool::new(false);
+static PENDING: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(any(feature = "pi3", feature = "pi4"))]
 fn route_pins() {
     const GPIO: Mmio = unsafe { Mmio::new(board::GPIO_BASE) };
@@ -56,7 +70,102 @@ pub fn init() {
     UART.write(CR, (1 << 0) | (1 << 8) | (1 << 9));
 }
 
+fn room() -> bool {
+    UART.read(FR) & FR_TXFF == 0
+}
+
+impl Tx {
+    fn push(&mut self, b: u8) -> bool {
+        if self.len == TX_LEN {
+            return false;
+        }
+        self.buf[(self.head + self.len) % TX_LEN] = b;
+        self.len += 1;
+        true
+    }
+
+    fn send(&mut self) {
+        while self.len > 0 && room() {
+            UART.write(DR, self.buf[self.head] as u32);
+            self.head = (self.head + 1) % TX_LEN;
+            self.len -= 1;
+        }
+        if self.len == 0 {
+            self.note_dropped();
+        }
+        PENDING.store(self.len > 0, Ordering::Relaxed);
+    }
+
+    fn note_dropped(&mut self) {
+        let n = DROPPED.swap(0, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        let mut digits = [0u8; 20];
+        let mut k = digits.len();
+        let mut v = n;
+        loop {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for &b in b"\r\nuart: ".iter().chain(&digits[k..]).chain(b" bytes of log output were dropped\r\n") {
+            self.push(b);
+        }
+        PENDING.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn queue_output() {
+    QUEUED.store(true, Ordering::Release);
+}
+
+pub fn pending() -> bool {
+    PENDING.load(Ordering::Relaxed)
+}
+
+pub fn drain() {
+    if !pending() {
+        return;
+    }
+    if let Some(mut tx) = TX.try_lock() {
+        tx.send();
+    }
+}
+
+pub fn sync_output() {
+    QUEUED.store(false, Ordering::Release);
+    let Some(mut tx) = TX.try_lock() else { return };
+    while tx.len > 0 {
+        let b = tx.buf[tx.head];
+        tx.head = (tx.head + 1) % TX_LEN;
+        tx.len -= 1;
+        put_now(b);
+    }
+    PENDING.store(false, Ordering::Relaxed);
+}
+
 pub fn putc(b: u8) {
+    if QUEUED.load(Ordering::Acquire)
+        && let Some(mut tx) = TX.try_lock()
+    {
+        tx.send();
+        if tx.len == 0 && room() {
+            UART.write(DR, b as u32);
+        } else if tx.push(b) {
+            PENDING.store(true, Ordering::Relaxed);
+        } else {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    put_now(b);
+}
+
+fn put_now(b: u8) {
     let mut spins = 0;
     while UART.read(FR) & FR_TXFF != 0 {
         spins += 1;

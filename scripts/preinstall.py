@@ -18,8 +18,9 @@ spec.loader.exec_module(repo)
 PKG_RS = os.path.join(HERE, "..", "src", "shell", "pkg.rs")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 INDEX_MAX = 1 << 20
-HELD = {"notes", "vlc"}
+HELD = {"notes", "vlc", "vlc-bin", "browser", "cog", "cog-libs", "wpewebkit", "webkit-libs", "web-fonts", "icu"}
 APP_MAX = 64 << 20
+LARGE_MAX = 256 << 20
 MAGIC = b"BRAMBLE\0"
 SOURCES = ("tar.xz", "tar.gz", "tar.bz2")
 GPL = {
@@ -29,6 +30,8 @@ GPL = {
     "gdb": "GPL-3.0-or-later",
     "git": "GPL-2.0-only",
     "make": "GPL-3.0-or-later",
+    "rsync": "GPL-3.0-or-later",
+    "sshpass": "GPL-2.0-or-later",
     "strace": "LGPL-2.1-or-later",
     "ffmpeg": "LGPL-2.1-or-later",
     "mpg123": "LGPL-2.1",
@@ -37,7 +40,10 @@ GPL = {
     "libmatroska": "LGPL-2.1-or-later",
     "libdvbpsi": "LGPL-2.1-or-later",
     "taglib": "LGPL-2.1 or MPL-1.1",
+    "wpewebkit": "LGPL-2.1, BSD-2-Clause and BSD-3-Clause",
+    "webkit-libs": "LGPL-2.1-or-later and LGPL-2.0-or-later libraries, and GCC's runtime libraries under GPL-3.0 with the GCC Runtime Library Exception",
 }
+PARTS = {"webkit-libs": ("glib", "libsoup", "glib-networking", "libgcrypt", "libgpg-error", "libtasn1", "libstdcxx")}
 
 
 def fail(why):
@@ -82,9 +88,9 @@ def version_ok(v):
     return 1 <= len(parts) <= 4 and all(p.isdigit() and len(p) <= 9 for p in parts)
 
 
-def parse_index(text):
+def parse_index(text, fmt=repo.FORMAT, limit=APP_MAX):
     lines = text.split("\n")
-    if lines[0] != repo.FORMAT:
+    if lines[0] != fmt:
         fail("the index is not in a format this Bramble understands")
     m = re.fullmatch(r"serial (\d+)", lines[1] if len(lines) > 1 else "")
     if not m:
@@ -101,7 +107,7 @@ def parse_index(text):
         name, version, size, digest, path, summary = f
         if not NAME.match(name) or not version_ok(version):
             fail(f"the index has a bad package name or version: {name} {version}")
-        if not size.isdigit() or not 0 < int(size) <= APP_MAX or not re.fullmatch(r"[0-9a-f]{128}", digest):
+        if not size.isdigit() or not 0 < int(size) <= limit or not re.fullmatch(r"[0-9a-f]{128}", digest):
             fail(f"{name}: bad size or checksum in the index")
         if path != f"pool/{name}-{version}.app":
             fail(f"{name}: the download path {path} is not allowed")
@@ -160,6 +166,85 @@ def fetch_index(url, key, cache):
     return text
 
 
+def fetch_large(url, key, cache, serial):
+    try:
+        text = get(url + "pool/index-large", INDEX_MAX)
+        sig = get(url + "pool/index-large.sig", 1024)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {}
+        print(f"preinstall: the list of large packages at {url} is out of reach ({e}); packages over 64 MiB are left out")
+        return {}
+    except (urllib.error.URLError, OSError) as e:
+        print(f"preinstall: the list of large packages at {url} is out of reach ({e}); packages over 64 MiB are left out")
+        return {}
+    return checked_large(text, sig, key, serial, url + "pool/index-large")
+
+
+def checked_large(text, sig, key, serial, where):
+    try:
+        sig_bytes = bytes.fromhex(sig.decode().strip())
+    except ValueError:
+        fail(f"the signature of {where} is unreadable")
+    if len(sig_bytes) != 64 or not verify(key, text, sig_bytes):
+        fail(f"the signature of {where} does not match the repository key")
+    got, packages = parse_index(text.decode(), repo.LARGE_FORMAT, LARGE_MAX)
+    if got != serial:
+        fail(f"{where} has serial {got}, not the index's {serial}")
+    return packages
+
+
+def public_of(key):
+    if re.fullmatch(r"[0-9a-f]{64}", key):
+        return bytes.fromhex(key)
+    if not os.path.isfile(key):
+        fail(f"the local repository key {key} is neither a public key nor a key file")
+    return repo.public_key(repo.read_key(key))
+
+
+def local_repo(where, key):
+    where = os.path.abspath(where)
+    key = public_of(key)
+
+    def signed(rel, limit):
+        path = os.path.join(where, rel)
+        if not os.path.isfile(path) or not os.path.isfile(path + ".sig"):
+            return None
+        text = open(path, "rb").read()
+        if len(text) > limit:
+            fail(f"{path} is larger than {limit} bytes")
+        try:
+            sig = bytes.fromhex(open(path + ".sig", "rb").read().decode().strip())
+        except ValueError:
+            fail(f"the signature of {path} is unreadable")
+        if len(sig) != 64 or not verify(key, text, sig):
+            fail(f"{path} is not signed by the local repository key")
+        return text
+
+    text = signed("index", INDEX_MAX)
+    if text is None:
+        fail(f"{where} has no signed index; build it with pkgrepo.py build")
+    serial, packages = parse_index(text.decode())
+    large = signed("pool/index-large", INDEX_MAX)
+    if large is not None:
+        got, more = parse_index(large.decode(), repo.LARGE_FORMAT, LARGE_MAX)
+        if got != serial:
+            fail(f"{where}/pool/index-large does not belong to its index")
+        for name, p in more.items():
+            if name in packages:
+                fail(f"{name} is listed twice in {where}")
+            packages[name] = p
+    needs = {}
+    meta = signed("pool/meta", INDEX_MAX) or signed("meta", INDEX_MAX)
+    for line in (meta or b"").decode().splitlines()[2:]:
+        f = line[len("meta "):].split("\t") if line.startswith("meta ") else []
+        if len(f) >= 5:
+            needs[f[0]] = [n for n in f[4].split(",") if n]
+    for p in packages.values():
+        p.update(local=where, needs=needs.get(p["name"], []))
+    return serial, packages
+
+
 def tree(data, where):
     if len(data) < 160 or data[:8] != MAGIC or hashlib.sha512(data[:-64]).digest() != data[-64:]:
         fail(f"{where} is not a Bramble package or is damaged")
@@ -185,6 +270,12 @@ def tree(data, where):
 
 
 def download(url, p, cache):
+    if p.get("local"):
+        path = os.path.join(p["local"], "pool", f"{p['name']}-{p['version']}.app")
+        data = open(path, "rb").read() if os.path.isfile(path) else b""
+        if len(data) != p["size"] or hashlib.sha512(data).hexdigest() != p["digest"]:
+            fail(f"{path} does not match the signed checksum in its local repository")
+        return path, data
     pool = os.path.join(cache, "pool")
     os.makedirs(pool, exist_ok=True)
     path = os.path.join(pool, f"{p['name']}-{p['version']}.app")
@@ -237,6 +328,18 @@ def upstream(name, version):
     return None
 
 
+def parts(name):
+    found = []
+    for port in PARTS.get(name, ()):
+        text = open(os.path.join(HERE, "..", "sdk", "ports", port, "build.sh")).read()
+        version = re.search(r"^version=(\S+)$", text, re.M)
+        if version:
+            found += [t.replace("$version", version[1]) for t in re.findall(r'bramble_browser_get "([^"$]*\$version[^"]*)"', text)]
+        if "gcc/sources" in text:
+            found += [line.split()[1] for line in open(os.path.join(HERE, "..", "sdk", "ports", "gcc", "sources")) if line.split()[1].startswith("gcc-")]
+    return found
+
+
 def notice(url, chosen, cache):
     probe_file = os.path.join(cache, "sources.json")
     probed = json.load(open(probe_file)) if os.path.exists(probe_file) else {}
@@ -257,11 +360,15 @@ def notice(url, chosen, cache):
         key = f"{p['name']}-{p['version']}"
         if key not in probed:
             found = [f"{key}.{ext}" for ext in SOURCES if head(f"{url}pool/src/{key}.{ext}")]
+            found += [t for t in parts(p["name"]) if head(f"{url}pool/src/{t}")]
             found += [f"{p['name']}-build.sh"] if head(f"{url}pool/src/{p['name']}-build.sh") else []
             probed[key] = found
         lines.append(f"{p['name']} {p['version']} ({GPL[p['name']]})")
         for f in probed[key]:
             lines.append(f"    {url}pool/src/{f}")
+        absent = [t for t in parts(p["name"]) if t not in probed[key]]
+        if absent:
+            missing.append(f"{p['name']} {p['version']} ({', '.join(absent)})")
         if not any(f.endswith(SOURCES) for f in probed[key]):
             missing.append(f"{p['name']} {p['version']}")
             link = upstream(p["name"], p["version"])
@@ -278,16 +385,42 @@ def main():
         i = args.index("--repo")
         url = args[i + 1]
         del args[i:i + 2]
+    locals_ = []
+    while "--local" in args:
+        i = args.index("--local")
+        if len(args) < i + 3:
+            fail("--local needs a repository folder and its key")
+        locals_.append((args[i + 1], args[i + 2]))
+        del args[i:i + 3]
     url = url if url.endswith("/") else url + "/"
     if len(args) != 3:
-        fail("usage: preinstall.py DIR all|NAME... PORTS_USR [--repo URL]")
+        fail("usage: preinstall.py DIR all|none|NAME... PORTS_USR [--repo URL] [--local REPO KEY]...")
     out, ports_usr = os.path.abspath(args[0]), os.path.abspath(args[2])
     want = args[1].split()
     cache = os.path.join(out, "cache")
     os.makedirs(cache, exist_ok=True)
-    text = fetch_index(url, key, cache)
-    serial, index = parse_index(text.decode())
-    names = [n for n in index if n not in HELD] if want == ["all"] else want
+    text, serial, index = None, None, {}
+    if want != ["none"]:
+        text = fetch_index(url, key, cache)
+        serial, index = parse_index(text.decode())
+        for name, p in fetch_large(url, key, cache, serial).items():
+            if name in index:
+                fail(f"{name} is listed twice by {url}")
+            index[name] = p
+    local = {}
+    for where, k in locals_:
+        _, found = local_repo(where, k)
+        for name, p in found.items():
+            if name in local or name in index:
+                fail(f"{name} is in {where} and in another repository; give it one home")
+            local[name] = p
+    if want == ["all"]:
+        names = [n for n in index if n not in HELD]
+    elif want == ["none"]:
+        names = []
+    else:
+        names = want
+    names += sorted(local)
     for n in names:
         if n in HELD:
             fail(f"{n} is held back from card images")
@@ -297,9 +430,9 @@ def main():
         if name in seen:
             continue
         seen.add(name)
-        if name not in index:
-            fail(f"the repository has no package called {name}")
-        p = dict(index[name])
+        if name not in index and name not in local:
+            fail(f"no repository has a package called {name}" if local else f"the repository has no package called {name}")
+        p = dict(local.get(name) or index[name])
         path, data = download(url, p, cache)
         t = tree(data, path)
         if t and t["name"] != name:
@@ -308,9 +441,9 @@ def main():
             mismatch.append(f"{name} {p['version']} calls itself {t['version']} inside, so pkg install {name} on Bramble refuses it; it is preinstalled as {p['version']}, which its signed checksum covers")
         p.update(tree=t, path=path)
         chosen.append(p)
-        for d in t["depends"] if t else []:
-            if d not in index:
-                fail(f"{name} needs {d}, which the repository does not have")
+        for d in (t["depends"] if t else []) + p.get("needs", []):
+            if d not in index and d not in local:
+                fail(f"{name} needs {d}, which {'no repository' if local else 'the repository'} has")
             names.append(d)
     clashes(chosen, ports_usr)
     bundle = os.path.join(out, "bundle")
@@ -325,22 +458,42 @@ def main():
     with open(os.path.join(bundle, "installed"), "w") as f:
         for p in sorted(chosen, key=lambda p: p["name"]):
             f.write(f"{p['name']}\t{p['version']}\t{p['digest']}\n")
-    with open(os.path.join(bundle, "index"), "wb") as f:
-        f.write(text)
-    sources, missing = notice(url, chosen, cache)
+    if text is not None:
+        with open(os.path.join(bundle, "index"), "wb") as f:
+            f.write(text)
+    sources, missing = notice(url, [p for p in chosen if not p.get("local")], cache)
+    sources += local_notice([p for p in chosen if p.get("local")])
     with open(os.path.join(out, "sources.txt"), "w") as f:
         f.write(sources)
     total = 0
-    print(f"preinstall: index serial {serial} from {url}, {len(chosen)} packages:")
+    print(f"preinstall: index serial {serial} from {url}, {len(chosen)} packages:" if text is not None else f"preinstall: {len(chosen)} packages from local repositories only:")
     for p in sorted(chosen, key=lambda p: p["name"]):
         kind = f"{len(p['tree']['files'])} files in /usr" if p["tree"] else "app in /Packages"
-        print(f"  {p['name']:<20} {p['version']:<12} {p['size'] / (1 << 20):6.1f} MiB  {kind}")
+        print(f"  {p['name']:<20} {p['version']:<12} {p['size'] / (1 << 20):6.1f} MiB  {kind}{'  (local)' if p.get('local') else ''}")
         total += p["size"]
     print(f"preinstall: {total / (1 << 20):.1f} MiB in {bundle}")
     for m in missing:
         print(f"preinstall: warning: the repository has no source for {m} in pool/src")
     for m in mismatch:
         print(f"preinstall: warning: {m}")
+
+
+def local_notice(chosen):
+    if not chosen:
+        return ""
+    lines = [
+        "",
+        "Packages built locally for this card, not taken from the Bramble package repository:",
+        "",
+    ]
+    for p in sorted(chosen, key=lambda p: p["name"]):
+        lines.append(f"{p['name']} {p['version']}")
+        sources = [path for path, _ in (p["tree"] or {}).get("files", []) if path.startswith("usr/compat/debian/usr/share/doc/bramble-compat/") and path.endswith(f"/{p['name']}.sources")]
+        for path in sources:
+            lines.append(f"    Debian binary and source packages, with versions: /{path}")
+    if any(p["name"].startswith("debian-") for p in chosen):
+        lines += ["", "The Debian source packages are fetched with make debian-sources, checked against Debian's Sources.xz."]
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":

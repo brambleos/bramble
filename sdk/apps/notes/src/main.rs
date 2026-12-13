@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bramble_gui::ui::{self, Fonts, Rect, rounded};
-use bramble_gui::window::{ALT, CMD, CTRL, Event, Key, Menu, MenuItem, NO_TITLE, SEAMLESS, SHIFT, Window, clipboard, set_clipboard};
+use bramble_gui::window::{ALT, CMD, CTRL, Event, FULL, Key, Menu, MenuItem, SHIFT, Window, clipboard, set_clipboard};
 use bramble_gui::{Face, Screen, rgb};
 
 const SAVE_MS: u128 = 800;
@@ -170,6 +170,7 @@ struct Geo {
     text_x: i32,
     text_w: i32,
     text_y: i32,
+    full: bool,
 }
 
 fn geo(win: &Window) -> Geo {
@@ -194,6 +195,7 @@ fn geo(win: &Window) -> Geo {
         text_x: ed.x + side,
         text_w: (ed.w - 2 * side).max(win.px(40.0)),
         text_y: ed.y + win.px(TOP),
+        full: win.full(),
     }
 }
 
@@ -784,10 +786,11 @@ fn draw_bar(s: &mut Screen, fonts: &mut Fonts, app: &App, g: &Geo, k: f32) {
     s.fill(0, 0, g.w, g.bar, pal().bar);
     s.fill(0, g.bar - 1, g.w, 1, pal().hair);
     s.fill(g.list.w, g.bar, 1, g.list.h, pal().hair);
-    s.text(&mut fonts.bold, (18.0 * k) as i32, (24.0 * k) as i32, 15.0 * k, "Notes", pal().ink);
+    let tx = (if g.full { 88.0 } else { 18.0 } * k) as i32;
+    s.text(&mut fonts.bold, tx, (24.0 * k) as i32, 15.0 * k, "Notes", pal().ink);
     let count = app.shown().len();
     let label = if count == 1 { String::from("1 note") } else { format!("{count} notes") };
-    s.text(&mut fonts.regular, (18.0 * k) as i32, (41.0 * k) as i32, 11.0 * k, &label, pal().dim);
+    s.text(&mut fonts.regular, tx, (41.0 * k) as i32, 11.0 * k, &label, pal().dim);
     if app.hot == Hot::Compose {
         rounded(s, g.compose, 6.0 * k, pal().hover);
     }
@@ -983,6 +986,14 @@ fn click(app: &mut App, win: &Window, fonts: &Fonts, x: i32, y: i32, clicks: u8,
         app.delete_note();
         return (false, true);
     }
+    if y < g.bar && g.full {
+        if clicks >= 2 {
+            win.zoom();
+        } else {
+            win.begin_move();
+        }
+        return (false, false);
+    }
     if g.list.contains(x, y) {
         let (rows, _) = app.rows(win);
         let row_h = win.px(ROW_H);
@@ -1058,8 +1069,9 @@ fn main() {
         eprintln!("notes: cannot load the system fonts");
         std::process::exit(1);
     };
-    win.set_style(SEAMLESS | NO_TITLE);
+    win.set_style(FULL);
     ui::sync_appearance();
+    let mut dirty = false;
     while win.open {
         let due = app.edited.map_or(-1, |t| SAVE_MS.saturating_sub(t.elapsed().as_millis()) as i64);
         win.set_menus(&menus());
@@ -1254,9 +1266,11 @@ fn main() {
         if follow_row || (follow && app.sel == Some(0)) {
             keep_row(&mut app, &win);
         }
-        if redraw && win.open {
+        dirty |= redraw;
+        if dirty && win.open && !win.more() {
             draw(&mut win, &mut fonts, &app);
             win.present();
+            dirty = false;
         }
     }
     app.save_all();

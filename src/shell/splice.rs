@@ -17,6 +17,10 @@ const RWF_HIPRI: u64 = 1;
 const RWF_DSYNC: u64 = 2;
 const RWF_SYNC: u64 = 4;
 
+pub fn wants_sync(flags: u64) -> bool {
+    flags & (RWF_DSYNC | RWF_SYNC) != 0
+}
+
 fn read_offset(task: &Task, ptr: u64) -> Result<Option<u64>, i64> {
     if ptr == 0 {
         return Ok(None);
@@ -43,11 +47,12 @@ fn put(ctx: &mut Ctx, out: &mut Out, table: &mut Table, fd: u64, data: &[u8], at
         Desc::File(f) if !f.writable => EBADF,
         Desc::File(f) if f.append => EINVAL,
         Desc::File(f) => {
-            let pos = at.unwrap_or(f.offset);
+            let mut claim = at.is_none().then(|| f.pos.claim());
+            let pos = at.or(claim.as_ref().map(|c| c.at())).unwrap_or(0);
             match vfs::with(|fs| fs.write_at(f.id, pos, data)).unwrap_or(Err(Error::NotFound)) {
                 Ok(()) => {
-                    if at.is_none() {
-                        f.offset = pos + data.len() as u64;
+                    if let Some(c) = claim.as_mut() {
+                        c.set(pos + data.len() as u64);
                     }
                     data.len() as i64
                 }
@@ -60,7 +65,10 @@ fn put(ctx: &mut Ctx, out: &mut Out, table: &mut Table, fd: u64, data: &[u8], at
             Err(e) => e,
         },
         Desc::Device(dv) => dv.write(data.len()),
+        #[cfg(not(feature = "wyse"))]
         Desc::Socket(_) | Desc::Terminal | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) | Desc::Sound(_) => EINVAL,
+        #[cfg(feature = "wyse")]
+        Desc::Socket(_) | Desc::Terminal | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => EINVAL,
     }
 }
 
@@ -102,9 +110,8 @@ fn advance(task: &mut Task, table: &mut Table, fd: u64, ptr: u64, at: u64) -> i6
     if ptr != 0 {
         return if task.write(ptr, &at.to_le_bytes()) { 0 } else { EFAULT };
     }
-    if let Some(mut f) = table.get(fd) {
-        f.offset = at;
-        table.set(fd, f);
+    if let Some(f) = table.get(fd) {
+        f.pos.put(at);
     }
     0
 }
@@ -139,7 +146,7 @@ pub fn sendfile(ctx: &mut Ctx, out: &mut Out, task: &mut Task, table: &mut Table
         Ok(v) => v,
         Err(e) => return e,
     };
-    let from = start.unwrap_or(file.offset);
+    let from = start.unwrap_or(file.pos.get());
     let data = match read_file(file.id, from, want) {
         Ok(d) => d,
         Err(e) => return e,
@@ -278,7 +285,7 @@ fn other_to_pipe(task: &mut Task, table: &mut Table, dst: &alloc::rc::Rc<core::c
         match &*src.borrow() {
             Desc::File(_) => match file_source(table, fd_in) {
                 Ok((f, _)) => {
-                    let from = at.unwrap_or(f.offset);
+                    let from = at.unwrap_or(f.pos.get());
                     file = Some(from);
                     read_file(f.id, from, want)
                 }
@@ -461,12 +468,6 @@ pub fn pwritev(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table,
         total += n as u64;
         if (n as u64) < len {
             break;
-        }
-    }
-    if total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 && table.get(fd).is_some() {
-        let r = files::fsync(table, fd);
-        if r < 0 {
-            return r;
         }
     }
     total as i64

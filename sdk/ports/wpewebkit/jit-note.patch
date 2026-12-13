@@ -1,0 +1,20 @@
+diff -ruN a/Source/WebKit/WebProcess/EntryPoint/unix/WebProcessMain.cpp b/Source/WebKit/WebProcess/EntryPoint/unix/WebProcessMain.cpp
+--- a/Source/WebKit/WebProcess/EntryPoint/unix/WebProcessMain.cpp	2026-12-10 08:25:56
++++ b/Source/WebKit/WebProcess/EntryPoint/unix/WebProcessMain.cpp	2026-12-10 08:25:56
+@@ -26,6 +26,16 @@
+ #include "config.h"
+ #include "WebProcessMain.h"
+ 
++struct BrambleJITNote {
++    uint32_t nameSize;
++    uint32_t descriptionSize;
++    uint32_t type;
++    char name[8];
++    uint32_t description;
++};
++
++__attribute__((section(".note.bramble.jit"), aligned(4), used)) static const BrambleJITNote brambleJITNote = { 8, 4, 1, "Bramble", 1 };
++
+ int main(int argc, char** argv)
+ {
+     return WebKit::WebProcessMain(argc, argv);

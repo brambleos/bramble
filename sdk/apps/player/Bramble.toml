@@ -1,0 +1,7 @@
+name = "player"
+title = "Player"
+version = "1.0.0"
+permissions = ["home", "drives", "window"]
+opens = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "ogv", "mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff"]
+icon = "icon.png"
+removable = false

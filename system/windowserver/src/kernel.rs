@@ -164,6 +164,11 @@ pub mod accounts {
         }
     }
 
+    pub fn unlock(name: &str, password: &[u8]) -> Result<(), i64> {
+        let r = crate::sys::call(crate::sys::WS_LOGIN, [crate::sys::L_UNLOCK, name.as_ptr() as u64, name.len() as u64, password.as_ptr() as u64, password.len() as u64, 0]);
+        if r < 0 { Err(r) } else { Ok(()) }
+    }
+
     pub fn login(name: &str, password: &[u8]) -> Result<Account, i64> {
         let r = crate::sys::call(crate::sys::WS_LOGIN, [crate::sys::L_CHECK, name.as_ptr() as u64, name.len() as u64, password.as_ptr() as u64, password.len() as u64, 0]);
         if r < 0 {
@@ -191,7 +196,7 @@ pub mod status {
     }
 
     static CACHE: Mutex<Cache> = Mutex::new(Cache { at: 0, text: String::new() });
-    const FRESH_US: u64 = 250_000;
+    const FRESH_US: u64 = 1_000_000;
 
     pub fn refresh() {
         let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,6 +438,15 @@ pub mod input {
     pub const KEY_PREV_TAB: u8 = 0x85;
     pub const KEY_SHIFT_DELETE: u8 = 0x86;
     pub const KEY_ALT_DELETE: u8 = 0x87;
+    pub const KEY_HIDE_OTHERS: u8 = 0x88;
+    pub const KEY_LOCK: u8 = 0x89;
+    pub const KEY_PREV_APP: u8 = 0x8A;
+    pub const KEY_SHOT_SCREEN: u8 = 0x8B;
+    pub const KEY_SHOT_AREA: u8 = 0x8C;
+    pub const KEY_SHOT_PANEL: u8 = 0x8D;
+    pub const KEY_SHOT_SCREEN_CLIP: u8 = 0x8E;
+    pub const KEY_SHOT_AREA_CLIP: u8 = 0x8F;
+    pub const KEY_SHOT_PANEL_CLIP: u8 = 0x90;
 
     const KEY: u8 = 1;
     const SHORTCUT: u8 = 2;

@@ -6,6 +6,53 @@ use bramble_gui::{Screen, rgb};
 
 const LEVELS: [(usize, usize, usize, &str); 3] = [(9, 9, 10, "Easy"), (16, 16, 40, "Medium"), (30, 16, 99, "Hard")];
 const NUMBER: [u32; 9] = [0, rgb(25, 118, 210), rgb(56, 142, 60), rgb(211, 47, 47), rgb(123, 31, 162), rgb(255, 143, 0), rgb(0, 151, 167), rgb(66, 66, 66), rgb(158, 158, 158)];
+const NUMBER_DARK: [u32; 9] = [0, rgb(100, 170, 255), rgb(110, 200, 110), rgb(255, 110, 100), rgb(200, 140, 240), rgb(255, 180, 70), rgb(80, 210, 220), rgb(200, 200, 204), rgb(150, 150, 156)];
+
+struct Pal {
+    bg: u32,
+    bar: u32,
+    hair: u32,
+    track: u32,
+    seg: u32,
+    text: u32,
+    open: u32,
+    mine: u32,
+    tile: (u32, u32),
+    tile_pressed: (u32, u32),
+    numbers: &'static [u32; 9],
+}
+
+const LIGHT: Pal = Pal {
+    bg: rgb(232, 234, 238),
+    bar: rgb(246, 246, 246),
+    hair: rgb(214, 214, 218),
+    track: rgb(226, 226, 229),
+    seg: rgb(255, 255, 255),
+    text: rgb(40, 40, 42),
+    open: rgb(250, 250, 252),
+    mine: rgb(40, 40, 44),
+    tile: (rgb(122, 154, 204), rgb(148, 178, 226)),
+    tile_pressed: (rgb(160, 182, 214), rgb(176, 198, 230)),
+    numbers: &NUMBER,
+};
+
+const DARK: Pal = Pal {
+    bg: rgb(30, 30, 32),
+    bar: rgb(40, 40, 42),
+    hair: rgb(18, 18, 20),
+    track: rgb(58, 58, 62),
+    seg: rgb(100, 100, 104),
+    text: rgb(236, 236, 238),
+    open: rgb(54, 54, 58),
+    mine: rgb(230, 230, 234),
+    tile: (rgb(52, 80, 128), rgb(70, 102, 156)),
+    tile_pressed: (rgb(44, 64, 98), rgb(58, 84, 124)),
+    numbers: &NUMBER_DARK,
+};
+
+fn pal() -> &'static Pal {
+    if ui::dark() { &DARK } else { &LIGHT }
+}
 const CELL: f32 = 26.0;
 const BAR: f32 = 44.0;
 
@@ -173,10 +220,10 @@ fn cell_at(win: &Window, g: &Game, x: i32, y: i32) -> Option<usize> {
 }
 
 fn level_buttons(win: &Window) -> Vec<Rect> {
-    let bw = win.px(62.0);
+    let bw = win.px(68.0);
     let bh = win.px(24.0);
     let y = (win.px(BAR) - bh) / 2;
-    (0..LEVELS.len()).map(|i| Rect::new(win.px(10.0) + i as i32 * (bw + win.px(4.0)), y, bw, bh)).collect()
+    (0..LEVELS.len()).map(|i| Rect::new(win.px(12.0) + i as i32 * bw, y, bw, bh)).collect()
 }
 
 fn draw_mine(s: &mut Screen, r: Rect, color: u32) {
@@ -207,14 +254,24 @@ fn draw(win: &mut Window, fonts: &mut Fonts, g: &Game) {
     let scale = win.scale;
     let (w, h) = (win.screen.w, win.screen.h);
     let s = &mut win.screen;
-    s.fill(0, 0, w, h, rgb(232, 234, 238));
-    s.fill(0, 0, w, geo.bar, rgb(246, 246, 246));
-    s.fill(0, geo.bar - 1, w, 1, rgb(214, 214, 218));
-    let small = 11.0 * scale;
+    let p = pal();
+    s.fill(0, 0, w, h, p.bg);
+    s.fill(0, 0, w, geo.bar, p.bar);
+    s.fill(0, geo.bar - 1, w, 1, p.hair);
+    let small = 12.0 * scale;
+    if let (Some(a), Some(b)) = (buttons.first(), buttons.last()) {
+        rounded(s, Rect::new(a.x, a.y, b.x + b.w - a.x, a.h), 6.0 * scale, p.track);
+    }
     for (i, r) in buttons.iter().enumerate() {
         let on = i == g.level;
-        rounded(s, *r, 6.0 * scale, if on { rgb(10, 122, 255) } else { rgb(255, 255, 255) });
-        text_centered(s, &mut fonts.regular, *r, small, LEVELS[i].3, if on { rgb(255, 255, 255) } else { rgb(40, 40, 40) });
+        if on {
+            let k = r.inset(win_px(scale, 2.0));
+            rounded(s, Rect::new(k.x, k.y + 1, k.w, k.h), 4.5 * scale, ui::alpha(0, if ui::dark() { 60 } else { 26 }));
+            rounded(s, k, 4.5 * scale, p.seg);
+        } else if i > 0 && i - 1 != g.level {
+            s.fill(r.x, r.y + win_px(scale, 5.0), 1, r.h - win_px(scale, 10.0), p.hair);
+        }
+        text_centered(s, &mut fonts.regular, *r, small, LEVELS[i].3, p.text);
     }
     let flags = g.flag.iter().filter(|&&f| f).count();
     let left = g.mines as i64 - flags as i64;
@@ -223,12 +280,12 @@ fn draw(win: &mut Window, fonts: &mut Fonts, g: &Game) {
         State::Lost => String::from("Boom! Click a level to play again"),
         _ => format!("{left} mines   {} s", g.seconds()),
     };
-    let tw = fonts.regular.measure(12.0 * scale, &status);
+    let tw = fonts.bold.measure(12.0 * scale, &status);
     let (a, _) = fonts.regular.metrics(12.0 * scale);
     let color = match g.state {
         State::Won => rgb(40, 150, 70),
         State::Lost => rgb(210, 50, 50),
-        _ => rgb(70, 70, 74),
+        _ => p.text,
     };
     s.text(&mut fonts.bold, w - tw - win_px(scale, 12.0), (geo.bar + a) / 2 - 1, 12.0 * scale, &status, color);
     let gap = (scale * 1.5).max(1.0) as i32;
@@ -238,14 +295,14 @@ fn draw(win: &mut Window, fonts: &mut Fonts, g: &Game) {
         let radius = geo.cell as f32 * 0.18;
         let lost = g.state == State::Lost;
         if g.open[i] || (lost && g.mine[i]) {
-            let fill = if g.boom == Some(i) { rgb(255, 110, 110) } else { rgb(250, 250, 252) };
+            let fill = if g.boom == Some(i) { rgb(255, 110, 110) } else { p.open };
             rounded(s, r, radius, fill);
             if g.mine[i] {
-                draw_mine(s, r, rgb(40, 40, 44));
+                draw_mine(s, r, if g.boom == Some(i) { rgb(40, 40, 44) } else { p.mine });
             } else {
                 let n = g.count(i);
                 if n > 0 {
-                    text_centered(s, &mut fonts.bold, r, size, &n.to_string(), NUMBER[n]);
+                    text_centered(s, &mut fonts.bold, r, size, &n.to_string(), p.numbers[n]);
                 }
             }
             if lost && g.flag[i] && !g.mine[i] {
@@ -253,8 +310,9 @@ fn draw(win: &mut Window, fonts: &mut Fonts, g: &Game) {
             }
         } else {
             let pressed = g.pressed == Some(i) && !g.flag[i];
-            rounded(s, r, radius, if pressed { rgb(160, 182, 214) } else { rgb(122, 154, 204) });
-            rounded(s, Rect::new(r.x, r.y, r.w, r.h - gap.max(2)), radius, if pressed { rgb(176, 198, 230) } else { rgb(148, 178, 226) });
+            let (side, top) = if pressed { p.tile_pressed } else { p.tile };
+            rounded(s, r, radius, side);
+            rounded(s, Rect::new(r.x, r.y, r.w, r.h - gap.max(2)), radius, top);
             if g.flag[i] {
                 draw_flag(s, r);
             }
@@ -290,14 +348,16 @@ fn main() {
         std::process::exit(1);
     };
     win.set_style(SEAMLESS);
+    ui::sync_appearance();
     let mut shown_secs = 0;
+    let mut dirty = false;
     while win.open {
-        let timeout = if g.state == State::Playing { 250 } else { -1 };
+        let timeout = if g.state == State::Playing { 250 } else { 2000 };
         let e = win.next(timeout);
         let redraw = match e {
             None => {
                 let s = g.seconds();
-                if s == shown_secs {
+                if s == shown_secs && !ui::sync_appearance() {
                     continue;
                 }
                 shown_secs = s;
@@ -341,9 +401,11 @@ fn main() {
             }
             _ => false,
         };
-        if redraw && win.open {
+        dirty |= redraw;
+        if dirty && win.open && !win.more() {
             draw(&mut win, &mut fonts, &g);
             win.present();
+            dirty = false;
         }
     }
 }

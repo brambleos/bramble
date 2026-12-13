@@ -6,6 +6,7 @@ sha256=b524fa21994b6e834200ceb8c27f1b84bda5982fe35706f058196c079db94d5d
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 . "$dir/../net.sh"
 
 work=$(bramble_abs "$1")
@@ -22,9 +23,9 @@ rm -rf "$src"
 bramble_fetch "$work" "ldns-$version.tar.gz" "$sha256" \
     "https://nlnetlabs.nl/downloads/ldns/ldns-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-./configure --host=aarch64-linux-musl --prefix=/usr --sysconfdir=/etc --disable-shared --with-drill \
+./configure --host=$PORT_HOST --prefix=/usr --sysconfdir=/etc --disable-shared --with-drill \
     --with-ssl="$ssl" --disable-gost LDFLAGS=-static LIBS=-lpthread \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j8 >make.log 2>&1 || { tail -40 make.log; exit 1; }

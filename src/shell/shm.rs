@@ -99,13 +99,20 @@ pub fn futex_post(key: u64) {
     if key & task::SHARED_KEY == 0 {
         return;
     }
+    crate::futex::wake(crate::futex::Key::shared(key), u32::MAX, crate::futex::ALL_BITS);
+    futex_post_others(key);
+}
+
+pub fn futex_post_others(key: u64) {
+    if key & task::SHARED_KEY == 0 {
+        return;
+    }
     bucket(key).fetch_add(1, Ordering::AcqRel);
     FUTEX_POSTS.fetch_add(1, Ordering::AcqRel);
-    files::wake();
 }
 
 pub fn futex_posts() -> u64 {
-    FUTEX_POSTS.load(Ordering::Acquire)
+    FUTEX_POSTS.load(Ordering::Acquire).wrapping_add(crate::smp::notes())
 }
 
 pub struct Shm {

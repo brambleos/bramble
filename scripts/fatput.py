@@ -166,6 +166,63 @@ class Fat32:
         return root, names
 
 
+def find(fat, name):
+    run = []
+    for c, off, ent in fat.dir_entries(fat.chain(fat.root_cluster)):
+        if ent[0] in (0x00, 0xE5) or (ent[11] & 0x08 and ent[11] != 0x0F):
+            run = []
+            continue
+        run.append((c, off, ent))
+        if ent[11] == 0x0F:
+            continue
+        parts = {e[0] & 0x3F: e[1:11] + e[14:26] + e[28:32] for _, _, e in run[:-1]}
+        text = b"".join(parts[k] for k in sorted(parts)).decode("utf-16-le", "ignore").split("\x00")[0]
+        if text.lower() == name.lower():
+            first = struct.unpack_from("<H", ent, 20)[0] << 16 | struct.unpack_from("<H", ent, 26)[0]
+            return [(cc, oo) for cc, oo, _ in run], first, struct.unpack_from("<I", ent, 28)[0]
+        run = []
+    return None
+
+
+def remove(image_path, start_sector, name):
+    with open(image_path, "r+b") as fh:
+        fat = Fat32(fh, start_sector)
+        found = find(fat, name)
+        if not found:
+            return False
+        slots, first, _ = found
+        for c in fat.chain(first) if first else []:
+            fat.set(c, 0)
+        fat.flush_fats()
+        for c, off in slots:
+            data = bytearray(fat.read_cluster(c))
+            data[off] = 0xE5
+            fat.write_cluster(c, bytes(data))
+        info = bytearray(fat.read_sector(fat.fsinfo_sector))
+        if struct.unpack_from("<I", info, 488)[0] != 0xFFFFFFFF:
+            struct.pack_into("<I", info, 488, sum(1 for c in range(2, fat.cluster_count + 2) if fat.get(c) == 0))
+            fat.write_sector(fat.fsinfo_sector, bytes(info))
+    return True
+
+
+def same(image_path, start_sector, name, source_path):
+    size = os.path.getsize(source_path)
+    with open(image_path, "rb") as fh, open(source_path, "rb") as src:
+        fat = Fat32(fh, start_sector)
+        found = find(fat, name)
+        if not found or found[2] != size:
+            return False
+        left = size
+        for c in fat.chain(found[1]) if found[1] else []:
+            if left <= 0:
+                break
+            want = src.read(min(left, fat.spc * 512))
+            if fat.read_cluster(c)[:len(want)] != want:
+                return False
+            left -= len(want)
+        return left == 0
+
+
 def lfn_checksum(name11):
     s = 0
     for b in name11:

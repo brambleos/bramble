@@ -10,7 +10,12 @@ mod driver;
 mod sdpcm;
 
 #[cfg(all(any(feature = "pi3", feature = "pi5"), not(feature = "qemu")))]
-pub use driver::{autojoin, connect, disconnect, forget, init, join_poll, known, scan_poll, scan_start, status};
+pub use driver::{autojoin, connect, disconnect, forget, init, join_poll, known, scan_poll, scan_start, status, traffic, tune};
+#[cfg(all(feature = "pi5", not(feature = "qemu")))]
+pub use driver::on_irq;
+
+#[cfg(all(feature = "pi5", feature = "qemu"))]
+pub fn on_irq() {}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Security {
@@ -59,7 +64,7 @@ mod sim;
 #[cfg(all(feature = "wifi-sim", feature = "qemu"))]
 pub use sim::{connect, disconnect, init, join_poll, scan_poll, scan_start, status};
 #[cfg(all(feature = "wifi-sim", feature = "qemu"))]
-pub use absent_memory::{autojoin, forget, known};
+pub use absent_memory::{autojoin, forget, known, traffic, tune};
 
 #[cfg(not(all(any(feature = "pi3", feature = "pi5"), not(feature = "qemu"))))]
 mod absent_memory {
@@ -68,12 +73,20 @@ mod absent_memory {
 
     pub fn autojoin() {}
 
+    pub fn traffic() -> Option<alloc::string::String> {
+        None
+    }
+
     pub fn known() -> Vec<String> {
         Vec::new()
     }
 
     pub fn forget(_ssid: &str) -> Result<bool, String> {
         Ok(false)
+    }
+
+    pub fn tune(_args: &[&str]) -> Result<String, String> {
+        Err(String::from("no Wi-Fi bus to tune on this board"))
     }
 }
 
@@ -118,7 +131,17 @@ mod absent {
 #[cfg(not(any(all(any(feature = "pi3", feature = "pi5"), not(feature = "qemu")), all(feature = "wifi-sim", feature = "qemu"))))]
 pub use absent::{connect, disconnect, init, join_poll, scan_poll, scan_start, status};
 #[cfg(not(any(all(any(feature = "pi3", feature = "pi5"), not(feature = "qemu")), all(feature = "wifi-sim", feature = "qemu"))))]
-pub use absent_memory::{autojoin, forget, known};
+pub use absent_memory::{autojoin, forget, known, traffic, tune};
+
+static WAKES: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn count_wake(k: usize) {
+    WAKES[k].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn wakes() -> [u64; 3] {
+    WAKES.each_ref().map(|w| w.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 pub fn format_mac(mac: [u8; 6]) -> String {
     let mut s = String::new();

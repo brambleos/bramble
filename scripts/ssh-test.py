@@ -3,6 +3,7 @@ import importlib.util
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,20 @@ class Drain:
     def end(self):
         self.stop = True
         self.t.join(5)
+
+
+def ready(port, seconds=60):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.settimeout(5)
+                if s.recv(8).startswith(b"SSH-"):
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.5)
+    return False
 
 
 def ssh(port, key, askpass, args, stdin=None, tty=False, password=False, seconds=120):

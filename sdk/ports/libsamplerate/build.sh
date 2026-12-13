@@ -15,10 +15,10 @@ rm -rf "$work/libsamplerate-$version"
 bramble_fetch "$work" "libsamplerate-$version.tar.xz" "$sha256" \
     "https://github.com/libsndfile/libsamplerate/releases/download/$version/libsamplerate-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libsamplerate "$version"
 cd "$work/libsamplerate-$version"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static --with-pic --disable-sndfile \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static --with-pic --disable-sndfile \
     --disable-alsa --disable-fftw >configure.log 2>&1 || { tail -40 configure.log; exit 1; }
 make -j4 src/libsamplerate.la >make.log 2>&1 || { tail -40 make.log; exit 1; }
 make install-libLTLIBRARIES install-includeHEADERS install-pkgconfigDATA DESTDIR="$stage" >>make.log 2>&1 || { tail -20 make.log; exit 1; }

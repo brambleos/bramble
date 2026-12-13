@@ -1,8 +1,9 @@
 use crate::font::GLYPHS;
+#[cfg(not(feature = "wyse"))]
+use crate::display::{self, Report};
+#[cfg(not(feature = "wyse"))]
 use crate::mailbox::{self, Request};
 
-const MAX_WIDTH: u32 = 1920;
-const MAX_HEIGHT: u32 = 1080;
 const FALLBACK: (u32, u32) = (1280, 720);
 const DEPTH: u32 = 32;
 const PIXEL_ORDER_BGR: u32 = 0;
@@ -22,9 +23,54 @@ pub struct Framebuffer {
 impl Framebuffer {
     pub const EMPTY: Self = Self { base: 0, bus: 0, size: 0, width: 0, height: 0, pitch: 0, swap_rb: false };
 
-    pub fn allocate(ram_end: u64) -> Result<Self, (&'static str, Self)> {
-        let (w, h) = mailbox::display_size().unwrap_or(FALLBACK);
-        let (w, h) = (w.min(MAX_WIDTH), h.min(MAX_HEIGHT));
+    #[cfg(not(feature = "wyse"))]
+    pub fn allocate(ram_end: u64) -> (Result<Self, (&'static str, Self)>, Report) {
+        let plan = display::plan();
+        let hd = plan.firmware.map_or(display::HD, |(w, h)| (w.min(display::HD.0), h.min(display::HD.1)));
+        let mut tries = [plan.target, hd, FALLBACK];
+        let mut why = None;
+        let mut tried = [None; 3];
+        let mut last = Err(("the firmware did not answer the framebuffer request", Self::EMPTY));
+        for i in 0..tries.len() {
+            let (w, h) = tries[i];
+            if tries[..i].contains(&(w, h)) {
+                continue;
+            }
+            last = Self::request(w, h, ram_end);
+            tried[i] = Some(((w, h), last.as_ref().map_or((0, 0), |fb| (fb.width, fb.height))));
+            let fb = match last {
+                Ok(fb) => fb,
+                Err((reason, _)) => {
+                    why.get_or_insert(reason);
+                    continue;
+                }
+            };
+            let output = crate::gpu::output_of(&fb);
+            if i == 0 {
+                if (fb.width, fb.height) != (w, h) {
+                    why = Some("the firmware gave another size than asked");
+                }
+                if let Some((ow, oh)) = output
+                    && ow < fb.width
+                {
+                    why = Some("the firmware runs HDMI below that and would scale the picture down, so the framebuffer follows the HDMI mode");
+                    tries[1] = (ow, oh);
+                    continue;
+                }
+            }
+            if let Some((ow, _)) = output
+                && ow > fb.width
+            {
+                why.get_or_insert("the firmware runs HDMI above the framebuffer size and scales the picture up");
+            }
+            return (Ok(fb), Report { plan, got: (fb.width, fb.height), output, why, tried });
+        }
+        let got = last.as_ref().map_or((0, 0), |fb| (fb.width, fb.height));
+        (last, Report { plan, got, output: None, why, tried })
+    }
+
+    #[cfg(not(feature = "wyse"))]
+    fn request(w: u32, h: u32, ram_end: u64) -> Result<Self, (&'static str, Self)> {
         let mut request = Request::new();
         let physical = request.tag(mailbox::TAG_SET_PHYSICAL_SIZE, &[w, h], 2);
         request.tag(mailbox::TAG_SET_VIRTUAL_SIZE, &[w, h], 2);
@@ -35,7 +81,7 @@ impl Framebuffer {
         let pitch = request.tag(mailbox::TAG_GET_PITCH, &[], 1);
         let fail = |why| (why, Self::EMPTY);
         request.send().map_err(|_| fail("the firmware did not answer the framebuffer request"))?;
-        let bus = request.value(buffer, 0).ok_or(fail("the firmware gave no framebuffer"))?;
+        let bus = request.value(buffer, 0).filter(|&b| b != 0).ok_or(fail("the firmware gave no framebuffer"))?;
         let mut fb = Self {
             base: 0,
             bus,
@@ -51,10 +97,13 @@ impl Framebuffer {
         if fb.pitch == 0 && fb.width > 0 {
             fb.pitch = mailbox::pitch().unwrap_or(0);
         }
-        for base in [bus & BUS_TO_PHYS, bus] {
-            fb.base = base as usize;
-            if fb.fits(ram_end) {
-                return Ok(fb);
+        let floor = crate::dma::pool_range().1;
+        for low in [ram_end, floor] {
+            for base in [bus & BUS_TO_PHYS, bus] {
+                fb.base = base as usize;
+                if fb.fits(low) {
+                    return Ok(fb);
+                }
             }
         }
         fb.base = (bus & BUS_TO_PHYS) as usize;

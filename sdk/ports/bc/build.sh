@@ -6,6 +6,7 @@ sha256=91eb74caed0ee6655b669711a4f350c25579778694df248e28363318e03c7fc4
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 script=$dir/build.sh
 
 work=$(bramble_abs "$1")
@@ -32,13 +33,13 @@ rm -rf "$src"
 bramble_fetch "$work" "bc-$version.tar.xz" "$sha256" \
     "https://github.com/gavinhoward/bc/releases/download/$version/bc-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-HOSTCC=/usr/bin/cc HOSTCFLAGS=-O2 CFLAGS=-O2 LDFLAGS="-static -Wl,--strip-all" \
+HOSTCC=/usr/bin/cc HOSTCFLAGS=-O2 CFLAGS="$(bramble_cflags -O2)" LDFLAGS="$(bramble_program_ldflags -Wl,--strip-all)" \
     ./configure.sh --prefix=/usr --disable-nls --disable-man-pages --disable-generated-tests \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j4 >make.log 2>&1 || { tail -40 make.log; exit 1; }
-file "$bin" | grep -q "ARM aarch64" || { echo "!! bc is not an aarch64 binary" >&2; exit 1; }
+file "$bin" | grep -q "$PORT_FILE_ARCH" || { echo "!! bc is not an $PORT_ARCH binary" >&2; exit 1; }
 bramble_man "$work" "$src/manuals/bc.1" "$src/manuals/dc.1"
 pack_all
 bramble_built "$work" bc "$script"

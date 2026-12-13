@@ -4,12 +4,33 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use super::chip::{self, Bus, Result};
-use crate::{power, timer};
+use crate::{power, println, timer};
 
 const HEADER: usize = 12;
 const FIRST_READ: usize = 64;
 const MAX_FRAME: usize = 2048;
+const ONE_READ: bool = cfg!(feature = "pi5");
+
+static GUESS: AtomicBool = AtomicBool::new(false);
+static EXACT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_guess(on: bool) {
+    GUESS.store(on, Ordering::Relaxed);
+}
+
+pub fn read_mode() -> &'static str {
+    match (ONE_READ, EXACT.load(Ordering::Relaxed), GUESS.load(Ordering::Relaxed)) {
+        (false, _, _) => "exact lengths",
+        (true, true, _) => "exact lengths (a frame went missing after reading past one)",
+        (true, false, true) => "the announced or last length",
+        (true, false, false) => "the announced length",
+    }
+}
+const MAX_GLOM: usize = 64;
+const MAX_SUPERFRAME: usize = 48 << 10;
 const CONTROL: u8 = 0;
 const EVENT: u8 = 1;
 const DATA: u8 = 2;
@@ -23,7 +44,7 @@ const SMB_INT_ACK: u32 = 2;
 const HMB_DATA_FWHALT: u32 = 0x10;
 const ETHERTYPE_EVENT: [u8; 2] = [0x88, 0x6C];
 const BRCM_OUI: [u8; 3] = [0x00, 0x10, 0x18];
-const MAX_QUEUE: usize = 64;
+const MAX_QUEUE: usize = 256;
 const MAX_EVENTS: usize = 256;
 const IOCTL_TIMEOUT_US: u64 = 2_000_000;
 const GET_VAR: u32 = 262;
@@ -46,6 +67,16 @@ pub struct Counts {
     pub glom: u32,
     pub other: u32,
     pub dropped: u32,
+    pub frames: u32,
+    pub bytes: u64,
+    pub read_ticks: u64,
+    pub errors: u32,
+    pub glom_frames: u32,
+    pub glom_bad: u32,
+    pub single: u32,
+    pub hinted: u32,
+    pub gaps: u32,
+    pub sizes: [u32; 4],
 }
 
 pub struct Sdpcm {
@@ -61,6 +92,11 @@ pub struct Sdpcm {
     pub halted: bool,
     timeouts: u8,
     pending: bool,
+    glom: Option<Vec<usize>>,
+    next: usize,
+    last_len: usize,
+    rx_seq: Option<u8>,
+    over: bool,
 }
 
 fn pad(len: usize) -> usize {
@@ -77,6 +113,22 @@ fn le32(b: &[u8]) -> u32 {
 
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn descriptor(p: &[u8]) -> Option<Vec<usize>> {
+    let lens: Vec<usize> = p.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as usize).take_while(|&l| l != 0).collect();
+    let total: usize = lens.iter().sum();
+    let fits = lens.iter().all(|l| (HEADER..=MAX_FRAME).contains(l));
+    (!lens.is_empty() && lens.len() <= MAX_GLOM && fits && total <= MAX_SUPERFRAME).then_some(lens)
+}
+
+fn subframe(f: &[u8]) -> Option<(u8, &[u8])> {
+    if f.len() < HEADER {
+        return None;
+    }
+    let (len, check, channel, offset) = (le16(&f[0..2]) as usize, le16(&f[2..4]), f[5] & 0x0F, f[7] as usize);
+    let ok = len as u16 ^ check == 0xFFFF && (HEADER..=f.len()).contains(&len) && (HEADER..=len).contains(&offset);
+    (ok && matches!(channel, CONTROL | EVENT | DATA)).then(|| (channel, &f[offset..len]))
 }
 
 fn event(eth: &[u8]) -> Option<Event> {
@@ -108,6 +160,11 @@ impl Sdpcm {
             halted: false,
             timeouts: 0,
             pending: false,
+            glom: None,
+            next: 0,
+            last_len: 0,
+            rx_seq: None,
+            over: false,
         }
     }
 
@@ -155,7 +212,12 @@ impl Sdpcm {
     }
 
     fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut f = vec![0u8; FIRST_READ];
+        let hint = (FIRST_READ..=MAX_FRAME).contains(&self.next).then_some(self.next);
+        let guess = (GUESS.load(Ordering::Relaxed) && self.last_len > FIRST_READ).then_some(self.last_len);
+        let wide = if ONE_READ && !EXACT.load(Ordering::Relaxed) { hint.or(guess) } else { None };
+        let first = wide.map_or(FIRST_READ, pad);
+        self.next = 0;
+        let mut f = vec![0u8; first];
         self.bus.f2_read(&mut f)?;
         let (len, check) = (le16(&f[0..2]) as usize, le16(&f[2..4]));
         if len == 0 && check == 0 {
@@ -165,37 +227,107 @@ impl Sdpcm {
             self.bus.rx_abort();
             return Err(format!("bad frame header (length {len:#x}, check {check:#x})"));
         }
-        if len > FIRST_READ {
-            f.resize(FIRST_READ + pad(len - FIRST_READ), 0);
-            self.bus.f2_read(&mut f[FIRST_READ..])?;
+        if len > first {
+            f.resize(first + pad(len - first), 0);
+            self.bus.f2_read(&mut f[first..])?;
+        } else {
+            self.counts.single += 1;
         }
         f.truncate(len);
+        self.counts.hinted += hint.is_some() as u32;
+        self.counts.sizes[match len {
+            0..=64 => 0,
+            65..=512 => 1,
+            513..=1024 => 2,
+            _ => 3,
+        }] += 1;
+        if let Some(prev) = self.rx_seq
+            && f[4] != prev.wrapping_add(1)
+        {
+            self.counts.gaps += 1;
+            if self.over && !EXACT.swap(true, Ordering::Relaxed) {
+                println!("wifi: a frame went missing after reading past the end of the one before; reading exact lengths from now on");
+            }
+        }
+        self.rx_seq = Some(f[4]);
+        self.over = wide.is_some() && pad(len) < first;
+        self.last_len = len;
+        self.next = f[6] as usize * 16;
         Ok(Some(f))
     }
 
-    fn dispatch(&mut self, f: Vec<u8>) {
+    fn take_credit(&mut self, f: &[u8]) {
         let mut window = f[9];
         if window.wrapping_sub(self.tx_seq) > 0x40 {
             window = self.tx_seq.wrapping_add(2);
         }
         self.tx_max = window;
         self.flow = f[8];
+    }
+
+    fn dispatch(&mut self, f: Vec<u8>) {
+        self.take_credit(&f);
         let (channel, offset) = (f[5] & 0x0F, f[7] as usize);
         if offset < HEADER || offset > f.len() {
             return;
         }
-        let payload = &f[offset..];
+        if channel == GLOM {
+            self.counts.glom += 1;
+            self.glom = descriptor(&f[offset..]);
+            if self.glom.is_none() {
+                self.glom_failed("descriptor", &f);
+            } else if self.counts.glom == 1 {
+                crate::println!("wifi: the chip combines frames ({} in the first)", self.glom.as_ref().map_or(0, Vec::len));
+            }
+            return;
+        }
+        self.deliver(channel, &f[offset..]);
+    }
+
+    fn glom_failed(&mut self, what: &str, f: &[u8]) {
+        self.counts.glom_bad += 1;
+        if self.counts.glom_bad == 1 {
+            let head: Vec<String> = f.iter().take(16).map(|b| format!("{b:02x}")).collect();
+            crate::println!("wifi: a combined frame's {what} did not check out ({} bytes: {}); dropped", f.len(), head.join(" "));
+        }
+    }
+
+    fn read_glom(&mut self, lens: &[usize]) -> Result<()> {
+        let total: usize = lens.iter().sum();
+        let mut s = vec![0u8; pad(total)];
+        self.bus.f2_read(&mut s)?;
+        self.counts.frames += 1;
+        self.counts.bytes += total as u64;
+        let (len, check, doff) = (le16(&s[0..2]) as usize, le16(&s[2..4]), s[7] as usize);
+        if len as u16 ^ check != 0xFFFF || s[5] & 0x0F != GLOM || !(HEADER..=s.len()).contains(&len) || doff < HEADER || doff > lens[0] {
+            self.glom_failed("header", &s);
+            self.bus.rx_abort();
+            return Err(format!("bad combined frame header (length {len:#x}, check {check:#x})"));
+        }
+        self.take_credit(&s);
+        self.next = s[6] as usize * 16;
+        self.rx_seq = None;
+        self.over = false;
+        let mut at = 0;
+        for (i, &l) in lens.iter().enumerate() {
+            let sub = &s[if i == 0 { doff } else { at }..at + l];
+            at += l;
+            let Some((channel, body)) = subframe(sub) else {
+                self.glom_failed("part", sub);
+                break;
+            };
+            self.counts.glom_frames += 1;
+            self.deliver(channel, body);
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, channel: u8, payload: &[u8]) {
         match channel {
             CONTROL => {
                 self.counts.control += 1;
                 if payload.len() >= 16 {
                     self.control = Some(payload.to_vec());
-                }
-            }
-            GLOM => {
-                self.counts.glom += 1;
-                if self.counts.glom == 1 {
-                    crate::println!("wifi: the chip sent a combined frame ({} bytes), which is not read yet", f.len());
                 }
             }
             EVENT | DATA if payload.len() > 4 => {
@@ -225,6 +357,10 @@ impl Sdpcm {
         }
     }
 
+    pub fn more(&self) -> bool {
+        self.pending && !self.halted
+    }
+
     pub fn poll(&mut self) -> Result<()> {
         let sdio = self.bus.sdio;
         let status = self.bus.read32(sdio + chip::SD_INTSTATUS)?;
@@ -242,14 +378,38 @@ impl Sdpcm {
         if status & HMB_FRAME_IND != 0 || self.pending {
             self.pending = true;
             for _ in 0..32 {
-                match self.read_frame() {
-                    Ok(Some(f)) => self.dispatch(f),
+                if let Some(lens) = self.glom.take() {
+                    let start = timer::now();
+                    let got = self.read_glom(&lens);
+                    self.counts.read_ticks += timer::now() - start;
+                    if let Err(e) = got {
+                        self.counts.errors += 1;
+                        self.pending = false;
+                        self.rx_seq = None;
+                        return Err(e);
+                    }
+                    continue;
+                }
+                let start = timer::now();
+                let got = self.read_frame();
+                self.counts.read_ticks += timer::now() - start;
+                match got {
+                    Ok(Some(f)) => {
+                        self.counts.frames += 1;
+                        self.counts.bytes += f.len() as u64;
+                        self.dispatch(f);
+                    }
                     Ok(None) => {
                         self.pending = false;
                         break;
                     }
                     Err(e) => {
+                        self.counts.errors += 1;
                         self.pending = false;
+                        self.glom = None;
+                        self.next = 0;
+                        self.rx_seq = None;
+                        self.over = false;
                         return Err(e);
                     }
                 }

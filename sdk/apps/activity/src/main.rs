@@ -70,12 +70,19 @@ fn pal() -> &'static Pal {
 struct Columns {
     names: &'static [&'static str],
     widths: &'static [i32],
+    text: &'static [usize],
 }
 
-const CPU_COLS: Columns = Columns { names: &["Process Name", "% CPU", "CPU Time", "Kind", "PID", "User"], widths: &[34, 12, 15, 13, 11, 15] };
-const MEM_COLS: Columns = Columns { names: &["Process Name", "Memory", "State", "Kind", "PID", "User"], widths: &[34, 15, 12, 13, 11, 15] };
-const DISK_COLS: Columns = Columns { names: &["Volume", "Kind", "Capacity", "Used", "Free", "Where"], widths: &[26, 13, 14, 14, 14, 19] };
-const NET_COLS: Columns = Columns { names: &["Interface", "Address", "Sent", "Received", "Packets Out", "Packets In"], widths: &[16, 22, 15, 15, 16, 16] };
+impl Columns {
+    fn left(&self, i: usize) -> bool {
+        i == 0 || self.text.contains(&i)
+    }
+}
+
+const CPU_COLS: Columns = Columns { names: &["Process Name", "% CPU", "CPU Time", "Kind", "PID", "User"], widths: &[34, 12, 15, 13, 11, 15], text: &[3, 5] };
+const MEM_COLS: Columns = Columns { names: &["Process Name", "Memory", "State", "Kind", "PID", "User"], widths: &[34, 15, 12, 13, 11, 15], text: &[2, 3, 5] };
+const DISK_COLS: Columns = Columns { names: &["Volume", "Kind", "Capacity", "Used", "Free", "Where"], widths: &[26, 13, 14, 14, 14, 19], text: &[1, 5] };
+const NET_COLS: Columns = Columns { names: &["Interface", "Address", "Sent", "Received", "Packets Out", "Packets In"], widths: &[16, 22, 15, 15, 16, 16], text: &[1] };
 
 #[derive(Clone)]
 struct Row {
@@ -548,9 +555,10 @@ fn draw(win: &mut Window, fonts: &mut Fonts, mon: &Monitor) {
         }
         let ink = if picked && mon.active { WHITE } else { pal().text };
         let base = baseline(&fonts.regular, small, y, l.row_h);
+        let spec = mon.columns();
         for (i, &(x, cw)) in cols.iter().enumerate() {
             let text = fit(&fonts.regular, small, &row[i], (cw - 2 * pad).max(0));
-            let tx = if i > 0 { x + cw - pad - text_width(&fonts.regular, small, &text) } else { x + pad };
+            let tx = if spec.left(i) { x + pad } else { x + cw - pad - text_width(&fonts.regular, small, &text) };
             s.text(&mut fonts.regular, tx, base, small, &text, ink);
         }
     }
@@ -596,17 +604,18 @@ fn draw(win: &mut Window, fonts: &mut Fonts, mon: &Monitor) {
             caret(s, end + 1);
         }
     }
-    let names = mon.columns().names;
+    let spec = mon.columns();
+    let names = spec.names;
     let (sort_col, sort_desc) = mon.sort[mon.tab];
     s.clear(0, l.header.y, w, l.header.h, pal().window);
     s.fill(0, l.header.y + l.header.h - 1, w, 1, pal().divider);
     let hb = baseline(&fonts.bold, small, l.header.y, l.header.h);
     for (i, &(x, cw)) in cols.iter().enumerate() {
         let lw = text_width(&fonts.bold, small, names[i]);
-        let lx = if i > 0 { x + cw - pad - lw } else { x + pad };
+        let lx = if spec.left(i) { x + pad } else { x + cw - pad - lw };
         s.text(&mut fonts.bold, lx, hb, small, names[i], pal().dim);
         if i == sort_col {
-            let ax = if i > 0 { lx - ip(10.0) } else { lx + lw + ip(6.0) } as f32;
+            let ax = if spec.left(i) { lx + lw + ip(6.0) } else { lx - ip(10.0) } as f32;
             let ay = (l.header.y + l.header.h / 2) as f32;
             let d = px(3.0);
             let k = if sort_desc { 1.0 } else { -1.0 };
@@ -687,14 +696,14 @@ fn panel(s: &mut Screen, fonts: &mut Fonts, mon: &Monitor, l: &Layout, u: f32, s
         0 => {
             let idle = 1000u64.saturating_sub(mon.user_now + mon.sys_now);
             stats(s, fonts, (u, small), p.x + pad, y0, col, &[("System:", format!("{}%", per_cent(mon.sys_now)), Some(SYSTEM)), ("User:", format!("{}%", per_cent(mon.user_now)), Some(USER)), ("Idle:", format!("{}%", per_cent(idle)), None)]);
-            title(s, fonts, "CPU LOAD");
+            title(s, fonts, "CPU load");
             graph(s, u, gr, &[(&mon.sys_hist, SYSTEM), (&mon.user_hist, USER)], 1000, true);
             let cores: String = mon.cores_now.iter().map(|c| format!("{}%", c / 10)).collect::<Vec<_>>().join("  ");
             stats(s, fonts, (u, small), gx + col + pad, y0, col, &[("Processes:", mon.rows.len().to_string(), None), ("Cores:", cores, None), ("Up for:", uptime(mon.up), None)]);
         }
         1 => {
             stats(s, fonts, (u, small), p.x + pad, y0, col, &[("Physical Memory:", human(m.total), None), ("Memory Used:", human(m.used), Some(AMBER)), ("Cached Files:", human(m.files), Some(PURPLE)), ("Free:", human(m.free), Some(GREEN))]);
-            title(s, fonts, "MEMORY USED");
+            title(s, fonts, "Memory used");
             graph(s, u, gr, &[(&mon.mem_hist, GREEN)], 1000, false);
             let apps: u64 = mon.rows.iter().filter(|r| r.kind != "Kernel").map(|r| r.mem).sum();
             stats(s, fonts, (u, small), gx + col + pad, y0, col, &[("Kernel:", human(m.kernel), None), ("Kernel Heap:", human(m.heap), None), ("Programs:", human(apps), None)]);
@@ -703,7 +712,7 @@ fn panel(s: &mut Screen, fonts: &mut Fonts, mon: &Monitor, l: &Layout, u: f32, s
             let total: u64 = mon.vols.iter().map(|x| x.total).sum();
             let free: u64 = mon.vols.iter().map(|x| x.free).sum();
             stats(s, fonts, (u, small), p.x + pad, y0, col, &[("Volumes:", mon.vols.len().to_string(), None), ("Capacity:", human(total), None), ("Used:", human(total.saturating_sub(free)), Some(USER)), ("Free:", human(free), Some(GREEN))]);
-            title(s, fonts, "SPACE USED");
+            title(s, fonts, "Space used");
             let bar_h = ip(14.0);
             let mut by = gr.y + ip(4.0);
             for x in mon.vols.iter().take(4) {
@@ -721,7 +730,7 @@ fn panel(s: &mut Screen, fonts: &mut Fonts, mon: &Monitor, l: &Layout, u: f32, s
         _ => {
             let (rp, tp, rb, tb) = mon.links.iter().fold((0, 0, 0, 0), |a, x| (a.0 + x.rxp, a.1 + x.txp, a.2 + x.rx, a.3 + x.tx));
             stats(s, fonts, (u, small), p.x + pad, y0, col, &[("Packets in:", rp.to_string(), None), ("Packets out:", tp.to_string(), None), ("Data received:", human(rb), Some(PURPLE)), ("Data sent:", human(tb), Some(SYSTEM))]);
-            title(s, fonts, "DATA");
+            title(s, fonts, "Data");
             let max = mon.rx_hist.iter().chain(mon.tx_hist.iter()).copied().max().unwrap_or(1).max(1024);
             graph(s, u, gr, &[(&mon.rx_hist, PURPLE), (&mon.tx_hist, SYSTEM)], max, false);
             let (r_now, t_now) = (mon.rx_hist.back().copied().unwrap_or(0), mon.tx_hist.back().copied().unwrap_or(0));
@@ -838,6 +847,7 @@ fn main() {
     let mut due = Instant::now();
     draw(&mut win, &mut fonts, &mon);
     win.present();
+    let mut dirty = false;
     while win.open {
         win.set_menus(&menus(&mon));
         let wait = SAMPLE_MS.saturating_sub(due.elapsed().as_millis()) as i64;
@@ -883,9 +893,11 @@ fn main() {
             Some(Event::Key { key: k, mods }) if mods & CMD == 0 => key(&mut mon, &win, k),
             _ => false,
         };
-        if changed {
+        dirty |= changed;
+        if dirty && !win.more() {
             draw(&mut win, &mut fonts, &mon);
             win.present();
+            dirty = false;
         }
     }
 }

@@ -1,16 +1,19 @@
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
+use alloc::sync::{Arc, Weak};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::commands::{Ctx, Out};
 use super::dev;
 use crate::app::{PERM_ACCOUNTS, PERM_DRIVES, PERM_HOME, PERM_SEALED, PERM_SHELL, PERM_SYSTEM};
 use crate::syscall::{self, EACCES, EBADF, EFAULT, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM};
-use crate::task::Task;
-use crate::notify;
+use crate::sync::SpinLock;
+use crate::task::{Pages, Task};
+use crate::{exception, notify};
 use crate::vfs::{self, Error, Kind, Node, ROOT};
 
 pub const FD_MAX: u64 = 1024;
@@ -35,9 +38,11 @@ const UTIME_OMIT: u64 = 0x3fff_fffe;
 const O_NOFOLLOW: u64 = 0o100000;
 const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
 const O_DIRECTORY: u64 = 0o40000;
+const O_DSYNC: u64 = 0o10000;
 pub const S_IFMT: u64 = 0o170000;
 const S_IFREG: u64 = 0o100000;
 const S_IFIFO: u64 = 0o010000;
@@ -55,12 +60,85 @@ const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
 const READ_MAX: u64 = 1 << 20;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct File {
     pub id: usize,
-    pub offset: u64,
     pub append: bool,
     pub writable: bool,
+    pub sync: bool,
+    pub pos: Arc<Pos>,
+}
+
+impl File {
+    pub fn new(id: usize, append: bool, writable: bool) -> File {
+        File { id, append, writable, sync: false, pos: Arc::new(Pos { at: AtomicU64::new(0), pages: SpinLock::new(Weak::new()) }) }
+    }
+
+    fn relink(&self) {
+        if let Some(p) = crate::task::file_pages(self.id) {
+            *self.pos.pages.lock() = Arc::downgrade(&p);
+        }
+    }
+}
+
+pub struct Pos {
+    at: AtomicU64,
+    pages: SpinLock<Weak<Pages>>,
+}
+
+const POS_BUSY: u64 = 1 << 63;
+
+pub struct Claim<'a> {
+    pos: &'a Pos,
+    at: u64,
+}
+
+impl Pos {
+    pub fn get(&self) -> u64 {
+        self.at.load(Ordering::Acquire) & !POS_BUSY
+    }
+
+    fn pages(&self) -> Option<Arc<Pages>> {
+        self.pages.lock().upgrade()
+    }
+
+    pub fn claim(&self) -> Claim<'_> {
+        loop {
+            if let Some(c) = self.try_claim() {
+                return c;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn try_claim(&self) -> Option<Claim<'_>> {
+        let at = self.at.load(Ordering::Relaxed);
+        if at & POS_BUSY != 0 {
+            return None;
+        }
+        self.at.compare_exchange(at, at | POS_BUSY, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        Some(Claim { pos: self, at })
+    }
+
+    pub fn put(&self, at: u64) {
+        self.claim().set(at);
+    }
+}
+
+impl Claim<'_> {
+    pub fn at(&self) -> u64 {
+        self.at
+    }
+
+    pub fn set(&mut self, at: u64) {
+        self.at = at & !POS_BUSY;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.pos.at.store(self.at, Ordering::Release);
+    }
 }
 
 pub const BLOCK: i64 = i64::MIN;
@@ -68,18 +146,206 @@ const ENXIO: i64 = -6;
 const EBUSY: i64 = -16;
 const ECONNREFUSED: i64 = -111;
 const EADDRINUSE: i64 = -98;
+#[cfg(not(feature = "wyse"))]
 const DEVICES: [&str; 11] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log", super::oss::DSP, super::oss::MIXER];
+// The Wyse has no sound hardware yet, so the two /dev/sound nodes are
+// out of this build's device list; opening them answers ENOENT.
+#[cfg(feature = "wyse")]
+const DEVICES: [&str; 9] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log"];
 pub const PIPE_SIZE: usize = 64 << 10;
 const PIPE_BUF: usize = 4096;
 
-static EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static EVENTS: AtomicU64 = AtomicU64::new(0);
+pub const STIRS: usize = 1024;
+static STIR_KEYS: [AtomicUsize; STIRS] = [const { AtomicUsize::new(0) }; STIRS];
+static STIR_SEQS: [AtomicU64; STIRS] = [const { AtomicU64::new(0) }; STIRS];
+static KEYED: AtomicU64 = AtomicU64::new(0);
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn drops() -> u64 {
+    DROPS.load(Ordering::Acquire)
+}
+static WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub fn why(i: usize) {
+    WHY[i].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn whys() -> [u64; 6] {
+    WHY.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+const GENS: usize = 1024;
+static KEY_GENS: [AtomicU64; GENS] = [const { AtomicU64::new(0) }; GENS];
+
+fn key_gen(key: usize) -> &'static AtomicU64 {
+    &KEY_GENS[((key >> 3) ^ (key >> 13)) % GENS]
+}
 
 pub fn events() -> u64 {
-    EVENTS.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(crate::net::events()).wrapping_add(crate::notify::events())
+    EVENTS.load(Ordering::Relaxed).wrapping_add(crate::net::events()).wrapping_add(crate::notify::events())
 }
 
 pub fn wake() {
-    EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    stir(0);
+}
+
+pub fn stir(key: usize) {
+    let n = EVENTS.fetch_add(1, Ordering::AcqRel);
+    let i = n as usize % STIRS;
+    STIR_KEYS[i].store(key, Ordering::Release);
+    STIR_SEQS[i].store(n + 1, Ordering::Release);
+    if key != 0 {
+        KEYED.fetch_add(1, Ordering::Relaxed);
+        key_gen(key).fetch_add(1, Ordering::AcqRel);
+    }
+    crate::smp::signal();
+}
+
+pub fn stir_at(n: u64) -> Option<usize> {
+    let i = n as usize % STIRS;
+    let seq = STIR_SEQS[i].load(Ordering::Acquire);
+    let key = STIR_KEYS[i].load(Ordering::Acquire);
+    (seq == n + 1 && STIR_SEQS[i].load(Ordering::Acquire) == seq).then_some(key)
+}
+
+pub fn stamp(desc: &Desc) -> u64 {
+    let keys = match desc {
+        Desc::Pipe(end) => [end.key(), 0],
+        Desc::Socket(sk) => sk.stir_keys(),
+        Desc::Event(e) => e.stir_key().map_or([0, 0], |(k, _)| [k, 0]),
+        _ => [0, 0],
+    };
+    stamp_of(keys)
+}
+
+fn stamp_of(keys: [usize; 2]) -> u64 {
+    if keys == [0, 0] {
+        return events();
+    }
+    keys.iter().filter(|&&k| k != 0).fold(other_events(), |a, &k| a.wrapping_add(key_gen(k).load(Ordering::Acquire)))
+}
+
+pub fn stir_counts() -> (u64, u64) {
+    (EVENTS.load(Ordering::Relaxed), KEYED.load(Ordering::Relaxed))
+}
+
+fn other_events() -> u64 {
+    crate::net::events().wrapping_add(crate::notify::events())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wakes {
+    Keyed,
+    Keyless,
+    Notify,
+    Any,
+}
+
+pub struct Stirs {
+    keys: Vec<usize>,
+    seen: u64,
+    net: u64,
+    notes: u64,
+    wakes: Wakes,
+    pub until: u64,
+}
+
+impl Stirs {
+    pub fn start() -> Self {
+        Self::since(EVENTS.load(Ordering::Acquire))
+    }
+
+    pub fn since(seen: u64) -> Self {
+        Self { keys: Vec::new(), seen, net: crate::net::events(), notes: crate::notify::events(), wakes: Wakes::Keyed, until: u64::MAX }
+    }
+
+    pub fn after(seen: u64) -> Self {
+        let net = crate::net::events();
+        let notes = crate::notify::events();
+        let ring = EVENTS.load(Ordering::Acquire);
+        let at = seen.checked_sub(net).and_then(|v| v.checked_sub(notes)).filter(|&at| at <= ring).unwrap_or(ring.wrapping_sub(STIRS as u64 + 1));
+        let mut s = Self::since(at);
+        s.net = seen.checked_sub(ring).and_then(|v| v.checked_sub(notes)).unwrap_or(net.wrapping_sub(1));
+        s.notes = seen.checked_sub(ring).and_then(|v| v.checked_sub(net)).unwrap_or(notes.wrapping_sub(1));
+        s
+    }
+
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    pub fn keys(&self) -> &[usize] {
+        &self.keys
+    }
+
+    pub fn wakes(&self) -> Wakes {
+        self.wakes
+    }
+
+    pub fn loose(&self) -> bool {
+        self.wakes == Wakes::Any
+    }
+
+    pub fn add(this: &mut Option<Self>, desc: &Desc) {
+        let (keys, until, wakes) = match desc {
+            Desc::Pipe(end) => ([end.key(), 0], u64::MAX, Wakes::Keyed),
+            Desc::Socket(sk) if sk.keyed() => (sk.stir_keys(), u64::MAX, Wakes::Keyed),
+            Desc::Socket(sk) => (sk.stir_keys(), u64::MAX, if sk.local() { Wakes::Keyless } else { Wakes::Any }),
+            Desc::Event(e) => match e.stir_key() {
+                Some((key, until)) => ([key, 0], until, e.wakes()),
+                None => {
+                    *this = None;
+                    return;
+                }
+            },
+            Desc::File(_) | Desc::Device(_) | Desc::Proc(_) | Desc::Shm(_) => ([0, 0], u64::MAX, Wakes::Keyed),
+            Desc::Pty(end) => ([end.key(), 0], u64::MAX, Wakes::Keyless),
+            #[cfg(not(feature = "wyse"))]
+            Desc::Terminal | Desc::Sound(_) => {
+                *this = None;
+                return;
+            }
+            #[cfg(feature = "wyse")]
+            Desc::Terminal => {
+                *this = None;
+                return;
+            }
+        };
+        if let Some(s) = this {
+            s.keys.extend(keys.into_iter().filter(|&k| k != 0));
+            s.until = s.until.min(until);
+            s.wakes = s.wakes.max(wakes);
+        }
+    }
+
+    pub fn add_key(this: &mut Option<Self>, key: usize) {
+        if let Some(s) = this {
+            s.keys.push(key);
+        }
+    }
+
+    pub fn stirred(&mut self) -> bool {
+        if (self.wakes == Wakes::Any && crate::net::events() != self.net) || (self.wakes >= Wakes::Notify && crate::notify::events() != self.notes) {
+            why(0);
+            return true;
+        }
+        let now = EVENTS.load(Ordering::Acquire);
+        if now.wrapping_sub(self.seen) > STIRS as u64 {
+            why(1);
+            return true;
+        }
+        for n in self.seen..now {
+            let i = n as usize % STIRS;
+            let seq = STIR_SEQS[i].load(Ordering::Acquire);
+            let key = STIR_KEYS[i].load(Ordering::Acquire);
+            if seq != n + 1 || STIR_SEQS[i].load(Ordering::Acquire) != seq || (key == 0 && self.wakes != Wakes::Keyed) || self.keys.contains(&key) {
+                why(if key == 0 { 2 } else if self.keys.contains(&key) { 3 } else { 4 });
+                return true;
+            }
+        }
+        self.seen = now;
+        false
+    }
 }
 
 pub struct Pipe {
@@ -87,24 +353,47 @@ pub struct Pipe {
     readers: u32,
     writers: u32,
     wrote: bool,
+    taken: u64,
+    pushed: u64,
+    marks: u32,
+    peeked: bool,
 }
 
+pub type PipeRef = Arc<SpinLock<Pipe>>;
+
 impl Pipe {
-    pub fn shared() -> Rc<RefCell<Pipe>> {
-        Rc::new(RefCell::new(Pipe { buf: VecDeque::new(), readers: 0, writers: 0, wrote: false }))
+    pub fn shared() -> PipeRef {
+        Arc::new(SpinLock::new(Pipe { buf: VecDeque::new(), readers: 0, writers: 0, wrote: false, taken: 0, pushed: 0, marks: 0, peeked: false }))
+    }
+
+    fn consume(&mut self, n: usize) {
+        let n = n.min(self.buf.len());
+        self.buf.drain(..n);
+        self.taken += n as u64;
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        self.buf.extend(data.iter().copied());
+        self.pushed += data.len() as u64;
+    }
+
+    fn quick(&self) -> bool {
+        !self.peeked && self.marks == 0
+    }
+
+    fn state(&self, write: bool) -> (bool, bool, bool) {
+        if write { (false, self.readers > 0 && self.buf.len() < PIPE_SIZE, self.readers == 0) } else { (!self.buf.is_empty(), false, self.writers == 0 && self.wrote) }
     }
 }
 
-struct Fifos(Vec<(usize, Rc<RefCell<Pipe>>)>);
-
-unsafe impl Send for Fifos {}
+struct Fifos(Vec<(usize, PipeRef)>);
 
 static FIFOS: crate::sync::SpinLock<Fifos> = crate::sync::SpinLock::new(Fifos(Vec::new()));
 
 pub fn open_fifo(id: usize, access: u64, nonblock: bool) -> Result<Desc, i64> {
     let mut list = FIFOS.lock();
     list.0.retain(|(_, p)| {
-        let p = p.borrow();
+        let p = p.lock();
         p.readers > 0 || p.writers > 0
     });
     let pipe = match list.0.iter().find(|(k, _)| *k == id) {
@@ -119,14 +408,14 @@ pub fn open_fifo(id: usize, access: u64, nonblock: bool) -> Result<Desc, i64> {
     if access & O_ACCMODE != 1 {
         return Ok(Desc::Pipe(PipeEnd::new(&pipe, false, nonblock)));
     }
-    if pipe.borrow().readers == 0 {
+    if pipe.lock().readers == 0 {
         return Err(if nonblock { ENXIO } else { BLOCK });
     }
     Ok(Desc::Pipe(PipeEnd::new(&pipe, true, nonblock)))
 }
 
 pub struct PipeEnd {
-    pipe: Rc<RefCell<Pipe>>,
+    pipe: PipeRef,
     write: bool,
     pub nonblock: bool,
 }
@@ -137,7 +426,7 @@ impl PipeEnd {
     }
 
     pub fn filled(data: Vec<u8>) -> Self {
-        let pipe = Rc::new(RefCell::new(Pipe { buf: VecDeque::from(data), readers: 0, writers: 0, wrote: true }));
+        let pipe = Arc::new(SpinLock::new(Pipe { buf: VecDeque::from(data), readers: 0, writers: 0, wrote: true, taken: 0, pushed: 0, marks: 0, peeked: false }));
         Self::new(&pipe, false, false)
     }
 
@@ -146,8 +435,8 @@ impl PipeEnd {
         (Self::new(&pipe, false, false), Self::new(&pipe, true, false))
     }
 
-    pub fn new(pipe: &Rc<RefCell<Pipe>>, write: bool, nonblock: bool) -> Self {
-        let mut p = pipe.borrow_mut();
+    pub fn new(pipe: &PipeRef, write: bool, nonblock: bool) -> Self {
+        let mut p = pipe.lock();
         if write {
             p.writers += 1;
             p.wrote = true;
@@ -161,43 +450,96 @@ impl PipeEnd {
         self.write
     }
 
+    pub fn key(&self) -> usize {
+        Arc::as_ptr(&self.pipe) as usize
+    }
+
+    pub fn quick(&self) -> Quick {
+        Quick::Pipe(self.pipe.clone(), self.write)
+    }
+
+    pub fn quick_pair(read: &PipeEnd, write: &PipeEnd) -> Quick {
+        Quick::Pair(read.pipe.clone(), write.pipe.clone())
+    }
+
+    pub fn taken(&self) -> u64 {
+        self.pipe.lock().taken
+    }
+
+    pub fn mark(&self) -> u64 {
+        let mut p = self.pipe.lock();
+        p.marks += 1;
+        p.pushed
+    }
+
+    pub fn unmark(&self) {
+        let mut p = self.pipe.lock();
+        p.marks = p.marks.saturating_sub(1);
+    }
+
+    pub fn keep_on_core0(&self) {
+        self.pipe.lock().peeked = true;
+    }
+
+    pub fn take(&self, max: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
+        if self.write {
+            return Err(EBADF);
+        }
+        let mut p = self.pipe.lock();
+        let nonblock = nonblock || self.nonblock;
+        if p.buf.is_empty() {
+            return if p.writers == 0 && (p.wrote || nonblock) {
+                Ok(Vec::new())
+            } else if nonblock {
+                Err(syscall::EAGAIN)
+            } else {
+                Err(BLOCK)
+            };
+        }
+        let n = max.min(p.buf.len());
+        let data = p.buf.iter().take(n).copied().collect();
+        p.consume(n);
+        drop(p);
+        stir(self.key());
+        Ok(data)
+    }
+
     pub fn writer(&self) -> PipeEnd {
         PipeEnd::new(&self.pipe, true, false)
     }
 
     pub fn offer(&self, data: &[u8]) -> bool {
-        let mut p = self.pipe.borrow_mut();
+        let mut p = self.pipe.lock();
         if p.readers == 0 || p.buf.len() + data.len() > PIPE_SIZE {
             return false;
         }
-        p.buf.extend(data.iter().copied());
+        p.append(data);
         drop(p);
-        wake();
+        stir(self.key());
         true
     }
 
     pub fn queued(&self) -> usize {
-        if self.write { 0 } else { self.pipe.borrow().buf.len() }
+        if self.write { 0 } else { self.pipe.lock().buf.len() }
     }
 
     pub fn poll(&self) -> (bool, bool, bool) {
-        let p = self.pipe.borrow();
-        if self.write { (false, p.readers > 0 && p.buf.len() < PIPE_SIZE, p.readers == 0) } else { (!p.buf.is_empty(), false, p.writers == 0 && p.wrote) }
+        self.pipe.lock().state(self.write)
     }
 
     pub fn same(&self, other: &PipeEnd) -> bool {
-        Rc::ptr_eq(&self.pipe, &other.pipe)
+        Arc::ptr_eq(&self.pipe, &other.pipe)
     }
 
     pub fn room(&self) -> usize {
-        if self.write { PIPE_SIZE.saturating_sub(self.pipe.borrow().buf.len()) } else { 0 }
+        if self.write { PIPE_SIZE.saturating_sub(self.pipe.lock().buf.len()) } else { 0 }
     }
 
     pub fn push(&self, data: &[u8], nonblock: bool) -> i64 {
         if !self.write {
             return EBADF;
         }
-        let mut p = self.pipe.borrow_mut();
+        let mut p = self.pipe.lock();
         if p.readers == 0 {
             return syscall::EPIPE;
         }
@@ -206,16 +548,22 @@ impl PipeEnd {
             return if self.nonblock || nonblock { syscall::EAGAIN } else { BLOCK };
         }
         let n = data.len().min(space);
-        p.buf.extend(&data[..n]);
-        wake();
+        p.append(&data[..n]);
+        drop(p);
+        stir(self.key());
         n as i64
     }
 
     pub fn peek(&self, max: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
+        self.pipe.lock().peeked = true;
+        self.look(max, nonblock)
+    }
+
+    pub fn look(&self, max: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
         if self.write {
             return Err(EBADF);
         }
-        let p = self.pipe.borrow();
+        let p = self.pipe.lock();
         let nonblock = nonblock || self.nonblock;
         if p.buf.is_empty() {
             return if p.writers == 0 && (p.wrote || nonblock) {
@@ -230,22 +578,23 @@ impl PipeEnd {
     }
 
     pub fn drain(&self, n: usize) {
-        let mut p = self.pipe.borrow_mut();
-        let n = n.min(p.buf.len());
-        p.buf.drain(..n);
-        wake();
+        let mut p = self.pipe.lock();
+        p.consume(n);
+        drop(p);
+        stir(self.key());
     }
 }
 
 impl Drop for PipeEnd {
     fn drop(&mut self) {
-        let mut p = self.pipe.borrow_mut();
+        let mut p = self.pipe.lock();
         if self.write {
             p.writers -= 1;
         } else {
             p.readers -= 1;
         }
-        wake();
+        drop(p);
+        stir(self.key());
     }
 }
 
@@ -265,6 +614,9 @@ pub enum Desc {
     Proc(super::procfs::Open),
     Event(super::event::Event),
     Shm(super::shm::Shm),
+    // The sound descriptor is out of the wyse build until the machine
+    // has a sound device; every arm that matches it is cfg'd to match.
+    #[cfg(not(feature = "wyse"))]
     Sound(super::oss::Sound),
 }
 
@@ -277,12 +629,17 @@ impl Desc {
 
 impl Drop for Desc {
     fn drop(&mut self) {
+        if !matches!(self, Desc::File(_) | Desc::Proc(_)) {
+            DROPS.fetch_add(1, Ordering::AcqRel);
+        }
         let owner = OFD | self as *mut Desc as u64;
         if let Desc::File(f) = self {
             vfs::note(f.id, if f.writable { notify::IN_CLOSE_WRITE } else { notify::IN_CLOSE_NOWRITE });
             drop_locks(owner, None);
             vfs::release(f.id);
         }
+        // The GPU descriptor only exists where the 3D GPU does.
+        #[cfg(not(feature = "wyse"))]
         if let Desc::Device(dev::Device::Gpu(client)) = self {
             crate::v3d::close(*client);
         }
@@ -295,12 +652,475 @@ struct Slot {
     cloexec: bool,
 }
 
+#[derive(Clone)]
+pub enum Quick {
+    Pipe(PipeRef, bool),
+    Pair(PipeRef, PipeRef),
+    Counter(Arc<super::event::Counter>),
+    File(File),
+    Epoll(Arc<super::event::Set>),
+    Ready,
+    Tcp(crate::net::TcpRef),
+    Listen(crate::net::ListenRef),
+    Backlog(Arc<AtomicUsize>),
+    Udp(crate::net::UdpRef),
+    Packet(Arc<super::sock::PacketView>),
+    Notify(crate::notify::HandleRef),
+}
+
+pub type Mirror = Arc<SpinLock<Vec<Option<Quick>>>>;
+
+fn quick(slot: &Slot) -> Option<Quick> {
+    quick_desc(&*slot.desc.try_borrow().ok()?)
+}
+
+impl Desc {
+    pub fn kind_of(&self) -> usize {
+        match self {
+            _ if quick_desc(self).is_some() => 2,
+            Desc::Pty(_) => 3,
+            Desc::Terminal => 4,
+            Desc::Socket(s) => s.poll_class(),
+            Desc::Event(e) => e.poll_class(),
+            _ => 13,
+        }
+    }
+}
+
+pub fn quick_desc(desc: &Desc) -> Option<Quick> {
+    match desc {
+        Desc::Pipe(end) => Some(end.quick()),
+        Desc::Event(e) => e.quick(),
+        Desc::Socket(s) => s.quick(),
+        Desc::File(f) => Some(Quick::File(f.clone())),
+        Desc::Device(_) | Desc::Proc(_) | Desc::Shm(_) => Some(Quick::Ready),
+        _ => None,
+    }
+}
+
+const POLLIN: u16 = 1;
+const POLLOUT: u16 = 4;
+const POLLERR: u16 = 8;
+const POLLHUP: u16 = 16;
+
+impl Quick {
+    pub fn socket(&self) -> bool {
+        matches!(self, Quick::Pair(..) | Quick::Tcp(_))
+    }
+
+    fn waiting(&self) -> Option<(bool, bool, bool)> {
+        let kind = match self {
+            Quick::Udp(_) => 2,
+            Quick::Packet(_) => 3,
+            Quick::Notify(_) => 4,
+            _ => 1,
+        };
+        QUICK_NET[kind].fetch_add(1, Ordering::Relaxed);
+        Some(match self {
+            Quick::Tcp(t) => t.poll()?,
+            Quick::Listen(l) => (l.pending()?, false, false),
+            Quick::Backlog(n) => (n.load(Ordering::Acquire) > 0, false, false),
+            Quick::Udp(u) => u.poll()?,
+            Quick::Packet(p) => p.state()?,
+            Quick::Notify(h) => (h.ready()?, false, false),
+            _ => return None,
+        })
+    }
+
+    pub fn state(&self) -> Option<(bool, bool, bool, bool)> {
+        Some(match self {
+            Quick::Pipe(p, write) => {
+                let (r, w, closed) = p.lock().state(*write);
+                if *write { (false, w, false, closed) } else { (r || closed, false, closed, false) }
+            }
+            Quick::Pair(read, write) => {
+                let (r, _, hup) = Some(read.lock()).filter(|p| p.readers > 0)?.state(false);
+                let (_, w, _) = Some(write.lock()).filter(|p| p.writers > 0)?.state(true);
+                (r || hup, w, hup, false)
+            }
+            Quick::Counter(c) => {
+                let (r, w, _) = c.state();
+                (r, w, false, false)
+            }
+            Quick::File(_) | Quick::Ready => (true, true, false, false),
+            Quick::Epoll(_) => return None,
+            Quick::Tcp(_) | Quick::Listen(_) | Quick::Backlog(_) | Quick::Udp(_) | Quick::Packet(_) | Quick::Notify(_) => {
+                let (r, w, hup) = self.waiting()?;
+                (r || hup, w, hup, false)
+            }
+        })
+    }
+
+    pub fn stamp(&self) -> u64 {
+        let keys = match self {
+            Quick::Pipe(p, _) => [Arc::as_ptr(p) as usize, 0],
+            Quick::Pair(r, w) => [Arc::as_ptr(r) as usize, Arc::as_ptr(w) as usize],
+            Quick::Counter(c) => [c.key(), 0],
+            Quick::Packet(p) => p.keys(),
+            _ => [0, 0],
+        };
+        stamp_of(keys)
+    }
+
+    pub fn read(&self, ptr: u64, len: u64) -> Option<i64> {
+        match self {
+            Quick::Pipe(p, false) | Quick::Pair(p, _) => quick_read(p, ptr, len),
+            Quick::Counter(c) => c.quick_read(ptr, len),
+            Quick::Tcp(t) if len > 0 => {
+                let n = t.recv_with(len.min(FILE_IO_MAX) as usize, |a, b| exception::copy_to_user(ptr, a) && exception::copy_to_user(ptr + a.len() as u64, b))?;
+                QUICK_NET[0].fetch_add(1, Ordering::Relaxed);
+                Some(n as i64)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn write(&self, ptr: u64, len: u64) -> Option<i64> {
+        match self {
+            Quick::Pipe(p, true) | Quick::Pair(_, p) => quick_write(p, ptr, len),
+            Quick::Counter(c) => c.quick_write(ptr, len),
+            _ => None,
+        }
+    }
+
+    pub fn poll(&self, events: u16) -> Option<u16> {
+        let ((readable, writable, hup), closed) = match self {
+            Quick::Pipe(p, write) => {
+                let (r, w, closed) = p.lock().state(*write);
+                ((r, w, false), closed.then_some(if *write { POLLERR } else { POLLHUP }))
+            }
+            Quick::Pair(read, write) => {
+                let (r, _, hup) = {
+                    let p = read.lock();
+                    if p.readers == 0 {
+                        return None;
+                    }
+                    p.state(false)
+                };
+                let (_, w, _) = {
+                    let p = write.lock();
+                    if p.writers == 0 {
+                        return None;
+                    }
+                    p.state(true)
+                };
+                ((r || hup, w, hup), None)
+            }
+            Quick::Counter(c) => (c.state(), None),
+            Quick::File(_) | Quick::Ready => return Some(events & (POLLIN | POLLOUT)),
+            Quick::Epoll(_) => return None,
+            Quick::Tcp(_) | Quick::Listen(_) | Quick::Backlog(_) | Quick::Udp(_) | Quick::Packet(_) | Quick::Notify(_) => (self.waiting()?, None),
+        };
+        Some((if readable { events & POLLIN } else { 0 }) | (if writable { events & POLLOUT } else { 0 }) | if hup { POLLHUP } else { 0 } | closed.unwrap_or(0))
+    }
+}
+
+const FILE_IO_MAX: u64 = 64 << 10;
+const BIG_WRITE_MOST: u64 = 1 << 20;
+const NOTES_MAX: usize = 256;
+
+static NOTES: SpinLock<Vec<(usize, u32)>> = SpinLock::new(Vec::new());
+static NOTES_WAITING: AtomicBool = AtomicBool::new(false);
+static QUICK_FILE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static QUICK_NET: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub fn quick_net_counts() -> [u64; 5] {
+    QUICK_NET.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+static BIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub fn big_writes() -> [u64; 4] {
+    BIG.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+pub fn quick_file_counts() -> (u64, u64) {
+    (QUICK_FILE[0].load(Ordering::Relaxed), QUICK_FILE[1].load(Ordering::Relaxed))
+}
+
+fn cache_read(f: &File, offset: u64, len: usize, copy: &mut dyn FnMut(&[u8]) -> bool) -> Option<usize> {
+    f.pos.pages()?.quick_read(offset, len, copy)
+}
+
+fn cache_write(f: &File, offset: u64, data: &[u8]) -> Option<usize> {
+    let Some(p) = f.pos.pages() else {
+        why_not(6);
+        return None;
+    };
+    p.quick_write_why(offset, data).map_err(|w| why_not(7 + w)).ok()
+}
+
+static WHY_NOT: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+fn why_not(i: usize) {
+    WHY_NOT[i].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn quick_write_whys() -> [u64; 19] {
+    WHY_NOT.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+static ENTRY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn entry(t0: u64, t1: u64, t2: u64, d: u64, bytes: usize) {
+    let now = crate::timer::now();
+    ENTRY[0].fetch_add(1, Ordering::Relaxed);
+    ENTRY[1].fetch_add(t1.saturating_sub(t0), Ordering::Relaxed);
+    ENTRY[2].fetch_add(t2.saturating_sub(t1), Ordering::Relaxed);
+    ENTRY[3].fetch_add(now.saturating_sub(t2), Ordering::Relaxed);
+    ENTRY[4].fetch_add(crate::block::device_ticks().saturating_sub(d), Ordering::Relaxed);
+    ENTRY[5].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+pub fn write_entry() -> [u64; 6] {
+    core::array::from_fn(|i| if (1..5).contains(&i) { crate::timer::ticks_to_us(ENTRY[i].load(Ordering::Relaxed)) } else { ENTRY[i].load(Ordering::Relaxed) })
+}
+
+fn note_room() -> bool {
+    !notify::active() || NOTES.lock().len() < NOTES_MAX
+}
+
+fn queue_note(id: usize, mask: u32) {
+    if !notify::active() {
+        return;
+    }
+    let mut q = NOTES.lock();
+    if q.try_reserve(1).is_ok() {
+        q.push((id, mask));
+        NOTES_WAITING.store(true, Ordering::Release);
+    }
+    drop(q);
+    crate::smp::note();
+}
+
+pub fn drain_notes() {
+    if !NOTES_WAITING.load(Ordering::Acquire) || !NOTES_WAITING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let list = core::mem::take(&mut *NOTES.lock());
+    for (id, mask) in list {
+        vfs::note(id, mask);
+    }
+}
+
+pub fn quick_file_io(f: &File, write: bool, ptr: u64, len: u64, at: Option<u64>) -> Option<i64> {
+    if write && len == 0 && f.writable {
+        QUICK_FILE[1].fetch_add(1, Ordering::Relaxed);
+        return Some(0);
+    }
+    if write {
+        let why = if len > BIG_WRITE_MOST {
+            Some(0)
+        } else if len == 0 {
+            Some(17)
+        } else if !f.writable {
+            Some(18)
+        } else if f.append {
+            Some(1)
+        } else if f.sync {
+            Some(2)
+        } else if !note_room() {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(w) = why {
+            why_not(w);
+            return None;
+        }
+    }
+    if len == 0 || (!write && len > FILE_IO_MAX) || (write && (len > BIG_WRITE_MOST || !f.writable || f.append || f.sync)) || !note_room() {
+        return None;
+    }
+    if write && len > FILE_IO_MAX {
+        return big_write(f, ptr, len, at);
+    }
+    let data = if write {
+        let mut data = Vec::new();
+        if data.try_reserve_exact(len as usize).is_err() {
+            why_not(4);
+            return None;
+        }
+        data.resize(len as usize, 0);
+        if !exception::copy_from_user(ptr, &mut data) {
+            why_not(4);
+            return None;
+        }
+        data
+    } else {
+        Vec::new()
+    };
+    let mut claim = match at {
+        Some(_) => None,
+        None => match f.pos.try_claim() {
+            Some(c) => Some(c),
+            None => {
+                if write {
+                    why_not(5);
+                }
+                return None;
+            }
+        },
+    };
+    let offset = at.or(claim.as_ref().map(Claim::at))?;
+    if offset.checked_add(len).is_none_or(|end| end > i64::MAX as u64) {
+        return None;
+    }
+    let n = if write {
+        cache_write(f, offset, &data)?
+    } else {
+        let mut done = 0u64;
+        cache_read(f, offset, len as usize, &mut |piece| {
+            let ok = exception::copy_to_user(ptr + done, piece);
+            done += piece.len() as u64;
+            ok
+        })?
+    };
+    if let Some(c) = claim.as_mut() {
+        c.set(offset + n as u64);
+    }
+    drop(claim);
+    if n > 0 {
+        queue_note(f.id, if write { notify::IN_MODIFY } else { notify::IN_ACCESS });
+    }
+    QUICK_FILE[write as usize].fetch_add(1, Ordering::Relaxed);
+    Some(n as i64)
+}
+
+fn big_write(f: &File, ptr: u64, len: u64, at: Option<u64>) -> Option<i64> {
+    let Some(p) = f.pos.pages() else {
+        why_not(6);
+        return None;
+    };
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len as usize).is_err() {
+        why_not(4);
+        return None;
+    }
+    data.resize(len as usize, 0);
+    if !exception::copy_from_user(ptr, &mut data) {
+        why_not(4);
+        return None;
+    }
+    let mut claim = match at {
+        Some(_) => None,
+        None => match f.pos.try_claim() {
+            Some(c) => Some(c),
+            None => {
+                why_not(5);
+                return None;
+            }
+        },
+    };
+    let offset = at.or(claim.as_ref().map(Claim::at))?;
+    if offset.checked_add(len).is_none_or(|end| end > i64::MAX as u64) {
+        return None;
+    }
+    let mut left = match p.reserve(offset, len) {
+        Ok(r) => r,
+        Err(w) => {
+            BIG[3].fetch_add(1, Ordering::Relaxed);
+            why_not(7 + w);
+            return None;
+        }
+    };
+    let mut done = 0;
+    while done < data.len() {
+        let at = offset + done as u64;
+        let step = (((at / crate::task::PAGE + 16) * crate::task::PAGE - at) as usize).min(data.len() - done);
+        if p.write_reserved(at, &data[done..done + step], &mut left, done > 0).is_err() {
+            break;
+        }
+        done += step;
+    }
+    p.unreserve(left);
+    if done == 0 {
+        BIG[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    BIG[0].fetch_add(1, Ordering::Relaxed);
+    BIG[1].fetch_add(done as u64, Ordering::Relaxed);
+    if done < data.len() {
+        BIG[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(c) = claim.as_mut() {
+        c.set(offset + done as u64);
+    }
+    drop(claim);
+    queue_note(f.id, notify::IN_MODIFY);
+    QUICK_FILE[1].fetch_add(1, Ordering::Relaxed);
+    Some(done as i64)
+}
+
+pub fn quick_seek(f: &File, offset: i64, whence: u64) -> Option<i64> {
+    let mut claim = f.pos.try_claim()?;
+    let base = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => claim.at(),
+        _ => return None,
+    };
+    let at = base.checked_add_signed(offset).filter(|&v| v <= i64::MAX as u64)?;
+    claim.set(at);
+    Some(at as i64)
+}
+
+fn quick_read(pipe: &PipeRef, ptr: u64, len: u64) -> Option<i64> {
+    if len == 0 {
+        return None;
+    }
+    let mut p = pipe.lock();
+    if !p.quick() || p.readers == 0 || p.buf.is_empty() {
+        return None;
+    }
+    let n = (len.min(READ_MAX) as usize).min(p.buf.len());
+    let (a, b) = p.buf.as_slices();
+    let first = n.min(a.len());
+    if !exception::copy_to_user(ptr, &a[..first]) || !exception::copy_to_user(ptr + first as u64, &b[..n - first]) {
+        return None;
+    }
+    p.consume(n);
+    drop(p);
+    stir(Arc::as_ptr(pipe) as usize);
+    Some(n as i64)
+}
+
+fn quick_write(pipe: &PipeRef, ptr: u64, len: u64) -> Option<i64> {
+    if len == 0 {
+        return None;
+    }
+    let len = len.min(READ_MAX) as usize;
+    let n = {
+        let p = pipe.lock();
+        let space = PIPE_SIZE - p.buf.len();
+        if !p.quick() || p.readers == 0 || p.writers == 0 || space == 0 || (len <= PIPE_BUF && space < len) {
+            return None;
+        }
+        len.min(space)
+    };
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, 0);
+    if !exception::copy_from_user(ptr, &mut data) {
+        return None;
+    }
+    let mut p = pipe.lock();
+    if !p.quick() || p.readers == 0 || p.writers == 0 || PIPE_SIZE - p.buf.len() < n || p.buf.try_reserve(n).is_err() {
+        return None;
+    }
+    p.append(&data);
+    drop(p);
+    stir(Arc::as_ptr(pipe) as usize);
+    Some(n as i64)
+}
+
 pub struct Table {
     files: Vec<Option<Slot>>,
+    mirror: Mirror,
     pub nofile: [u64; 2],
     pub tty: Rc<RefCell<super::tty::Tty>>,
     pub group: bool,
     pub retry_until: Option<u64>,
+    pub stirs: Option<Stirs>,
     pub cwd: String,
     pub root: String,
     pub permissions: u32,
@@ -314,8 +1134,12 @@ pub struct Table {
     pub groups: Vec<u32>,
     pub ctty: Option<usize>,
     pub detached: bool,
+    // The per-process sound handles are out of the wyse build; the
+    // Call::Sound and /dev/sound paths that used them are cfg'd too.
+    #[cfg(not(feature = "wyse"))]
     pub sound: crate::sound::Handles,
     pub exe: String,
+    paths: RefCell<Option<Arc<Paths>>>,
 }
 
 impl Table {
@@ -323,10 +1147,12 @@ impl Table {
         let files = (0..3).map(|_| Some(Slot { desc: Rc::new(RefCell::new(Desc::Terminal)), cloexec: false })).collect();
         Self {
             files,
+            mirror: Arc::new(SpinLock::new(Vec::new())),
             nofile: [FD_MAX, FD_HARD],
             tty: Rc::new(RefCell::new(super::tty::Tty::new())),
             group: false,
             retry_until: None,
+            stirs: None,
             cwd: ctx.cwd.clone(),
             root: String::from("/"),
             permissions,
@@ -340,18 +1166,22 @@ impl Table {
             groups: alloc::vec![ctx.user.gid],
             ctty: None,
             detached: false,
+            #[cfg(not(feature = "wyse"))]
             sound: crate::sound::Handles::default(),
             exe: String::new(),
+            paths: RefCell::new(None),
         }
     }
 
     pub fn fork(&self) -> Self {
-        Self {
+        let table = Self {
             files: self.files.clone(),
+            mirror: Arc::new(SpinLock::new(Vec::new())),
             nofile: self.nofile,
             tty: self.tty.clone(),
             group: false,
             retry_until: None,
+            stirs: None,
             cwd: self.cwd.clone(),
             root: self.root.clone(),
             permissions: self.permissions & !crate::app::PERM_SERVER,
@@ -365,9 +1195,13 @@ impl Table {
             groups: self.groups.clone(),
             ctty: self.ctty,
             detached: self.detached,
+            #[cfg(not(feature = "wyse"))]
             sound: crate::sound::Handles::default(),
             exe: self.exe.clone(),
-        }
+            paths: RefCell::new(None),
+        };
+        table.mirror_all();
+        table
     }
 
     pub fn exec(&mut self, permissions: u32) {
@@ -376,7 +1210,44 @@ impl Table {
                 *f = None;
             }
         }
+        self.mirror_all();
         self.permissions &= permissions & !(PERM_SYSTEM | crate::app::PERM_SERVER);
+    }
+
+    pub fn mirror(&self) -> Mirror {
+        self.mirror.clone()
+    }
+
+    pub fn remirror_all(&self) {
+        self.mirror_all();
+    }
+
+    pub fn remirror(&self, fd: u64) {
+        let entry = self.files.get(fd as usize).and_then(|s| s.as_ref()).and_then(quick);
+        self.mirror_at(fd as usize, entry);
+    }
+
+    fn mirror_all(&self) {
+        let mut fresh = Vec::new();
+        if fresh.try_reserve_exact(self.files.len()).is_ok() {
+            fresh.extend(self.files.iter().map(|s| s.as_ref().and_then(quick)));
+        }
+        let old = core::mem::replace(&mut *self.mirror.lock(), fresh);
+        drop(old);
+    }
+
+    fn mirror_at(&self, at: usize, entry: Option<Quick>) {
+        let len = self.files.len();
+        let mut m = self.mirror.lock();
+        let short = len.saturating_sub(m.len());
+        if short > 0 && m.try_reserve(short).is_err() {
+            m.clear();
+            return;
+        }
+        m.resize(len, None);
+        if let Some(e) = m.get_mut(at) {
+            *e = entry;
+        }
     }
 
     pub fn desc(&self, fd: u64) -> Option<Rc<RefCell<Desc>>> {
@@ -385,7 +1256,7 @@ impl Table {
 
     pub fn get(&self, fd: u64) -> Option<File> {
         match &*self.files.get(fd as usize)?.as_ref()?.desc.borrow() {
-            Desc::File(f) => Some(*f),
+            Desc::File(f) => Some(f.clone()),
             _ => None,
         }
     }
@@ -417,10 +1288,12 @@ impl Table {
             }
             self.files.resize(at + 1, None);
         }
+        let entry = slot.as_ref().and_then(quick);
         self.files[at] = slot;
         while self.files.last().is_some_and(|s| s.is_none()) {
             self.files.pop();
         }
+        self.mirror_at(at, entry);
         true
     }
 
@@ -441,6 +1314,10 @@ impl Table {
     pub fn adopt(&mut self, desc: Rc<RefCell<Desc>>, cloexec: bool) -> Option<u64> {
         let at = self.free_from(0)?;
         self.place(at, Some(Slot { desc, cloexec })).then_some(at)
+    }
+
+    pub fn open_fds(&self) -> Vec<u64> {
+        self.files.iter().enumerate().filter(|(_, s)| s.is_some()).map(|(i, _)| i as u64).collect()
     }
 
     pub fn install(&mut self, desc: Desc, cloexec: bool) -> Option<u64> {
@@ -499,23 +1376,6 @@ impl Table {
         }
     }
 
-    pub fn set(&mut self, fd: u64, file: File) -> bool {
-        match self.files.get(fd as usize) {
-            Some(Some(s)) => {
-                if let Desc::File(f) = &mut *s.desc.borrow_mut() {
-                    if f.id != file.id {
-                        vfs::hold(file.id);
-                        vfs::release(f.id);
-                    }
-                    *f = file;
-                }
-                true
-            }
-            _ if fd < self.nofile[0] => self.place(fd, Some(Slot { desc: Rc::new(RefCell::new(Desc::file(file))), cloexec: false })),
-            _ => false,
-        }
-    }
-
     pub fn pipe(&mut self, nonblock: bool, cloexec: bool) -> Result<(u64, u64), i64> {
         let pipe = Pipe::shared();
         let r = self.install(Desc::Pipe(PipeEnd::new(&pipe, false, nonblock)), cloexec).ok_or(syscall::EMFILE)?;
@@ -529,11 +1389,11 @@ impl Table {
     }
 
     fn readable(&self, node: &Node) -> bool {
-        node.allows(self.uid, self.gid, 4)
+        node.allows_in(self.uid, self.gid, &self.groups, 4)
     }
 
     fn writable(&self, node: &Node) -> bool {
-        node.allows(self.uid, self.gid, 2)
+        node.allows_in(self.uid, self.gid, &self.groups, 2)
     }
 
     fn may_take(&self, parent: &Node, node: &Node) -> bool {
@@ -574,6 +1434,7 @@ impl Table {
             if let Some(a) = crate::accounts::list().into_iter().find(|a| a.uid == e) {
                 self.home = String::from(a.home);
             }
+            self.moved();
         }
         0
     }
@@ -589,6 +1450,7 @@ impl Table {
         }
         if let Some(e) = e {
             self.gid = e;
+            self.moved();
         }
         if let Some(s) = s {
             self.sgid = s;
@@ -643,32 +1505,7 @@ impl Table {
     }
 
     fn allowed(&self, path: &str, write: bool) -> bool {
-        if self.permissions & PERM_SEALED != 0 {
-            return false;
-        }
-        if self.permissions & PERM_SYSTEM != 0 {
-            return true;
-        }
-        let path = normalize(path);
-        if DEVICES.contains(&path.as_str()) || dev::pts_number(&path).is_some() || path == "/dev/pts" || under(&path, super::shm::DIR) {
-            return true;
-        }
-        if path == "/etc/shadow" && self.permissions & PERM_ACCOUNTS == 0 {
-            return false;
-        }
-        if self.permissions & PERM_SHELL != 0 {
-            return true;
-        }
-        if under(&path, &self.home) && self.permissions & PERM_HOME != 0 {
-            return true;
-        }
-        if under(&path, vfs::VOLUMES) {
-            return self.permissions & PERM_DRIVES != 0;
-        }
-        if under(&path, "/tmp") || under(&path, super::runtime::ROOT) {
-            return true;
-        }
-        !write && (path == "/" || under(&path, "/usr") || under(&path, "/lib") || under(&path, "/cores") || under(&path, "/Applications") || under(&path, vfs::PACKAGES) || under(&path, "/etc") || under(&path, "/System") || under(&path, "/Library") || under(&path, "/var/log") || under(&path, "/var/run"))
+        allowed(self.permissions, &self.home, path, write)
     }
 
     fn resolve(&self, dirfd: i64, path: &str) -> Result<(usize, String), Error> {
@@ -696,14 +1533,19 @@ impl Table {
             self.get(dirfd as u64).ok_or(Error::NotFound)?.id
         };
         vfs::with(|fs| {
-            let id = match top {
-                Some(t) => fs.resolve_under(t, base, path, follow),
-                None if follow => fs.resolve(base, path),
-                None => fs.resolve_link(base, path),
-            }?;
+            let id = fs.resolve_as((self.uid, self.gid, &self.groups), top, base, path, follow)?;
             Ok((id, fs.path(id)))
         })
         .unwrap_or(Err(Error::NotFound))
+    }
+
+    pub fn may_exec(&self, path: &str) -> Result<(), Error> {
+        let (id, _) = self.resolve(AT_FDCWD, path)?;
+        let node = self.node(id)?;
+        if node.is_dir() || !node.allows_in(self.uid, self.gid, &self.groups, 1) {
+            return Err(Error::Permission);
+        }
+        Ok(())
     }
 
     fn top(&self) -> Result<Option<usize>, Error> {
@@ -717,8 +1559,8 @@ impl Table {
         let top = self.top()?;
         vfs::with(|fs| {
             let id = match top {
-                Some(t) => fs.resolve_under(t, t, real.strip_prefix(self.root.as_str()).unwrap_or(real), true),
-                None => fs.resolve(ROOT, real),
+                Some(t) => fs.resolve_as((self.uid, self.gid, &self.groups), top, t, real.strip_prefix(self.root.as_str()).unwrap_or(real), true),
+                None => fs.resolve_as((self.uid, self.gid, &self.groups), None, ROOT, real, true),
             }?;
             Ok((id, fs.path(id)))
         })
@@ -738,6 +1580,7 @@ impl Table {
             return EACCES;
         }
         self.root = if real.is_empty() { String::from("/") } else { real };
+        self.moved();
         0
     }
 
@@ -756,15 +1599,217 @@ impl Table {
         vfs::with(|fs| fs.node(id)).flatten().ok_or(Error::NotFound)
     }
 
+    fn attrs(&self, id: usize) -> Result<vfs::Attrs, Error> {
+        vfs::with(|fs| fs.attrs(id)).flatten().ok_or(Error::NotFound)
+    }
+
     fn check(&self, path: &str, write: bool) -> Result<(), Error> {
         if self.allowed(path, write) { Ok(()) } else { Err(Error::Permission) }
     }
 
     fn look(&self, path: &str) -> Result<(), Error> {
-        let above_home = self.permissions & (PERM_HOME | PERM_SEALED) == PERM_HOME && under(&self.home, &normalize(path));
-        if above_home || self.allowed(path, false) { Ok(()) } else { Err(Error::Permission) }
+        if looks(self.permissions, &self.home, path) { Ok(()) } else { Err(Error::Permission) }
+    }
+
+    pub fn paths(&self) -> Option<Arc<Paths>> {
+        if self.root != "/" {
+            return None;
+        }
+        let mut cached = self.paths.borrow_mut();
+        if let Some(p) = cached.as_ref().filter(|p| p.live.load(Ordering::Relaxed) && p.permissions == self.permissions && p.uid == self.uid && p.gid == self.gid && p.groups == self.groups && p.home == self.home) {
+            return Some(p.clone());
+        }
+        let p = Arc::new(Paths { permissions: self.permissions, home: self.home.clone(), uid: self.uid, gid: self.gid, groups: self.groups.clone(), live: AtomicBool::new(true) });
+        if let Some(old) = cached.replace(p.clone()) {
+            old.live.store(false, Ordering::Release);
+        }
+        Some(p)
+    }
+
+    fn moved(&self) {
+        if let Some(p) = self.paths.borrow_mut().take() {
+            p.live.store(false, Ordering::Release);
+        }
     }
 }
+
+pub struct Paths {
+    permissions: u32,
+    home: String,
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+    live: AtomicBool,
+}
+
+enum Looked {
+    Found(vfs::Attrs, bool),
+    Missing,
+}
+
+const PATH_COUNTS: usize = 11;
+const ON_CORES_STAT: usize = 0;
+const ON_CORES_ACCESS: usize = 1;
+const RELATIVE: usize = 2;
+const SPECIAL: usize = 3;
+const MISS: usize = 4;
+const LINK: usize = 5;
+const CROSSES: usize = 6;
+const LINKED: usize = 7;
+const STALE: usize = 8;
+const UNCOPIED: usize = 9;
+const MISS_DIR: usize = 10;
+
+static WALKS: [AtomicU64; PATH_COUNTS] = [const { AtomicU64::new(0) }; PATH_COUNTS];
+
+pub fn walks() -> [u64; PATH_COUNTS] {
+    WALKS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+fn walked(i: usize) {
+    WALKS[i].fetch_add(1, Ordering::Relaxed);
+}
+
+fn plain(path: &str) -> Result<(), usize> {
+    if !path.starts_with('/') {
+        return Err(RELATIVE);
+    }
+    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    if parts.clone().next().is_none_or(|p| matches!(p, "proc" | "sys" | "dev")) || parts.any(|p| matches!(p, "." | "..") || p.starts_with(".bramble")) {
+        return Err(SPECIAL);
+    }
+    Ok(())
+}
+
+fn walk(path: &str, follow: bool, (uid, gid, groups): (u32, u32, &[u32])) -> Result<Looked, usize> {
+    plain(path)?;
+    let mut at = ROOT;
+    let mut dir = true;
+    let mut crossed = false;
+    let mut last = None;
+    let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        if !dir {
+            return Err(SPECIAL);
+        }
+        if uid != 0 && !last.or_else(|| vfs::names::attrs(at)).ok_or(MISS_DIR)?.allows_in(uid, gid, groups, 1) {
+            return Err(SPECIAL);
+        }
+        let end = parts.peek().is_none();
+        match vfs::names::lookup(at, part) {
+            None => return Err(if end { MISS } else { MISS_DIR }),
+            Some(vfs::Entry::Missing) => return Ok(Looked::Missing),
+            Some(vfs::Entry::Found(a)) => {
+                if a.kind == Kind::Link && (follow || !end) {
+                    return Err(LINK);
+                }
+                if a.kind != Kind::Dir && a.nlink > 1 {
+                    return Err(LINKED);
+                }
+                crossed |= a.crosses;
+                dir = a.kind == Kind::Dir;
+                at = a.id;
+                last = Some(a);
+            }
+        }
+    }
+    match last {
+        Some(a) if dir || !path.ends_with('/') => Ok(Looked::Found(a, crossed)),
+        _ => Err(SPECIAL),
+    }
+}
+
+impl Paths {
+    fn stat(&self, path: &str, flags: u64) -> Result<Result<vfs::Attrs, i64>, usize> {
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || path.ends_with('/');
+        Ok(match walk(path, follow, (self.uid, self.gid, &self.groups))? {
+            Looked::Missing => Err(ENOENT),
+            Looked::Found(_, true) => return Err(CROSSES),
+            Looked::Found(_, _) if !looks(self.permissions, &self.home, path) => Err(EACCES),
+            Looked::Found(a, _) => Ok(a),
+        })
+    }
+
+    fn access(&self, path: &str, mode: u64) -> Result<i64, usize> {
+        plain(path)?;
+        let write = mode & 2 != 0;
+        let sandbox = |p: &str| if mode & 6 == 0 { looks(self.permissions, &self.home, p) } else { allowed(self.permissions, &self.home, p, write) };
+        if !sandbox(path) {
+            return Ok(EACCES);
+        }
+        Ok(match walk(path, true, (self.uid, self.gid, &self.groups))? {
+            Looked::Missing => ENOENT,
+            Looked::Found(_, true) => return Err(CROSSES),
+            Looked::Found(a, _) => {
+                let (uid, gid, groups) = (self.uid, self.gid, &self.groups);
+                if (mode & 4 != 0 && !a.allows_in(uid, gid, groups, 4)) || (write && !a.allows_in(uid, gid, groups, 2)) || (mode & 1 != 0 && !a.allows_in(uid, gid, groups, 1)) { EACCES } else { 0 }
+            }
+        })
+    }
+}
+
+pub fn quick_stat(paths: &Paths, path: &str, flags: u64, ptr: u64) -> Option<i64> {
+    if !paths.live.load(Ordering::Acquire) {
+        walked(STALE);
+        return None;
+    }
+    let found = paths.stat(path, flags).map_err(walked).ok()?;
+    let answer = match found {
+        Err(e) => e,
+        Ok(a) if exception::copy_to_user(ptr, &stat_bytes(&a, a.id as u64)) => 0,
+        Ok(_) => {
+            walked(UNCOPIED);
+            return None;
+        }
+    };
+    walked(ON_CORES_STAT);
+    Some(answer)
+}
+
+pub fn quick_access(paths: &Paths, path: &str, mode: u64) -> Option<i64> {
+    if !paths.live.load(Ordering::Acquire) {
+        walked(STALE);
+        return None;
+    }
+    let answer = paths.access(path, mode).map_err(walked).ok()?;
+    walked(ON_CORES_ACCESS);
+    Some(answer)
+}
+
+fn looks(permissions: u32, home: &str, path: &str) -> bool {
+    let above_home = permissions & (PERM_HOME | PERM_SEALED) == PERM_HOME && under(home, &normalize(path));
+    above_home || allowed(permissions, home, path, false)
+}
+
+fn allowed(permissions: u32, home: &str, path: &str, write: bool) -> bool {
+    if permissions & PERM_SEALED != 0 {
+        return false;
+    }
+    if permissions & PERM_SYSTEM != 0 {
+        return true;
+    }
+    let path = normalize(path);
+    if DEVICES.contains(&path.as_str()) || dev::pts_number(&path).is_some() || path == "/dev/pts" || under(&path, super::shm::DIR) {
+        return true;
+    }
+    if path == "/etc/shadow" && permissions & PERM_ACCOUNTS == 0 {
+        return false;
+    }
+    if permissions & PERM_SHELL != 0 {
+        return true;
+    }
+    if under(&path, home) && permissions & PERM_HOME != 0 {
+        return true;
+    }
+    if under(&path, vfs::VOLUMES) {
+        return permissions & PERM_DRIVES != 0;
+    }
+    if under(&path, "/tmp") || under(&path, super::runtime::ROOT) {
+        return true;
+    }
+    !write && (path == "/" || under(&path, "/usr") || under(&path, "/lib") || under(&path, "/cores") || under(&path, "/Applications") || under(&path, vfs::PACKAGES) || under(&path, "/etc") || under(&path, "/System") || under(&path, "/Library") || under(&path, "/var/log") || under(&path, "/var/run"))
+}
+
 
 fn split_real(table: &Table, dirfd: i64, path: &str) -> Result<(usize, String, String), Error> {
     let full = full_path(table, dirfd, path);
@@ -777,6 +1822,9 @@ fn split_real(table: &Table, dirfd: i64, path: &str) -> Result<(usize, String, S
         return Err(Error::NotFound);
     }
     let (at, real) = table.resolve_real(parent)?;
+    if table.attrs(at).is_ok_and(|a| a.kind == Kind::Dir && !a.allows_in(table.uid, table.gid, &table.groups, 1)) {
+        return Err(Error::Permission);
+    }
     Ok((at, String::from(name), join(&real, name)))
 }
 
@@ -832,18 +1880,34 @@ pub fn code(e: Error) -> i64 {
     }
 }
 
+// The 3D GPU and the sound nodes are the only device paths outside the
+// shared list; they exist only where their subsystem is in the build.
+#[cfg(not(feature = "wyse"))]
+fn special(table: &Table, path: &str, flags: u64) -> Option<Result<Desc, i64>> {
+    if path == "/dev/dri/card0" {
+        return match crate::v3d::open() {
+            Some(client) => Some(Ok(Desc::Device(dev::Device::Gpu(client)))),
+            None => Some(Err(syscall::ENOENT)),
+        };
+    }
+    super::oss::open(path, flags, table.permissions & PERM_SEALED != 0).map(|s| match s {
+        Ok(s) => Ok(Desc::Sound(s)),
+        Err(e) => Err(e),
+    })
+}
+// The Wyse has neither subsystem yet, so the paths answer ENOENT.
+#[cfg(feature = "wyse")]
+fn special(_table: &Table, path: &str, _flags: u64) -> Option<Result<Desc, i64>> {
+    (path == "/dev/dri/card0" || path == "/dev/dsp" || path == "/dev/mixer").then_some(Err(syscall::ENOENT))
+}
+
 fn open_device(table: &mut Table, path: &str, flags: u64) -> Option<i64> {
     let nonblock = flags & O_NONBLOCK != 0;
     let desc = if let Some(d) = dev::Device::by_path(path) {
         Desc::Device(d)
-    } else if path == "/dev/dri/card0" {
-        match crate::v3d::open() {
-            Some(client) => Desc::Device(dev::Device::Gpu(client)),
-            None => return Some(syscall::ENOENT),
-        }
-    } else if let Some(s) = super::oss::open(path, flags, table.permissions & PERM_SEALED != 0) {
-        match s {
-            Ok(s) => Desc::Sound(s),
+    } else if let Some(r) = special(table, path, flags) {
+        match r {
+            Ok(d) => d,
             Err(e) => return Some(e),
         }
     } else if path == "/dev/ptmx" {
@@ -905,6 +1969,9 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     if super::procfs::sys(&device).is_some() {
         return open_proc(table, &device, flags);
     }
+    if super::procfs::sys_missing(&device) {
+        return ENOENT;
+    }
     if super::shm::is_shm(&device) {
         return super::shm::open(table, &device, flags, mode);
     }
@@ -923,14 +1990,16 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     if let Err(e) = table.check(&full_path(table, dirfd, path), changes) {
         return code(e);
     }
-    let found = if flags & O_NOFOLLOW != 0 { table.resolve_link(dirfd, path) } else { table.resolve(dirfd, path) };
+    let excl = create && flags & O_EXCL != 0;
+    let found = if flags & O_NOFOLLOW != 0 || excl { table.resolve_link(dirfd, path) } else { table.resolve(dirfd, path) };
     let mut created = false;
     let id = match found {
+        Ok(_) if excl => return EEXIST,
         Ok((id, real)) => {
             if let Err(e) = table.check(&real, changes) {
                 return code(e);
             }
-            if flags & O_NOFOLLOW != 0 && table.node(id).is_ok_and(|n| n.kind == Kind::Link) {
+            if flags & O_NOFOLLOW != 0 && table.attrs(id).is_ok_and(|a| a.kind == Kind::Link) {
                 return syscall::ELOOP;
             }
             id
@@ -943,6 +2012,12 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
             if let Err(e) = table.check(&real, true) {
                 return code(e);
             }
+            match table.node(at) {
+                Ok(p) if !p.is_dir() => return ENOTDIR,
+                Ok(p) if !table.writable(&p) => return EACCES,
+                Ok(_) => {}
+                Err(e) => return code(e),
+            }
             match vfs::with(|fs| fs.create(at, &name, false, table.uid, table.gid).and_then(|id| fs.set_mode(id, (mode & 0o7777) as u16).map(|()| id))).unwrap_or(Err(Error::NotFound)) {
                 Ok(id) => {
                     created = true;
@@ -953,12 +2028,13 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
         }
         Err(e) => return code(e),
     };
-    let Ok(node) = table.node(id) else { return ENOENT };
+    let Ok(node) = table.attrs(id) else { return ENOENT };
+    let dir = node.kind == Kind::Dir;
     if matches!(node.kind, Kind::Fifo | Kind::Socket) {
         if flags & O_DIRECTORY != 0 {
             return ENOTDIR;
         }
-        if (access != 1 && !table.readable(&node)) || (access != 0 && !table.writable(&node)) {
+        if (access != 1 && !node.allows_in(table.uid, table.gid, &table.groups, 4)) || (access != 0 && !node.allows_in(table.uid, table.gid, &table.groups, 2)) {
             return EACCES;
         }
         if node.kind == Kind::Socket {
@@ -969,7 +2045,7 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
             Err(e) => e,
         };
     }
-    if node.is_dir() {
+    if dir {
         if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
             return EISDIR;
         }
@@ -979,13 +2055,13 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     } else if flags & O_DIRECTORY != 0 {
         return ENOTDIR;
     }
-    if writable && !table.writable(&node) {
+    if writable && !node.allows_in(table.uid, table.gid, &table.groups, 2) {
         return EACCES;
     }
-    if access == 0 && !table.readable(&node) {
+    if access == 0 && !node.allows_in(table.uid, table.gid, &table.groups, 4) {
         return EACCES;
     }
-    let id = if writable && !node.is_dir() {
+    let id = if writable && !dir {
         match vfs::with(|fs| fs.raise(id, flags & O_TRUNC == 0)).unwrap_or(Err(Error::NotFound)) {
             Ok(id) => id,
             Err(e) => return code(e),
@@ -993,15 +2069,20 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     } else {
         id
     };
-    if flags & O_TRUNC != 0 && !node.is_dir() && !created {
-        if !writable || !table.writable(&node) {
+    if flags & O_TRUNC != 0 && !dir && !created {
+        if !writable || !node.allows_in(table.uid, table.gid, &table.groups, 2) {
             return EACCES;
         }
         if let Err(e) = vfs::with(|fs| fs.truncate(id, 0)).unwrap_or(Err(Error::NotFound)) {
             return code(e);
         }
     }
-    let file = File { id, offset: 0, append: flags & O_APPEND != 0, writable };
+    let mut file = File::new(id, flags & O_APPEND != 0, writable);
+    file.sync = flags & O_DSYNC != 0;
+    if writable && !dir {
+        vfs::with(|fs| fs.ready_writes(id));
+        file.relink();
+    }
     match table.install(Desc::file(file), flags & O_CLOEXEC != 0) {
         Some(fd) => {
             vfs::note(id, notify::IN_OPEN);
@@ -1057,44 +2138,63 @@ pub(super) fn pipe_read(task: &mut Task, end: &PipeEnd, ptr: u64, len: u64) -> i
     if end.write {
         return EBADF;
     }
-    let mut p = end.pipe.borrow_mut();
-    if p.buf.is_empty() {
-        return if p.writers == 0 && (p.wrote || end.nonblock) {
-            0
-        } else if end.nonblock {
-            syscall::EAGAIN
-        } else {
-            BLOCK
+    loop {
+        let (data, taken) = {
+            let p = end.pipe.lock();
+            if p.buf.is_empty() {
+                return if p.writers == 0 && (p.wrote || end.nonblock) {
+                    0
+                } else if end.nonblock {
+                    syscall::EAGAIN
+                } else {
+                    BLOCK
+                };
+            }
+            let n = (len as usize).min(p.buf.len());
+            (p.buf.iter().take(n).copied().collect::<Vec<u8>>(), p.taken)
         };
+        if !task.write(ptr, &data) {
+            return EFAULT;
+        }
+        let mut p = end.pipe.lock();
+        if p.taken == taken && p.buf.len() >= data.len() {
+            p.consume(data.len());
+            drop(p);
+            stir(end.key());
+            return data.len() as i64;
+        }
     }
-    let n = (len as usize).min(p.buf.len());
-    let data: Vec<u8> = p.buf.iter().take(n).copied().collect();
-    if !task.write(ptr, &data) {
-        return EFAULT;
-    }
-    p.buf.drain(..n);
-    wake();
-    n as i64
 }
 
 pub(super) fn pipe_write(task: &Task, end: &PipeEnd, ptr: u64, len: u64) -> i64 {
     if !end.write {
         return EBADF;
     }
-    let mut p = end.pipe.borrow_mut();
-    if p.readers == 0 {
-        return syscall::EPIPE;
-    }
-    let space = PIPE_SIZE - p.buf.len();
     let len = len as usize;
-    if space == 0 || (len <= PIPE_BUF && space < len) {
-        return if end.nonblock { syscall::EAGAIN } else { BLOCK };
+    loop {
+        let n = {
+            let p = end.pipe.lock();
+            if p.readers == 0 {
+                return syscall::EPIPE;
+            }
+            let space = PIPE_SIZE - p.buf.len();
+            if space == 0 || (len <= PIPE_BUF && space < len) {
+                return if end.nonblock { syscall::EAGAIN } else { BLOCK };
+            }
+            len.min(space)
+        };
+        let Some(data) = task.read(ptr, n as u64) else { return EFAULT };
+        let mut p = end.pipe.lock();
+        if p.readers == 0 {
+            return syscall::EPIPE;
+        }
+        if PIPE_SIZE - p.buf.len() >= n {
+            p.append(&data);
+            drop(p);
+            stir(end.key());
+            return n as i64;
+        }
     }
-    let n = len.min(space);
-    let Some(data) = task.read(ptr, n as u64) else { return EFAULT };
-    p.buf.extend(data);
-    wake();
-    n as i64
 }
 
 pub enum Got {
@@ -1116,21 +2216,25 @@ pub fn take_input(desc: &Rc<RefCell<Desc>>, max: usize) -> Got {
             Err(_) => Got::End,
         },
         Desc::Pipe(end) if !end.write => {
-            let mut p = end.pipe.borrow_mut();
+            let mut p = end.pipe.lock();
             if p.buf.is_empty() {
                 return if p.writers == 0 && p.wrote { Got::End } else { Got::Empty };
             }
             let n = max.min(p.buf.len());
-            let data = p.buf.drain(..n).collect();
-            wake();
+            let data = p.buf.iter().take(n).copied().collect();
+            p.consume(n);
+            drop(p);
+            stir(end.key());
             Got::Data(data)
         }
         Desc::File(f) => {
             let mut data = alloc::vec![0u8; max];
-            match vfs::with(|fs| fs.read_at(f.id, f.offset, &mut data)).unwrap_or(Err(Error::NotFound)) {
-                Ok(0) | Err(_) => Got::End,
-                Ok(n) => {
-                    f.offset += n as u64;
+            let mut pos = f.pos.claim();
+            match vfs::with(|fs| fs.read_at(f.id, pos.at(), &mut data)) {
+                None => Got::Empty,
+                Some(Ok(0) | Err(_)) => Got::End,
+                Some(Ok(n)) => {
+                    pos.set(pos.at() + n as u64);
                     data.truncate(n);
                     Got::Data(data)
                 }
@@ -1151,7 +2255,11 @@ pub fn take_input(desc: &Rc<RefCell<Desc>>, max: usize) -> Got {
             data.truncate(n);
             Got::Data(data)
         }
-        Desc::Pipe(_) | Desc::Socket(_) | Desc::Event(_) | Desc::Sound(_) => Got::End,
+        Desc::Socket(sk) => super::sock::take_stdio(sk, max),
+        #[cfg(not(feature = "wyse"))]
+        Desc::Pipe(_) | Desc::Event(_) | Desc::Sound(_) => Got::End,
+        #[cfg(feature = "wyse")]
+        Desc::Pipe(_) | Desc::Event(_) => Got::End,
         Desc::Terminal => Got::Empty,
     }
 }
@@ -1165,30 +2273,42 @@ pub fn put_output(desc: &Rc<RefCell<Desc>>, data: &[u8]) -> Option<usize> {
             Err(_) => None,
         },
         Desc::Pipe(end) if end.write => {
-            let mut p = end.pipe.borrow_mut();
+            let mut p = end.pipe.lock();
             if p.readers == 0 {
                 return None;
             }
             let n = data.len().min(PIPE_SIZE - p.buf.len());
-            p.buf.extend(&data[..n]);
-            wake();
+            p.append(&data[..n]);
+            drop(p);
+            stir(end.key());
             Some(n)
         }
         Desc::File(f) if f.writable => {
-            let at = if f.append { vfs::with(|fs| fs.node(f.id).map(|n| n.len)).flatten().unwrap_or(f.offset) } else { f.offset };
-            match vfs::with(|fs| fs.write_at(f.id, at, data)).unwrap_or(Err(Error::NotFound)) {
-                Ok(()) => {
-                    f.offset = at + data.len() as u64;
+            let mut pos = f.pos.claim();
+            let at = if f.append {
+                match vfs::with(|fs| fs.node(f.id).map(|n| n.len)) {
+                    None => return Some(0),
+                    Some(len) => len.unwrap_or(pos.at()),
+                }
+            } else {
+                pos.at()
+            };
+            match vfs::with(|fs| fs.write_at(f.id, at, data)) {
+                None => Some(0),
+                Some(Ok(())) => {
+                    pos.set(at + data.len() as u64);
                     Some(data.len())
                 }
-                Err(_) => None,
+                Some(Err(_)) => None,
             }
         }
         Desc::Device(_) => Some(data.len()),
         Desc::Terminal => {
+            let _session = crate::console::session_output();
             crate::print!("{}", String::from_utf8_lossy(data));
             Some(data.len())
         }
+        Desc::Socket(sk) => super::sock::put_stdio(sk, data),
         _ => None,
     }
 }
@@ -1244,14 +2364,19 @@ pub fn read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, fd: u64, ptr: u64
             return if task.write(ptr, &data) { data.len() as i64 } else { EFAULT };
         }
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_read(task, p, ptr, len.min(READ_MAX)) },
+        #[cfg(not(feature = "wyse"))]
         Desc::Sound(_) => return EINVAL,
         Desc::File(_) | Desc::Socket(_) | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => {}
     }
-    let Some(mut file) = table.get(fd) else { return EBADF };
+    let Some(file) = table.get(fd) else { return EBADF };
     if len == 0 {
         return 0;
     }
-    let Ok(node) = table.node(file.id) else { return ENOENT };
+    let node = match vfs::with(|fs| fs.node(file.id)) {
+        None => return BLOCK,
+        Some(None) => return ENOENT,
+        Some(Some(n)) => n,
+    };
     if node.is_dir() {
         return EISDIR;
     }
@@ -1261,11 +2386,13 @@ pub fn read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, fd: u64, ptr: u64
         return syscall::ENOMEM;
     }
     data.resize(len as usize, 0);
-    let got = vfs::with(|fs| fs.read_at(file.id, file.offset, &mut data)).unwrap_or(Err(Error::NotFound));
+    let mut pos = file.pos.claim();
+    let Some(Some(got)) = card_wait(task, || vfs::with(|fs| fs.read_at(file.id, pos.at(), &mut data))) else { return BLOCK };
+    file.relink();
     match got {
         Ok(n) => {
-            file.offset += n as u64;
-            table.set(fd, file);
+            pos.set(pos.at() + n as u64);
+            drop(pos);
             if n > 0 {
                 vfs::note(file.id, notify::IN_ACCESS);
             }
@@ -1296,7 +2423,30 @@ fn terminal_read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, ptr: u64, le
     }
 }
 
-pub fn write(ctx: &mut Ctx, task: &Task, out: &mut Out, table: &mut Table, fd: u64, ptr: u64, len: u64) -> i64 {
+static WRITES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+pub fn write_kinds() -> [u64; 14] {
+    core::array::from_fn(|i| if i % 2 == 0 { WRITES[i].load(Ordering::Relaxed) } else { crate::timer::ticks_to_us(WRITES[i].load(Ordering::Relaxed)) })
+}
+
+pub fn write(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table, fd: u64, ptr: u64, len: u64) -> i64 {
+    let kind = table.desc(fd).map_or(6, |d| match &*d.borrow() {
+        Desc::Socket(_) => 0,
+        Desc::Event(_) => 1,
+        Desc::Pipe(_) => 2,
+        Desc::Terminal => 3,
+        Desc::File(_) => 4,
+        Desc::Pty(_) => 5,
+        _ => 6,
+    });
+    let t = crate::timer::now();
+    let r = write_any(ctx, task, out, table, fd, ptr, len);
+    WRITES[2 * kind].fetch_add(1, Ordering::Relaxed);
+    WRITES[2 * kind + 1].fetch_add(crate::timer::now().saturating_sub(t), Ordering::Relaxed);
+    r
+}
+
+fn write_any(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table, fd: u64, ptr: u64, len: u64) -> i64 {
     let Some(desc) = table.desc(fd) else { return EBADF };
     if matches!(&*desc.borrow(), Desc::Socket(_)) {
         let mut retry = table.retry_until.take();
@@ -1310,6 +2460,7 @@ pub fn write(ctx: &mut Ctx, task: &Task, out: &mut Out, table: &mut Table, fd: u
     if let Desc::Shm(m) = &mut *desc.borrow_mut() {
         return super::shm::write(task, m, ptr, len, None);
     }
+    #[cfg(not(feature = "wyse"))]
     if let Desc::Sound(s) = &mut *desc.borrow_mut() {
         return super::oss::write(task, s, ptr, len);
     }
@@ -1321,28 +2472,61 @@ pub fn write(ctx: &mut Ctx, task: &Task, out: &mut Out, table: &mut Table, fd: u
         }
         Desc::Pipe(end) => return if len == 0 { 0 } else { pipe_write(task, end, ptr, len.min(READ_MAX)) },
         Desc::Device(d) => return d.write(len as usize),
-        Desc::Proc(_) | Desc::Event(_) => return EBADF,
+        Desc::Proc(o) => return task.read(ptr, len.min(PIPE_BUF as u64)).map_or(EFAULT, |d| super::ownproc::write(o, &d).unwrap_or(EBADF)),
+        Desc::Event(_) => return EBADF,
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_write(task, p, ptr, len.min(READ_MAX)) },
+        #[cfg(not(feature = "wyse"))]
         Desc::File(_) | Desc::Socket(_) | Desc::Shm(_) | Desc::Sound(_) => {}
+        #[cfg(feature = "wyse")]
+        Desc::File(_) | Desc::Socket(_) | Desc::Shm(_) => {}
     }
-    let Some(mut file) = table.get(fd) else { return EBADF };
+    let Some(file) = table.get(fd) else { return EBADF };
     if !file.writable {
         return EBADF;
     }
-    let Ok(node) = table.node(file.id) else { return ENOENT };
-    if node.is_dir() {
-        return EISDIR;
-    }
+    let t0 = crate::timer::now();
+    let end = if file.append {
+        let node = match vfs::with(|fs| fs.node(file.id)) {
+            None => return BLOCK,
+            Some(None) => return ENOENT,
+            Some(Some(n)) => n,
+        };
+        if node.is_dir() {
+            return EISDIR;
+        }
+        Some(node.len)
+    } else {
+        None
+    };
     let len = len.min(READ_MAX);
+    let t1 = crate::timer::now();
     let Some(data) = task.read(ptr, len) else { return EFAULT };
-    let at = if file.append { node.len } else { file.offset };
-    match vfs::with(|fs| fs.write_at(file.id, at, &data)).unwrap_or(Err(Error::NotFound)) {
+    let mut pos = file.pos.claim();
+    let at = end.unwrap_or_else(|| pos.at());
+    let (t2, d) = (crate::timer::now(), crate::block::device_ticks());
+    let Some(Some(wrote)) = card_wait(task, || vfs::with(|fs| fs.write_at(file.id, at, &data))) else { return BLOCK };
+    entry(t0, t1, t2, d, data.len());
+    match wrote {
         Ok(()) => {
-            file.offset = at + len;
-            table.set(fd, file);
+            pos.set(at + len);
+            file.relink();
             len as i64
         }
         Err(e) => code(e),
+    }
+}
+
+pub(super) fn card_wait<T>(task: &mut Task, read: impl FnOnce() -> T) -> Option<T> {
+    crate::task::pagein::allow(true);
+    let got = read();
+    let wait = crate::task::pagein::take_wait();
+    crate::task::pagein::allow(false);
+    match wait {
+        Some(w) => {
+            task.defer(w);
+            None
+        }
+        None => Some(got),
     }
 }
 
@@ -1359,7 +2543,9 @@ pub fn pread(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, offset
         return syscall::ENOMEM;
     }
     data.resize(len as usize, 0);
-    match vfs::with(|fs| fs.read_at(file.id, offset, &mut data)).unwrap_or(Err(Error::NotFound)) {
+    let Some(Some(got)) = card_wait(task, || vfs::with(|fs| fs.read_at(file.id, offset, &mut data))) else { return BLOCK };
+    file.relink();
+    match got {
         Ok(n) => {
             if n > 0 {
                 vfs::note(file.id, notify::IN_ACCESS);
@@ -1370,7 +2556,7 @@ pub fn pread(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, offset
     }
 }
 
-pub fn pwrite(task: &Task, table: &Table, fd: u64, ptr: u64, len: u64, offset: u64) -> i64 {
+pub fn pwrite(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, offset: u64) -> i64 {
     if let Some(desc) = table.desc(fd)
         && let Desc::Shm(m) = &mut *desc.borrow_mut()
     {
@@ -1381,9 +2567,16 @@ pub fn pwrite(task: &Task, table: &Table, fd: u64, ptr: u64, len: u64, offset: u
         return EBADF;
     }
     let len = len.min(READ_MAX);
+    let t1 = crate::timer::now();
     let Some(data) = task.read(ptr, len) else { return EFAULT };
-    match vfs::with(|fs| fs.write_at(file.id, offset, &data)).unwrap_or(Err(Error::NotFound)) {
-        Ok(()) => len as i64,
+    let (t2, d) = (crate::timer::now(), crate::block::device_ticks());
+    let Some(Some(wrote)) = card_wait(task, || vfs::with(|fs| fs.write_at(file.id, offset, &data))) else { return BLOCK };
+    entry(t1, t1, t2, d, data.len());
+    match wrote {
+        Ok(()) => {
+            file.relink();
+            len as i64
+        }
         Err(e) => code(e),
     }
 }
@@ -1410,20 +2603,17 @@ pub fn lseek(table: &mut Table, fd: u64, offset: i64, whence: u64) -> i64 {
     {
         return super::shm::lseek(m, offset, whence);
     }
-    let Some(mut file) = table.get(fd) else { return syscall::ESPIPE };
+    let Some(file) = table.get(fd) else { return syscall::ESPIPE };
     let Ok(node) = table.node(file.id) else { return ENOENT };
+    let mut pos = file.pos.claim();
     let base = match whence {
         SEEK_SET => 0,
-        SEEK_CUR => file.offset,
+        SEEK_CUR => pos.at(),
         SEEK_END => node.len,
         _ => return EINVAL,
     };
-    let at = match base.checked_add_signed(offset) {
-        Some(v) => v,
-        None => return EINVAL,
-    };
-    file.offset = at;
-    table.set(fd, file);
+    let Some(at) = base.checked_add_signed(offset).filter(|&v| v <= i64::MAX as u64) else { return EINVAL };
+    pos.set(at);
     at as i64
 }
 
@@ -1441,6 +2631,7 @@ pub fn stat(table: &Table, task: &mut Task, fd: u64, ptr: u64) -> i64 {
     if let Desc::Shm(m) = &*desc.borrow() {
         return if task.write(ptr, &super::shm::fstat(m)) { 0 } else { EFAULT };
     }
+    #[cfg(not(feature = "wyse"))]
     if let Desc::Sound(s) = &*desc.borrow() {
         return if task.write(ptr, &s.stat()) { 0 } else { EFAULT };
     }
@@ -1459,8 +2650,8 @@ pub fn stat(table: &Table, task: &mut Task, fd: u64, ptr: u64) -> i64 {
         return if task.write(ptr, &out) { 0 } else { EFAULT };
     }
     let Some(file) = table.get(fd) else { return EBADF };
-    let Ok(node) = table.node(file.id) else { return ENOENT };
-    if task.write(ptr, &stat_bytes(&node, vfs::inode(file.id) as u64)) { 0 } else { EFAULT }
+    let Ok(a) = table.attrs(file.id) else { return ENOENT };
+    if task.write(ptr, &stat_bytes(&a, vfs::inode(file.id) as u64)) { 0 } else { EFAULT }
 }
 
 pub fn stat_path(table: &Table, task: &mut Task, dirfd: i64, path: &str, flags: u64, ptr: u64) -> i64 {
@@ -1470,6 +2661,9 @@ pub fn stat_path(table: &Table, task: &mut Task, dirfd: i64, path: &str, flags: 
     }
     if let Some(o) = super::procfs::sys(&full) {
         return if task.write(ptr, &proc_stat(o.dir.is_some())) { 0 } else { EFAULT };
+    }
+    if super::procfs::sys_missing(&full) {
+        return ENOENT;
     }
     if super::shm::is_shm(&full) {
         return match super::shm::stat_path(&full) {
@@ -1483,7 +2677,7 @@ pub fn stat_path(table: &Table, task: &mut Task, dirfd: i64, path: &str, flags: 
             None => ENOENT,
         };
     }
-    if let Some(n) = dev::pts_number(&normalize(&full_path(table, dirfd, path))) {
+    if let Some(n) = dev::pts_number(&full) {
         return match dev::slave_stat(n) {
             Some(st) => if task.write(ptr, &st) { 0 } else { EFAULT },
             None => ENOENT,
@@ -1494,8 +2688,8 @@ pub fn stat_path(table: &Table, task: &mut Task, dirfd: i64, path: &str, flags: 
             return stat(table, task, dirfd as u64, ptr);
         }
         let Some(file) = table.get(dirfd as u64) else { return ENOENT };
-        let Ok(node) = table.node(file.id) else { return ENOENT };
-        return if task.write(ptr, &stat_bytes(&node, vfs::inode(file.id) as u64)) { 0 } else { EFAULT };
+        let Ok(a) = table.attrs(file.id) else { return ENOENT };
+        return if task.write(ptr, &stat_bytes(&a, vfs::inode(file.id) as u64)) { 0 } else { EFAULT };
     }
     let found = if flags & AT_SYMLINK_NOFOLLOW != 0 { table.resolve_link(dirfd, path) } else { table.resolve(dirfd, path) };
     let (id, real) = match found {
@@ -1505,11 +2699,11 @@ pub fn stat_path(table: &Table, task: &mut Task, dirfd: i64, path: &str, flags: 
     if let Err(e) = table.look(&real) {
         return code(e);
     }
-    let Ok(node) = table.node(id) else { return ENOENT };
-    if task.write(ptr, &stat_bytes(&node, vfs::inode(id) as u64)) { 0 } else { EFAULT }
+    let Ok(a) = table.attrs(id) else { return ENOENT };
+    if task.write(ptr, &stat_bytes(&a, vfs::inode(id) as u64)) { 0 } else { EFAULT }
 }
 
-fn stat_bytes(node: &Node, ino: u64) -> [u8; 128] {
+fn stat_bytes(node: &vfs::Attrs, ino: u64) -> [u8; 128] {
     let mut out = [0u8; 128];
     let kind = match node.kind {
         Kind::Dir => 0o040000u32,
@@ -1525,11 +2719,11 @@ fn stat_bytes(node: &Node, ino: u64) -> [u8; 128] {
     out[20..24].copy_from_slice(&node.nlink.to_le_bytes());
     out[24..28].copy_from_slice(&node.uid.to_le_bytes());
     out[28..32].copy_from_slice(&node.gid.to_le_bytes());
-    out[48..56].copy_from_slice(&node.len.to_le_bytes());
+    out[48..56].copy_from_slice(&node.size.to_le_bytes());
     out[56..60].copy_from_slice(&4096u32.to_le_bytes());
-    out[64..72].copy_from_slice(&node.len.div_ceil(512).to_le_bytes());
-    let seconds = (node.mtime / 1_000_000) as i64;
-    let nanos = (node.mtime % 1_000_000) as i64 * 1000;
+    out[64..72].copy_from_slice(&node.size.div_ceil(512).to_le_bytes());
+    let seconds = node.mtime as i64;
+    let nanos = 0i64;
     for at in [72, 88, 104] {
         out[at..at + 8].copy_from_slice(&seconds.to_le_bytes());
         out[at + 8..at + 16].copy_from_slice(&nanos.to_le_bytes());
@@ -1566,7 +2760,7 @@ pub fn getdents(task: &mut Task, table: &mut Table, fd: u64, ptr: u64, len: u64)
     {
         return proc_dents(task, o, ptr, len);
     }
-    let Some(mut file) = table.get(fd) else { return EBADF };
+    let Some(file) = table.get(fd) else { return EBADF };
     let Ok(node) = table.node(file.id) else { return ENOENT };
     if !node.is_dir() {
         return ENOTDIR;
@@ -1578,7 +2772,8 @@ pub fn getdents(task: &mut Task, table: &mut Table, fd: u64, ptr: u64, len: u64)
     };
     let shm = if vfs::with(|fs| fs.path(file.id)).is_some_and(|p| p == super::shm::DIR) { super::shm::names() } else { Vec::new() };
     let mut out = Vec::new();
-    let mut index = file.offset as usize;
+    let mut pos = file.pos.claim();
+    let mut index = pos.at() as usize;
     while index < kids.len() + shm.len() {
         let (ino, kind, name) = match kids.get(index) {
             Some(&id) => {
@@ -1605,7 +2800,7 @@ pub fn getdents(task: &mut Task, table: &mut Table, fd: u64, ptr: u64, len: u64)
         }
         let mut row = [0u8; 24];
         row[..8].copy_from_slice(&ino.to_le_bytes());
-        row[8..16].copy_from_slice(&0u64.to_le_bytes());
+        row[8..16].copy_from_slice(&(index as u64 + 1).to_le_bytes());
         row[16..18].copy_from_slice(&(size as u16).to_le_bytes());
         row[18] = kind;
         out.extend_from_slice(&row[..19]);
@@ -1613,8 +2808,8 @@ pub fn getdents(task: &mut Task, table: &mut Table, fd: u64, ptr: u64, len: u64)
         out.resize(out.len() + size - 19 - name.len(), 0);
         index += 1;
     }
-    file.offset = index as u64;
-    table.set(fd, file);
+    pos.set(index as u64);
+    drop(pos);
     
     if out.is_empty() {
         return 0;
@@ -1739,7 +2934,7 @@ pub fn copy_range(task: &mut Task, table: &mut Table, fd_in: u64, off_in: u64, f
         }
         task.read(ptr, 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()))
     };
-    let (Some(from), Some(to)) = (offset(off_in, src.offset), offset(off_out, dst.offset)) else { return EFAULT };
+    let (Some(from), Some(to)) = (offset(off_in, src.pos.get()), offset(off_out, dst.pos.get())) else { return EFAULT };
     if (from as i64) < 0 || (to as i64) < 0 {
         return EINVAL;
     }
@@ -1767,9 +2962,8 @@ pub fn copy_range(task: &mut Task, table: &mut Table, fd_in: u64, off_in: u64, f
             if !task.write(ptr, &(base + moved).to_le_bytes()) {
                 return EFAULT;
             }
-        } else if let Some(mut f) = table.get(fd) {
-            f.offset = base + moved;
-            table.set(fd, f);
+        } else if let Some(f) = table.get(fd) {
+            f.pos.put(base + moved);
         }
     }
     n as i64
@@ -1870,6 +3064,7 @@ fn fd_name(table: &Table, fd: u64) -> Option<String> {
         Desc::Proc(o) => o.path.clone(),
         Desc::Event(e) => e.name(),
         Desc::Shm(m) => m.name.clone(),
+        #[cfg(not(feature = "wyse"))]
         Desc::Sound(s) => String::from(s.path()),
         Desc::Terminal => String::from("/dev/tty1"),
     })
@@ -1992,7 +3187,7 @@ pub fn chdir(table: &mut Table, path: &str) -> i64 {
     if !node.is_dir() {
         return ENOTDIR;
     }
-    if !node.allows(table.uid, table.gid, 1) {
+    if !node.allows_in(table.uid, table.gid, &table.groups, 1) {
         return EACCES;
     }
     table.cwd = full;
@@ -2005,7 +3200,7 @@ pub fn fchdir(table: &mut Table, fd: u64) -> i64 {
     if !node.is_dir() {
         return ENOTDIR;
     }
-    if !node.allows(table.uid, table.gid, 1) {
+    if !node.allows_in(table.uid, table.gid, &table.groups, 1) {
         return EACCES;
     }
     table.cwd = vfs::with(|fs| fs.path(file.id)).unwrap_or_else(|| String::from("/"));
@@ -2036,14 +3231,14 @@ pub fn access(table: &Table, dirfd: i64, path: &str, mode: u64) -> i64 {
     if let Err(e) = sandbox(&real) {
         return code(e);
     }
-    let Ok(node) = table.node(id) else { return ENOENT };
-    if mode & 4 != 0 && !table.readable(&node) {
+    let Ok(a) = table.attrs(id) else { return ENOENT };
+    if mode & 4 != 0 && !a.allows_in(table.uid, table.gid, &table.groups, 4) {
         return EACCES;
     }
-    if write && !table.writable(&node) {
+    if write && !a.allows_in(table.uid, table.gid, &table.groups, 2) {
         return EACCES;
     }
-    if mode & 1 != 0 && !node.allows(table.uid, table.gid, 1) {
+    if mode & 1 != 0 && !a.allows_in(table.uid, table.gid, &table.groups, 1) {
         return EACCES;
     }
     0
@@ -2224,6 +3419,17 @@ pub fn chmod(table: &Table, dirfd: i64, path: &str, mode: u64) -> i64 {
     }
 }
 
+pub fn chmod_at(table: &Table, dirfd: i64, path: &str, mode: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL;
+    }
+    match target(table, dirfd, path, flags) {
+        Ok(id) if flags & AT_SYMLINK_NOFOLLOW != 0 && vfs::with(|fs| fs.is_link(id)).unwrap_or(false) => syscall::EOPNOTSUPP,
+        Ok(id) => set_mode(table, id, mode),
+        Err(e) => e,
+    }
+}
+
 pub fn fchmod(table: &Table, fd: u64, mode: u64) -> i64 {
     if let Some(n) = table.pty(fd) {
         return pty_owner(table, n, None, None, Some(mode as u16));
@@ -2274,7 +3480,7 @@ pub fn truncate(table: &Table, fd: u64, len: u64) -> i64 {
     }
 }
 
-pub fn sync_range(table: &Table, fd: u64, offset: i64, len: i64, flags: u64) -> i64 {
+pub fn sync_range(task: &mut Task, table: &Table, fd: u64, offset: i64, len: i64, flags: u64) -> i64 {
     if flags & !SYNC_FILE_RANGE_ALL != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
         return EINVAL;
     }
@@ -2291,7 +3497,7 @@ pub fn sync_range(table: &Table, fd: u64, offset: i64, len: i64, flags: u64) -> 
     {
         return syscall::EIO;
     }
-    if flags & SYNC_FILE_RANGE_WAIT_AFTER != 0 { fsync(table, fd) } else { 0 }
+    if flags & SYNC_FILE_RANGE_WAIT_AFTER != 0 { fsync_wait(task, table, fd) } else { 0 }
 }
 
 pub fn close_range(table: &mut Table, first: u64, last: u64, flags: u64, mut gone: impl FnMut(usize)) -> i64 {
@@ -2358,7 +3564,7 @@ pub fn fallocate(table: &Table, fd: u64, mode: u64, offset: u64, len: u64) -> i6
         return syscall::EOPNOTSUPP;
     }
     let file = match &*desc.borrow() {
-        Desc::File(f) => *f,
+        Desc::File(f) => f.clone(),
         Desc::Pipe(end) => return if end.is_write() { syscall::ESPIPE } else { EBADF },
         _ => return ENODEV,
     };
@@ -2417,14 +3623,78 @@ pub fn watch_target(table: &Table, path: &str, follow: bool) -> Result<(usize, b
     Ok((vfs::inode(id), node.is_dir()))
 }
 
-pub fn fsync(table: &Table, fd: u64) -> i64 {
+pub fn fsync_wait(task: &mut Task, table: &Table, fd: u64) -> i64 {
+    let ticket = task.resume_sync().map_or(0, |h| h.1);
     let Some(file) = table.get(fd) else { return EBADF };
-    if !crate::task::sync_file(vfs::inode(file.id)) {
-        return syscall::EIO;
+    let seen = crate::block::completions();
+    match vfs::with(|fs| fs.fsync(file.id, ticket)) {
+        Some(vfs::Synced::Done(Ok(()))) => 0,
+        Some(vfs::Synced::Done(Err(e))) => code(e),
+        Some(vfs::Synced::Wait(until)) => {
+            task.defer((until, seen));
+            BLOCK
+        }
+        Some(vfs::Synced::Ticket(until, k)) => {
+            task.hold_sync(0, false, k);
+            task.defer((until, seen));
+            BLOCK
+        }
+        None => {
+            task.hold_sync(0, false, ticket);
+            BLOCK
+        }
     }
-    match vfs::with(|fs| fs.flush(file.id)).unwrap_or(Err(Error::NotFound)) {
-        Ok(()) => 0,
-        Err(e) => code(e),
+}
+
+pub fn resume_sync(task: &mut Task, table: &Table, fd: u64) -> Option<i64> {
+    let (n, k) = task.resume_sync()?;
+    Some(data_sync(task, table, fd, n, k))
+}
+
+pub fn after_write(task: &mut Task, table: &Table, fd: u64, n: i64, force: bool) -> i64 {
+    if n > 0 && (force || table.get(fd).is_some_and(|f| f.sync)) { data_sync(task, table, fd, n, 0) } else { n }
+}
+
+fn data_sync(task: &mut Task, table: &Table, fd: u64, n: i64, ticket: u64) -> i64 {
+    let Some(file) = table.get(fd) else { return n };
+    let seen = crate::block::completions();
+    match vfs::with(|fs| fs.fsync(file.id, ticket)) {
+        Some(vfs::Synced::Done(Ok(()))) => n,
+        Some(vfs::Synced::Done(Err(e))) => code(e),
+        Some(vfs::Synced::Wait(until)) => {
+            task.hold_sync(n, true, ticket);
+            task.defer((until, seen));
+            BLOCK
+        }
+        Some(vfs::Synced::Ticket(until, k)) => {
+            task.hold_sync(n, true, k);
+            task.defer((until, seen));
+            BLOCK
+        }
+        None => {
+            task.hold_sync(n, true, ticket);
+            BLOCK
+        }
+    }
+}
+
+pub fn sync_parked(task: &mut Task) -> i64 {
+    let now = crate::timer::now();
+    let since = task.resume_sync().map_or(now, |t| t.0 as u64);
+    let late = crate::timer::ticks_to_us(now.saturating_sub(since)) > vfs::SYNC_PATIENCE_US;
+    let seen = crate::block::completions();
+    match vfs::with(|fs| if late { vfs::Synced::Done(fs.sync_everything()) } else { fs.sync_parked() }) {
+        Some(vfs::Synced::Done(Ok(()))) => 0,
+        Some(vfs::Synced::Done(Err(e))) => code(e),
+        Some(vfs::Synced::Wait(until) | vfs::Synced::Ticket(until, _)) => {
+            task.hold_sync(since as i64, false, 0);
+            task.defer((until, seen));
+            BLOCK
+        }
+        None => {
+            task.hold_sync(since as i64, false, 0);
+            BLOCK
+        }
     }
 }
 
@@ -2470,7 +3740,7 @@ pub fn record_lock(table: &Table, task: &mut Task, fd: u64, owner: u64, pid: u32
     let len = i64::from_le_bytes(raw[16..24].try_into().unwrap());
     let base = match u16::from_le_bytes([raw[2], raw[3]]) {
         0 => 0,
-        1 => file.offset as i64,
+        1 => file.pos.get() as i64,
         2 => table.node(file.id).map_or(0, |n| n.len as i64),
         _ => return EINVAL,
     };
@@ -2573,7 +3843,7 @@ pub fn close(table: &mut Table, fd: u64) -> i64 {
         table.clear(fd);
         return 0;
     };
-    if vfs::with(|fs| fs.flush(file.id)).unwrap_or(Err(Error::NotFound)).is_err() {
+    if vfs::with(|fs| fs.closed(file.id)).unwrap_or(Err(Error::NotFound)).is_err() {
         table.clear(fd);
         return syscall::EIO;
     }
@@ -2616,6 +3886,9 @@ pub fn statx(task: &mut Task, table: &Table, dirfd: i64, path: &str, flags: u64,
 }
 
 fn own_rest(path: &str) -> Option<&str> {
+    if !path.starts_with("/proc/") {
+        return None;
+    }
     let me = format!("/proc/{}", crate::process::current());
     ["/proc/self", "/proc/thread-self", me.as_str()].iter().find_map(|p| path.strip_prefix(p)?.strip_prefix('/'))
 }
@@ -2645,6 +3918,6 @@ pub fn open_own(task: &Task, table: &mut Table, dirfd: i64, path: &str, flags: u
             Some(table.install(Desc::Proc(o), flags & O_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64))
         }
         "exe" => Some(open(table, AT_FDCWD, &task.exe(), flags, 0)),
-        _ => None,
+        rest => super::ownproc::open(task, table, &own(full.clone()), rest, flags),
     }
 }

@@ -15,7 +15,7 @@ rm -rf "$work/lua-$version"
 bramble_fetch "$work" "lua-$version.tar.gz" "$sha256" \
     "https://www.lua.org/ftp/lua-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start liblua "$version"
 cd "$work/lua-$version"
 make -C src -j4 liblua.a CC="$CC" AR="$AR rc" RANLIB="$RANLIB" MYCFLAGS="$CFLAGS -DLUA_USE_POSIX" >make.log 2>&1 \

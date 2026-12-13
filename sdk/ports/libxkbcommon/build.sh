@@ -18,7 +18,7 @@ rm -rf "$work/libxkbcommon-xkbcommon-$version"
 bramble_fetch "$work" "libxkbcommon-$version.tar.gz" "$sha256" \
     "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libxkbcommon "$version"
 cd "$work/libxkbcommon-xkbcommon-$version"
 bramble_lib_meson -Denable-tools=false -Denable-x11=false -Denable-wayland=false -Denable-docs=false \

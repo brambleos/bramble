@@ -19,6 +19,8 @@ mod swapfiles;
 mod util;
 #[path = "../../../src/fs/mod.rs"]
 mod fs;
+#[path = "../../../src/saved.rs"]
+mod saved;
 
 pub use shim::{clock, note, ramfs, timer};
 
@@ -79,6 +81,7 @@ fn main() {
         parts::part_suite(&work, &mut rep);
         parts::fat_fragmented(&work, &mut rep);
         parts::cross_links(&work, &mut rep);
+        parts::saved_suite(&mut rep);
         if only.as_deref() != Some("quick") {
             parts::exfat_extra(&work, &mut rep);
         }
@@ -105,6 +108,10 @@ fn main() {
     if all || what == "bfs" {
         println!("bfs: BrambleFS");
         bfstest::suite(&mut rep, only.as_deref() == Some("quick"), &work);
+    }
+    if all || what == "storegrow" {
+        println!("storegrow: the store file and BrambleFS growing, with power cuts");
+        bfstest::growtest::suite(&mut rep, &work);
     }
     if all || what == "ext4" {
         if ext4test::available() {

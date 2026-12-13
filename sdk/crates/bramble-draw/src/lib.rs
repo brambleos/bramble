@@ -10,7 +10,9 @@ pub mod font;
 pub mod keymap;
 mod lock;
 pub mod metrics;
+pub mod splash;
 pub mod theme;
+mod tone;
 pub mod ui;
 
 pub use lock::{Guard, Lock};
@@ -258,6 +260,10 @@ pub fn round(x: f32) -> i32 {
     floor(x + 0.5) as i32
 }
 
+pub fn snap_width(w: f32) -> i32 {
+    (floor(w + 0.2) as i32).max(1)
+}
+
 pub struct Surface {
     pub w: i32,
     pub h: i32,
@@ -309,9 +315,7 @@ impl Surface {
         let r = r.intersect(&self.bounds());
         for y in r.y..r.bottom() {
             let row = (y * self.w) as usize;
-            for p in &mut self.px[row + r.x as usize..row + r.right() as usize] {
-                *p = blend(*p, color);
-            }
+            rows::fill_row(&mut self.px[row + r.x as usize..row + r.right() as usize], color);
         }
     }
 
@@ -368,43 +372,58 @@ impl Surface {
     }
 
     pub fn rounded_border_in(&mut self, r: Rect, radius: f32, width: f32, color: u32, area: Rect) {
+        let (width, color) = if width >= 1.0 { (snap_width(width) as f32, color) } else { (1.0, with_alpha(color, (width.max(0.0) * 255.0) as u32)) };
         let clip = r.intersect(&self.bounds()).intersect(&area);
         let rad = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
         let inner_rad = (rad - width).max(0.0);
         let wi = ceil(width) as i32;
         let ri = ceil(rad) as i32;
+        let edge = ri.max(wi);
+        let stride = self.w;
+        let px = &mut self.px;
+        let mut put = |x: i32, y: i32| {
+            let lx = x - r.x;
+            let ly = y - r.y;
+            let near_corner = (lx < ri || lx >= r.w - ri) && (ly < ri || ly >= r.h - ri);
+            let cov = if near_corner {
+                let outer = rounded_coverage(r.w, r.h, rad, lx, ly);
+                let inner = if lx >= wi - 1 && ly >= wi - 1 && lx < r.w - wi + 1 && ly < r.h - wi + 1 {
+                    let w2 = r.w as f32 - 2.0 * width;
+                    let h2 = r.h as f32 - 2.0 * width;
+                    let fx = lx as f32 + 0.5 - width;
+                    let fy = ly as f32 + 0.5 - width;
+                    if fx < 0.0 || fy < 0.0 || fx > w2 || fy > h2 {
+                        0.0
+                    } else {
+                        let cx = fx.clamp(inner_rad, (w2 - inner_rad).max(inner_rad));
+                        let cy = fy.clamp(inner_rad, (h2 - inner_rad).max(inner_rad));
+                        corner_coverage(fx - cx, fy - cy, inner_rad)
+                    }
+                } else {
+                    0.0
+                };
+                (outer - inner).max(0.0)
+            } else if lx < wi || ly < wi || lx >= r.w - wi || ly >= r.h - wi {
+                1.0
+            } else {
+                return;
+            };
+            if cov > 0.0 {
+                let p = &mut px[(y * stride + x) as usize];
+                *p = blend(*p, with_alpha(color, (cov * 255.0) as u32));
+            }
+        };
         for y in clip.y..clip.bottom() {
             let ly = y - r.y;
-            let row = (y * self.w) as usize;
-            for x in clip.x..clip.right() {
-                let lx = x - r.x;
-                let near_corner = (lx < ri || lx >= r.w - ri) && (ly < ri || ly >= r.h - ri);
-                let cov = if near_corner {
-                    let outer = rounded_coverage(r.w, r.h, rad, lx, ly);
-                    let inner = if lx >= wi - 1 && ly >= wi - 1 && lx < r.w - wi + 1 && ly < r.h - wi + 1 {
-                        let w2 = r.w as f32 - 2.0 * width;
-                        let h2 = r.h as f32 - 2.0 * width;
-                        let fx = lx as f32 + 0.5 - width;
-                        let fy = ly as f32 + 0.5 - width;
-                        if fx < 0.0 || fy < 0.0 || fx > w2 || fy > h2 {
-                            0.0
-                        } else {
-                            let cx = fx.clamp(inner_rad, (w2 - inner_rad).max(inner_rad));
-                            let cy = fy.clamp(inner_rad, (h2 - inner_rad).max(inner_rad));
-                            corner_coverage(fx - cx, fy - cy, inner_rad)
-                        }
-                    } else {
-                        0.0
-                    };
-                    (outer - inner).max(0.0)
-                } else if lx < wi || ly < wi || lx >= r.w - wi || ly >= r.h - wi {
-                    1.0
-                } else {
-                    continue;
-                };
-                if cov > 0.0 {
-                    let p = &mut self.px[row + x as usize];
-                    *p = blend(*p, with_alpha(color, (cov * 255.0) as u32));
+            if ly >= edge && ly < r.h - edge {
+                let left = clip.x..clip.right().min(r.x + wi);
+                let right = clip.x.max(r.right() - wi).max(left.end)..clip.right();
+                for x in left.chain(right) {
+                    put(x, y);
+                }
+            } else {
+                for x in clip.x..clip.right() {
+                    put(x, y);
                 }
             }
         }
@@ -437,6 +456,18 @@ impl Surface {
 
     #[allow(clippy::too_many_arguments)]
     pub fn line_in(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32, area: Rect) {
+        if (x0 == x1) != (y0 == y1) && width >= 0.75 {
+            let w = snap_width(width);
+            let half = w as f32 / 2.0;
+            let r = if x0 == x1 {
+                let (a, b) = (round(y0.min(y1) - half), round(y0.max(y1) + half));
+                Rect::new(round(x0 - half), a, w, b - a)
+            } else {
+                let (a, b) = (round(x0.min(x1) - half), round(x0.max(x1) + half));
+                Rect::new(a, round(y0 - half), b - a, w)
+            };
+            return self.blend_fill(r.intersect(&area), color);
+        }
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let half = width / 2.0;
@@ -475,9 +506,7 @@ impl Surface {
             let s = ((sy + row) * src.w + sx) as usize;
             let drow = &mut self.px[d..d + dst.w as usize];
             let srow = &src.px[s..s + dst.w as usize];
-            for (dp, &sp) in drow.iter_mut().zip(srow) {
-                *dp = blend(*dp, sp);
-            }
+            rows::row(drow, srow);
         }
     }
 
@@ -503,14 +532,316 @@ impl Surface {
         for row in 0..dst.h {
             let d = ((dst.y + row) * self.w + dst.x) as usize;
             let s = ((sy + row) * m.w + sx) as usize;
-            for (dp, &a) in self.px[d..d + dst.w as usize].iter_mut().zip(&m.a[s..s + dst.w as usize]) {
-                if a != 0 {
-                    *dp = blend(*dp, with_alpha(color, a as u32));
+            rows::cover_row(&mut self.px[d..d + dst.w as usize], &m.a[s..s + dst.w as usize], color);
+        }
+    }
+
+}
+
+
+// ------------------------------------------------------------- the row loops
+//
+// `blend_row`, `blend_fill_row` and `blend_cover` are the loops every pixel of
+// the desktop goes through: a window body, the Dock, the menu bar, a veil, a
+// line of text, a window shadow. As a loop of `blend` each pixel costs 26
+// instructions with two multiplies in the dependency chain, and LLVM leaves
+// them scalar on x86_64, four lanes short of the register file, so on that
+// architecture the kernels below do the same arithmetic four and eight pixels at
+// a time (docs/x86-desktop-speed.md has the disassembly and the measurements).
+// They are the scalar expression moved into 32-bit SIMD lanes rather than an
+// approximation of it, and `blend_row_is_the_scalar_loop` compares the two over
+// every pair of destination and source values.
+
+/// Blue and red sit in the low half of each of the two 16-bit lanes a packed
+/// pixel holds, alpha and green in the high half. `blend` multiplies each pair
+/// by one number, which is sound because a product of two bytes is at most
+/// 0xFE01 and so cannot carry into the lane above.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+mod sse {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cvtepu8_epi32, _mm_loadl_epi64, _mm_loadu_si128,
+        _mm_movemask_epi8, _mm_mullo_epi32, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_srli_epi32, _mm_storeu_si128,
+        _mm_sub_epi32,
+    };
+
+    use super::{blend, with_alpha};
+
+    /// The two channel pairs `blend` splits the pixel into.
+    const RB: i32 = 0x00FF_00FF;
+    const AG: i32 = 0xFF00_FF00u32 as i32;
+    /// The half unit `blend` adds before the shift, in both lanes at once.
+    const HALF: i32 = 0x0080_0080;
+
+    struct Lane {
+        rb: __m128i,
+        ag: __m128i,
+        half: __m128i,
+        opaque: __m128i,
+        clear: __m128i,
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn lane() -> Lane {
+        Lane {
+            rb: _mm_set1_epi32(RB),
+            ag: _mm_set1_epi32(AG),
+            half: _mm_set1_epi32(HALF),
+            opaque: _mm_set1_epi32(255),
+            clear: _mm_setzero_si128(),
+        }
+    }
+
+    /// One 128-bit group of four pixels through the two lines of `blend` that
+    /// round the destination down. `ia` holds 255 - alpha in the low byte of
+    /// each lane, which is what the scalar multiply by a single `ia` corresponds
+    /// to: the blue and red products cannot carry into each other, because each
+    /// is at most 254 * 255 and the multiplier is uniform across the pair.
+    /// `high` leaves the answer in the green and alpha bytes, where `blend`
+    /// leaves it, and otherwise moves it down, where it blends the blue and red.
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn rounded(t: __m128i, k: &Lane, high: bool) -> __m128i {
+        // `t + ((t >> 8) & RB)` is the scalar line for line: the add of a lane's
+        // own rounding term cannot carry into the lane above, because a lane is
+        // at most 0xFF7F once rounded.
+        let t = _mm_add_epi32(t, k.half);
+        let t = _mm_add_epi32(t, _mm_and_si128(_mm_srli_epi32::<8>(t), k.rb));
+        if high {
+            _mm_and_si128(t, k.ag)
+        } else {
+            _mm_and_si128(_mm_srli_epi32::<8>(t), k.rb)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn under(d: __m128i, ia: __m128i, k: &Lane) -> __m128i {
+        unsafe {
+            let rb = _mm_mullo_epi32(_mm_and_si128(d, k.rb), ia);
+            let ag = _mm_mullo_epi32(_mm_and_si128(_mm_srli_epi32::<8>(d), k.rb), ia);
+            _mm_or_si128(rounded(rb, k, false), rounded(ag, k, true))
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn blend4(d: __m128i, s: __m128i, ia: __m128i, k: &Lane) -> __m128i {
+        unsafe {
+            let out = _mm_add_epi32(s, under(d, ia, k));
+            // `blend` answers `src` for an opaque pixel and `dst` for a clear
+            // one. A premultiplied source, which is what every Bramble surface
+            // holds, gets both from the arithmetic; one that is not premultiplied
+            // does not, and the kernel has to agree with the loop it replaces.
+            let a = _mm_srli_epi32::<24>(s);
+            let opaque = _mm_cmpeq_epi32(a, k.opaque);
+            let clear = _mm_cmpeq_epi32(a, k.clear);
+            let out = _mm_or_si128(_mm_andnot_si128(clear, out), _mm_and_si128(d, clear));
+            _mm_or_si128(_mm_andnot_si128(opaque, out), _mm_and_si128(s, opaque))
+        }
+    }
+
+    /// True when every source pixel of the group has this alpha, which lets the
+    /// loop skip the destination read entirely. The body of a window and the
+    /// clear margin around a rounded corner are the two cases, and between them
+    /// they are most of the pixels a desktop composite touches.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn shared(a: __m128i, want: __m128i) -> bool {
+        _mm_movemask_epi8(_mm_cmpeq_epi32(a, want)) & 0x1111 == 0x1111
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn kernel_row(dst: &mut [u32], src: &[u32]) {
+        unsafe {
+            let n = dst.len().min(src.len());
+            let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+            let k = lane();
+            let mut i = 0;
+            while i + 4 <= n {
+                let s = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                let a = _mm_srli_epi32::<24>(s);
+                if shared(a, k.opaque) {
+                    _mm_storeu_si128(dp.add(i) as *mut __m128i, s);
+                } else if shared(a, k.clear) {
+                    // Nothing here, so the destination stays as it is.
+                } else {
+                    let d = _mm_loadu_si128(dp.add(i) as *const __m128i);
+                    let ia = _mm_sub_epi32(k.opaque, a);
+                    _mm_storeu_si128(dp.add(i) as *mut __m128i, blend4(d, s, ia, &k));
                 }
+                i += 4;
+            }
+            while i < n {
+                dst[i] = blend(dst[i], src[i]);
+                i += 1;
             }
         }
     }
 
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn kernel_fill(dst: &mut [u32], color: u32) {
+        unsafe {
+            // One alpha for the whole row, so there is nothing to extract and no
+            // opaque or clear group to catch: the caller took both.
+            let k = lane();
+            let (vsrc, ia) = (_mm_set1_epi32(color as i32), _mm_set1_epi32(255 - (color >> 24) as i32));
+            let n = dst.len();
+            let p = dst.as_mut_ptr();
+            let mut i = 0;
+            while i + 4 <= n {
+                let d = _mm_loadu_si128(p.add(i) as *const __m128i);
+                _mm_storeu_si128(p.add(i) as *mut __m128i, _mm_add_epi32(vsrc, under(d, ia, &k)));
+                i += 4;
+            }
+            while i < n {
+                dst[i] = blend(dst[i], color);
+                i += 1;
+            }
+        }
+    }
+
+    /// Four pixels of the coverage loop. A group with no coverage leaves the row
+    /// alone, and a group that is all solid gets the plain colour: between them,
+    /// most of a line of text.
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn cover4(p: *mut u32, cv: __m128i, k: &Lane, vcolor: __m128i, vsolid: __m128i) {
+        unsafe {
+            if _mm_movemask_epi8(_mm_cmpeq_epi32(cv, k.clear)) & 0x1111 == 0x1111 {
+                return;
+            }
+            if _mm_movemask_epi8(_mm_cmpeq_epi32(cv, k.opaque)) & 0x1111 == 0x1111 {
+                _mm_storeu_si128(p as *mut __m128i, vsolid);
+                return;
+            }
+            // `with_alpha(color, cov)` in vector form: the colour scaled by the
+            // coverage, with the coverage itself in the alpha byte. The
+            // multiplier is one coverage per lane, exactly as in the loop.
+            let srb = _mm_mullo_epi32(_mm_and_si128(vcolor, k.rb), cv);
+            let sag = _mm_mullo_epi32(_mm_and_si128(_mm_srli_epi32::<8>(vcolor), k.rb), cv);
+            // The alpha byte is the colour's own alpha scaled by the coverage,
+            // which is what the green half of the rounding already holds: a mask
+            // colour may itself be translucent, and the loop it stands in for
+            // scales that too.
+            let src = _mm_or_si128(rounded(srb, k, false), rounded(sag, k, true));
+            // The alpha that blends is the one on the scaled colour, which is the
+            // coverage times the colour's own alpha, not the coverage alone:
+            // they differ whenever the mask is drawn in a translucent colour.
+            let ia = _mm_sub_epi32(k.opaque, _mm_srli_epi32::<24>(src));
+            let d = _mm_loadu_si128(p as *const __m128i);
+            _mm_storeu_si128(p as *mut __m128i, _mm_add_epi32(src, under(d, ia, k)));
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn kernel_cover(dst: &mut [u32], cov: &[u8], color: u32) {
+        unsafe {
+            // Eight pixels at a time, since the coverage is one byte each.
+            let n = dst.len().min(cov.len());
+            let (dp, cp) = (dst.as_mut_ptr(), cov.as_ptr());
+            let k = lane();
+            let (vcolor, vsolid) = (_mm_set1_epi32(color as i32), _mm_set1_epi32(with_alpha(color, 255) as i32));
+            let mut i = 0;
+            while i + 8 <= n {
+                let c0 = _mm_cvtepu8_epi32(_mm_loadl_epi64(cp.add(i) as *const __m128i));
+                let c1 = _mm_cvtepu8_epi32(_mm_loadl_epi64(cp.add(i + 4) as *const __m128i));
+                cover4(dp.add(i), c0, &k, vcolor, vsolid);
+                cover4(dp.add(i + 4), c1, &k, vcolor, vsolid);
+                i += 8;
+            }
+            while i < n {
+                let a = cov[i] as u32;
+                if a != 0 {
+                    dst[i] = blend(dst[i], with_alpha(color, a));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// `dst = blend(dst, src)` over one row.
+    #[inline]
+    pub fn row(dst: &mut [u32], src: &[u32]) {
+        // SAFETY: this module is compiled only into a build that asks for SSE4.1
+        // at compile time, which today is the Wyse kernel and the host checks,
+        // and every processor that can run that build has the instructions.
+        unsafe { kernel_row(dst, src) }
+    }
+
+    #[inline]
+    pub fn fill_row(dst: &mut [u32], color: u32) {
+        let a = color >> 24;
+        if a == 0 {
+            return;
+        }
+        if a == 255 {
+            return dst.fill(color);
+        }
+        // SAFETY: as above.
+        unsafe { kernel_fill(dst, color) }
+    }
+
+    #[inline]
+    pub fn cover_row(dst: &mut [u32], cov: &[u8], color: u32) {
+        // SAFETY: as above.
+        unsafe { kernel_cover(dst, cov, color) }
+    }
+}
+
+/// The same three loops on the architectures without SSE, which is every
+/// Raspberry Pi build. The scalar loop is the definition of the result and this
+/// is it, left for the vectoriser to do what it can.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+mod sse {
+    use super::{blend, with_alpha};
+
+    #[inline]
+    pub fn row(dst: &mut [u32], src: &[u32]) {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = blend(*d, s);
+        }
+    }
+
+    #[inline]
+    pub fn fill_row(dst: &mut [u32], color: u32) {
+        if color >> 24 == 255 {
+            return dst.fill(color);
+        }
+        for d in dst.iter_mut() {
+            *d = blend(*d, color);
+        }
+    }
+
+    #[inline]
+    pub fn cover_row(dst: &mut [u32], cov: &[u8], color: u32) {
+        for (d, &a) in dst.iter_mut().zip(cov) {
+            if a != 0 {
+                *d = blend(*d, with_alpha(color, a as u32));
+            }
+        }
+    }
+}
+
+use sse as rows;
+
+/// `dst = blend(dst, src)` over one row of premultiplied pixels: the body of a
+/// window, the strip of a Dock, one layer of a fade.
+#[inline]
+pub fn blend_row(dst: &mut [u32], src: &[u32]) {
+    rows::row(dst, src)
+}
+
+/// `dst = blend(dst, color)` over one row. An opaque colour is a fill and a
+/// clear one nothing at all, both handled here.
+#[inline]
+pub fn blend_fill_row(dst: &mut [u32], color: u32) {
+    rows::fill_row(dst, color)
+}
+
+/// `dst = blend(dst, with_alpha(color, coverage))` over one row, one byte of
+/// coverage per pixel as a `Mask` holds it: a line of text, the edge of a
+/// window shadow.
+#[inline]
+pub fn blend_cover(dst: &mut [u32], cov: &[u8], color: u32) {
+    rows::cover_row(dst, cov, color)
 }
 
 pub fn lerp(a: u32, b: u32, t: u32) -> u32 {
@@ -570,6 +901,16 @@ impl Raster {
             let v = abs(sum).min(1.0);
             let v = v + boost * v * (1.0 - v);
             *a = (v * 255.0 + 0.5) as u8;
+        }
+        mask
+    }
+
+    pub fn mask_with(&self, table: &[u8; 256]) -> Mask {
+        let mut mask = Mask::new(self.w as i32, self.h as i32);
+        let mut sum = 0.0f32;
+        for (i, a) in mask.a.iter_mut().enumerate() {
+            sum += self.acc[i];
+            *a = table[(abs(sum).min(1.0) * 255.0 + 0.5) as usize];
         }
         mask
     }

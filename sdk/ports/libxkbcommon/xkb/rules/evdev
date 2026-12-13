@@ -1,0 +1,11 @@
+! model	=	keycodes
+  *	=	bramble
+
+! model	=	types
+  *	=	bramble
+
+! model	=	compat
+  *	=	bramble
+
+! layout	=	symbols
+  *	=	bramble

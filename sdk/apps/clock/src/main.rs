@@ -1866,7 +1866,7 @@ impl App {
         let mx = xof(noon + 720.0);
         moon(s, mx, r.y as f32 + m.f(14.0), m.f(7.5), rgb(230, 232, 255), night);
         let lx = r.x + r.w / 2;
-        s.fill(Rect::new(lx, r.y + m.p(4.0), m.p(1.5).max(1), r.h - m.p(8.0)), rgba(255, 255, 255, 150));
+        s.blend_fill(Rect::new(lx, r.y + m.p(4.0), m.p(1.5).max(1), r.h - m.p(8.0)), rgba(255, 255, 255, 150));
         let clip = b;
         let mut marks: Vec<(f32, usize, &'static str)> = Vec::new();
         for (i, &ci) in self.cities.iter().enumerate() {
@@ -2461,9 +2461,10 @@ fn main() {
     println!("clock: opened in window {} with {} cities and {} alarms", win.id, app.cities.len(), app.alarms.len());
     let mut title = String::from("Clock");
     draw(&mut win, &mut app);
+    let mut dirty = false;
     while win.open {
         let ev = win.next(app.wake_ms());
-        let mut redraw = match ev {
+        let redraw = match ev {
             None => false,
             Some(Event::Close) => break,
             Some(Event::Resize { .. } | Event::Focus(_)) => {
@@ -2484,10 +2485,11 @@ fn main() {
             Some(Event::Key { key, .. }) => app.key(key),
             Some(_) => false,
         };
-        redraw |= app.tick();
-        if redraw {
+        dirty |= redraw | app.tick();
+        if dirty && !win.more() {
             draw(&mut win, &mut app);
             win.set_menus(&menus(&app));
+            dirty = false;
         }
         let want = app.title();
         if want != title {

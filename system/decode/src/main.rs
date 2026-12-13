@@ -105,7 +105,10 @@ impl Spread for Threads {
 
 fn test_trap(data: &[u8]) {
     if data.ends_with(b"bramble-test-crash") {
+        #[cfg(target_arch = "aarch64")]
         unsafe { core::arch::asm!("udf #0") };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("ud2") };
     }
     if data.ends_with(b"bramble-test-hang") {
         loop {

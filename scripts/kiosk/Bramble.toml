@@ -1,0 +1,5 @@
+name = "kiosktest"
+title = "Kiosk Test"
+version = "1.0.0"
+permissions = ["window"]
+launchpad = false

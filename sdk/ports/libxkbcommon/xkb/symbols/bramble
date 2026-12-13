@@ -1,0 +1,3 @@
+default xkb_symbols "bramble" {
+	key <ESC> { type = "ONE_LEVEL", [ Escape ] };
+};

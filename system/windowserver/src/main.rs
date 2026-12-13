@@ -57,7 +57,7 @@ fn main() {
     if !fonts() {
         std::process::exit(1);
     }
-    pool::start();
+    pool::start(info.num("cores") as usize);
     let action = desktop::run(desktop::SysInfo { width: w, height: h });
     if action != shell::Action::None {
         sys::power(action == shell::Action::Reboot);

@@ -1,20 +1,23 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::{RefCell, RefMut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::{BLOCK, DIRTY, ENTRIES, FILES, Fault, GIB, Mm, Object, PAGE, PROT_EXEC, SWAPPED, Space, entry_for, frame_of, free_frame, free_frames, index, new_frame, page_bytes, publish, table};
+use super::{BLOCK, DIRTY, ENTRIES, FILES, Fault, GIB, Mm, MmCell, MmMut, Object, PAGE, PROT_EXEC, SWAPPED, Space, entry_for, frame_of, free_frame, free_frames, index, new_frame, page_bytes, publish, table};
 use crate::sync::SpinLock;
-use crate::{cache, mmu, swap};
+use crate::{cache, mmu, swap, timer};
 
 const SCAN: usize = 1 << 20;
 const OBJECT_SCAN: usize = 1 << 14;
 const TRIES: usize = 16;
 const AHEAD: usize = 16;
+const FILE_REST_US: u64 = 200_000;
+const COLD_US: u64 = 2_000_000;
 
 struct Spaces {
-    list: Vec<Weak<RefCell<Mm>>>,
+    list: Vec<Weak<MmCell>>,
     hand: usize,
 }
 
@@ -28,20 +31,81 @@ struct Objects {
 unsafe impl Send for Objects {}
 
 struct Cow {
-    refs: BTreeMap<u64, u32>,
+    refs: Refs,
     cache: BTreeMap<u64, u64>,
     slots: BTreeMap<u64, u64>,
 }
 
 static SPACES: SpinLock<Spaces> = SpinLock::new(Spaces { list: Vec::new(), hand: 0 });
 static OBJECTS: SpinLock<Objects> = SpinLock::new(Objects { list: Vec::new(), hand: 0 });
-static HOT: AtomicUsize = AtomicUsize::new(0);
+static FILE_HAND: AtomicUsize = AtomicUsize::new(0);
+static FILE_REST: AtomicU64 = AtomicU64::new(0);
 static OBJECTS_FIRST: AtomicBool = AtomicBool::new(false);
-static COW: SpinLock<Cow> = SpinLock::new(Cow { refs: BTreeMap::new(), cache: BTreeMap::new(), slots: BTreeMap::new() });
+static COW: SpinLock<Cow> = SpinLock::new(Cow { refs: Refs(BTreeMap::new()), cache: BTreeMap::new(), slots: BTreeMap::new() });
+
+const RUN: u64 = 512;
+
+struct Run {
+    live: u32,
+    refs: [u32; RUN as usize],
+}
+
+struct Refs(BTreeMap<u64, Box<Run>>);
+
+impl Refs {
+    fn count(&self, frame: u64) -> u32 {
+        let k = frame / PAGE;
+        self.0.get(&(k / RUN)).map_or(0, |r| r.refs[(k % RUN) as usize])
+    }
+
+    fn add(&mut self, frame: u64) -> bool {
+        let k = frame / PAGE;
+        let Some(run) = self.0.get_mut(&(k / RUN)) else { return false };
+        let n = &mut run.refs[(k % RUN) as usize];
+        if *n == 0 {
+            run.live += 1;
+            *n = 1;
+        }
+        *n += 1;
+        true
+    }
+
+    fn release(&mut self, frame: u64) -> bool {
+        let k = frame / PAGE;
+        let Some(run) = self.0.get_mut(&(k / RUN)) else { return false };
+        let n = &mut run.refs[(k % RUN) as usize];
+        if *n == 0 {
+            return false;
+        }
+        *n -= 1;
+        if *n <= 1 {
+            *n = 0;
+            run.live -= 1;
+            if run.live == 0 {
+                self.0.remove(&(k / RUN));
+            }
+        }
+        true
+    }
+}
+
+fn new_run() -> Option<Box<Run>> {
+    let layout = core::alloc::Layout::new::<Run>();
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) } as *mut Run;
+    (!p.is_null()).then(|| unsafe { Box::from_raw(p) })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Clean,
+    Anon,
+    Dirty,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum How {
     Skip,
+    Zero,
     Write,
     Move,
     Share,
@@ -54,6 +118,7 @@ struct Victim {
     frame: u64,
     slot: u64,
     how: How,
+    mm: *mut Mm,
 }
 
 struct Gone {
@@ -63,7 +128,7 @@ struct Gone {
     ptes: Vec<(usize, *mut u64)>,
 }
 
-pub(super) fn track(mm: &Rc<RefCell<Mm>>) {
+pub(super) fn track(mm: &Rc<MmCell>) {
     let mut s = SPACES.lock();
     s.list.retain(|w| w.strong_count() > 0);
     if s.list.try_reserve(1).is_ok() {
@@ -91,21 +156,39 @@ fn cow(entry: u64) -> u64 {
     mmu::read_only(entry) | mmu::SW_COW
 }
 
-pub(super) fn share(frame: u64) {
-    *COW.lock().refs.entry(frame).or_insert(1) += 1;
+pub(super) fn share_all(frames: &[u64]) -> Result<(), String> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let mut c = COW.lock();
+    let mut from = 0;
+    loop {
+        match frames[from..].iter().position(|&f| !c.refs.0.contains_key(&(f / PAGE / RUN))) {
+            Some(p) => from += p,
+            None if from == 0 => break,
+            None => {
+                from = 0;
+                continue;
+            }
+        }
+        drop(c);
+        let run = new_run().ok_or_else(|| String::from("not enough memory"))?;
+        c = COW.lock();
+        c.refs.0.entry(frames[from] / PAGE / RUN).or_insert(run);
+    }
+    for &f in frames {
+        c.refs.add(f);
+    }
+    Ok(())
 }
 
 fn shared(frame: u64) -> bool {
-    COW.lock().refs.contains_key(&frame)
+    COW.lock().refs.count(frame) != 0
 }
 
 pub(super) fn put(frame: u64) -> bool {
     let mut c = COW.lock();
-    if let Some(n) = c.refs.get_mut(&frame) {
-        *n -= 1;
-        if *n <= 1 {
-            c.refs.remove(&frame);
-        }
+    if c.refs.release(frame) {
         return false;
     }
     let slot = c.cache.remove(&frame);
@@ -132,12 +215,43 @@ fn keep(frame: u64, slot: u64) {
     c.slots.insert(slot, frame);
 }
 
+fn drop_clean(want: usize, victims: &[Victim]) -> usize {
+    let mut gone = Vec::new();
+    if gone.try_reserve(want).is_err() {
+        return 0;
+    }
+    {
+        let mut c = COW.lock();
+        let Cow { refs, cache, slots } = &mut *c;
+        for (&f, &s) in cache.iter() {
+            if gone.len() >= want {
+                break;
+            }
+            if refs.count(f) == 0 && !victims.iter().any(|v| v.frame == f) {
+                gone.push((f, s));
+            }
+        }
+        for &(f, s) in &gone {
+            cache.remove(&f);
+            slots.remove(&s);
+        }
+    }
+    for &(_, s) in &gone {
+        swap::free(s);
+    }
+    gone.len()
+}
+
 fn cached_slot(frame: u64) -> Option<u64> {
     COW.lock().cache.get(&frame).copied()
 }
 
 fn cached_frame(slot: u64) -> Option<u64> {
     COW.lock().slots.get(&slot).copied()
+}
+
+pub(super) fn cached(entry: u64) -> bool {
+    cached_frame(slot_of(entry)).is_some()
 }
 
 pub fn swap_cached() -> u64 {
@@ -174,13 +288,13 @@ fn next_entry(space: &Space, mut at: u64, end: u64) -> Option<(u64, *mut u64)> {
 }
 
 pub(super) fn frame(mut current: Option<&mut Mm>) -> Option<u64> {
-    if let Some(m) = current.as_deref() {
-        HOT.store(m as *const Mm as usize, Ordering::Relaxed);
-    }
     let (min, low, _) = swap::marks();
     let mut free = swap::free_memory();
     if free < low {
         swap::wake();
+    }
+    if free < min && super::pagecache::shrink(((min - free) / PAGE) as usize + swap::BATCH) > 0 {
+        free = swap::free_memory();
     }
     let mut tries = 0;
     while free < min && tries < TRIES && !swap::futile() {
@@ -202,13 +316,17 @@ pub fn reclaim(want: usize) -> (usize, bool) {
 }
 
 fn reclaim_for(want: usize, current: Option<&mut Mm>) -> (usize, bool) {
-    let rcs: Vec<Rc<RefCell<Mm>>> = SPACES.lock().list.iter().filter_map(Weak::upgrade).collect();
+    let kept = super::pagecache::shrink(want);
+    if kept >= want {
+        return (kept, false);
+    }
+    let rcs: Vec<Rc<MmCell>> = SPACES.lock().list.iter().filter_map(Weak::upgrade).collect();
     let cur = current.map(|m| m as *mut Mm);
-    let mut guards: Vec<RefMut<Mm>> = Vec::new();
+    let mut guards: Vec<MmMut> = Vec::new();
     let mut mms: Vec<*mut Mm> = Vec::new();
     let mut busy = false;
     if guards.try_reserve(rcs.len()).is_err() || mms.try_reserve(rcs.len() + 1).is_err() {
-        return (0, false);
+        return (kept, false);
     }
     for r in &rcs {
         if let Some(c) = cur.filter(|&c| c == r.as_ptr()) {
@@ -228,25 +346,37 @@ fn reclaim_for(want: usize, current: Option<&mut Mm>) -> (usize, bool) {
     {
         mms.push(c);
     }
-    let (mut freed, mut aged) = (0, false);
+    let (mut freed, mut aged) = (kept, false);
     let mut add = |(n, a): (usize, bool)| {
         freed += n;
         aged |= a;
         freed
     };
-    let first = !busy && swap::active() && OBJECTS_FIRST.fetch_xor(true, Ordering::Relaxed);
-    let mut got = if first { add(objects(want, &mms)) } else { 0 };
-    if swap::active() && got < want {
-        got = add(private(want - got, &mms, cur.unwrap_or(HOT.load(Ordering::Relaxed) as *mut Mm)));
+    let files = !busy && timer::now() >= FILE_REST.load(Ordering::Relaxed);
+    let mut got = if files { add(objects(want - kept, &mms, Pick::Clean)) } else { kept };
+    if files && got == kept {
+        FILE_REST.store(timer::deadline_us(FILE_REST_US), Ordering::Relaxed);
     }
-    if !first && got < want && !busy {
-        add(objects(want - got, &mms));
+    if (swap::active() || swap_cached() > 0) && got < want {
+        let first = !busy && OBJECTS_FIRST.fetch_xor(true, Ordering::Relaxed);
+        if first {
+            got = add(objects(want - got, &mms, Pick::Anon));
+        }
+        if got < want {
+            got = add(private(want - got, &mms, cur));
+        }
+        if !first && !busy && got < want {
+            got = add(objects(want - got, &mms, Pick::Anon));
+        }
+    }
+    if files && got < want {
+        add(objects(want - got, &mms, Pick::Dirty));
     }
     drop(guards);
     (freed, aged)
 }
 
-fn scan(mm: &mut Mm, want: usize, victims: &mut Vec<Victim>, scanned: &mut usize, aged: &mut bool) -> bool {
+fn scan(mm: &mut Mm, want: usize, take: bool, victims: &mut Vec<Victim>, scanned: &mut usize, aged: &mut bool) -> bool {
     let mut i = mm.vmas.partition_point(|v| v.end() <= mm.cursor);
     while i < mm.vmas.len() {
         let (va, end, skip) = {
@@ -266,8 +396,8 @@ fn scan(mm: &mut Mm, want: usize, victims: &mut Vec<Victim>, scanned: &mut usize
                     if mmu::page_young(e) {
                         unsafe { *pte = mmu::old(e) };
                         *aged = true;
-                    } else {
-                        victims.push(Victim { pte, entry: e, frame: f, slot: 0, how: How::Skip });
+                    } else if take {
+                        victims.push(Victim { pte, entry: e, frame: f, slot: 0, how: How::Skip, mm: mm as *mut Mm });
                     }
                 }
                 if victims.len() >= want || *scanned >= SCAN {
@@ -280,10 +410,11 @@ fn scan(mm: &mut Mm, want: usize, victims: &mut Vec<Victim>, scanned: &mut usize
         i += 1;
     }
     mm.cursor = 0;
+    mm.swept = timer::now();
     true
 }
 
-fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
+fn private(want: usize, mms: &[*mut Mm], hot: Option<*mut Mm>) -> (usize, bool) {
     let n = mms.len();
     let mut victims: Vec<Victim> = Vec::new();
     let mut order: Vec<usize> = Vec::new();
@@ -293,12 +424,15 @@ fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
     let mut scanned = 0;
     let mut aged = false;
     let start = SPACES.lock().hand % n;
-    order.extend((start..start + n).map(|j| j % n).filter(|&j| mms[j] != hot));
-    order.extend((0..n).filter(|&j| mms[j] == hot));
+    order.extend((start..start + n).map(|j| j % n).filter(|&j| Some(mms[j]) != hot));
+    order.extend((0..n).filter(|&j| Some(mms[j]) == hot));
+    let (now, cold) = (timer::now(), timer::us_to_ticks(COLD_US));
     let mut k = 0;
-    while k < 2 * n && victims.len() < want && scanned < SCAN {
-        let mm = unsafe { &mut *mms[order[k % n]] };
-        if !scan(mm, want, &mut victims, &mut scanned, &mut aged) {
+    while k < 3 * n && victims.len() < want && scanned < SCAN {
+        let at = mms[order[k % n]];
+        let mm = unsafe { &mut *at };
+        let warm = k < n && Some(at) != hot && now.saturating_sub(mm.swept) < cold;
+        if !warm && !scan(mm, want, k >= 2 * n || !mm.system, &mut victims, &mut scanned, &mut aged) {
             break;
         }
         k += 1;
@@ -320,7 +454,7 @@ fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
             continue;
         }
         let (how, slot) = if victims[i].entry & mmu::SW_COW == 0 {
-            (How::Write, 0)
+            (if zero(f) { How::Zero } else { How::Write }, 0)
         } else {
             match (shared(f), cached_slot(f)) {
                 (true, Some(s)) => (How::Shared, s),
@@ -342,7 +476,10 @@ fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
         }
         return (0, aged);
     }
-    let got = swap::alloc(need, &mut slots);
+    let mut got = swap::alloc(need, &mut slots);
+    if got < need && drop_clean(need - got, &victims) > 0 {
+        got += swap::alloc(need - got, &mut slots);
+    }
     let mut j = 0;
     for v in victims.iter_mut().filter(|v| writes(v)) {
         if j < got {
@@ -367,6 +504,16 @@ fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
     for v in &victims {
         let gone = match v.how {
             How::Skip => continue,
+            How::Zero => {
+                unsafe { (&mut *v.mm).space.used -= PAGE };
+                if batch {
+                    frames.push(v.frame);
+                } else {
+                    free_frame(v.frame);
+                }
+                freed += 1;
+                continue;
+            }
             How::Write => v.entry & mmu::SW_COW == 0 || put(v.frame),
             How::Move => {
                 uncache(v.frame);
@@ -394,16 +541,21 @@ fn private(want: usize, mms: &[*mut Mm], hot: *mut Mm) -> (usize, bool) {
     (freed, aged)
 }
 
-fn objects(want: usize, mms: &[*mut Mm]) -> (usize, bool) {
+fn zero(frame: u64) -> bool {
+    let words = unsafe { core::slice::from_raw_parts(frame as *const u64, (PAGE / 8) as usize) };
+    words.iter().all(|&w| w == 0)
+}
+
+fn objects(want: usize, mms: &[*mut Mm], pick: Pick) -> (usize, bool) {
     let mut all: Vec<Rc<Object>> = Vec::new();
-    if swap::active() {
-        all.extend(OBJECTS.lock().list.iter().filter_map(Weak::upgrade));
+    match pick {
+        Pick::Anon => all.extend(OBJECTS.lock().list.iter().filter_map(Weak::upgrade)),
+        Pick::Clean | Pick::Dirty => all.extend(FILES.lock().map.values().filter_map(Weak::upgrade)),
     }
-    all.extend(FILES.lock().0.values().filter_map(Weak::upgrade));
     if all.is_empty() {
         return (0, false);
     }
-    let start = OBJECTS.lock().hand % all.len();
+    let start = if pick == Pick::Anon { OBJECTS.lock().hand } else { FILE_HAND.load(Ordering::Relaxed) } % all.len();
     let mut victims: Vec<Gone> = Vec::new();
     let mut aged = false;
     let mut looked = 0;
@@ -411,14 +563,18 @@ fn objects(want: usize, mms: &[*mut Mm]) -> (usize, bool) {
     while k < all.len() && victims.len() < want && looked < OBJECT_SCAN {
         let o = &all[(start + k) % all.len()];
         if !o.pinned.get() {
-            visit(o, want, mms, &mut victims, &mut looked, &mut aged);
+            visit(o, want, mms, &mut victims, (&mut looked, &mut aged), pick != Pick::Clean);
         }
         if victims.len() >= want {
             break;
         }
         k += 1;
     }
-    OBJECTS.lock().hand = (start + k) % all.len();
+    if pick == Pick::Anon {
+        OBJECTS.lock().hand = (start + k) % all.len();
+    } else {
+        FILE_HAND.store((start + k) % all.len(), Ordering::Relaxed);
+    }
     for g in &victims {
         for &(m, pte) in &g.ptes {
             let mm = unsafe { &mut *mms[m] };
@@ -442,7 +598,11 @@ fn objects(want: usize, mms: &[*mut Mm]) -> (usize, bool) {
             frames.extend(anon[..got].iter().map(|g| g.frame));
             if swap::write(&slots, &frames) {
                 for (g, &s) in anon[..got].iter().zip(&slots) {
-                    g.object.pages.borrow_mut()[g.index] = (s << 12) | SWAPPED;
+                    {
+                        let mut st = g.object.pages.lock();
+                        st.slots[g.index] = (s << 12) | SWAPPED;
+                        st.resident = st.resident.saturating_sub(1);
+                    }
                     drop_frame(g.frame);
                     freed += 1;
                 }
@@ -454,11 +614,19 @@ fn objects(want: usize, mms: &[*mut Mm]) -> (usize, bool) {
         }
     }
     for g in victims.iter().filter(|g| g.object.file().is_some()) {
-        let slot = g.object.pages.borrow()[g.index];
+        let Some(slot) = g.object.pages.try_lock().map(|st| st.slot(g.index as u64)) else { continue };
         if frame_of(slot) != g.frame || (slot & DIRTY != 0 && !write_back(&g.object, g.index)) {
             continue;
         }
-        g.object.pages.borrow_mut()[g.index] = 0;
+        {
+            let Some(mut st) = g.object.pages.try_lock() else { continue };
+            let now = st.slot(g.index as u64);
+            if frame_of(now) != g.frame || now & (DIRTY | SWAPPED) != 0 {
+                continue;
+            }
+            st.slots[g.index] = 0;
+            st.resident = st.resident.saturating_sub(1);
+        }
         drop_frame(g.frame);
         freed += 1;
     }
@@ -466,7 +634,7 @@ fn objects(want: usize, mms: &[*mut Mm]) -> (usize, bool) {
     (freed, aged)
 }
 
-fn visit(o: &Rc<Object>, want: usize, mms: &[*mut Mm], victims: &mut Vec<Gone>, looked: &mut usize, aged: &mut bool) {
+fn visit(o: &Rc<Object>, want: usize, mms: &[*mut Mm], victims: &mut Vec<Gone>, (looked, aged): (&mut usize, &mut bool), dirty: bool) {
     let mut maps: Vec<(usize, u64, u64, u64, bool)> = Vec::new();
     for (m, &p) in mms.iter().enumerate() {
         let mm = unsafe { &*p };
@@ -476,7 +644,7 @@ fn visit(o: &Rc<Object>, want: usize, mms: &[*mut Mm], victims: &mut Vec<Gone>, 
             }
         }
     }
-    let Ok(len) = o.pages.try_borrow().map(|p| p.len()) else { return };
+    let Some(len) = o.pages.try_lock().map(|st| st.slots.len()) else { return };
     let mut i = o.hand.get();
     let mut seen = 0;
     while seen < len && victims.len() < want && *looked < OBJECT_SCAN {
@@ -487,8 +655,8 @@ fn visit(o: &Rc<Object>, want: usize, mms: &[*mut Mm], victims: &mut Vec<Gone>, 
         i += 1;
         seen += 1;
         *looked += 1;
-        let slot = o.pages.borrow()[at];
-        if slot == 0 || slot & SWAPPED != 0 {
+        let Some(slot) = o.pages.try_lock().map(|st| st.slot(at as u64)) else { continue };
+        if slot == 0 || slot & SWAPPED != 0 || (!dirty && slot & DIRTY != 0) {
             continue;
         }
         let f = frame_of(slot);
@@ -546,38 +714,87 @@ pub(super) fn peek(entry: u64, out: &mut [u8]) -> bool {
     }
 }
 
-pub(super) fn swap_in(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
+pub(super) fn swap_in(mm: &mut Mm, page: u64, e: u64, prot: u64, write: bool) -> Fault {
     let slot = slot_of(e);
     if let Some(f) = cached_frame(slot) {
-        share(f);
+        if share_all(&[f]).is_err() {
+            return Fault::NoMemory;
+        }
         swap::free(slot);
         let _ = mm.space.map(page, cow(entry_for(f, prot)) | mmu::SW_OWNED);
         publish();
         return Fault::Done;
     }
+    let fwd = neighbours(mm, page, slot, 1, AHEAD - 1);
+    let back = neighbours(mm, page, slot, -1, AHEAD - 1 - fwd);
+    let loaded = match super::pagein::fetch_swap(slot - back as u64, (back + 1 + fwd) as u64, slot) {
+        super::pagein::Got::Wait => return Fault::Denied,
+        super::pagein::Got::Data(d) => Some(d),
+        super::pagein::Got::No => None,
+    };
+    let (fwd, back) = match &loaded {
+        Some(d) => (fwd.min((d.last - slot) as usize), back.min((slot - d.first) as usize)),
+        None => (fwd, back),
+    };
     let Some(f) = frame(Some(mm)) else { return Fault::NoMemory };
-    let mut frames = [0u64; AHEAD];
-    frames[0] = f;
-    let n = 1 + ahead(mm, page, slot, &mut frames[1..]);
-    let got = swap::read_many(slot, &frames[..n]);
-    for &extra in &frames[got.max(1)..n] {
-        free_frame(extra);
+    let mut extra = [0u64; AHEAD];
+    let mut n = 0;
+    let (min, _, _) = swap::marks();
+    while n < fwd + back && swap::free_memory() >= min + 2 * PAGE {
+        let Some(g) = new_frame() else { break };
+        extra[n] = g;
+        n += 1;
     }
-    if got == 0 {
+    let fwd = fwd.min(n);
+    let back = back.min(n - fwd);
+    let mut frames = [0u64; AHEAD];
+    frames[..back].copy_from_slice(&extra[fwd..fwd + back]);
+    frames[back] = f;
+    frames[back + 1..back + 1 + fwd].copy_from_slice(&extra[..fwd]);
+    let count = back + 1 + fwd;
+    let (first, at) = (slot - back as u64, page - back as u64 * PAGE);
+    let got = match &loaded {
+        Some(d) => {
+            for (k, &g) in frames[..count].iter().enumerate() {
+                d.page(first + k as u64, page_bytes(g));
+            }
+            count
+        }
+        None => swap::read_many(first, &frames[..count]),
+    };
+    let (lo, hi) = if got > back {
+        (0, got)
+    } else if swap::read(slot, f) {
+        (back, back + 1)
+    } else {
+        (back, back)
+    };
+    for (k, &g) in frames[..count].iter().enumerate() {
+        if g != f && !(lo..hi).contains(&k) {
+            free_frame(g);
+        }
+    }
+    if lo == hi {
         free_frame(f);
         return Fault::Denied;
     }
     if prot & PROT_EXEC != 0 {
-        for &g in &frames[..got] {
-            cache::clean_invalidate(g as usize, PAGE as usize);
+        for &g in &frames[lo..hi] {
+            cache::sync_code(g as usize, PAGE as usize);
         }
-        cache::invalidate_icache();
     }
-    for (k, &g) in frames[..got].iter().enumerate().skip(1) {
-        swap::free(slot + k as u64);
-        let _ = mm.space.map(page + k as u64 * PAGE, entry_for(g, prot) | mmu::SW_OWNED);
+    let roomy = swap::roomy();
+    for k in (lo..hi).filter(|&k| k != back) {
+        let (g, s, va) = (frames[k], first + k as u64, at + k as u64 * PAGE);
+        if roomy {
+            keep(g, s);
+            let _ = mm.space.map(va, cow(entry_for(g, prot)) | mmu::SW_OWNED);
+        } else {
+            swap::free(s);
+            let _ = mm.space.map(va, entry_for(g, prot) | mmu::SW_OWNED);
+        }
     }
-    let entry = if swap::count(slot) > 1 {
+    let entry = if swap::count(slot) > 1 || (!write && roomy) {
         keep(f, slot);
         cow(entry_for(f, prot)) | mmu::SW_OWNED
     } else {
@@ -589,19 +806,17 @@ pub(super) fn swap_in(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
     Fault::Done
 }
 
-fn ahead(mm: &Mm, page: u64, slot: u64, frames: &mut [u64]) -> usize {
+fn neighbours(mm: &Mm, page: u64, slot: u64, step: i64, room: usize) -> usize {
     let Some(i) = mm.vma(page) else { return 0 };
-    let end = mm.vmas[i].end();
-    let (_, low, _) = swap::marks();
+    let (start, end) = (mm.vmas[i].va, mm.vmas[i].end());
     let mut n = 0;
-    while n < frames.len() {
-        let (va, s) = (page + (n as u64 + 1) * PAGE, slot + n as u64 + 1);
+    while n < room {
+        let k = (n as i64 + 1) * step;
+        let (va, s) = (page.wrapping_add_signed(k * PAGE as i64), slot.wrapping_add_signed(k));
         let next = mm.space.entry(va).filter(|&e| e & mmu::SW_SWAP != 0 && slot_of(e) == s);
-        if va >= end || next.is_none() || swap::count(s) != 1 || cached_frame(s).is_some() || swap::free_memory() < low + 2 * PAGE {
+        if va < start || va >= end || next.is_none() || swap::count(s) != 1 || cached_frame(s).is_some() {
             break;
         }
-        let Some(f) = new_frame() else { break };
-        frames[n] = f;
         n += 1;
     }
     n
@@ -616,7 +831,7 @@ pub(super) fn unshare(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
         let Some(n) = copy else { return Fault::NoMemory };
         page_bytes(n).copy_from_slice(page_bytes(f));
         mm.space.take(page);
-        mmu::flush_tlb();
+        mmu::flush_tlb_range(page, PAGE);
         let _ = mm.space.map(page, entry_for(n, prot) | mmu::SW_OWNED);
         if put(f) {
             free_frame(f);
@@ -626,14 +841,14 @@ pub(super) fn unshare(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
             swap::free(s);
         }
         let _ = mm.space.map(page, entry_for(f, prot) | mmu::SW_OWNED);
-        mmu::flush_tlb();
+        mmu::flush_tlb_range(page, PAGE);
     }
     publish();
     Fault::Done
 }
 
 pub fn swap_off(area: usize) -> Result<(), &'static str> {
-    let rcs: Vec<Rc<RefCell<Mm>>> = SPACES.lock().list.iter().filter_map(Weak::upgrade).collect();
+    let rcs: Vec<Rc<MmCell>> = SPACES.lock().list.iter().filter_map(Weak::upgrade).collect();
     for r in &rcs {
         let Ok(mut g) = r.try_borrow_mut() else { return Err("a program's memory is in use; try again") };
         let mm = &mut *g;
@@ -654,7 +869,7 @@ pub fn swap_off(area: usize) -> Result<(), &'static str> {
                 if e & mmu::SW_SWAP == 0 || swap::area_of(slot_of(e)) != area {
                     continue;
                 }
-                if !matches!(swap_in(mm, p, e, prot), Fault::Done) {
+                if !matches!(swap_in(mm, p, e, prot, false), Fault::Done) {
                     return Err("there is not enough memory to bring every page back");
                 }
             }
@@ -664,14 +879,14 @@ pub fn swap_off(area: usize) -> Result<(), &'static str> {
     drop(rcs);
     let objects: Vec<Rc<Object>> = OBJECTS.lock().list.iter().filter_map(Weak::upgrade).collect();
     for o in &objects {
-        let len = o.pages.borrow().len();
+        let len = o.pages.lock().slots.len();
         for i in 0..len {
-            let s = o.pages.borrow()[i];
+            let s = o.pages.lock().slot(i as u64);
             if s & SWAPPED == 0 || swap::area_of(s >> 12) != area {
                 continue;
             }
-            if i as u64 >= o.size.get().div_ceil(PAGE) {
-                o.pages.borrow_mut()[i] = 0;
+            if i as u64 >= o.size().div_ceil(PAGE) {
+                o.pages.lock().slots[i] = 0;
                 swap::free(s >> 12);
             } else if o.frame(i as u64).is_none() {
                 return Err("there is not enough memory to bring every page back");

@@ -3,7 +3,7 @@ use bramble_draw::{Face, Rect, font, theme};
 use bramble_gui::sys::{close, read, syscall, write};
 use bramble_gui::window::Key;
 
-use super::{Hit, Settings, ctl, text_field, value, wipe};
+use super::{Hit, Settings, ctl, fit_rows, text_field, value, wipe};
 
 const TERM_SHELL: u64 = 1036;
 const SYS_FCNTL: u64 = 25;
@@ -266,7 +266,8 @@ impl Settings {
         if board.is_empty() || board == "none" {
             rows.push(row("Starts from", "QEMU, not a card"));
         } else {
-            rows.push(row("Board", board));
+            let model = value(&self.about, "board");
+            rows.push(row("Board", if model.is_empty() { board } else { model }));
             let card = value(st, "card");
             rows.push(row("Starts from", if card.is_empty() { slot_text(value(st, "slot")) } else { "Not known" }));
         }
@@ -279,7 +280,7 @@ impl Settings {
             };
             rows.push(row("Last update", format!("Bramble {version}, {what}")));
         }
-        g.rows(&rows);
+        fit_rows(g, &rows);
         let card = value(st, "card");
         if !card.is_empty() {
             let mut c = card.chars();
@@ -344,6 +345,7 @@ impl Settings {
         if value(&self.su.status, "note").len() > 1 {
             g.note(value(&self.su.status, "note"));
         }
-        g.note("Updates are signed by the Bramble repository and checked twice before anything that starts the computer is changed. A new system is tried once; it is kept only after it starts properly, and otherwise the next start goes back to this one. Your files on the card are never touched.");
+        let files = if cfg!(target_arch = "x86_64") { "Your files on the disk are never touched." } else { "Your files on the card are never touched." };
+        g.note(&format!("Updates are signed by the Bramble repository and checked twice before anything that starts the computer is changed. A new system is tried once; it is kept only after it starts properly, and otherwise the next start goes back to this one. {files}"));
     }
 }

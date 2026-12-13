@@ -16,6 +16,7 @@ pub struct Plane {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static MOVES: Mutex<Vec<(Option<Plane>, Option<Rect>)>> = Mutex::new(Vec::new());
+pub static READING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
@@ -27,4 +28,8 @@ pub fn active() -> bool {
 
 pub fn move_cursor(plane: Option<Plane>, from: Option<Rect>) {
     MOVES.lock().unwrap().push((plane, from));
+}
+
+pub fn showing_cursor(base: usize, len: usize) -> bool {
+    READING.lock().unwrap().iter().any(|&a| a >= base && a < base + len)
 }

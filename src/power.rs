@@ -60,22 +60,12 @@ pub fn watchdog_pet(seconds: u32) {
     let _ = seconds;
 }
 
-const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
-
 pub fn reboot() -> ! {
     crate::vfs::sync_all();
     cpu::irq_disable();
-    #[cfg(feature = "pi5")]
-    unsafe {
-        core::arch::asm!("smc #0", inout("x0") PSCI_SYSTEM_RESET => _, clobber_abi("C"), options(nostack))
-    };
+    crate::arch::firmware::system_reset();
     #[cfg(not(feature = "virt"))]
     pm::reset();
-    #[cfg(feature = "virt")]
-    unsafe {
-        core::arch::asm!("hvc #0", inout("x0") PSCI_SYSTEM_RESET => _, clobber_abi("C"), options(nostack))
-    };
-    let _ = PSCI_SYSTEM_RESET;
     let deadline = timer::deadline_us(1_000_000);
     while timer::now() < deadline {
         core::hint::spin_loop();
@@ -98,18 +88,9 @@ pub fn poweroff() -> ! {
 
 #[cfg(not(any(feature = "qemu-exit", feature = "sim")))]
 fn halt_system() -> ! {
-    const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-    #[cfg(feature = "pi5")]
-    unsafe {
-        core::arch::asm!("smc #0", inout("x0") PSCI_SYSTEM_OFF => _, clobber_abi("C"), options(nostack))
-    };
-    #[cfg(feature = "virt")]
-    unsafe {
-        core::arch::asm!("hvc #0", inout("x0") PSCI_SYSTEM_OFF => _, clobber_abi("C"), options(nostack))
-    };
+    crate::arch::firmware::system_off();
     #[cfg(all(not(feature = "virt"), not(feature = "qemu")))]
     pm::halt();
-    let _ = PSCI_SYSTEM_OFF;
     console::print_unlocked(format_args!("System halted. It is now safe to switch off the power.\n"));
     loop {
         cpu::wfe();

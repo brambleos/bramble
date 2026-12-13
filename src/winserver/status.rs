@@ -15,6 +15,9 @@ fn opt(s: &Option<String>) -> String {
 }
 
 pub fn text(uid: Option<u32>, take: u64) -> String {
+    if take != 0 {
+        return taken(take);
+    }
     let mut out = String::new();
     let st = sound::settings();
     out += &format!("volume\t{}\t{}\n", st.volume, u8::from(st.muted));
@@ -42,6 +45,11 @@ pub fn text(uid: Option<u32>, take: u64) -> String {
     for v in vfs::with(|fs| fs.volumes()).unwrap_or_default() {
         out += &format!("vol\t{}\t{}\t{}\t{}\t{}\n", v.id, clean(&v.name), clean(&v.path), v.kind, u8::from(v.system));
     }
+    out
+}
+
+fn taken(take: u64) -> String {
+    let mut out = String::new();
     if take & TAKE_NOTICE != 0
         && let Some((title, text)) = crate::health::take_notice()
     {
@@ -72,6 +80,10 @@ pub fn act(uid: Option<u32>, verb: &str) -> Result<(), String> {
         }
         "mute" => {
             sound::set_muted(arg == "1");
+            Ok(())
+        }
+        "alert" => {
+            sound::alert(None);
             Ok(())
         }
         "output" => {

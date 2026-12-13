@@ -556,7 +556,7 @@ impl Stack {
     fn loop6(&mut self, (src, dst): (Ip6, Ip6), next: u8, payload: &[u8], now: u64) {
         match next {
             6 => self.loop_tcp(src, dst, payload, now),
-            17 => self.loop_udp(src, payload),
+            17 => self.loop_udp((src, dst), payload),
             58 if payload.len() >= 8 && wire::checksum6(&src, &dst, 58, payload) == 0 => {
                 self.raw_in(true, Packet { from: src, port: 0, scope: 0, hops: 64, data: payload.to_vec() }, payload);
                 match payload[0] {
@@ -728,7 +728,7 @@ impl Stack {
             return;
         }
         let got = Packet { from: src, port: be16(u, 0), scope: scope_of(&src, i), hops, data: u[8..len].to_vec() };
-        if !self.udp_deliver(be16(u, 2), got) && !multicast(&dst) {
+        if !self.udp_deliver((dst, be16(u, 2)), got) && !multicast(&dst) {
             self.icmp6_error(i, (1, 4), 0, packet, now);
         }
     }

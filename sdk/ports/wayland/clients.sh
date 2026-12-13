@@ -20,7 +20,7 @@ for p in stable/xdg-shell/xdg-shell unstable/xdg-decoration/xdg-decoration-unsta
     "$scanner" private-code "$protocols/$p.xml" "$gen/$name-protocol.c"
 done
 cd "$gen"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 PKG_CONFIG_SYSROOT_DIR=$root
 PKG_CONFIG_LIBDIR=$root/usr/lib/pkgconfig
 PKG_CONFIG_PATH=

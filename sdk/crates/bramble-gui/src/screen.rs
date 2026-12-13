@@ -22,6 +22,20 @@ impl Screen {
         Self { w, h, px: alloc::vec![color; (w * h) as usize] }
     }
 
+    pub fn resize(&mut self, w: i32, h: i32, color: u32) {
+        let (w, h) = (w.max(1), h.max(1));
+        let n = (w * h) as usize;
+        let cap = self.px.capacity();
+        if n > cap || n < cap / 4 {
+            self.px = Vec::new();
+            self.px.reserve_exact(n + n / 4);
+        }
+        self.px.clear();
+        self.px.resize(n, color);
+        self.w = w;
+        self.h = h;
+    }
+
     pub fn from_image(image: &crate::image::Image, background: u32) -> Self {
         let mut out = Self::new(image.w as i32, image.h as i32, background);
         for (dst, &src) in out.px.iter_mut().zip(&image.px) {
@@ -140,8 +154,7 @@ impl Screen {
     }
 
     pub fn text(&mut self, face: &mut crate::font::Face, x: i32, baseline: i32, size: f32, text: &str, color: u32) -> i32 {
-        face.draw(&mut self.px, self.w, self.h, x as f32, baseline, size, text, color);
-        face.measure(size, text)
+        face.draw(&mut self.px, self.w, self.h, x as f32, baseline, size, text, color).ceil() as i32
     }
 
     pub fn average(&self, x: i32, y: i32, w: i32, h: i32) -> u32 {

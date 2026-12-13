@@ -1,25 +1,30 @@
-use alloc::alloc::{alloc_zeroed, dealloc};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{BorrowMutError, Cell, Ref, RefCell, RefMut};
 use core::alloc::Layout;
 use core::fmt::Write;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::app::{App, EXECUTE, Interp, Reloc, WRITE};
-use crate::cpu::{self, set_sysreg, sysreg};
+use crate::cpu;
 use crate::exception::{self, KIND_IRQ_EL0, KIND_SYNC_EL0, Regs};
-use crate::sync::SpinLock;
 use crate::{cache, mmu};
 
+mod pagecache;
+pub mod pagein;
 mod pageout;
+mod pages;
 
+use pagecache::FILES;
+pub use pagecache::{cache_bytes, cache_fits, forget_files, relieve, trim_files};
 pub use pageout::{reclaim, swap_cached, swap_off};
+pub use pages::{Pages, take_touched, touched_any};
 
 pub const PAGE: u64 = 4096;
 pub const IMAGE_AT: u64 = mmu::USER_BASE + 0x1_0000;
@@ -33,7 +38,6 @@ const GUARD: u64 = 64 << 10;
 static CURRENT: [AtomicU64; crate::smp::MAX_CORES] = [const { AtomicU64::new(0) }; crate::smp::MAX_CORES];
 static STEPPING: [AtomicBool; crate::smp::MAX_CORES] = [const { AtomicBool::new(false) }; crate::smp::MAX_CORES];
 const SPSR_SS: u64 = 1 << 21;
-const MDSCR_SS: u64 = 1;
 const ENTRIES: usize = 512;
 const BLOCK: u64 = 2 << 20;
 const GIB: u64 = 1 << 30;
@@ -57,6 +61,7 @@ const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
 const AT_HWCAP2: u64 = 26;
 const AT_EXECFN: u64 = 31;
+const AT_PLATFORM: u64 = 15;
 const AT_NULL: u64 = 0;
 const PHENT: u64 = 56;
 const PROT_READ: u64 = 1;
@@ -65,6 +70,7 @@ const PROT_EXEC: u64 = 4;
 const PROT_ALL: u64 = 7;
 const MAP_SHARED: u64 = 1;
 const MAP_SHARED_VALIDATE: u64 = 3;
+const MAP_PRIVATE: u64 = 2;
 const MAP_TYPE: u64 = 0xf;
 const MAP_FIXED: u64 = 0x10;
 const MAP_FIXED_NOREPLACE: u64 = 0x100000;
@@ -88,14 +94,10 @@ const SWAPPED: u64 = 2;
 const SOFT: u64 = OWNERSHIP | mmu::SW_COW;
 const WRITEBACK_PAGES: u64 = 256;
 const EXPIRE_US: u64 = 5_000_000;
-
-const SCTLR_SA0: u64 = 1 << 4;
-const SCTLR_UMA: u64 = 1 << 9;
-const SCTLR_DZE: u64 = 1 << 14;
-const SCTLR_UCT: u64 = 1 << 15;
-const SCTLR_NTWI: u64 = 1 << 16;
-const SCTLR_NTWE: u64 = 1 << 18;
-const SCTLR_UCI: u64 = 1 << 26;
+const KEY_SHIFT: u32 = 36;
+const HEAVY_US: u64 = 20_000;
+const DECAY: u64 = 4;
+static KEYS: AtomicU64 = AtomicU64::new(0);
 
 const FRAME: Layout = match Layout::from_size_align(PAGE as usize, PAGE as usize) {
     Ok(l) => l,
@@ -121,10 +123,16 @@ enum Fault {
     Denied,
     NoMemory,
     OverLimit,
+    Wait((u64, u64)),
 }
 
 fn new_frame() -> Option<u64> {
     let p = unsafe { alloc_zeroed(FRAME) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+fn raw_frame() -> Option<u64> {
+    let p = unsafe { alloc(FRAME) };
     (!p.is_null()).then_some(p as u64)
 }
 
@@ -168,99 +176,182 @@ impl Drop for Contiguous {
 }
 
 pub struct Object {
-    pages: RefCell<Vec<u64>>,
-    size: Cell<u64>,
+    pages: Arc<Pages>,
     seals: Cell<u32>,
     file: Cell<Option<usize>>,
     writers: Cell<u32>,
-    sums: RefCell<Vec<u64>>,
-    dirtied: Cell<u64>,
-    scan: Cell<u64>,
     device: Option<Box<dyn core::any::Any>>,
     pinned: Cell<bool>,
     hand: Cell<usize>,
+    key: Cell<u64>,
 }
 
-struct Files(BTreeMap<usize, Weak<Object>>);
+const AROUND: u64 = 16;
+const RUN: u64 = 64;
 
-unsafe impl Send for Files {}
-
-static FILES: SpinLock<Files> = SpinLock::new(Files(BTreeMap::new()));
+enum Fetch {
+    Done,
+    Wait,
+    No,
+}
+const PENDING_MOST: u64 = 1024;
+const GAP: u64 = 8;
 
 fn frame_of(slot: u64) -> u64 {
     slot & !(PAGE - 1)
 }
 
 fn load_page(id: usize, offset: u64, page: &mut [u8]) -> bool {
-    crate::vfs::with(|fs| fs.read_at(id, offset, page)).is_some_and(|r| r.is_ok())
+    let began = crate::timer::now();
+    let got = crate::vfs::with(|fs| fs.read_raw(id, offset, page));
+    if got.is_none() {
+        pagein::retry_soon();
+    }
+    let ok = got.is_some_and(|r| r.is_ok());
+    crate::shell::speed::paged_in(crate::timer::now() - began);
+    ok
 }
 
 pub fn caching() -> bool {
-    !FILES.lock().0.is_empty()
+    !FILES.lock().map.is_empty()
+}
+
+pub fn only_cached(id: usize) -> bool {
+    let files = FILES.lock();
+    match files.map.get(&id).and_then(Weak::upgrade) {
+        None => true,
+        Some(o) => Rc::strong_count(&o) == 2 && files.kept.contains_key(&id),
+    }
 }
 
 pub fn cached(id: usize) -> Option<Rc<Object>> {
-    FILES.lock().0.get(&id).and_then(Weak::upgrade)
+    FILES.lock().map.get(&id).and_then(Weak::upgrade)
 }
 
 pub fn file_object(id: usize, size: u64) -> Option<Rc<Object>> {
+    let keep = crate::vfs::cacheable(id);
     let mut files = FILES.lock();
-    if let Some(o) = files.0.get(&id).and_then(Weak::upgrade) {
-        return Some(o);
+    if let Some(o) = files.map.get(&id).and_then(Weak::upgrade) {
+        let alone = Rc::strong_count(&o) == 2 && files.kept.contains_key(&id);
+        let same = o.fits(size);
+        if !alone || same || !o.settle_clean() {
+            if !same {
+                o.pages.lock().mirror = false;
+            }
+            files.touch(id, keep.then_some(&o));
+            return Some(o);
+        }
+        let stale = files.kept.remove(&id);
+        files.map.remove(&id);
+        drop(files);
+        drop(stale);
+        pagecache::discard(o);
+        files = FILES.lock();
     }
-    files.0.retain(|_, w| w.strong_count() > 0);
+    files.map.retain(|_, w| w.strong_count() > 0);
     let o = Rc::new(Object::blank(size, Some(id)));
-    files.0.insert(id, Rc::downgrade(&o));
+    o.pages.lock().mirror = keep;
+    files.map.insert(id, Rc::downgrade(&o));
+    files.touch(id, keep.then_some(&o));
     drop(files);
     crate::vfs::hold(id);
     Some(o)
 }
 
 pub fn prune_files(exists: impl Fn(usize) -> bool) {
+    let ids: Vec<(usize, bool)> = FILES.lock().map.iter().map(|(id, w)| (*id, w.strong_count() == 0)).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let dead: Vec<usize> = ids.into_iter().filter(|&(id, empty)| empty || !exists(id)).map(|(id, _)| id).collect();
     let gone: Vec<Rc<Object>> = {
         let mut files = FILES.lock();
-        if files.0.is_empty() {
-            return;
+        let mut gone = Vec::new();
+        for id in dead {
+            if let Some(k) = files.kept.remove(&id) {
+                gone.push(k.object);
+            }
+            if let Some(o) = files.map.remove(&id).and_then(|w| w.upgrade()) {
+                gone.push(o);
+            }
         }
-        let dead: Vec<usize> = files.0.iter().filter(|(id, w)| w.strong_count() == 0 || !exists(**id)).map(|(id, _)| *id).collect();
-        dead.iter().filter_map(|id| files.0.remove(id)).filter_map(|w| w.upgrade()).collect()
+        gone
     };
-    for o in gone {
+    for o in &gone {
+        o.retire();
         if let Some(id) = o.file.take() {
             crate::vfs::release(id);
         }
     }
 }
 
-pub fn sync_file(id: usize) -> bool {
-    cached(id).is_none_or(|o| o.writeback(0, u64::MAX))
+pub fn file_pages(id: usize) -> Option<Arc<Pages>> {
+    let o = {
+        let mut files = FILES.lock();
+        let o = files.map.get(&id).and_then(Weak::upgrade)?;
+        files.touch(id, None);
+        o
+    };
+    Some(o.pages())
+}
+
+pub const JOB_PAGES: usize = 16;
+
+pub fn flush_file(id: usize, store: Store) -> bool {
+    cached(id).is_none_or(|o| {
+        let mut budget = usize::MAX;
+        o.clean() || o.write_out(0, u64::MAX, false, &mut budget, 0, store)
+    })
+}
+
+pub fn flush_file_some(id: usize, pages: usize, store: Store) -> Option<bool> {
+    let Some(o) = cached(id) else { return Some(true) };
+    if o.clean() {
+        return Some(true);
+    }
+    if o.writers() > 0 {
+        let mut budget = usize::MAX;
+        return o.write_out(0, u64::MAX, false, &mut budget, 0, store).then_some(true);
+    }
+    let mut budget = pages;
+    o.write_out(0, u64::MAX, false, &mut budget, JOB_PAGES, store).then(|| o.clean())
 }
 
 pub type Store<'a> = &'a mut dyn FnMut(usize, u64, &[u8]) -> bool;
+pub type Map<'a> = &'a mut dyn FnMut(u64, usize) -> Option<crate::fs::Map>;
+pub type Check<'a> = &'a mut dyn FnMut(u64, &[u8]) -> bool;
+pub type Load<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> Result<usize, crate::vfs::Error>;
 
 fn mapped_files() -> Vec<Rc<Object>> {
-    FILES.lock().0.values().filter_map(Weak::upgrade).collect()
+    FILES.lock().map.values().filter_map(Weak::upgrade).collect()
+}
+
+pub fn unmirror_files(pick: impl Fn(usize) -> bool) {
+    for o in mapped_files().iter().filter(|o| o.file().is_some_and(&pick)) {
+        o.pages.lock().mirror = false;
+    }
 }
 
 pub fn flush_files(pick: impl Fn(usize) -> bool, store: Store) -> bool {
     let mut ok = true;
     for o in mapped_files().iter().filter(|o| o.file().is_some_and(&pick)) {
         let mut budget = usize::MAX;
-        ok &= o.write_out(0, u64::MAX, false, &mut budget, store);
+        ok &= o.write_out(0, u64::MAX, false, &mut budget, 0, store);
     }
     ok
 }
 
-pub fn flush_due(budget: usize, pick: impl Fn(usize) -> bool, store: Store) -> bool {
+pub fn flush_due(budget: usize, charge: usize, pick: impl Fn(usize) -> bool, store: Store) -> bool {
     let now = crate::timer::now();
     let expire = crate::timer::us_to_ticks(EXPIRE_US);
     let mut left = budget;
     for o in mapped_files() {
-        let since = o.dirtied.get();
+        let since = o.dirty_since();
         if since == 0 || now.saturating_sub(since) < expire || !o.file().is_some_and(&pick) {
             continue;
         }
-        o.write_out(o.scan.get() * PAGE, u64::MAX, true, &mut left, store);
+        let scan = o.pages.lock().scan;
+        o.write_out(scan * PAGE, u64::MAX, true, &mut left, charge, store);
         if left == 0 {
             return true;
         }
@@ -279,18 +370,22 @@ fn page_sum(page: &[u8]) -> u64 {
 impl Object {
     fn blank(size: u64, file: Option<usize>) -> Object {
         Object {
-            pages: RefCell::new(Vec::new()),
-            size: Cell::new(size),
+            pages: Pages::new(size, Vec::new()),
             seals: Cell::new(0),
             file: Cell::new(file),
             writers: Cell::new(0),
-            sums: RefCell::new(Vec::new()),
-            dirtied: Cell::new(0),
-            scan: Cell::new(0),
             device: None,
             pinned: Cell::new(false),
             hand: Cell::new(0),
+            key: Cell::new(0),
         }
+    }
+
+    fn futex_key(&self, at: u64) -> u64 {
+        if self.key.get() == 0 {
+            self.key.set(KEYS.fetch_add(1, Ordering::Relaxed) % ((1 << (63 - KEY_SHIFT)) - 1) + 1);
+        }
+        SHARED_KEY | (self.key.get() << KEY_SHIFT) | (at & ((1 << KEY_SHIFT) - 1))
     }
 
     pub fn new(size: u64) -> Rc<Object> {
@@ -305,7 +400,7 @@ impl Object {
 
     pub fn device(pages: Vec<u64>, size: u64, keep: Box<dyn core::any::Any>) -> Rc<Object> {
         let mut o = Object::blank(size, None);
-        o.pages = RefCell::new(pages);
+        o.pages = Pages::new(size, pages);
         o.device = Some(keep);
         Rc::new(o)
     }
@@ -318,7 +413,7 @@ impl Object {
         let c = Contiguous::new(size)?;
         let pages = (0..c.len() / PAGE).map(|i| c.base() + i * PAGE).collect();
         let mut o = Object::blank(size, None);
-        o.pages = RefCell::new(pages);
+        o.pages = Pages::new(size, pages);
         o.device = Some(Box::new(c));
         Some(Rc::new(o))
     }
@@ -327,8 +422,12 @@ impl Object {
         self.device.as_ref()?.downcast_ref::<Contiguous>().map(Contiguous::base)
     }
 
+    pub fn pages(&self) -> Arc<Pages> {
+        self.pages.clone()
+    }
+
     pub fn size(&self) -> u64 {
-        self.size.get()
+        self.pages.lock().size
     }
 
     pub fn seals(&self) -> u32 {
@@ -347,32 +446,68 @@ impl Object {
         self.writers.get()
     }
 
+    fn retire(&self) {
+        let mut st = self.pages.lock();
+        st.retired = true;
+        st.window = 0;
+    }
+
+    pub fn fits(&self, len: u64) -> bool {
+        let st = self.pages.lock();
+        st.size == len || (st.grown && st.size > len)
+    }
+
+    pub fn grant_window(&self, pages: u64) {
+        let mut st = self.pages.lock();
+        let ready = st.writeback && !st.retired && st.mirror && st.id != 0;
+        st.window = if ready { (st.size.div_ceil(PAGE) + pages).min(OBJECT_MAX / PAGE) * PAGE } else { 0 };
+    }
+
+    fn dirty_since(&self) -> u64 {
+        self.pages.lock().dirtied
+    }
+
     pub fn resize(&self, size: u64) {
         if self.device.is_some() {
             return;
         }
-        let old = self.size.replace(size);
-        if size >= old {
-            return;
-        }
-        self.forget_sums(size, old);
-        let end = old.min(self.pages.borrow().len() as u64 * PAGE);
-        let mut at = size;
-        while at < end {
-            let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
-            let n = (PAGE as usize - off).min((end - at) as usize);
-            let slot = self.pages.borrow()[i];
-            if slot & SWAPPED != 0 && off == 0 {
-                self.pages.borrow_mut()[i] = 0;
-                crate::swap::free(slot >> 12);
-            } else if slot & SWAPPED != 0 {
-                if let Some(f) = self.frame(i as u64) {
-                    page_bytes(f)[off..off + n].fill(0);
-                }
-            } else if slot != 0 {
-                page_bytes(frame_of(slot))[off..off + n].fill(0);
+        let partial = {
+            let mut guard = self.pages.lock();
+            let st = &mut *guard;
+            let old = core::mem::replace(&mut st.size, size);
+            st.window = 0;
+            st.grown = false;
+            if size >= old {
+                return;
             }
-            at += n as u64;
+            st.forget_sums(size, old);
+            st.stamp += 1;
+            let end = old.min(st.slots.len() as u64 * PAGE);
+            let mut partial = None;
+            let mut at = size;
+            while at < end {
+                let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
+                let n = (PAGE as usize - off).min((end - at) as usize);
+                let slot = st.slots[i];
+                if slot & SWAPPED != 0 && off == 0 {
+                    st.slots[i] = 0;
+                    crate::swap::free(slot >> 12);
+                } else if slot & SWAPPED != 0 {
+                    partial = Some((i, off, n));
+                } else if slot != 0 {
+                    page_bytes(frame_of(slot))[off..off + n].fill(0);
+                    if off == 0 {
+                        st.slots[i] &= !DIRTY;
+                    }
+                }
+                at += n as u64;
+            }
+            partial
+        };
+        if let Some((i, off, n)) = partial
+            && let Some(f) = self.frame(i as u64)
+        {
+            page_bytes(f)[off..off + n].fill(0);
         }
     }
 
@@ -381,66 +516,155 @@ impl Object {
     }
 
     fn frame_for(&self, index: u64, current: Option<&mut Mm>) -> Option<u64> {
-        if index >= self.size.get().div_ceil(PAGE) {
-            return None;
-        }
         let i = usize::try_from(index).ok()?;
-        let had = self.pages.borrow().get(i).copied().unwrap_or(0);
+        let had = {
+            let st = self.pages.lock();
+            if index >= st.size.div_ceil(PAGE) {
+                return None;
+            }
+            st.slot(index)
+        };
         if had != 0 && had & SWAPPED == 0 {
             return Some(frame_of(had));
         }
         let f = pageout::frame(current)?;
         if had & SWAPPED != 0 {
-            if !crate::swap::read(had >> 12, f) {
+            let ok = match pagein::fetch_swap(had >> 12, 1, had >> 12) {
+                pagein::Got::Data(d) => {
+                    d.page(had >> 12, page_bytes(f));
+                    true
+                }
+                pagein::Got::Wait => false,
+                pagein::Got::No => crate::swap::read(had >> 12, f),
+            };
+            if !ok {
                 free_frame(f);
                 return None;
             }
-            self.pages.borrow_mut()[i] = f;
+            let mut st = self.pages.lock();
+            if st.slot(index) != had {
+                let now = st.slot(index);
+                drop(st);
+                free_frame(f);
+                return (now != 0 && now & SWAPPED == 0).then(|| frame_of(now));
+            }
+            st.slots[i] = f;
+            st.resident += 1;
+            drop(st);
             crate::swap::free(had >> 12);
             return Some(f);
         }
         if let Some(id) = self.file.get()
-            && !load_page(id, index * PAGE, page_bytes(f))
+            && !self.load_around(id, index, f)
         {
             free_frame(f);
             return None;
         }
-        let mut pages = self.pages.borrow_mut();
-        if pages.len() <= i {
-            let more = i + 1 - pages.len();
-            if pages.try_reserve(more).is_err() {
-                free_frame(f);
-                return None;
-            }
-            pages.resize(i + 1, 0);
-        }
-        if pages[i] != 0 {
+        let mut st = self.pages.lock();
+        if !st.grow(i + 1) {
+            drop(st);
             free_frame(f);
-            return Some(frame_of(pages[i]));
+            return None;
         }
-        pages[i] = f;
+        if st.slots[i] != 0 {
+            let s = st.slots[i];
+            drop(st);
+            free_frame(f);
+            return Some(frame_of(s));
+        }
+        st.slots[i] = f;
+        st.resident += 1;
         Some(f)
     }
 
-    fn mark(&self, index: u64) {
-        if let Some(slot) = self.pages.borrow_mut().get_mut(index as usize).filter(|s| **s != 0 && **s & SWAPPED == 0) {
-            *slot |= DIRTY;
-            if self.dirtied.get() == 0 && self.file.get().is_some() {
-                self.dirtied.set(crate::timer::now().max(1));
+    fn load_around(&self, id: usize, index: u64, f: u64) -> bool {
+        let missing = |j: u64| self.pages.lock().slot(j) == 0;
+        let (first, last) = (index & !(AROUND - 1), (index | (AROUND - 1)).min(self.size().div_ceil(PAGE) - 1));
+        let (mut a, mut b) = (index, index);
+        if crate::swap::free_memory() > crate::swap::marks().1 {
+            while a > first && missing(a - 1) {
+                a -= 1;
+            }
+            while b < last && missing(b + 1) {
+                b += 1;
             }
         }
+        let began = crate::timer::now();
+        match pagein::fetch(id, index, a, b) {
+            pagein::Got::Wait => {
+                pagein::spent(crate::timer::now() - began);
+                return false;
+            }
+            pagein::Got::Data(d) => {
+                let check: Check = &mut |j, page| crate::vfs::with(|v| v.verify(id, j * PAGE, page)).unwrap_or(false);
+                d.page(index, page_bytes(f));
+                if check(index, page_bytes(f)) {
+                    self.install(&d, Some(index), check);
+                    crate::shell::speed::paged_in(crate::timer::now() - began);
+                    return true;
+                }
+                pagein::fell_back("a queued read did not match its checksum");
+            }
+            pagein::Got::No => {}
+        }
+        let n = (b - a + 1) as usize;
+        let mut buf = Vec::new();
+        if n == 1 || buf.try_reserve_exact(n * PAGE as usize).is_err() {
+            return load_page(id, index * PAGE, page_bytes(f));
+        }
+        buf.resize(n * PAGE as usize, 0);
+        if !load_page(id, a * PAGE, &mut buf) {
+            return false;
+        }
+        let at = |j: u64| &buf[((j - a) * PAGE) as usize..((j - a + 1) * PAGE) as usize];
+        page_bytes(f).copy_from_slice(at(index));
+        let mut st = self.pages.lock();
+        if !st.grow(b as usize + 1) {
+            return true;
+        }
+        for j in (a..=b).filter(|&j| j != index) {
+            if st.slots[j as usize] != 0 {
+                continue;
+            }
+            let Some(g) = new_frame() else { break };
+            page_bytes(g).copy_from_slice(at(j));
+            st.slots[j as usize] = g;
+            st.resident += 1;
+        }
+        true
     }
 
-    fn forget_sums(&self, from: u64, to: u64) {
-        let mut sums = self.sums.borrow_mut();
-        let end = to.div_ceil(PAGE).min(sums.len() as u64);
-        for k in from / PAGE..end {
-            sums[k as usize] = 0;
+    fn empty(&self) -> bool {
+        let Some(mut guard) = self.pages.try_lock() else { return false };
+        let st = &mut *guard;
+        let mut freed = 0;
+        for slot in st.slots.iter_mut().filter(|s| **s != 0 && **s & (SWAPPED | DIRTY) == 0) {
+            free_frame(frame_of(*slot));
+            *slot = 0;
+            freed += 1;
+        }
+        if st.slots.iter().all(|&s| s == 0) {
+            st.slots = Vec::new();
+        }
+        st.resident = st.resident.saturating_sub(freed);
+        freed > 0
+    }
+
+    fn mark(&self, index: u64) {
+        let file = self.file.get().is_some();
+        let mut guard = self.pages.lock();
+        let st = &mut *guard;
+        if let Some(slot) = st.slots.get_mut(index as usize).filter(|s| **s != 0 && **s & SWAPPED == 0) {
+            *slot |= DIRTY;
+            st.stamp += 1;
+            if st.dirtied == 0 && file {
+                st.dirtied = crate::timer::now().max(1);
+            }
         }
     }
 
     pub fn read(&self, offset: u64, out: &mut [u8]) -> usize {
-        let size = self.size.get();
+        let size = self.size();
         if offset >= size {
             return 0;
         }
@@ -450,7 +674,7 @@ impl Object {
             let at = offset + done as u64;
             let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
             let k = (PAGE as usize - off).min(n - done);
-            let slot = self.pages.borrow().get(i).copied().unwrap_or(0);
+            let slot = self.pages.lock().slot(i as u64);
             let slot = if slot & SWAPPED != 0 { self.frame(i as u64).unwrap_or(0) } else { slot };
             match Some(slot).filter(|&f| f != 0) {
                 Some(f) => out[done..done + k].copy_from_slice(&page_bytes(frame_of(f))[off..off + k]),
@@ -461,10 +685,238 @@ impl Object {
         n
     }
 
+    pub fn read_through(&self, offset: u64, out: &mut [u8], load: Load, map: Map, check: Check) -> Option<Result<usize, crate::vfs::Error>> {
+        let size = self.size();
+        if offset >= size {
+            return Some(Ok(0));
+        }
+        let n = (out.len() as u64).min(size - offset) as usize;
+        let (first, last) = (offset / PAGE, (offset + n as u64 - 1) / PAGE);
+        let slot = |j: u64| self.pages.lock().slot(j);
+        let mut waiting = false;
+        let mut i = first;
+        while i <= last {
+            match slot(i) {
+                0 => {
+                    let mut j = i;
+                    while j < last && j + 1 - i < RUN && slot(j + 1) == 0 {
+                        j += 1;
+                    }
+                    match self.fetch(i, j, map, check)? {
+                        Fetch::Done => {}
+                        Fetch::Wait => {
+                            waiting = true;
+                            i = j + 1;
+                        }
+                        Fetch::No if waiting => i = j + 1,
+                        Fetch::No => {
+                            if let Err(e) = self.fill(i, j, load)? {
+                                return Some(Err(e));
+                            }
+                            i = j + 1;
+                        }
+                    }
+                }
+                s if s & SWAPPED != 0 => return None,
+                _ => i += 1,
+            }
+        }
+        if waiting {
+            return Some(Err(crate::vfs::Error::Busy));
+        }
+        let st = self.pages.lock();
+        let mut done = 0;
+        while done < n {
+            let at = offset + done as u64;
+            let (i, off) = (at / PAGE, (at % PAGE) as usize);
+            let k = (PAGE as usize - off).min(n - done);
+            if !st.present(i) {
+                return None;
+            }
+            out[done..done + k].copy_from_slice(&page_bytes(frame_of(st.slot(i)))[off..off + k]);
+            done += k;
+        }
+        Some(Ok(n))
+    }
+
+    fn fetch(&self, a: u64, b: u64, map: Map, check: Check) -> Option<Fetch> {
+        if crate::swap::free_memory() <= crate::swap::marks().1 {
+            return None;
+        }
+        let Some(id) = self.file.get() else { return Some(Fetch::No) };
+        Some(match pagein::fetch_mapped(id, a, a, b, map) {
+            pagein::Got::Wait => Fetch::Wait,
+            pagein::Got::Data(d) => {
+                let whole = self.install(&d, None, check);
+                if !whole || self.pages.lock().slot(a) == 0 { Fetch::No } else { Fetch::Done }
+            }
+            pagein::Got::No => Fetch::No,
+        })
+    }
+
+    fn install(&self, d: &pagein::Data, skip: Option<u64>, check: Check) -> bool {
+        let end = self.size().div_ceil(PAGE).min(d.last + 1);
+        for j in (d.first..end).filter(|&j| Some(j) != skip) {
+            if self.pages.lock().slot(j) != 0 {
+                continue;
+            }
+            let Some(g) = new_frame() else { break };
+            d.page(j, page_bytes(g));
+            if !check(j, page_bytes(g)) {
+                free_frame(g);
+                pagein::fell_back("a queued read did not match its checksum");
+                return false;
+            }
+            let mut st = self.pages.lock();
+            if st.slot(j) != 0 || j >= st.size.div_ceil(PAGE) || !st.grow(j as usize + 1) {
+                drop(st);
+                free_frame(g);
+                continue;
+            }
+            st.slots[j as usize] = g;
+            st.resident += 1;
+        }
+        true
+    }
+
+    fn fill(&self, a: u64, b: u64, load: Load) -> Option<Result<(), crate::vfs::Error>> {
+        if crate::swap::free_memory() <= crate::swap::marks().1 {
+            return None;
+        }
+        let len = ((b - a + 1) * PAGE) as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).ok()?;
+        buf.resize(len, 0);
+        let mut got = 0;
+        while got < len {
+            match load(a * PAGE + got as u64, &mut buf[got..]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let mut st = self.pages.lock();
+        if !st.grow(b as usize + 1) {
+            return None;
+        }
+        for j in a..=b {
+            if st.slots[j as usize] != 0 {
+                continue;
+            }
+            let g = new_frame()?;
+            let at = ((j - a) * PAGE) as usize;
+            page_bytes(g).copy_from_slice(&buf[at..at + PAGE as usize]);
+            st.slots[j as usize] = g;
+            st.resident += 1;
+        }
+        Some(Ok(()))
+    }
+
+    pub fn crowded(&self) -> bool {
+        self.pages.lock().pending >= PENDING_MOST
+    }
+
+    pub fn swamped(&self) -> bool {
+        self.pages.lock().pending >= 2 * PENDING_MOST
+    }
+
+    pub fn clean(&self) -> bool {
+        self.pages.lock().dirtied == 0
+    }
+
+    pub fn settle_clean(&self) -> bool {
+        let mut st = self.pages.lock();
+        if st.dirtied == 0 {
+            st.room = 0;
+            st.window = 0;
+        }
+        st.dirtied == 0
+    }
+
+    pub fn quick_writes(&self, on: bool, room: u64) {
+        let mut st = self.pages.lock();
+        st.writeback = on;
+        st.room = if on { room } else { 0 };
+        if let Some(id) = self.file.get() {
+            st.id = id;
+        }
+    }
+
+    pub fn buffer(&self, offset: u64, data: &[u8], load: Load) -> Option<Result<(), crate::vfs::Error>> {
+        let end = offset.checked_add(data.len() as u64).filter(|&e| e <= OBJECT_MAX && !data.is_empty())?;
+        if self.file.get().is_none() || crate::swap::free_memory() <= crate::swap::marks().1 {
+            return None;
+        }
+        let size = self.size();
+        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
+        let part = |j: u64| j * PAGE < size && (j * PAGE < offset || (j + 1) * PAGE > end);
+        let slot = |j: u64| self.pages.lock().slot(j);
+        for j in [first, last] {
+            if part(j)
+                && slot(j) == 0
+                && let Err(e) = self.fill(j, j, load)?
+            {
+                return Some(Err(e));
+            }
+        }
+        let mut guard = self.pages.lock();
+        let st = &mut *guard;
+        if st.size != size || !st.grow(last as usize + 1) {
+            return None;
+        }
+        let span = &mut st.slots[first as usize..=last as usize];
+        if span.iter().any(|&s| s & SWAPPED != 0) || [first, last].iter().any(|&j| part(j) && span[(j - first) as usize] == 0) {
+            return None;
+        }
+        let missing = span.iter().filter(|&&s| s == 0).count();
+        let mut fresh = Vec::new();
+        fresh.try_reserve_exact(missing).ok()?;
+        while fresh.len() < missing {
+            match raw_frame() {
+                Some(f) => fresh.push(f),
+                None => {
+                    free_frames(&mut fresh);
+                    return None;
+                }
+            }
+        }
+        let mut fresh = fresh.into_iter();
+        let (mut newly, mut added) = (0, 0);
+        for (k, s) in span.iter_mut().enumerate() {
+            let at = (first + k as u64) * PAGE;
+            let (from, to) = (at.max(offset), (at + PAGE).min(end));
+            if *s == 0
+                && let Some(f) = fresh.next()
+            {
+                if from != at || to != at + PAGE {
+                    page_bytes(f).fill(0);
+                }
+                *s = f;
+                added += 1;
+            }
+            if *s & DIRTY == 0 {
+                *s |= DIRTY;
+                newly += 1;
+            }
+            page_bytes(frame_of(*s))[(from - at) as usize..(to - at) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+        }
+        st.resident += added;
+        st.pending += newly;
+        st.stamp += 1;
+        st.forget_sums(offset, end);
+        st.size = st.size.max(end);
+        if st.dirtied == 0 {
+            st.dirtied = crate::timer::now().max(1);
+        }
+        Some(Ok(()))
+    }
+
     pub fn write(&self, offset: u64, data: &[u8]) -> bool {
         let Some(end) = offset.checked_add(data.len() as u64).filter(|&e| e <= OBJECT_MAX) else { return false };
-        if end > self.size.get() {
-            self.size.set(end);
+        {
+            let mut st = self.pages.lock();
+            st.size = st.size.max(end);
+            st.stamp += 1;
         }
         let mut done = 0;
         while done < data.len() {
@@ -479,13 +931,13 @@ impl Object {
     }
 
     fn each_page(&self, offset: u64, len: usize, dirty_only: bool, mut f: impl FnMut(&mut [u8], usize)) {
-        let pages = self.pages.borrow();
+        let st = self.pages.lock();
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
             let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
             let k = (PAGE as usize - off).min(len - done);
-            if let Some(&slot) = pages.get(i).filter(|&&s| s != 0 && s & SWAPPED == 0 && (!dirty_only || s & DIRTY != 0)) {
+            if let Some(&slot) = st.slots.get(i).filter(|&&s| s != 0 && s & SWAPPED == 0 && (!dirty_only || s & DIRTY != 0)) {
                 f(&mut page_bytes(frame_of(slot))[off..off + k], done);
             }
             done += k;
@@ -498,101 +950,124 @@ impl Object {
 
     pub fn wrote(&self, offset: u64, data: &[u8]) {
         let end = offset.saturating_add(data.len() as u64);
-        if end > self.size.get() {
-            self.size.set(end);
+        {
+            let mut st = self.pages.lock();
+            st.size = st.size.max(end);
+            st.forget_sums(offset, end);
+            st.stamp += 1;
         }
-        self.forget_sums(offset, end);
         self.each_page(offset, data.len(), false, |page, at| page.copy_from_slice(&data[at..at + page.len()]));
     }
 
     pub fn writeback(&self, from: u64, to: u64) -> bool {
         let mut budget = usize::MAX;
-        self.write_out(from, to, false, &mut budget, &mut |id, at, data| crate::vfs::with(|fs| fs.store_at(id, at, data)).is_some_and(|r| r.is_ok()))
+        self.write_out(from, to, false, &mut budget, 0, &mut |id, at, data| crate::vfs::with(|fs| fs.store_at(id, at, data)).is_some_and(|r| r.is_ok()))
     }
 
-    fn write_out(&self, from: u64, to: u64, changed: bool, budget: &mut usize, store: Store) -> bool {
+    fn write_out(&self, from: u64, to: u64, changed: bool, budget: &mut usize, charge: usize, store: Store) -> bool {
         let Some(id) = self.file.get() else { return true };
-        let end = to.min(self.size.get());
-        let last = end.div_ceil(PAGE);
         let clean = self.writers.get() == 0;
+        let end = to.min(self.size());
+        let last = end.div_ceil(PAGE);
         let mut ok = true;
         let mut index = from / PAGE;
         while index < last && *budget > 0 {
-            let (run, same) = {
-                let pages = self.pages.borrow();
-                let sums = self.sums.borrow();
-                let stop = last.min(pages.len() as u64);
+            let mut buf = Vec::new();
+            let before = *budget;
+            let (run, stamp) = {
+                let mut guard = self.pages.lock();
+                let st = &mut *guard;
+                let stop = last.min(st.slots.len() as u64);
                 let (mut run, mut same) = (Vec::new(), Vec::new());
-                while index < stop && (run.len() as u64) < WRITEBACK_PAGES {
-                    let slot = pages[index as usize];
-                    let dirty = slot & DIRTY != 0;
-                    let want = dirty && !(changed && sums.get(index as usize).is_some_and(|&h| h == page_sum(page_bytes(frame_of(slot)))));
-                    if !want && !run.is_empty() {
-                        break;
-                    }
-                    if dirty {
-                        if *budget == 0 {
-                            break;
+                {
+                    let (pages, sums) = (&st.slots, &st.sums);
+                    let wants = |j: u64| {
+                        let slot = pages[j as usize];
+                        slot & DIRTY != 0 && !(changed && sums.get(j as usize).is_some_and(|&h| h == page_sum(page_bytes(frame_of(slot)))))
+                    };
+                    while index < stop && (run.len() as u64) < WRITEBACK_PAGES {
+                        let slot = pages[index as usize];
+                        let dirty = slot & DIRTY != 0;
+                        let want = wants(index);
+                        if !want && !run.is_empty() {
+                            let next = (index + 1..stop.min(index + GAP + 1)).find(|&j| wants(j));
+                            let bridge = next.filter(|&j| run.len() as u64 + (j - index) < WRITEBACK_PAGES && (index..j).all(|k| pages[k as usize] != 0 && pages[k as usize] & SWAPPED == 0));
+                            if bridge.is_none() || (dirty && *budget == 0) {
+                                break;
+                            }
+                            if dirty {
+                                *budget -= 1;
+                            }
+                            run.push(index);
+                            index += 1;
+                            continue;
                         }
-                        *budget -= 1;
-                        if want { run.push(index) } else { same.push(index) }
+                        if dirty {
+                            if *budget == 0 {
+                                break;
+                            }
+                            *budget -= 1;
+                            if want { run.push(index) } else { same.push(index) }
+                        }
+                        index += 1;
                     }
-                    index += 1;
                 }
                 if index >= stop {
                     index = index.max(last);
                 }
-                (run, same)
+                if clean {
+                    for &k in &same {
+                        st.slots[k as usize] &= !DIRTY;
+                    }
+                    st.pending = st.pending.saturating_sub(same.len() as u64);
+                }
+                if !run.is_empty() {
+                    if buf.try_reserve_exact(run.len() * PAGE as usize).is_err() {
+                        return false;
+                    }
+                    for &k in &run {
+                        buf.extend_from_slice(page_bytes(frame_of(st.slots[k as usize])));
+                    }
+                }
+                (run, st.stamp)
             };
-            if clean && !same.is_empty() {
-                let mut pages = self.pages.borrow_mut();
-                for &k in &same {
-                    pages[k as usize] &= !DIRTY;
-                }
-            }
             let Some(&head) = run.first() else { continue };
+            *budget = budget.saturating_sub(charge.saturating_sub(before - *budget));
             let len = (((head + run.len() as u64) * PAGE).min(end) - head * PAGE) as usize;
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(run.len() * PAGE as usize).is_err() {
-                return false;
-            }
-            {
-                let pages = self.pages.borrow();
-                for &k in &run {
-                    buf.extend_from_slice(page_bytes(frame_of(pages[k as usize])));
-                }
-            }
             let wrote = store(id, head * PAGE, &buf[..len]);
             ok &= wrote;
             if !wrote {
                 continue;
             }
-            let mut sums = self.sums.borrow_mut();
+            let mut guard = self.pages.lock();
+            let st = &mut *guard;
             let need = (head + run.len() as u64) as usize;
-            let have = sums.len();
-            if have < need && sums.try_reserve(need - have).is_ok() {
-                sums.resize(need, 0);
+            let have = st.sums.len();
+            if have < need && st.sums.try_reserve(need - have).is_ok() {
+                st.sums.resize(need, 0);
             }
+            let still = st.stamp == stamp;
             for (i, &k) in run.iter().enumerate() {
-                if let Some(h) = sums.get_mut(k as usize) {
-                    *h = page_sum(&buf[i * PAGE as usize..(i + 1) * PAGE as usize]);
+                let sum = page_sum(&buf[i * PAGE as usize..(i + 1) * PAGE as usize]);
+                if let Some(h) = st.sums.get_mut(k as usize) {
+                    *h = sum;
                 }
-            }
-            drop(sums);
-            if clean {
-                let mut pages = self.pages.borrow_mut();
-                for &k in &run {
-                    pages[k as usize] &= !DIRTY;
+                let s = st.slot(k);
+                if clean && s != 0 && s & SWAPPED == 0 && s & DIRTY != 0 && (still || page_sum(page_bytes(frame_of(s))) == sum) {
+                    st.slots[k as usize] &= !DIRTY;
+                    st.pending = st.pending.saturating_sub(1);
                 }
             }
         }
+        let mut st = self.pages.lock();
         if index < last {
-            self.scan.set(index);
+            st.scan = index;
         } else {
-            self.scan.set(0);
+            st.scan = 0;
             if to == u64::MAX && ok {
-                let dirty = self.pages.borrow().iter().any(|&s| s & DIRTY != 0);
-                self.dirtied.set(if dirty { crate::timer::now().max(1) } else { 0 });
+                let dirty = st.slots.iter().any(|&s| s & DIRTY != 0);
+                st.dirtied = if dirty { crate::timer::now().max(1) } else { 0 };
+                st.pending = 0;
             }
         }
         ok
@@ -612,14 +1087,19 @@ impl Object {
 
 impl Drop for Object {
     fn drop(&mut self) {
+        self.retire();
         self.writeback(0, u64::MAX);
         if let Some(id) = self.file.take() {
             crate::vfs::release(id);
         }
+        let mut pages = {
+            let mut st = self.pages.lock();
+            st.resident = 0;
+            core::mem::take(&mut st.slots)
+        };
         if self.device.is_some() {
             return;
         }
-        let pages = self.pages.get_mut();
         let mut k = 0;
         for i in 0..pages.len() {
             let f = pages[i];
@@ -665,16 +1145,6 @@ struct Block {
 }
 
 impl Block {
-    fn copy_of(other: &Block) -> Result<Self, String> {
-        let mut b = Self::zeroed(other.layout.size() as u64)?;
-        b.bytes().copy_from_slice(unsafe { core::slice::from_raw_parts(other.ptr.as_ptr(), other.layout.size()) });
-        Ok(b)
-    }
-
-    fn len(&self) -> u64 {
-        self.layout.size() as u64
-    }
-
     fn zeroed(len: u64) -> Result<Self, String> {
         let layout = usize::try_from(len).ok().and_then(|n| Layout::from_size_align(n, PAGE as usize).ok());
         layout
@@ -685,15 +1155,79 @@ impl Block {
     fn addr(&self) -> u64 {
         self.ptr.as_ptr() as u64
     }
-
-    fn bytes(&mut self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
-    }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
         unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+struct Image {
+    frames: Vec<u64>,
+}
+
+impl Image {
+    fn zeroed(len: u64) -> Result<Self, String> {
+        let short = || format!("not enough memory ({} KiB needed)", len.div_ceil(1024));
+        let n = len.div_ceil(PAGE) as usize;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(n).map_err(|_| short())?;
+        while frames.len() < n {
+            let Some(f) = new_frame() else {
+                free_frames(&mut frames);
+                return Err(short());
+            };
+            frames.push(f);
+        }
+        Ok(Self { frames })
+    }
+
+    fn copy_of(other: &Image) -> Result<Self, String> {
+        let image = Self::zeroed(other.len())?;
+        for (&to, &from) in image.frames.iter().zip(&other.frames) {
+            page_bytes(to).copy_from_slice(page_bytes(from));
+        }
+        Ok(image)
+    }
+
+    fn len(&self) -> u64 {
+        self.frames.len() as u64 * PAGE
+    }
+
+    fn frame(&self, at: u64) -> u64 {
+        self.frames[(at / PAGE) as usize]
+    }
+
+    fn write(&mut self, mut at: u64, mut data: &[u8]) {
+        while !data.is_empty() {
+            let off = (at % PAGE) as usize;
+            let n = (PAGE as usize - off).min(data.len());
+            page_bytes(self.frame(at))[off..off + n].copy_from_slice(&data[..n]);
+            at += n as u64;
+            data = &data[n..];
+        }
+    }
+
+    fn word(&self, at: u64) -> u64 {
+        let mut b = [0u8; 8];
+        for (k, v) in b.iter_mut().enumerate() {
+            let a = at + k as u64;
+            *v = page_bytes(self.frame(a))[(a % PAGE) as usize];
+        }
+        u64::from_le_bytes(b)
+    }
+
+    fn sync_code(&self, at: u64, len: u64) {
+        for p in at / PAGE..(at + len).div_ceil(PAGE) {
+            cache::clean_invalidate(self.frames[p as usize] as usize, PAGE as usize);
+        }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        free_frames(&mut self.frames);
     }
 }
 
@@ -734,11 +1268,14 @@ fn unmapped(entry: u64) -> Option<u64> {
     mmu::page_frame(entry).filter(|&f| entry & mmu::SW_OWNED != 0 && (entry & mmu::SW_COW == 0 || pageout::put(f)))
 }
 
-fn release(gone: &mut Vec<u64>) -> u64 {
+fn release(gone: &mut Vec<u64>, span: &mut Option<(u64, u64)>) -> u64 {
     if gone.is_empty() {
         return 0;
     }
-    mmu::flush_tlb();
+    match span.take() {
+        Some((lo, hi)) => mmu::flush_tlb_range(lo, hi + PAGE - lo),
+        None => mmu::flush_tlb(),
+    }
     let n = gone.len();
     let mut k = 0;
     for i in 0..n {
@@ -753,7 +1290,14 @@ fn release(gone: &mut Vec<u64>) -> u64 {
 }
 
 fn publish() {
-    unsafe { core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+    mmu::store_barrier();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FaultPlace {
+    Unmapped,
+    Denied,
+    PastEnd,
 }
 
 #[derive(Clone)]
@@ -775,7 +1319,15 @@ impl Vma {
     }
 
     fn charged(&self) -> bool {
-        self.object.is_none() && self.prot & PROT_WRITE != 0 && !self.noreserve
+        (self.object.is_none() || self.private()) && self.prot & PROT_WRITE != 0 && !self.noreserve
+    }
+
+    fn private(&self) -> bool {
+        self.object.is_some() && self.file.is_some()
+    }
+
+    fn stack(&self) -> bool {
+        self.object.is_none() && self.file.as_deref() == Some("")
     }
 
     fn joins(&self, next: &Vma) -> bool {
@@ -785,7 +1337,7 @@ impl Vma {
                 (Some(a), Some(b)) => a == b && self.offset + self.len == next.offset,
                 _ => false,
             },
-            (Some(a), Some(b)) => Rc::ptr_eq(&a.0, &b.0) && self.offset + self.len == next.offset,
+            (Some(a), Some(b)) => Rc::ptr_eq(&a.0, &b.0) && self.offset + self.len == next.offset && self.private() == next.private(),
             _ => false,
         };
         same && self.end() == next.va && self.prot == next.prot && self.noreserve == next.noreserve && self.writable == next.writable && self.locked == next.locked
@@ -832,7 +1384,13 @@ impl Space {
     }
 
     fn map(&mut self, va: u64, entry: u64) -> Result<(), String> {
-        let (slot, i2, i3) = index(va).ok_or("address outside the app window")?;
+        let (_, _, i3) = index(va).ok_or("address outside the app window")?;
+        self.leaf(va)?[i3] = entry;
+        Ok(())
+    }
+
+    fn leaf(&mut self, va: u64) -> Result<&'static mut [u64; ENTRIES], String> {
+        let (slot, i2, _) = index(va).ok_or("address outside the app window")?;
         let dir = table(self.dir.addr());
         let l2 = match mmu::next_table(dir[slot]) {
             Some(t) => t,
@@ -848,11 +1406,54 @@ impl Space {
             Some(t) => t,
             None => {
                 let t = self.new_table()?;
+                cpu::dsb_sy();
                 l2[i2] = mmu::table_entry(t);
                 t
             }
         };
-        table(l3)[i3] = entry;
+        Ok(table(l3))
+    }
+
+    fn copy_into(&self, to: &mut Space, va: u64, len: u64, frames: &mut Vec<u64>) -> Result<(), String> {
+        let end = va.saturating_add(len).min(USER_END);
+        let mut at = va.max(mmu::USER_BASE);
+        while at < end {
+            let Some((slot, i2, first)) = index(at) else { return Ok(()) };
+            let Some(l2) = mmu::next_table(table(self.dir.addr())[slot]) else {
+                at = (at | (GIB - 1)) + 1;
+                continue;
+            };
+            let stop = ((at | (BLOCK - 1)) + 1).min(end);
+            let Some(src) = mmu::next_table(table(l2)[i2]).map(table) else {
+                at = stop;
+                continue;
+            };
+            let last = first + ((stop - at) / PAGE) as usize;
+            if src[first..last].iter().all(|e| *e & (OWNERSHIP | mmu::SW_SWAP) == 0) {
+                at = stop;
+                continue;
+            }
+            let dst = to.leaf(at)?;
+            frames.clear();
+            frames.extend(src[first..last].iter().filter(|&&e| e & (mmu::SW_SWAP | mmu::SW_OWNED) == mmu::SW_OWNED).filter_map(|&e| mmu::page_frame(e)));
+            let t = crate::timer::now();
+            pageout::share_all(frames)?;
+            FORK_TIME[6].fetch_add(crate::timer::now() - t, Ordering::Relaxed);
+            for k in first..last {
+                let e = &mut src[k];
+                if *e & (OWNERSHIP | mmu::SW_SWAP) == 0 {
+                    continue;
+                }
+                if *e & mmu::SW_SWAP != 0 {
+                    crate::swap::dup(pageout::slot_of(*e));
+                } else if *e & mmu::SW_OWNED != 0 && mmu::page_frame(*e).is_some() {
+                    *e = mmu::read_only(*e) | mmu::SW_COW;
+                }
+                dst[k] = *e;
+                to.used += PAGE;
+            }
+            at = stop;
+        }
         Ok(())
     }
 
@@ -886,32 +1487,34 @@ impl Space {
         let mut gone = Vec::new();
         let _ = gone.try_reserve_exact(BATCH);
         let mut freed = 0;
-        self.each(va, len, |_, e| {
+        let mut span = None;
+        self.each(va, len, |at, e| {
             if *e & (OWNERSHIP | mmu::SW_SWAP) == 0 {
                 return;
             }
             if gone.len() == gone.capacity() {
-                freed += release(&mut gone);
+                freed += release(&mut gone, &mut span);
             }
             let entry = core::mem::take(e);
             if gone.capacity() == 0 {
-                mmu::flush_tlb();
+                mmu::flush_tlb_range(at, PAGE);
                 gone.clear();
                 freed += drop_entry(entry);
             } else {
+                span = Some(span.map_or((at, at), |(lo, _)| (lo, at)));
                 gone.push(entry);
             }
         });
-        freed += release(&mut gone);
+        freed += release(&mut gone, &mut span);
         self.used -= freed;
     }
 
-    fn mirror(&mut self, from: &Space, va: u64, old: &Block, new: &Block) -> Result<(), String> {
+    fn mirror(&mut self, from: &Space, va: u64, old: &Image, new: &Image) -> Result<(), String> {
         for at in (0..old.len()).step_by(PAGE as usize) {
-            let Some(entry) = from.entry(va + at).filter(|e| mmu::page_frame(*e) == Some(old.addr() + at)) else { continue };
-            self.map(va + at, mmu::with_frame(entry, new.addr() + at))?;
+            let Some(entry) = from.entry(va + at).filter(|e| mmu::page_frame(*e) == Some(old.frame(at))) else { continue };
+            self.map(va + at, mmu::with_frame(entry, new.frame(at)))?;
             if mmu::page_executable(entry) {
-                cache::clean_invalidate((new.addr() + at) as usize, PAGE as usize);
+                cache::clean_invalidate(new.frame(at) as usize, PAGE as usize);
             }
         }
         Ok(())
@@ -950,32 +1553,188 @@ pub struct Start<'a> {
 struct Mm {
     space: core::mem::ManuallyDrop<Space>,
     vmas: Vec<Vma>,
-    _image: Block,
-    _stack: Block,
+    _image: Image,
     stack_bottom: u64,
     brk_start: u64,
     brk: u64,
     brk_end: u64,
     mmap_at: u64,
     exe: String,
+    system: bool,
+    paging: (u64, u64),
     auxv: Vec<u8>,
     images: Vec<(u64, u64, u64, u32, String)>,
     hold: (u64, u64),
     pin: u64,
     cursor: u64,
+    swept: u64,
     lock_future: bool,
+    jit: bool,
+    trampoline: u64,
+    args: (u64, u64),
+}
+
+const GATE_FREE: u32 = 0;
+const GATE_MAIN: u32 = 1;
+const GATE_CORE: u32 = 2;
+const GATE_SPINS: u32 = 4096;
+const QUICK_DISCARD_MAX: u64 = 16 << 20;
+
+static FORK_TIME: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+pub fn fork_times() -> [u64; 7] {
+    FORK_TIME.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+struct MmCell {
+    gate: AtomicU32,
+    depth: Cell<u32>,
+    cell: RefCell<Mm>,
+}
+
+struct Held<'a>(&'a MmCell);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+struct MmRef<'a> {
+    inner: Ref<'a, Mm>,
+    _held: Held<'a>,
+}
+
+struct MmMut<'a> {
+    inner: RefMut<'a, Mm>,
+    _held: Held<'a>,
+}
+
+impl core::ops::Deref for MmRef<'_> {
+    type Target = Mm;
+    fn deref(&self) -> &Mm {
+        &self.inner
+    }
+}
+
+impl core::ops::Deref for MmMut<'_> {
+    type Target = Mm;
+    fn deref(&self) -> &Mm {
+        &self.inner
+    }
+}
+
+impl core::ops::DerefMut for MmMut<'_> {
+    fn deref_mut(&mut self) -> &mut Mm {
+        &mut self.inner
+    }
+}
+
+struct Away<'a>(&'a MmCell);
+
+impl Drop for Away<'_> {
+    fn drop(&mut self) {
+        self.0.gate.store(GATE_FREE, Ordering::Release);
+    }
+}
+
+impl MmCell {
+    fn new(mm: Mm) -> Self {
+        Self { gate: AtomicU32::new(GATE_FREE), depth: Cell::new(0), cell: RefCell::new(mm) }
+    }
+
+    fn enter(&self) -> Held<'_> {
+        let depth = self.depth.get();
+        if depth == 0 {
+            while self.gate.compare_exchange_weak(GATE_FREE, GATE_MAIN, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
+            }
+        }
+        self.depth.set(depth + 1);
+        Held(self)
+    }
+
+    fn leave(&self) {
+        let depth = self.depth.get() - 1;
+        self.depth.set(depth);
+        if depth == 0 {
+            self.gate.store(GATE_FREE, Ordering::Release);
+        }
+    }
+
+    fn borrow(&self) -> MmRef<'_> {
+        let held = self.enter();
+        MmRef { inner: self.cell.borrow(), _held: held }
+    }
+
+    fn borrow_mut(&self) -> MmMut<'_> {
+        let held = self.enter();
+        MmMut { inner: self.cell.borrow_mut(), _held: held }
+    }
+
+    fn try_borrow_mut(&self) -> Result<MmMut<'_>, BorrowMutError> {
+        let held = self.enter();
+        Ok(MmMut { inner: self.cell.try_borrow_mut()?, _held: held })
+    }
+
+    fn as_ptr(&self) -> *mut Mm {
+        self.cell.as_ptr()
+    }
+
+    fn away(&self) -> Option<Away<'_>> {
+        for _ in 0..GATE_SPINS {
+            match self.gate.compare_exchange_weak(GATE_FREE, GATE_CORE, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return Some(Away(self)),
+                Err(GATE_MAIN) => return None,
+                Err(_) => core::hint::spin_loop(),
+            }
+        }
+        None
+    }
+
+    fn fault_away(&self, va: u64, write: bool, exec: bool) -> bool {
+        let Some(_away) = self.away() else { return false };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.quick_fault(va, write, exec)
+    }
+
+    fn discard_away(&self, at: u64, len: u64) -> bool {
+        let Some(_away) = self.away() else { return false };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.quick_discard(at, len).is_some()
+    }
+
+    fn map_away(&self, at: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
+        let _away = self.away()?;
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.quick_mmap(at, len, prot, flags)
+    }
+
+    fn unmap_away(&self, at: u64, len: u64) -> bool {
+        let Some(_away) = self.away() else { return false };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.quick_munmap(at, len).is_some()
+    }
+
+    fn protect_away(&self, at: u64, len: u64, prot: u64) -> bool {
+        let Some(_away) = self.away() else { return false };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.quick_mprotect(at, len, prot).is_some()
+    }
 }
 
 pub struct Task {
     regs: Regs,
     tls: u64,
     dir: u64,
-    mm: Rc<RefCell<Mm>>,
+    mm: Rc<MmCell>,
     tid_address: u64,
     starved: bool,
+    deferred: (u64, u64),
     step: bool,
     core: usize,
     affinity: u64,
+    synced: Option<([u64; 6], i64, bool, u64)>,
 }
 
 pub enum Kept {
@@ -995,59 +1754,68 @@ pub struct Region {
 }
 
 impl Task {
-    pub fn load(app: &App, file: &[u8], start: &Start, random: [u8; 16], limit: u64) -> Result<Self, String> {
-        let mut image = Block::zeroed(app.image_size + app.interp.as_ref().map_or(0, |i| i.image_size))?;
-        fill(&mut image, app, file);
+    pub fn load(app: &App, file: &crate::app::Program, start: &Start, random: [u8; 16], limit: u64) -> Result<Self, String> {
+        let compat = crate::compat::brand(file, app.interp.as_ref().map(|i| i.path.as_str()));
+        let mut image = Image::zeroed(app.image_size + app.interp.as_ref().map_or(0, |i| i.image_size) + if compat { PAGE } else { 0 })?;
+        fill(&mut image, app, file)?;
         let interp_at = IMAGE_AT + app.image_size;
         if let Some(i) = &app.interp {
             place(&mut image, app.image_size, i);
         }
-        let stack = Block::zeroed(app.stack_size)?;
         let mut space = Space::new(limit)?;
         let interp = app.interp.as_ref().map(|i| (app.image_size, &i.segments));
         for (base, segments) in [(0, &app.segments)].into_iter().chain(interp) {
             for s in segments {
                 for at in s.pages().step_by(PAGE as usize) {
-                    let entry = mmu::user_page(image.addr() + base + at, s.flags & WRITE != 0, s.flags & EXECUTE != 0);
+                    let entry = mmu::user_page(image.frame(base + at), s.flags & WRITE != 0, s.flags & EXECUTE != 0);
                     space.map(IMAGE_AT + base + at, entry)?;
                 }
             }
         }
+        let trampoline = if compat { trampoline(&mut image, &mut space)? } else { 0 };
         let stack_bottom = STACK_TOP - app.stack_size;
-        for at in (0..app.stack_size).step_by(PAGE as usize) {
-            space.map(stack_bottom + at, mmu::user_page(stack.addr() + at, true, false))?;
-        }
-        space.used = image.len() + app.stack_size;
+        space.used = image.len();
         let entry = app.interp.as_ref().map_or(IMAGE_AT + app.entry, |i| interp_at + i.entry);
         let mut regs = Regs::new(entry, STACK_TOP);
-        let mut stack = stack;
-        let (sp, auxv) = initial_stack(&mut stack, app, start, random, app.interp.as_ref().map_or(0, |_| interp_at))?;
+        let hwcap = if compat { crate::compat::hwcap() } else { crate::cpu::hwcap() };
+        let (sp, auxv, args) = initial_stack(&mut space, app, start, (random, hwcap), app.interp.as_ref().map_or(0, |_| interp_at))?;
         regs.sp = sp;
-        let named = [(IMAGE_AT, &app.segments, start.path)].into_iter().chain(app.interp.as_ref().map(|i| (interp_at, &i.segments, crate::app::LDSO)));
-        let images = named.flat_map(|(base, segments, name)| segments.iter().map(move |s| (base + s.pages().start, base + s.pages().end, s.file.start as u64 & !(PAGE - 1), s.flags, String::from(name)))).collect();
+        let named = [(IMAGE_AT, &app.segments, start.path)].into_iter().chain(app.interp.as_ref().map(|i| (interp_at, &i.segments, if compat { i.path.as_str() } else { crate::app::LDSO })));
+        let mut images: Vec<_> = named.flat_map(|(base, segments, name)| segments.iter().map(move |s| (base + s.pages().start, base + s.pages().end, s.file.start as u64 & !(PAGE - 1), s.flags, String::from(name)))).collect();
+        if trampoline != 0 {
+            images.push((trampoline, trampoline + PAGE, 0, crate::app::READ | EXECUTE, String::from("[sigpage]")));
+        }
         let brk = IMAGE_AT + image.len();
         let dir = space.id();
+        let mut vmas = Vec::new();
+        vmas.try_reserve(1).map_err(|_| String::from("not enough memory"))?;
+        vmas.push(Vma { va: stack_bottom, len: app.stack_size, prot: PROT_READ | PROT_WRITE, noreserve: false, writable: true, object: None, offset: 0, file: Some(Rc::from("")), locked: false });
         let mm = Mm {
             space: core::mem::ManuallyDrop::new(space),
-            vmas: Vec::new(),
+            vmas,
             _image: image,
-            _stack: stack,
             stack_bottom,
             brk_start: brk,
             brk,
             brk_end: brk,
             mmap_at: brk,
             exe: String::from(start.path),
+            system: false,
+            paging: (0, 0),
             auxv,
             images,
             hold: (0, 0),
             pin: 0,
             cursor: 0,
+            swept: 0,
             lock_future: false,
+            jit: app.permissions & crate::app::PERM_JIT != 0,
+            trampoline,
+            args,
         };
-        let mm = Rc::new(RefCell::new(mm));
+        let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, starved: false, step: false, core: 0, affinity: u64::MAX })
+        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: 0, affinity: u64::MAX, synced: None })
     }
 
     pub fn resume(&mut self) -> Trap {
@@ -1057,28 +1825,27 @@ impl Task {
         let fresh = current.load(Ordering::Relaxed) != dir;
         mmu::set_user_window(dir);
         if fresh {
-            prepare_el0();
+            exception::init_user();
             current.store(dir, Ordering::Release);
         }
-        unsafe { set_sysreg!(tpidr_el0, self.tls) };
+        unsafe { cpu::set_thread_pointer(self.tls) };
         let stepping = &STEPPING[crate::smp::core_id()];
         if stepping.load(Ordering::Relaxed) != self.step {
-            unsafe {
-                set_sysreg!(oslar_el1, 0);
-                set_sysreg!(mdscr_el1, if self.step { MDSCR_SS } else { 0 });
-            }
-            cpu::isb();
+            unsafe { exception::set_single_step(self.step) };
             stepping.store(self.step, Ordering::Relaxed);
         }
         self.regs.spsr &= NZCV | if self.step { SPSR_SS } else { 0 };
         let kind = unsafe { exception::enter(&mut self.regs) };
-        self.tls = sysreg!(tpidr_el0);
+        self.tls = cpu::thread_pointer();
         let ec = self.regs.esr >> 26;
         match kind {
             KIND_IRQ_EL0 => Trap::Irq,
             KIND_SYNC_EL0 if ec == EC_SVC64 => Trap::Svc,
             KIND_SYNC_EL0 if ec == EC_WFX => {
-                self.regs.pc += 4;
+                // AArch64's WFE is four fixed-width bytes; x86's pause is
+                // two, and a resumed loop re-executes it harmlessly, so
+                // the advance is architecture-shaped.
+                self.regs.pc += crate::arch::WFX_PC_ADVANCE;
                 Trap::Irq
             }
             _ => Trap::Fault(kind),
@@ -1101,9 +1868,23 @@ impl Task {
             return false;
         }
         let write = ec == EC_DATA_ABORT && esr & ISS_WRITE != 0 && esr & ISS_CM == 0;
-        let found = self.mm.borrow_mut().fault(far, write, ec == EC_INSTRUCTION_ABORT);
+        let found = {
+            let mut mm = self.mm.borrow_mut();
+            if let Some(t) = mm.io_wait(far) {
+                self.deferred = (t, crate::block::completions());
+                return true;
+            }
+            pagein::allow(true);
+            let found = mm.fault(far, write, ec == EC_INSTRUCTION_ABORT);
+            pagein::allow(false);
+            found
+        };
         match found {
             Fault::Done => true,
+            Fault::Wait(w) => {
+                self.deferred = w;
+                true
+            }
             Fault::Denied => false,
             Fault::NoMemory if crate::swap::oom(self.memory(), &self.exe()) => true,
             Fault::NoMemory | Fault::OverLimit => {
@@ -1113,8 +1894,69 @@ impl Task {
         }
     }
 
+    pub fn quick_discard(&self, at: u64, len: u64) -> bool {
+        self.mm.discard_away(at, len)
+    }
+
+    pub fn quick_mmap(&self, at: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
+        self.mm.map_away(at, len, prot, flags)
+    }
+
+    pub fn quick_munmap(&self, at: u64, len: u64) -> bool {
+        self.mm.unmap_away(at, len)
+    }
+
+    pub fn quick_mprotect(&self, at: u64, len: u64, prot: u64) -> bool {
+        self.mm.protect_away(at, len, prot)
+    }
+
+    pub fn quick_fault(&mut self, kind: u64) -> bool {
+        let (esr, far) = (self.regs.esr, self.regs.far);
+        let ec = esr >> 26;
+        if kind != KIND_SYNC_EL0 || !matches!(ec, EC_DATA_ABORT | EC_INSTRUCTION_ABORT) || !(FSC_TRANSLATION..=FSC_PERMISSION_END).contains(&(esr & FSC)) {
+            return false;
+        }
+        let write = ec == EC_DATA_ABORT && esr & ISS_WRITE != 0 && esr & ISS_CM == 0;
+        self.mm.fault_away(far, write, ec == EC_INSTRUCTION_ABORT)
+    }
+
     pub fn starved(&self) -> bool {
         self.starved
+    }
+
+    pub fn deferred(&mut self) -> Option<(u64, u64)> {
+        match core::mem::take(&mut self.deferred) {
+            (0, _) => None,
+            w => Some(w),
+        }
+    }
+
+    pub fn defer(&mut self, w: (u64, u64)) {
+        self.deferred = w;
+    }
+
+    fn sync_key(&self) -> [u64; 6] {
+        let x = &self.regs.x;
+        [self.regs.pc, x[0], x[1], x[2], x[3], x[8]]
+    }
+
+    pub fn hold_sync(&mut self, n: i64, wrote: bool, ticket: u64) {
+        self.synced = Some((self.sync_key(), n, wrote, ticket));
+    }
+
+    pub fn resume_sync(&mut self) -> Option<(i64, u64)> {
+        let key = self.sync_key();
+        self.synced.take_if(|s| s.0 == key).map(|s| (s.1, s.3))
+    }
+
+    pub fn held_write(&self) -> Option<i64> {
+        let mut key = self.sync_key();
+        key[0] = key[0].wrapping_add(4);
+        self.synced.filter(|s| s.2 && s.0 == key).map(|s| s.1)
+    }
+
+    pub fn drop_sync(&mut self) -> Option<i64> {
+        self.synced.take().filter(|s| s.2).map(|s| s.1)
     }
 
     pub fn fork(&self, stack: u64) -> Result<Task, String> {
@@ -1126,17 +1968,25 @@ impl Task {
         }
         let dir = mm.space.id();
         regs.spsr &= !SPSR_SS;
-        let mm = Rc::new(RefCell::new(mm));
+        let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, starved: false, step: false, core: self.core, affinity: self.affinity })
+        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None })
     }
 
     pub fn thread(&self, stack: u64) -> Task {
+        let mut task = self.borrowed(stack);
+        task.regs.sp = stack;
+        task
+    }
+
+    pub fn borrowed(&self, stack: u64) -> Task {
         let mut regs = self.regs.clone();
         regs.x[0] = 0;
-        regs.sp = stack;
+        if stack != 0 {
+            regs.sp = stack;
+        }
         regs.spsr &= !SPSR_SS;
-        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, starved: false, step: false, core: self.core, affinity: self.affinity }
+        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None }
     }
 
     pub fn set_step(&mut self, on: bool) {
@@ -1154,6 +2004,19 @@ impl Task {
 
     pub fn auxv(&self) -> Vec<u8> {
         self.mm.borrow().auxv.clone()
+    }
+
+    pub fn compat(&self) -> bool {
+        self.mm.borrow().trampoline != 0
+    }
+
+    pub fn trampoline(&self) -> u64 {
+        self.mm.borrow().trampoline
+    }
+
+    pub fn cmdline(&self) -> Vec<u8> {
+        let (start, end) = self.mm.borrow().args;
+        self.read(start, end - start).unwrap_or_default()
     }
 
     pub fn poke(&mut self, va: u64, data: &[u8]) -> bool {
@@ -1174,6 +2037,26 @@ impl Task {
 
     pub fn memory(&self) -> u64 {
         self.mm.borrow().space.used
+    }
+
+    pub fn statm(&self) -> [u64; 7] {
+        let mm = self.mm.borrow();
+        let mapped: u64 = mm.vmas.iter().map(|v| v.len).sum();
+        let private: u64 = mm.vmas.iter().filter(|v| v.object.is_none()).map(|v| v.len).sum();
+        let mut shared = 0;
+        for v in mm.vmas.iter().filter(|v| v.object.is_some()) {
+            mm.space.each(v.va, v.len, |_, e| {
+                if mmu::page_frame(*e).is_some() {
+                    shared += 1;
+                }
+            });
+        }
+        let text: u64 = mm.images.iter().filter(|i| i.3 & crate::app::EXECUTE != 0).map(|i| i.1 - i.0).sum();
+        [(mm._image.len() + mapped) / PAGE, mm.space.used / PAGE, shared, text / PAGE, 0, private / PAGE, 0]
+    }
+
+    pub fn threads(&self) -> usize {
+        Rc::strong_count(&self.mm)
     }
 
     pub fn room(&self) -> u64 {
@@ -1207,6 +2090,19 @@ impl Task {
 
     pub fn read(&self, va: u64, len: u64) -> Option<Vec<u8>> {
         self.mm.borrow_mut().read(va, len)
+    }
+
+    pub fn fault_place(&self, va: u64) -> FaultPlace {
+        let mm = self.mm.borrow();
+        let page = va & !(PAGE - 1);
+        match mm.vma(page) {
+            None if mm.space.mapped(page).is_some() => FaultPlace::Denied,
+            None => FaultPlace::Unmapped,
+            Some(i) => match &mm.vmas[i].object {
+                Some(s) if (mm.vmas[i].offset + page - mm.vmas[i].va) >= s.0.size() => FaultPlace::PastEnd,
+                _ => FaultPlace::Denied,
+            },
+        }
     }
 
     pub fn covers(&self, va: u64, len: u64) -> bool {
@@ -1264,11 +2160,37 @@ impl Task {
             return None;
         }
         let e = mm.space.entry(va & !(PAGE - 1))?;
-        Some(if e & mmu::SW_SHARED != 0 { (mmu::page_frame(e)? + (va & (PAGE - 1))) | SHARED_KEY } else { va })
+        if e & mmu::SW_SHARED == 0 {
+            return Some(va);
+        }
+        let object = mm.vma(va).map(|i| &mm.vmas[i]).filter(|v| !v.private()).and_then(|v| Some(v.object.as_ref()?.0.futex_key(v.offset + va - v.va)));
+        Some(match object {
+            Some(key) => key,
+            None => (mmu::page_frame(e)? + (va & (PAGE - 1))) | SHARED_KEY,
+        })
+    }
+
+    pub fn futex_slot(&self, va: u64) -> Option<crate::futex::Key> {
+        let key = self.futex_key(va)?;
+        Some(if key & SHARED_KEY != 0 { crate::futex::Key::shared(key) } else { crate::futex::Key::private(self.dir, va) })
+    }
+
+    pub fn peek_u32(&self, va: u64) -> Option<u32> {
+        if !va.is_multiple_of(4) {
+            return None;
+        }
+        let mm = self.mm.borrow();
+        let mut out = None;
+        mm.walk(va, 4, false, |addr, _| out = Some(unsafe { (*(addr as *const core::sync::atomic::AtomicU32)).load(Ordering::Acquire) }));
+        out
     }
 
     pub fn stack_size(&self) -> u64 {
         self.mm.borrow().stack_size()
+    }
+
+    pub fn page_out_last(&self) {
+        self.mm.borrow_mut().system = true;
     }
 
     pub fn exe(&self) -> String {
@@ -1301,6 +2223,10 @@ impl Task {
 
     pub fn map_object(&mut self, at: u64, len: u64, prot: u64, flags: u64, backing: (Rc<Object>, u64, bool)) -> Result<u64, MapError> {
         self.mm.borrow_mut().mmap(at, len, prot, (flags & !MAP_TYPE) | MAP_SHARED, Some(backing))
+    }
+
+    pub fn map_file_private(&mut self, at: u64, len: u64, prot: u64, flags: u64, backing: (Rc<Object>, u64), name: &str) -> Result<u64, MapError> {
+        self.mm.borrow_mut().map_private(at, len, prot, flags, backing, Rc::from(name))
     }
 
     pub fn object_at(&self, va: u64) -> Option<(Rc<Object>, u64)> {
@@ -1362,37 +2288,18 @@ impl Task {
 
 impl Mm {
     fn copy(&self) -> Result<Mm, String> {
-        let image = Block::copy_of(&self._image)?;
-        let stack_copy = Block::copy_of(&self._stack)?;
+        let began = crate::timer::now();
+        let image = Image::copy_of(&self._image)?;
         let mut space = Space::new(self.space.limit)?;
         space.mirror(&self.space, IMAGE_AT, &self._image, &image)?;
-        space.mirror(&self.space, STACK_TOP - stack_copy.len(), &self._stack, &stack_copy)?;
-        space.used = image.len() + stack_copy.len();
+        space.used = image.len();
+        let imaged = crate::timer::now();
         let mut vmas = Vec::new();
         vmas.try_reserve(self.vmas.len()).map_err(|_| String::from("not enough memory"))?;
-        let mut failed = None;
+        let mut frames = Vec::new();
+        frames.try_reserve(ENTRIES).map_err(|_| String::from("not enough memory"))?;
         for v in &self.vmas {
-            self.space.each(v.va, v.len, |va, e| {
-                if failed.is_some() || *e & (OWNERSHIP | mmu::SW_SWAP) == 0 {
-                    return;
-                }
-                if *e & mmu::SW_SWAP != 0 {
-                    crate::swap::dup(pageout::slot_of(*e));
-                } else if *e & mmu::SW_OWNED != 0
-                    && let Some(f) = mmu::page_frame(*e)
-                {
-                    *e = mmu::read_only(*e) | mmu::SW_COW;
-                    pageout::share(f);
-                }
-                let entry = *e;
-                if let Err(why) = space.map(va, entry) {
-                    drop_entry(entry);
-                    failed = Some(why);
-                    return;
-                }
-                space.used += PAGE;
-            });
-            if let Some(why) = failed {
+            if let Err(why) = self.space.copy_into(&mut space, v.va, v.len, &mut frames) {
                 mmu::flush_tlb();
                 return Err(why);
             }
@@ -1400,23 +2307,32 @@ impl Mm {
         }
         mmu::flush_tlb();
         cache::invalidate_icache();
+        let now = crate::timer::now();
+        for (k, v) in [1, imaged - began, now - imaged, image.len(), space.used - image.len(), self.vmas.len() as u64].into_iter().enumerate() {
+            FORK_TIME[k].fetch_add(v, Ordering::Relaxed);
+        }
         Ok(Mm {
             space: core::mem::ManuallyDrop::new(space),
             vmas,
             _image: image,
-            _stack: stack_copy,
             stack_bottom: self.stack_bottom,
             brk_start: self.brk_start,
             brk: self.brk,
             brk_end: self.brk_end,
             mmap_at: self.mmap_at,
             exe: self.exe.clone(),
+            system: self.system,
+            paging: (0, 0),
             auxv: self.auxv.clone(),
             images: self.images.clone(),
             hold: (0, 0),
             pin: 0,
             cursor: 0,
+            swept: 0,
             lock_future: self.lock_future,
+            jit: self.jit,
+            trampoline: self.trampoline,
+            args: self.args,
         })
     }
 
@@ -1465,7 +2381,158 @@ impl Mm {
         end - va
     }
 
+    fn quick_discard(&mut self, at: u64, len: u64) -> Option<()> {
+        if !at.is_multiple_of(PAGE) || len > QUICK_DISCARD_MAX {
+            return None;
+        }
+        let len = len.checked_next_multiple_of(PAGE)?;
+        let end = at.checked_add(len)?;
+        let mut va = at;
+        while va < end {
+            let i = self.vma(va)?;
+            if self.vmas[i].object.is_some() {
+                return None;
+            }
+            va = self.vmas[i].end().min(end);
+        }
+        let mut plain = true;
+        self.space.each(at, len, |_, e| plain &= *e & (mmu::SW_SWAP | mmu::SW_COW | mmu::SW_SHARED) == 0);
+        if !plain {
+            return None;
+        }
+        self.space.unmap(at, len);
+        Some(())
+    }
+
+    fn plain_vmas(&self, at: u64, end: u64) -> bool {
+        let mut va = at;
+        while va < end {
+            let Some(i) = self.vma(va) else { return false };
+            let v = &self.vmas[i];
+            if v.object.is_some() || v.file.is_some() {
+                return false;
+            }
+            va = v.end();
+        }
+        true
+    }
+
+    fn plain_pages(&self, at: u64, len: u64) -> bool {
+        let mut plain = true;
+        self.space.each(at, len, |_, e| plain &= *e & (mmu::SW_SWAP | mmu::SW_COW | mmu::SW_SHARED) == 0);
+        plain
+    }
+
+    fn quick_mmap(&mut self, at: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
+        if flags & MAP_TYPE != MAP_PRIVATE || flags & MAP_ANONYMOUS == 0 || len == 0 || prot & !PROT_ALL != 0 || (prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 && !self.jit) {
+            return None;
+        }
+        if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+            let (base, size) = self.window(at, len).ok()?;
+            if !self.range_free(base, size) {
+                return None;
+            }
+        }
+        self.mmap(at, len, prot, flags, None).ok()
+    }
+
+    fn quick_munmap(&mut self, at: u64, len: u64) -> Option<()> {
+        let (base, len) = self.window(at, len).ok()?;
+        if len > QUICK_DISCARD_MAX || !self.plain_around(base, base + len) || !self.plain_pages(base, len) {
+            return None;
+        }
+        self.munmap(base, len).ok()
+    }
+
+    fn plain_around(&self, at: u64, end: u64) -> bool {
+        let i = self.vmas.partition_point(|v| v.end() <= at);
+        self.vmas[i..].iter().take_while(|v| v.va < end).all(|v| v.object.is_none() && v.file.is_none())
+    }
+
+    fn quick_mprotect(&mut self, at: u64, len: u64, prot: u64) -> Option<()> {
+        if !at.is_multiple_of(PAGE) || len == 0 || len > QUICK_DISCARD_MAX || prot & !PROT_ALL != 0 {
+            return None;
+        }
+        let end = at.checked_add(len.checked_next_multiple_of(PAGE)?)?;
+        if !self.plain_vmas(at, end) {
+            return None;
+        }
+        self.mprotect(at, len, prot).ok()
+    }
+
+    fn quick_fault(&mut self, va: u64, write: bool, exec: bool) -> bool {
+        let page = va & !(PAGE - 1);
+        if let Some(e) = self.space.entry(page).filter(|&e| e != 0) {
+            if e & mmu::SW_SWAP != 0 || mmu::page_frame(e).is_none() {
+                return false;
+            }
+            if mmu::page_young(e) {
+                if !allows(e, write, exec) {
+                    return false;
+                }
+                mmu::flush_tlb_local(page);
+                return true;
+            }
+            let e = mmu::young(e);
+            if !allows(e, write, exec) || self.space.map(page, e).is_err() {
+                return false;
+            }
+            publish();
+            return true;
+        }
+        let Some(i) = self.vma(page) else { return false };
+        let v = &self.vmas[i];
+        let prot = v.prot;
+        if v.object.is_some() || prot & PROT_ALL == 0 || (write && prot & PROT_WRITE == 0) || (exec && prot & PROT_EXEC == 0) || self.space.used + PAGE > self.space.limit {
+            return false;
+        }
+        if crate::swap::free_memory() < crate::swap::marks().1 {
+            return false;
+        }
+        let Some(frame) = new_frame() else { return false };
+        if self.space.map(page, entry_for(frame, prot) | mmu::SW_OWNED).is_err() {
+            free_frame(frame);
+            return false;
+        }
+        self.space.used += PAGE;
+        if prot & PROT_EXEC != 0 {
+            cache::sync_code(frame as usize, PAGE as usize);
+        }
+        publish();
+        true
+    }
+
     fn fault(&mut self, va: u64, write: bool, exec: bool) -> Fault {
+        let io = crate::swap::io_ticks();
+        let found = self.fault_page(va, write, exec);
+        let spent = crate::swap::io_ticks() - io;
+        if spent > 0 {
+            let now = crate::timer::now();
+            self.paging = (self.debt(now) + spent, now);
+            crate::swap::paged(spent);
+        }
+        match pagein::take_wait() {
+            Some(t) => Fault::Wait(t),
+            None => found,
+        }
+    }
+
+    fn debt(&self, now: u64) -> u64 {
+        let (debt, at) = self.paging;
+        debt.saturating_sub(now.saturating_sub(at) / DECAY)
+    }
+
+    fn io_wait(&self, va: u64) -> Option<u64> {
+        if self.system || self.debt(crate::timer::now()) < crate::timer::us_to_ticks(HEAVY_US) {
+            return None;
+        }
+        let until = crate::swap::gate()?;
+        let e = self.space.entry(va & !(PAGE - 1)).unwrap_or(0);
+        let swapped = e & mmu::SW_SWAP != 0 && !pageout::cached(e);
+        (swapped || crate::swap::free_memory() < crate::swap::marks().0).then_some(until)
+    }
+
+    fn fault_page(&mut self, va: u64, write: bool, exec: bool) -> Fault {
         let page = va & !(PAGE - 1);
         if let Some(e) = self.space.entry(page).filter(|&e| e != 0) {
             if e & mmu::SW_SWAP != 0 {
@@ -1474,7 +2541,7 @@ impl Mm {
                 if prot & PROT_ALL == 0 || (write && prot & PROT_WRITE == 0) || (exec && prot & PROT_EXEC == 0) {
                     return Fault::Denied;
                 }
-                return pageout::swap_in(self, page, e, prot);
+                return pageout::swap_in(self, page, e, prot, write);
             }
             let e = if mmu::page_frame(e).is_some() && !mmu::page_young(e) {
                 let _ = self.space.map(page, mmu::young(e));
@@ -1495,8 +2562,24 @@ impl Mm {
         }
         let mut prot = v.prot;
         let mut uncached = false;
+        let private = v.private();
         let object = v.object.as_ref().map(|s| (s.0.clone(), (v.offset + page - v.va) / PAGE));
         let (frame, owner) = match &object {
+            Some((o, index)) if private => match o.frame_for(*index, Some(self)) {
+                Some(f) if write => match pageout::frame(Some(self)) {
+                    Some(own) => {
+                        page_bytes(own).copy_from_slice(page_bytes(f));
+                        (own, mmu::SW_OWNED)
+                    }
+                    None => return Fault::NoMemory,
+                },
+                Some(f) => {
+                    prot &= !PROT_WRITE;
+                    (f, mmu::SW_SHARED)
+                }
+                None if *index * PAGE >= o.size() => return Fault::Denied,
+                None => return Fault::NoMemory,
+            },
             Some((o, index)) => {
                 let index = *index;
                 match o.frame_for(index, Some(self)) {
@@ -1528,8 +2611,7 @@ impl Mm {
         }
         self.space.used += PAGE;
         if prot & PROT_EXEC != 0 {
-            cache::clean_invalidate(frame as usize, PAGE as usize);
-            cache::invalidate_icache();
+            cache::sync_code(frame as usize, PAGE as usize);
         }
         publish();
         Fault::Done
@@ -1553,12 +2635,26 @@ impl Mm {
         if v.prot & PROT_WRITE == 0 {
             return Fault::Denied;
         }
+        if v.private() {
+            let prot = v.prot;
+            let Some(own) = pageout::frame(Some(self)) else { return Fault::NoMemory };
+            page_bytes(own).copy_from_slice(page_bytes(frame));
+            if self.space.map(page, entry_for(own, prot) | mmu::SW_OWNED).is_err() {
+                free_frame(own);
+                return Fault::NoMemory;
+            }
+            mmu::flush_tlb_range(page, PAGE);
+            if prot & PROT_EXEC != 0 {
+                cache::sync_code(own as usize, PAGE as usize);
+            }
+            return Fault::Done;
+        }
         o.mark((v.offset + page - v.va) / PAGE);
         let entry = entry_like(frame, v.prot, e) | mmu::SW_SHARED;
         if self.space.map(page, entry).is_err() {
             return Fault::Denied;
         }
-        mmu::flush_tlb();
+        mmu::flush_tlb_range(page, PAGE);
         Fault::Done
     }
 
@@ -1618,7 +2714,7 @@ impl Mm {
     }
 
     fn fixed(&self) -> u64 {
-        self._image.len() + self._stack.len()
+        self._image.len()
     }
 
     fn committed(&self) -> u64 {
@@ -1755,6 +2851,7 @@ impl Mm {
         self.vmas[i..]
             .iter()
             .take_while(|v| v.va < end)
+            .filter(|v| !v.private())
             .filter_map(|v| {
                 let o = &v.object.as_ref()?.0;
                 o.file()?;
@@ -1769,7 +2866,7 @@ impl Mm {
     }
 
     fn mmap(&mut self, at: u64, len: u64, prot: u64, flags: u64, object: Option<(Rc<Object>, u64, bool)>) -> Result<u64, MapError> {
-        if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 {
+        if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 && !self.jit {
             return Err(MapError::Access);
         }
         let shared = matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
@@ -1787,10 +2884,26 @@ impl Mm {
             }
             None => (None, 0, true),
         };
-        if object.is_some() && (prot & PROT_EXEC != 0 || (prot & PROT_WRITE != 0 && !writable)) {
+        if object.is_some() && ((prot & PROT_EXEC != 0 && !self.jit) || (prot & PROT_WRITE != 0 && !writable)) {
             return Err(MapError::Access);
         }
         let vma = Vma { va: 0, len, prot, noreserve: flags & MAP_NORESERVE != 0, writable, object: object.map(|o| Share::new(o, writable)), offset, file: None, locked: self.lock_future };
+        self.put(at, len, flags, vma)
+    }
+
+    fn map_private(&mut self, at: u64, len: u64, prot: u64, flags: u64, (object, offset): (Rc<Object>, u64), name: Rc<str>) -> Result<u64, MapError> {
+        if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 && !self.jit {
+            return Err(MapError::Access);
+        }
+        if len == 0 || !offset.is_multiple_of(PAGE) {
+            return Err(MapError::Invalid);
+        }
+        let len = len.checked_next_multiple_of(PAGE).ok_or(MapError::NoMemory)?;
+        let vma = Vma { va: 0, len, prot, noreserve: flags & MAP_NORESERVE != 0, writable: true, object: Some(Share::new(object, false)), offset, file: Some(name), locked: self.lock_future };
+        self.put(at, len, flags, vma)
+    }
+
+    fn put(&mut self, at: u64, len: u64, flags: u64, vma: Vma) -> Result<u64, MapError> {
         if vma.charged() && !self.afford(len) {
             return Err(MapError::NoMemory);
         }
@@ -1843,7 +2956,7 @@ impl Mm {
         while va < end {
             if let Some(i) = self.vma(va) {
                 let v = &self.vmas[i];
-                if v.object.is_some() && (prot & PROT_EXEC != 0 || (prot & PROT_WRITE != 0 && !v.writable)) {
+                if v.object.is_some() && !v.private() && ((prot & PROT_EXEC != 0 && !self.jit) || (prot & PROT_WRITE != 0 && !v.writable)) {
                     return Err(MapError::Access);
                 }
                 let stop = v.end().min(end);
@@ -1863,7 +2976,7 @@ impl Mm {
     }
 
     fn mprotect(&mut self, at: u64, len: u64, prot: u64) -> Result<(), MapError> {
-        if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 {
+        if prot & PROT_EXEC != 0 && prot & PROT_WRITE != 0 && !self.jit {
             return Err(MapError::Access);
         }
         if !at.is_multiple_of(PAGE) {
@@ -1901,7 +3014,7 @@ impl Mm {
             let keep = if (*e & mmu::SW_SHARED != 0 && !mmu::page_writable(*e)) || *e & mmu::SW_COW != 0 { prot & !PROT_WRITE } else { prot };
             *e = entry_like(frame, keep, *e) | (*e & SOFT);
         });
-        mmu::flush_tlb();
+        mmu::flush_tlb_range(at, len);
         if executable {
             cache::invalidate_icache();
         }
@@ -1918,7 +3031,7 @@ impl Mm {
         let old = old.checked_next_multiple_of(PAGE).ok_or(MapError::NoMemory)?;
         let new = new.checked_next_multiple_of(PAGE).ok_or(MapError::NoMemory)?;
         let end = at.checked_add(old).ok_or(MapError::Fault)?;
-        let Some(i) = self.vma(at).filter(|&i| self.vmas[i].end() >= end) else {
+        let Some(i) = self.vma(at).filter(|&i| self.vmas[i].end() >= end && !self.vmas[i].stack()) else {
             if (at..end).step_by(PAGE as usize).all(|va| self.space.mapped(va).is_some()) {
                 return if new == old { Ok(at) } else { Err(MapError::NoMemory) };
             }
@@ -2029,9 +3142,9 @@ impl Mm {
             let kept = if flags & WRITE != 0 { Kept::Private } else { Kept::Text(*offset == 0) };
             out.push(Region { start: *start, end: *end, prot, kept, name: name.clone(), offset: *offset });
         }
-        out.push(Region { start: self.stack_bottom, end: STACK_TOP, prot: PROT_READ | PROT_WRITE, kept: Kept::Private, name: String::new(), offset: 0 });
         for v in &self.vmas {
             let (kept, name) = match &v.object {
+                Some(Share(o, _)) if v.private() => (if v.prot & PROT_WRITE == 0 { Kept::Text(v.offset == 0) } else { Kept::Private }, o.name()),
                 Some(Share(o, _)) if o.file().is_some() => (Kept::FileShared, o.name()),
                 Some(_) => (Kept::Shared, String::new()),
                 None => match &v.file {
@@ -2093,29 +3206,44 @@ impl Mm {
         if let Some((start, p)) = run {
             line(&mut out, start, image_end, p, false, start - IMAGE_AT, &self.exe);
         }
-        let mut stack = false;
         for v in &self.vmas {
-            if !stack && v.va >= STACK_TOP {
-                line(&mut out, self.stack_bottom, STACK_TOP, PROT_READ | PROT_WRITE, false, 0, "[stack]");
-                stack = true;
-            }
             let name = match (&v.object, &v.file) {
                 (Some(s), _) => s.0.name(),
+                (None, Some(_)) if v.stack() => String::from("[stack]"),
                 (None, Some(f)) => String::from(&**f),
                 (None, None) if v.va >= self.brk_start && v.end() <= self.brk_end => String::from("[heap]"),
                 (None, None) => String::new(),
             };
-            line(&mut out, v.va, v.end(), v.prot, v.object.is_some(), v.offset, &name);
-        }
-        if !stack {
-            line(&mut out, self.stack_bottom, STACK_TOP, PROT_READ | PROT_WRITE, false, 0, "[stack]");
+            line(&mut out, v.va, v.end(), v.prot, v.object.is_some() && !v.private(), v.offset, &name);
         }
         out
     }
 }
 
-fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], base: u64) -> Result<(u64, Vec<u8>), String> {
-    let hwcap = crate::cpu::hwcap();
+type Stacked = (u64, Vec<u8>, (u64, u64));
+
+fn initial_stack(space: &mut Space, app: &App, start: &Start, (random, hwcap): ([u8; 16], (u64, u64)), base: u64) -> Result<Stacked, String> {
+    // AT_MINSIGSTKSZ (51) goes to x86_64 programs only; the arm64 build has
+    // never sent it. The value is the signal frame of arch/x86_64/signal.rs
+    // (FRAME_SIZE, 1592 bytes) rounded up to 64 bytes with 448 bytes of
+    // headroom for the red zone and the return address, the 2048 Linux gives
+    // a frame that holds no extended state.
+    #[cfg(feature = "wyse")]
+    const MINSTKSZ: [(u64, u64); 1] = [(51, (1592 + 63) / 64 * 64 + 448)];
+    #[cfg(not(feature = "wyse"))]
+    const MINSTKSZ: [(u64, u64); 0] = [];
+    // AT_HWCAP2: on Intel this is the constant beside the loader, and it says
+    // FSGSBASE because the kernel means it - entry.rs sets CR4.FSGSBASE on
+    // every core before it enables interrupts and before any user code runs on
+    // that core, so a program may execute rdfsbase or wrfsbase the moment it
+    // is told it may. On the Pi the word is the arm64 one from the cpu layer,
+    // unchanged. Two bindings rather than a cfg! arm, because the Intel
+    // constant is configured out of a Pi build and a cfg! arm would still name
+    // it.
+    #[cfg(feature = "wyse")]
+    let hwcap2 = crate::app::AUXV_HWCAP2;
+    #[cfg(not(feature = "wyse"))]
+    let hwcap2 = hwcap.1;
     let auxv = [
         (AT_PHDR, IMAGE_AT + app.phdr),
         (AT_PHENT, PHENT),
@@ -2129,7 +3257,7 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
         (AT_GID, start.gid as u64),
         (AT_EGID, start.gid as u64),
         (AT_HWCAP, hwcap.0),
-        (AT_HWCAP2, hwcap.1),
+        (AT_HWCAP2, hwcap2),
         (AT_CLKTCK, 100),
         (AT_SECURE, start.secure as u64),
     ];
@@ -2140,6 +3268,7 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
         strings.extend_from_slice(arg.as_bytes());
         strings.push(0);
     }
+    let args_len = strings.len() as u64;
     let mut env_at = Vec::new();
     for var in start.env {
         env_at.push(strings.len() as u64);
@@ -2149,8 +3278,14 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
     let execfn = strings.len() as u64;
     strings.extend_from_slice(start.path.as_bytes());
     strings.push(0);
+    let platform = strings.len() as u64;
+    #[cfg(not(feature = "wyse"))]
+    strings.extend_from_slice(crate::compat::PLATFORM.as_bytes());
+    #[cfg(feature = "wyse")]
+    strings.extend_from_slice(b"x86_64");
+    strings.push(0);
     let random_at = strings.len().next_multiple_of(8) as u64;
-    let words = 3 + argv_at.len() + env_at.len() + 2 * (auxv.len() + 3);
+    let words = 3 + argv_at.len() + env_at.len() + 2 * (auxv.len() + MINSTKSZ.len() + 4);
     let strings_at = words * 8;
     let total = (strings_at as u64 + random_at + 16).next_multiple_of(SP_ALIGN);
     let size = app.stack_size;
@@ -2172,7 +3307,7 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
     }
     image.extend_from_slice(&0u64.to_le_bytes());
     let vector = image.len();
-    for (key, value) in auxv {
+    for &(key, value) in auxv.iter().chain(MINSTKSZ.iter()) {
         image.extend_from_slice(&key.to_le_bytes());
         image.extend_from_slice(&value.to_le_bytes());
     }
@@ -2180,6 +3315,8 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
     image.extend_from_slice(&(strings_va + random_at).to_le_bytes());
     image.extend_from_slice(&AT_EXECFN.to_le_bytes());
     image.extend_from_slice(&(strings_va + execfn).to_le_bytes());
+    image.extend_from_slice(&AT_PLATFORM.to_le_bytes());
+    image.extend_from_slice(&(strings_va + platform).to_le_bytes());
     image.extend_from_slice(&AT_NULL.to_le_bytes());
     image.extend_from_slice(&0u64.to_le_bytes());
     let mut vector_bytes = Vec::new();
@@ -2189,15 +3326,21 @@ fn initial_stack(stack: &mut Block, app: &App, start: &Start, random: [u8; 16], 
     image[strings_at..strings_at + strings.len()].copy_from_slice(&strings);
     image[strings_at + random_at as usize..][..16].copy_from_slice(&random);
     let mut done = 0;
-    for chunk in (at..STACK_TOP).step_by(PAGE as usize) {
-        let n = ((STACK_TOP - chunk) as usize).min(image.len() - done);
-        let offset = (chunk - base) as usize;
-        stack.bytes()[offset..offset + n].copy_from_slice(&image[done..done + n]);
+    for page in ((at & !(PAGE - 1))..STACK_TOP).step_by(PAGE as usize) {
+        let f = pageout::frame(None).ok_or_else(|| String::from("not enough memory for the stack"))?;
+        let skip = at.saturating_sub(page) as usize;
+        let n = (PAGE as usize - skip).min(image.len() - done);
+        page_bytes(f)[skip..skip + n].copy_from_slice(&image[done..done + n]);
         done += n;
+        cache::clean_invalidate(f as usize, PAGE as usize);
+        if let Err(why) = space.map(page, mmu::user_page(f, true, false) | mmu::SW_OWNED) {
+            free_frame(f);
+            return Err(why);
+        }
+        space.used += PAGE;
     }
-    cache::clean_invalidate((stack.addr() + (at - base)) as usize, (size - (at - base)) as usize);
     let sp = STACK_TOP - total;
-    Ok((sp, vector_bytes))
+    Ok((sp, vector_bytes, (strings_va, strings_va + args_len)))
 }
 
 pub fn window(core: usize) -> u64 {
@@ -2222,42 +3365,44 @@ impl Drop for Mm {
     }
 }
 
-fn fill(image: &mut Block, app: &App, file: &[u8]) {
-    let bytes = image.bytes();
+fn fill(image: &mut Image, app: &App, file: &crate::app::Program) -> Result<(), String> {
     for s in &app.segments {
-        bytes[s.at as usize..][..s.file.len()].copy_from_slice(&file[s.file.clone()]);
+        if !file.copy(s.file.clone(), &mut |off, d| image.write(s.at + off as u64, d)) {
+            return Err(String::from("cannot read the program"));
+        }
     }
     for r in app.relocs() {
-        let at = r.at() as usize;
+        let at = r.at();
         let value = match r {
-            Reloc::Add(_) => u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()).wrapping_add(IMAGE_AT),
+            Reloc::Add(_) => image.word(at).wrapping_add(IMAGE_AT),
             Reloc::Set(_, addend) => addend.wrapping_add(IMAGE_AT),
         };
-        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        image.write(at, &value.to_le_bytes());
     }
     for s in app.segments.iter().filter(|s| s.flags & EXECUTE != 0) {
-        cache::clean_invalidate((image.addr() + s.at) as usize, s.size as usize);
+        image.sync_code(s.at, s.size);
     }
     cache::invalidate_icache();
+    Ok(())
 }
 
-fn place(image: &mut Block, base: u64, interp: &Interp) {
-    let bytes = image.bytes();
+fn trampoline(image: &mut Image, space: &mut Space) -> Result<u64, String> {
+    let at = image.len() - PAGE;
+    for (k, word) in crate::compat::TRAMPOLINE.iter().enumerate() {
+        image.write(at + k as u64 * 4, &word.to_le_bytes());
+    }
+    cache::sync_code(image.frame(at) as usize, PAGE as usize);
+    space.map(IMAGE_AT + at, mmu::user_page(image.frame(at), false, true))?;
+    Ok(IMAGE_AT + at)
+}
+
+fn place(image: &mut Image, base: u64, interp: &Interp) {
     for s in &interp.segments {
-        bytes[(base + s.at) as usize..][..s.file.len()].copy_from_slice(&interp.file[s.file.clone()]);
+        image.write(base + s.at, &interp.file[s.file.clone()]);
     }
     for s in interp.segments.iter().filter(|s| s.flags & EXECUTE != 0) {
-        cache::clean_invalidate((image.addr() + base + s.at) as usize, s.size as usize);
+        image.sync_code(base + s.at, s.size);
     }
     cache::invalidate_icache();
 }
 
-fn prepare_el0() {
-    let sctlr = sysreg!(sctlr_el1) & !(SCTLR_UMA | SCTLR_NTWI | SCTLR_NTWE);
-    unsafe {
-        set_sysreg!(sctlr_el1, sctlr | SCTLR_SA0 | SCTLR_DZE | SCTLR_UCT | SCTLR_UCI);
-        set_sysreg!(cntkctl_el1, 0);
-        set_sysreg!(tpidrro_el0, 0);
-    }
-    cpu::isb();
-}

@@ -14,6 +14,7 @@ pub mod screen;
 pub mod sound;
 pub mod sys;
 pub mod term;
+mod tone;
 pub mod ui;
 pub mod window;
 

@@ -15,7 +15,7 @@ rm -rf "$work/libdvbpsi-$version"
 bramble_fetch "$work" "libdvbpsi-$version.tar.bz2" "$sha256" \
     "https://download.videolan.org/pub/libdvbpsi/$version/libdvbpsi-$version.tar.bz2"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libdvbpsi "$version"
 cd "$work/libdvbpsi-$version"
 bramble_lib_configure --with-pic --disable-debug --disable-release

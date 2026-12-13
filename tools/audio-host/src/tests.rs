@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::dsp::{self, Frame, Pacer, Ramp, Resampler};
+use crate::dsp::{self, Frame, Ramp, Resampler};
 use crate::{bcmdma, edid, iec958, pwmfmt, synth, uac, wav};
 
 fn goertzel(x: &[f32], rate: f64, freq: f64) -> f64 {
@@ -159,11 +159,11 @@ fn frames_from_bytes_turn_mono_into_stereo() {
 
 #[test]
 fn pacer_gives_whole_packets_at_44100() {
-    let mut p = Pacer::new(44_100, 1000);
+    let mut p = uac::Pace::new(44_100, 1000, 48);
     let ten: Vec<usize> = (0..10).map(|_| p.next()).collect();
     assert_eq!(ten.iter().sum::<usize>(), 441);
     assert!(ten.iter().all(|&n| n == 44 || n == 45));
-    let mut p = Pacer::new(48_000, 1000);
+    let mut p = uac::Pace::new(48_000, 1000, 48);
     assert!((0..100).all(|_| p.next() == 48));
 }
 

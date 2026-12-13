@@ -31,7 +31,7 @@ fn read_theme() {
             Some(("dark", v)) => {
                 theme::set_dark(v == "1");
             }
-            Some(("accent", v)) => theme::set_accent(u32::from_str_radix(v, 16).unwrap_or(0x007A_FF) | 0xFF00_0000),
+            Some(("accent", v)) => theme::set_accent(u32::from_str_radix(v, 16).unwrap_or(0x00_7A_FF) | 0xFF00_0000),
             _ => {}
         }
     }
@@ -67,7 +67,7 @@ fn rects(m: &M, w: i32, h: i32) -> (Rect, Rect) {
     (Rect::new(x, h - m.p(76.0), bw, m.p(24.0)), Rect::new(x, h - m.p(44.0), bw, m.p(24.0)))
 }
 
-fn draw(win: &mut Window, f: &Facts, logged: &mut bool) {
+fn draw(win: &mut Window, f: &Facts, logged: &mut bool, pressed: Option<usize>) {
     if win.screen.w <= 1 || win.screen.h <= 1 {
         return;
     }
@@ -95,14 +95,30 @@ fn draw(win: &mut Window, f: &Facts, logged: &mut bool) {
         y += m.p(17.0);
     }
     let (system, more) = rects(&m, b.w, b.h);
-    ui::button(&mut s, &m, system, "System Information…", true);
-    ui::button(&mut s, &m, more, "More Info…", false);
+    ui::button_state(&mut s, &m, system, "System Information…", true, pressed == Some(0), true);
+    ui::button_state(&mut s, &m, more, "More Info…", false, pressed == Some(1), true);
     if !*logged {
         *logged = true;
         println!("about: buttons {} {} and {} {}", system.x + system.w / 2, system.y + system.h / 2, more.x + more.w / 2, more.y + more.h / 2);
     }
     win.screen.px = s.px;
     win.present();
+}
+
+fn button_at(win: &Window, x: i32, y: i32) -> Option<usize> {
+    let m = M::scaled(win.scale);
+    let (system, more) = rects(&m, win.screen.w, win.screen.h);
+    if system.contains(x, y) {
+        Some(0)
+    } else if more.contains(x, y) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn act(i: usize) {
+    open(if i == 0 { "app:System Information" } else { "settings:about" });
 }
 
 fn open(url: &str) {
@@ -115,7 +131,7 @@ fn main() {
         std::process::exit(1);
     }
     read_theme();
-    let mut win = match Window::open("", 290, 318) {
+    let mut win = match Window::open("", 290, 276) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("about: cannot open a window ({e})");
@@ -125,7 +141,9 @@ fn main() {
     win.set_style(SEAMLESS | NO_TITLE);
     let f = facts();
     let mut logged = false;
-    draw(&mut win, &f, &mut logged);
+    let mut pressed = None;
+    let mut lit = None;
+    draw(&mut win, &f, &mut logged, lit);
     while win.open {
         let Some(e) = win.next(5000) else { continue };
         win.apply(&e);
@@ -133,21 +151,36 @@ fn main() {
             Event::Close => break,
             Event::Resize { .. } => {
                 logged = false;
-                draw(&mut win, &f, &mut logged);
+                draw(&mut win, &f, &mut logged, lit);
             }
             Event::Focus(_) => {
                 read_theme();
-                draw(&mut win, &f, &mut logged);
+                draw(&mut win, &f, &mut logged, lit);
             }
             Event::Down { x, y, .. } => {
-                let m = M::scaled(win.scale);
-                let (system, more) = rects(&m, win.screen.w, win.screen.h);
-                if system.contains(x, y) {
-                    open("app:System Information");
-                } else if more.contains(x, y) {
-                    open("settings:about");
+                pressed = button_at(&win, x, y);
+                lit = pressed;
+                if lit.is_some() {
+                    draw(&mut win, &f, &mut logged, lit);
                 }
             }
+            Event::Move { x, y, held: true } if pressed.is_some() => {
+                let now = if button_at(&win, x, y) == pressed { pressed } else { None };
+                if now != lit {
+                    lit = now;
+                    draw(&mut win, &f, &mut logged, lit);
+                }
+            }
+            Event::Up { x, y, .. } => {
+                if let Some(i) = pressed.take() {
+                    lit = None;
+                    draw(&mut win, &f, &mut logged, lit);
+                    if button_at(&win, x, y) == Some(i) {
+                        act(i);
+                    }
+                }
+            }
+            Event::Key { key: Key::Enter, mods } if mods & CMD == 0 => act(0),
             Event::Menu(_) => {
                 if let Event::Key { key: Key::Char('w' | 'q'), mods } = e.shortcut()
                     && mods & CMD != 0

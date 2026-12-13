@@ -26,6 +26,7 @@ struct Service {
     history: Vec<String>,
     info: Info,
     bg: Background,
+    program: bool,
 }
 
 struct List(Vec<Service>);
@@ -43,6 +44,7 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static RESTART: AtomicU64 = AtomicU64::new(u64::MAX);
 static BOOT: SpinLock<Option<Info>> = SpinLock::new(None);
 static SESSIONS: SpinLock<Vec<(u32, Seat)>> = SpinLock::new(Vec::new());
+static PROGRAMS: SpinLock<Vec<(u32, Option<i32>)>> = SpinLock::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seat {
@@ -64,6 +66,7 @@ pub fn next_wake() -> Option<u64> {
 }
 
 pub fn step() {
+    crate::smp::count_pass(1);
     super::relink_programs();
     if timer::now() >= RESTART.load(Ordering::Acquire) {
         RESTART.store(u64::MAX, Ordering::Release);
@@ -86,6 +89,7 @@ pub fn step() {
     let mut i = 0;
     while i < list.0.len() {
         let s = &mut list.0[i];
+        let log = s.program.then(console::to_log);
         let mut quiet = |_: Option<u64>, _: Want| Poll::Idle;
         let mut ctx = Ctx {
             pid: s.bg.pid(),
@@ -103,7 +107,11 @@ pub fn step() {
             overflow: false,
             keep_interrupt: true,
         };
-        match s.bg.step(&mut ctx, until) {
+        let stepped = s.bg.step(&mut ctx, until);
+        if let Some(previous) = log {
+            console::restore_sink(previous);
+        }
+        match stepped {
             Some(code) => {
                 let gone = list.0.remove(i);
                 if gone.name == LAUNCHD {
@@ -115,16 +123,25 @@ pub fn step() {
                 } else {
                     println!("{}: ended with status {code}", gone.name);
                 }
+                if let Some(p) = PROGRAMS.lock().iter_mut().find(|p| p.0 == gone.bg.pid()) {
+                    p.1 = Some(code);
+                }
                 crate::process::end(gone.bg.pid());
             }
             None => i += 1,
         }
     }
+    let _tail = crate::smp::section(crate::smp::LAP_SERVICE_TAIL);
     let wake = list.0.iter().map(|s| s.bg.wake()).min().unwrap_or(u64::MAX);
     WAKE.store(wake, Ordering::Release);
     POSTS.store(super::shm::futex_posts(), Ordering::Release);
-    SEEN.store(if list.0.iter().any(|s| s.name.starts_with("terminal ")) { super::files::events() } else { u64::MAX }, Ordering::Release);
-    *STATUS.lock() = list.0.iter().map(|s| (s.name.clone(), s.bg.pid(), s.detail.clone())).collect();
+    SEEN.store(if list.0.iter().any(|s| s.program || s.name.starts_with("terminal ")) { super::files::events() } else { u64::MAX }, Ordering::Release);
+    let mut status = STATUS.lock();
+    let same = status.len() == list.0.len() && status.iter().zip(list.0.iter()).all(|(st, s)| st.1 == s.bg.pid() && st.0 == s.name && st.2 == s.detail);
+    if !same {
+        *status = list.0.iter().map(|s| (s.name.clone(), s.bg.pid(), s.detail.clone())).collect();
+    }
+    drop(status);
     console::restore_sink(sink);
 }
 
@@ -166,6 +183,7 @@ pub(super) fn daemon(ctx: &Ctx, bg: Background) {
         history: Vec::new(),
         info: *ctx.info,
         bg,
+        program: false,
     };
     if !add(service) {
         crate::process::end(pid);
@@ -218,7 +236,7 @@ pub fn terminal(table: &mut super::files::Table, user: Account, info: &Info, (co
         },
     };
     let path = master.path();
-    let service = Service { name: alloc::format!("terminal {pid}"), detail: path, user, cwd, oldpwd, env, history, info: *info, bg };
+    let service = Service { name: alloc::format!("terminal {pid}"), detail: path, user, cwd, oldpwd, env, history, info: *info, bg, program: false };
     if !add(service) {
         crate::process::end(pid);
         return EAGAIN;
@@ -277,7 +295,7 @@ fn as_root(info: Info, path: &str, name: &str, args: &[String], extra: u32) -> O
     let loaded = super::app::load(&mut ctx, path, args).ok()?;
     let pid = crate::process::start(1, 0, name, crate::process::Kind::App);
     let bg = Background::new(&mut ctx, loaded.task, name, loaded.permissions | extra, pid);
-    Some(Service { name: String::from(name), detail: String::from(path), user: root, cwd, oldpwd, env, history, info, bg })
+    Some(Service { name: String::from(name), detail: String::from(path), user: root, cwd, oldpwd, env, history, info, bg, program: false })
 }
 
 pub fn helper(info: Info, path: &str, name: &str, args: &[String]) -> Result<(), String> {
@@ -288,6 +306,47 @@ pub fn helper(info: Info, path: &str, name: &str, args: &[String]) -> Result<(),
         return Err(String::from("the system is busy; try again in a moment"));
     }
     Ok(())
+}
+
+pub fn program(info: Info, user: Account, path: &str, args: &[String]) -> Result<u32, String> {
+    let (mut cwd, mut oldpwd, mut history) = (String::from(user.home), String::from(user.home), Vec::new());
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut idle = |_: Option<u64>, _: Want| Poll::Idle;
+    let mut ctx = Ctx {
+        pid: 1,
+        user,
+        cwd: &mut cwd,
+        oldpwd: &mut oldpwd,
+        env: &mut env,
+        status: 0,
+        history: &mut history,
+        info: &info,
+        tick: &mut idle,
+        action: None,
+        logout: false,
+        interrupted: false,
+        overflow: false,
+        keep_interrupt: true,
+    };
+    let name = String::from(path.rsplit('/').next().unwrap_or(path));
+    let mut argv = alloc::vec![String::from(path)];
+    argv.extend_from_slice(args);
+    let loaded = super::app::load(&mut ctx, path, &argv).map_err(|_| alloc::format!("{path} could not be started"))?;
+    let pid = crate::process::start(1, user.uid, &name, crate::process::Kind::App);
+    let bg = Background::new(&mut ctx, loaded.task, &name, loaded.permissions, pid);
+    let service = Service { name: alloc::format!("{name} {pid}"), detail: String::from(path), user, cwd, oldpwd, env, history, info, bg, program: true };
+    if !add(service) {
+        crate::process::end(pid);
+        return Err(String::from("the system is busy; try again in a moment"));
+    }
+    PROGRAMS.lock().push((pid, None));
+    Ok(pid)
+}
+
+pub fn program_ended(pid: u32) -> Option<i32> {
+    let mut list = PROGRAMS.lock();
+    let at = list.iter().position(|p| p.0 == pid && p.1.is_some())?;
+    list.remove(at).1
 }
 
 pub fn helper_running(name: &str) -> bool {

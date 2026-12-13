@@ -34,12 +34,14 @@ pub struct Prefs {
     pub dock_order: Vec<String>,
     pub dock_keep: Vec<String>,
     pub dock_hidden: Vec<String>,
+    pub dock_items: Vec<String>,
     pub launchpad: String,
     pub volume: f32,
     pub muted: bool,
     pub output: String,
     pub startup_sound: bool,
     pub alert: usize,
+    pub scale: u16,
 }
 
 
@@ -75,12 +77,14 @@ const DEFAULT: Prefs = Prefs {
     dock_order: Vec::new(),
     dock_keep: Vec::new(),
     dock_hidden: Vec::new(),
+    dock_items: Vec::new(),
     launchpad: String::new(),
     volume: 0.75,
     muted: false,
     output: String::new(),
     startup_sound: true,
     alert: 0,
+    scale: 0,
 };
 
 static CACHE: SpinLock<Option<(u64, Prefs)>> = SpinLock::new(None);
@@ -140,6 +144,9 @@ fn clamp(p: &mut Prefs) {
         *v = v.clamp(0.0, 1.0);
     }
     p.alert = p.alert.min(crate::sound::synth::ALERTS.len() - 1);
+    if p.scale != 0 && !bramble_draw::metrics::offered(p.scale) {
+        p.scale = 0;
+    }
     if p.output.len() > 64 || p.output.contains(['\n', '\r']) {
         p.output.clear();
     }
@@ -162,6 +169,18 @@ fn dock_line(key: &str, names: &[String]) -> String {
     format!("{key} = {}\n", names.join(","))
 }
 
+pub fn dock_item_ok(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 255 && !path.contains(['\n', '\r', ','])
+}
+
+fn items_line(paths: &[String]) -> String {
+    let paths: Vec<&str> = paths.iter().map(|n| n.as_str()).filter(|n| dock_item_ok(n)).take(32).collect();
+    if paths.is_empty() {
+        return String::new();
+    }
+    format!("dock items = {}\n", paths.join(","))
+}
+
 pub fn to_text(p: &Prefs, now: u64) -> String {
     let wallpaper = match &p.wallpaper {
         Wallpaper::Theme(i) => format!("theme {i}"),
@@ -173,6 +192,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
     let dock_order = dock_line("dock order", &p.dock_order);
     let dock_keep = dock_line("dock keep", &p.dock_keep);
     let dock_hidden = dock_line("dock hidden", &p.dock_hidden);
+    let dock_items = items_line(&p.dock_items);
     let output = if p.output.is_empty() || p.output.contains(['\n', '\r']) { String::new() } else { format!("sound output = {}\n", p.output) };
     let launchpad = if p.launchpad.is_empty() || p.launchpad.contains(['\n', '\r']) || p.launchpad.len() > 4000 { String::new() } else { format!("launchpad = {}\n", p.launchpad) };
     format!(
@@ -198,8 +218,9 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
          {output}\
          startup sound = {}\n\
          alert sound = {}\n\
+         interface scale = {}\n\
          {}\
-         {dock_order}{dock_keep}{dock_hidden}{launchpad}         last time = {now}\n\
+         {dock_order}{dock_keep}{dock_hidden}{dock_items}{launchpad}         last time = {now}\n\
          end\n",
         ACCENTS[p.accent.min(ACCENTS.len() - 1)].0.to_ascii_lowercase(),
         p.dock_size,
@@ -219,6 +240,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
         on(p.muted),
         on(p.startup_sound),
         crate::sound::synth::ALERTS[p.alert.min(crate::sound::synth::ALERTS.len() - 1)].to_ascii_lowercase(),
+        if p.scale == 0 { String::from("default") } else { format!("{}", p.scale) },
         p.open_with.iter().filter(|(e, a)| !e.is_empty() && a.starts_with('/') && !a.contains(['\n', '\r'])).map(|(e, a)| format!("open with {e} = {a}\n")).collect::<String>(),
     )
 }
@@ -300,11 +322,17 @@ pub fn from_text(text: &str) -> (Prefs, Option<u64>) {
     if let Some(v) = get("dock hidden") {
         p.dock_hidden = names(v);
     }
+    if let Some(v) = get("dock items") {
+        p.dock_items = v.split(',').map(str::trim).filter(|s| dock_item_ok(s)).take(32).map(String::from).collect();
+    }
     if let Some(v) = get("sound output").filter(|v| v.len() <= 64) {
         p.output = String::from(v);
     }
     if let Some(i) = get("alert sound").and_then(|v| crate::sound::synth::ALERTS.iter().position(|a| a.eq_ignore_ascii_case(v))) {
         p.alert = i;
+    }
+    if let Some(v) = get("interface scale").and_then(|v| v.parse().ok()) {
+        p.scale = v;
     }
     if let Some(v) = get("launchpad").filter(|v| v.len() <= 4000) {
         p.launchpad = String::from(v);

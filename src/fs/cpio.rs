@@ -64,6 +64,10 @@ impl Cpio {
         Ok(())
     }
 
+    pub fn place(&self, ino: Ino) -> Option<(u64, u64)> {
+        self.node(ino).ok().filter(|n| n.mode & S_IFMT == S_IFREG).map(|n| (n.data, n.size))
+    }
+
     fn node(&self, ino: Ino) -> Result<&Node, Error> {
         ino.checked_sub(1).and_then(|i| self.nodes.get(i as usize)).ok_or(Error::NotFound)
     }

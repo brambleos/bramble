@@ -8,6 +8,7 @@ certs_sha256=e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 . "$dir/../net.sh"
 
 work=$(bramble_abs "$1")
@@ -30,9 +31,9 @@ if [ ! -f "$cache/cacert.pem" ] || [ "$(bramble_sha256 "$cache/cacert.pem")" != 
     mv "$cache/cacert.pem.part" "$cache/cacert.pem"
 fi
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static --with-openssl="$ssl" \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static --with-openssl="$ssl" \
     --with-zlib="$ssl" --without-libpsl --without-brotli --without-zstd --without-libidn2 --without-nghttp2 \
     --without-libssh2 --disable-ldap --disable-ldaps --with-ca-bundle=/usr/share/curl/cacert.pem \
     --without-ca-path LDFLAGS=-static LIBS=-lpthread >configure.log 2>&1 || { tail -30 configure.log; exit 1; }

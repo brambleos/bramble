@@ -88,7 +88,7 @@ impl Calendar {
             match k {
                 "dark" => changed |= theme::set_dark(v == "1"),
                 "accent" => {
-                    let c = u32::from_str_radix(v, 16).unwrap_or(0x007A_FF) | 0xFF00_0000;
+                    let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                     changed |= theme::accent() != c;
                     theme::set_accent(c);
                 }
@@ -312,6 +312,7 @@ fn main() {
     let mut cal = Calendar::new();
     println!("calendar: opened in window {}", win.id);
     draw(&mut win, &mut cal);
+    let mut dirty = false;
     while win.open {
         let Some(e) = win.next(1000) else {
             if cal.tick() {
@@ -347,8 +348,10 @@ fn main() {
             Event::Key { key, mods } if mods & CMD == 0 => cal.key(key),
             _ => false,
         };
-        if redraw {
+        dirty |= redraw;
+        if dirty && !win.more() {
             draw(&mut win, &mut cal);
+            dirty = false;
         }
     }
     win.close();

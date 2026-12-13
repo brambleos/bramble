@@ -18,13 +18,19 @@ pub fn wifi(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> 
             ctx.emit(out, text.as_bytes());
             Ok(0)
         }
+        (Some("tune"), 1..=3) => admin(ctx).and_then(|()| {
+            let words: alloc::vec::Vec<&str> = args[1..].iter().map(String::as_str).collect();
+            let text = wifi::tune(&words)?;
+            ctx.emit(out, format!("{text}\n").as_bytes());
+            Ok(0)
+        }),
         (Some("forget"), 2) => admin(ctx).and_then(|()| match wifi::forget(&args[1]) {
             Ok(true) => Ok(0),
             Ok(false) => Err(format!("{} is not a remembered network", args[1])),
             Err(e) => Err(e),
         }),
         _ => {
-            usage_error("wifi", "expected status, scan, connect SSID [PASSWORD], disconnect, known or forget SSID");
+            usage_error("wifi", "expected status, scan, connect SSID [PASSWORD], disconnect, known, forget SSID, or tune [dma on|off | guess on|off | reset]");
             return 2;
         }
     };
@@ -52,6 +58,9 @@ fn status(ctx: &mut Ctx, out: &mut Out) -> Result<i32, String> {
         s.firmware
     );
     ctx.emit(out, text.as_bytes());
+    if let Some(t) = wifi::traffic() {
+        ctx.emit(out, format!("{t}\n").as_bytes());
+    }
     Ok(0)
 }
 

@@ -20,7 +20,7 @@ fn app_art(path: &str) -> Option<alloc::sync::Arc<Surface>> {
     if let Some(a) = APP_ART.lock().iter().find(|a| a.path == path && a.mtime == mtime && a.len == len) {
         return a.art.clone();
     }
-    let has = crate::app::manifest_head(path).and_then(|h| crate::app::manifest_value(&h, "icon")).is_some();
+    let has = super::launchpad::head(path).and_then(|h| crate::app::manifest_value(&h, "icon")).is_some();
     let art = if has { super::decoder::app_icon(path).map(alloc::sync::Arc::new) } else { None };
     let mut cache = APP_ART.lock();
     cache.retain(|a| a.path != path);
@@ -56,17 +56,39 @@ pub fn app_icon_for(size: i32, path: &str, title: &str) -> Surface {
     let (mut s, body) = icon_canvas(size);
     let picture = scale(&art, body.w, body.h);
     let r = squircle_radius(body.w as f32);
+    let mask = coverage(body.w, body.h, r);
     for y in 0..body.h {
-        for x in 0..body.w {
-            let cov = gfx::rounded_coverage(body.w, body.h, r, x, y);
-            if cov <= 0.0 {
-                continue;
+        let row = (y * body.w) as usize;
+        let at = ((body.y + y) * s.w + body.x) as usize;
+        for (x, (&c, &p)) in mask[row..row + body.w as usize].iter().zip(&picture.px[row..row + body.w as usize]).enumerate() {
+            if c != 0 {
+                s.px[at + x] = gfx::blend(s.px[at + x], gfx::with_alpha(p, (p >> 24) * c as u32 / 255));
             }
-            let p = picture.px[(y * body.w + x) as usize];
-            let i = ((body.y + y) * s.w + body.x + x) as usize;
-            s.px[i] = gfx::blend(s.px[i], gfx::with_alpha(p, ((p >> 24) as f32 * cov) as u32));
         }
     }
     s.rounded_border(body, r, 1.0, rgba(255, 255, 255, 50));
     s
+}
+
+struct Coverage {
+    w: i32,
+    h: i32,
+    r: u32,
+    a: alloc::sync::Arc<Vec<u8>>,
+}
+
+static MASKS: crate::sync::SpinLock<Vec<Coverage>> = crate::sync::SpinLock::new(Vec::new());
+
+fn coverage(w: i32, h: i32, r: f32) -> alloc::sync::Arc<Vec<u8>> {
+    if let Some(m) = MASKS.lock().iter().find(|m| m.w == w && m.h == h && m.r == r.to_bits()) {
+        return m.a.clone();
+    }
+    let a: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (gfx::rounded_coverage(w, h, r, x, y) * 255.0) as u8)).collect();
+    let a = alloc::sync::Arc::new(a);
+    let mut masks = MASKS.lock();
+    if masks.len() >= 8 {
+        masks.remove(0);
+    }
+    masks.push(Coverage { w, h, r: r.to_bits(), a: a.clone() });
+    a
 }

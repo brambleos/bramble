@@ -15,7 +15,7 @@ bramble_fetch "$work" "fontconfig-$version.tar.xz" "$sha256" \
     "https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/$version/fontconfig-$version.tar.xz" \
     "https://www.freedesktop.org/software/fontconfig/release/fontconfig-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start fontconfig "$version" "freetype,expat"
 cd "$work/fontconfig-$version"
 bramble_lib_configure --with-pic --sysconfdir=/etc --localstatedir=/var --disable-docs --disable-cache-build \

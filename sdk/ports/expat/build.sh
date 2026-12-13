@@ -14,7 +14,7 @@ rm -rf "$work/expat-$version"
 bramble_fetch "$work" "expat-$version.tar.xz" "$sha256" \
     "https://github.com/libexpat/libexpat/releases/download/R_$(echo "$version" | tr . _)/expat-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start expat "$version"
 cd "$work/expat-$version"
 bramble_lib_configure --with-pic --without-docbook --without-examples --without-tests --without-xmlwf

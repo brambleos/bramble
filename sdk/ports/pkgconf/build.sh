@@ -14,7 +14,7 @@ rm -rf "$work/pkgconf-$version"
 bramble_fetch "$work" "pkgconf-$version.tar.xz" "$sha256" \
     "https://distfiles.ariadne.space/pkgconf/pkgconf-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start pkgconf "$version"
 cd "$work/pkgconf-$version"
 bramble_lib_configure --with-system-libdir=/usr/lib --with-system-includedir=/usr/include \

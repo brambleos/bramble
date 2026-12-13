@@ -1,9 +1,12 @@
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 use core::ops::Range;
 
 use crate::sha512;
+use crate::sync::SpinLock;
 
 const MAGIC: &[u8; 8] = b"BRAMBLE\0";
 const VERSION: u16 = 1;
@@ -16,7 +19,7 @@ const HASH: usize = 64;
 const SEGMENT: usize = 32;
 const RELOC: usize = 8;
 const PAGE: u64 = 4096;
-const IMAGE_MAX: u64 = 64 << 20;
+const IMAGE_MAX: u64 = 256 << 20;
 const STACK_MIN: u64 = 16 << 10;
 const STACK_MAX: u64 = 8 << 20;
 pub const MANIFEST_MAX: u64 = 128 << 10;
@@ -27,7 +30,7 @@ const RELOCS_MAX: u64 = 1_000_000;
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 pub const EXECUTE: u32 = 4;
-const PERMISSIONS: [&str; 6] = ["home", "drives", "network", "window", "accounts", "shell"];
+const PERMISSIONS: [&str; 7] = ["home", "drives", "network", "window", "accounts", "shell", "jit"];
 const KEYS: [&str; 10] = ["name", "version", "permissions", "title", "opens", "instances", "icon", "launchpad", "group", "removable"];
 
 pub struct Segment {
@@ -43,12 +46,199 @@ impl Segment {
     }
 }
 
+pub struct Program {
+    len: usize,
+    pieces: Vec<(usize, Vec<u8>)>,
+    id: usize,
+    fixed: Option<Fixed>,
+    sums: OnceCell<Option<[[u8; 64]; 2]>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fixed {
+    Static(usize, usize),
+    Layer(u64),
+}
+
+struct Verified {
+    id: usize,
+    len: usize,
+    fixed: Fixed,
+    sums: [[u8; 64]; 2],
+}
+
+const VERIFIED_MOST: usize = 16;
+
+static VERIFIED: SpinLock<Vec<Verified>> = SpinLock::new(Vec::new());
+
+fn fixed(id: usize) -> Option<Fixed> {
+    if crate::vfs::layered(id) {
+        return Some(Fixed::Layer(crate::vfs::generation()));
+    }
+    let real = crate::vfs::inode(id);
+    if crate::vfs::cacheable(id) || crate::task::cached(real).is_some() {
+        return None;
+    }
+    crate::ramfs::with(|fs| match fs.node(real)?.kind {
+        crate::ramfs::Kind::Static(d) => Some(Fixed::Static(d.as_ptr() as usize, d.len())),
+        _ => None,
+    })
+    .flatten()
+}
+
+const SPARSE_FROM: u64 = 4 << 20;
+const HEAD: usize = 4096;
+const PIECE_MAX: u64 = 64 << 10;
+const BOUNCE: usize = 256 << 10;
+
+impl Program {
+    pub fn whole(data: Vec<u8>) -> Self {
+        Self { len: data.len(), pieces: alloc::vec![(0, data)], id: 0, fixed: None, sums: OnceCell::new() }
+    }
+
+    pub fn sparse(len: u64, id: usize, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<Self> {
+        if len < SPARSE_FROM {
+            return None;
+        }
+        let mut piece = |at: u64, n: u64, max: u64| -> Option<(usize, Vec<u8>)> {
+            at.checked_add(n).filter(|&e| e <= len && n <= max)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n as usize).ok()?;
+            buf.resize(n as usize, 0);
+            read(at, &mut buf).then_some((at as usize, buf))
+        };
+        let head = piece(0, HEAD as u64, PIECE_MAX)?;
+        let h = &head.1;
+        if h.starts_with(MAGIC) {
+            let fixed = Some(fixed(id)?);
+            let body = check_head(h, len, VERSION).ok()? as u64;
+            let field = |at: usize, size: u64| (u32_at(h, at) as u64, u32_at(h, at + 4) as u64 * size);
+            let parts = [field(44, 1), field(52, SEGMENT as u64), field(60, RELOC as u64), (body, HASH as u64)];
+            let mut p = Self { len: len as usize, pieces: alloc::vec![head], id, fixed, sums: OnceCell::new() };
+            for (at, n) in parts {
+                if n > 0 && p.get(at as usize..(at + n) as usize).is_none() {
+                    let more = piece(at, n, RELOCS_MAX * RELOC as u64)?;
+                    p.pieces.push(more);
+                }
+            }
+            return Some(p);
+        }
+        if !h.starts_with(ELF_MAGIC) || h[4] != 2 || h[5] != 1 || u16_at(h, 54) as u64 != PHENT || u16_at(h, 56) > PHNUM_MAX {
+            return None;
+        }
+        let (phoff, phnum) = (u64_at(h, 32), u16_at(h, 56) as u64);
+        let mut p = Self { len: len as usize, pieces: alloc::vec![head], id, fixed: None, sums: OnceCell::new() };
+        let table = phoff.checked_add(phnum * PHENT)?;
+        if p.get(phoff as usize..table as usize).is_none() {
+            let t = piece(phoff, phnum * PHENT, PIECE_MAX)?;
+            p.pieces.push(t);
+        }
+        let rows = headers(p.get(phoff as usize..table as usize)?);
+        if !rows.iter().any(|r| r.kind == PT_INTERP) {
+            return None;
+        }
+        for r in rows.iter().filter(|r| r.kind != PT_LOAD && r.filesz > 0) {
+            let end = r.offset.checked_add(r.filesz)?;
+            if p.get(r.offset as usize..end as usize).is_none() {
+                let more = piece(r.offset, r.filesz, PIECE_MAX)?;
+                p.pieces.push(more);
+            }
+        }
+        Some(p)
+    }
+
+    pub fn size(&self) -> usize {
+        self.len
+    }
+
+    pub fn head(&self) -> &[u8] {
+        self.pieces.first().map_or(&[], |(_, d)| d.as_slice())
+    }
+
+    pub fn flat(&self) -> Option<&[u8]> {
+        self.get(0..self.len)
+    }
+
+    pub fn into_vec(mut self) -> Vec<u8> {
+        if self.flat().is_some() { self.pieces.swap_remove(0).1 } else { Vec::new() }
+    }
+
+    pub fn get(&self, r: Range<usize>) -> Option<&[u8]> {
+        if r.start > r.end || r.end > self.len {
+            return None;
+        }
+        self.pieces.iter().find(|(at, d)| *at <= r.start && r.end <= at + d.len()).map(|(at, d)| &d[r.start - at..r.end - at])
+    }
+
+    pub fn copy(&self, r: Range<usize>, out: &mut dyn FnMut(usize, &[u8])) -> bool {
+        if let Some(d) = self.get(r.clone()) {
+            out(0, d);
+            return true;
+        }
+        if r.start > r.end || r.end > self.len {
+            return false;
+        }
+        let mut buf = Vec::new();
+        let Some(&size) = [BOUNCE, PAGE as usize].iter().find(|&&n| buf.try_reserve_exact(n.min(r.end - r.start)).is_ok()) else { return false };
+        buf.resize(size.min(r.end - r.start), 0);
+        let mut at = r.start;
+        while at < r.end {
+            let n = (r.end - at).min(buf.len());
+            let got = crate::vfs::with(|fs| fs.read_at(self.id, at as u64, &mut buf[..n])).and_then(Result::ok).unwrap_or(0);
+            if got == 0 {
+                return false;
+            }
+            out(at - r.start, &buf[..got]);
+            at += got;
+        }
+        true
+    }
+
+    pub fn digest(&self) -> Option<[u8; 64]> {
+        if let Some(d) = self.flat() {
+            return Some(sha512::digest(d));
+        }
+        self.sums().map(|s| s[1])
+    }
+
+    fn sums(&self) -> Option<[[u8; 64]; 2]> {
+        *self.sums.get_or_init(|| {
+            let now = self.fixed.filter(|&f| fixed(self.id) == Some(f));
+            if let Some(f) = now
+                && let Some(v) = VERIFIED.lock().iter().find(|v| v.id == self.id && v.len == self.len && v.fixed == f)
+            {
+                return Some(v.sums);
+            }
+            let body = self.len.checked_sub(HASH)?;
+            let mut h = sha512::Sha512::new();
+            if !self.copy(0..body, &mut |_, d| h.update(d)) {
+                return None;
+            }
+            let mut whole = h.clone();
+            if !self.copy(body..self.len, &mut |_, d| whole.update(d)) {
+                return None;
+            }
+            let sums = [h.finish(), whole.finish()];
+            if let Some(f) = now.filter(|&f| fixed(self.id) == Some(f)) {
+                let mut seen = VERIFIED.lock();
+                seen.retain(|v| v.id != self.id);
+                if seen.len() >= VERIFIED_MOST {
+                    seen.remove(0);
+                }
+                seen.push(Verified { id: self.id, len: self.len, fixed: f, sums });
+            }
+            Some(sums)
+        })
+    }
+}
+
 pub const PERM_HOME: u32 = 1;
 pub const PERM_DRIVES: u32 = 2;
 pub const PERM_NETWORK: u32 = 4;
 pub const PERM_WINDOW: u32 = 8;
 pub const PERM_ACCOUNTS: u32 = 16;
 pub const PERM_SHELL: u32 = 32;
+pub const PERM_JIT: u32 = 64;
 pub const PERM_PROGRAM: u32 = PERM_HOME | PERM_DRIVES | PERM_SHELL;
 pub const PERM_SERVER: u32 = 1 << 29;
 pub const PERM_SYSTEM: u32 = 1 << 30;
@@ -68,6 +258,7 @@ pub struct App<'a> {
 }
 
 pub struct Interp {
+    pub path: String,
     pub file: Vec<u8>,
     pub segments: Vec<Segment>,
     pub image_size: u64,
@@ -93,22 +284,44 @@ impl App<'_> {
         let step = if base.is_some() { ELF_RELA } else { RELOC };
         self.relocs.chunks_exact(step).filter_map(move |r| match base {
             None => Some(Reloc::Add(u64_at(r, 0))),
-            Some(_) if u32_at(r, 8) == R_AARCH64_NONE => None,
+            Some(_) if u32_at(r, 8) == REL_NONE => None,
             Some(b) => Some(Reloc::Set(u64_at(r, 0).wrapping_sub(b), u64_at(r, 16).wrapping_sub(b))),
         })
     }
 }
 
-pub fn open(file: &[u8], elf_permissions: u32) -> Result<App<'_>, String> {
-    if file.starts_with(ELF_MAGIC) { parse_elf(file, elf_permissions, false) } else { parse(file) }
+pub fn open(file: &Program, elf_permissions: u32) -> Result<App<'_>, String> {
+    if file.head().starts_with(ELF_MAGIC) { parse_elf(file, elf_permissions, false) } else { parse_program(file) }
 }
 
-pub fn open_program<'a>(file: &'a [u8], elf_permissions: u32, path: &str) -> Result<App<'a>, String> {
-    if path == LDSO && file.starts_with(ELF_MAGIC) { parse_elf(file, elf_permissions, true) } else { open(file, elf_permissions) }
+pub fn open_program<'a>(file: &'a Program, elf_permissions: u32, path: &str) -> Result<App<'a>, String> {
+    let elf_permissions = crate::compat::permissions(path, elf_permissions);
+    if (path == LDSO || crate::compat::is_loader(path)) && file.head().starts_with(ELF_MAGIC) { parse_elf(file, elf_permissions, true) } else { open(file, elf_permissions) }
 }
 
+#[cfg(not(feature = "wyse"))]
 pub const LDSO: &str = "/lib/ld-musl-aarch64.so.1";
+#[cfg(feature = "wyse")]
+pub const LDSO: &str = "/lib/ld-musl-x86_64.so.1";
+#[cfg(not(feature = "wyse"))]
 const LIBRARIES: [&str; 2] = ["/lib/", "/usr/lib/"];
+/// The Intel build adds the directory glibc installs its loader in:
+/// `/lib64/ld-linux-x86-64.so.2` is where a distro's x86_64 `ld.so` lives, and
+/// refusing it would make every glibc program on the 5070 unrunnable. It is a
+/// directory of system libraries on a shared library, and a plain `/lib` on the
+/// Intel side is usually a link to it, so allowing it costs no trust the other
+/// two do not already have.
+#[cfg(feature = "wyse")]
+const LIBRARIES: [&str; 3] = ["/lib/", "/usr/lib/", "/lib64/"];
+
+/// AT_HWCAP2 for an Intel program: bit 1, HWCAP2_FSGSBASE. The kernel sets
+/// CR4.FSGSBASE on every core in `arch/x86_64/entry.rs`, before it enables
+/// interrupts and before any user code runs on that core, so `rdfsbase` and
+/// `wrfsbase` in ring 3 are supported here and the user runtime uses them.
+/// task.rs puts this in the vector; the Pi build has no such bit and passes
+/// the arm64 word through from the cpu layer.
+#[cfg(feature = "wyse")]
+pub const AUXV_HWCAP2: u64 = 1 << 1;
 const INTERP_MAX: usize = 256;
 const TEXTREL: &str = "it has text relocations, which would make its code writable; rebuild it with -fPIC";
 
@@ -117,7 +330,7 @@ fn folder(path: &str) -> &str {
 }
 
 fn system_library(path: &str) -> bool {
-    LIBRARIES.iter().any(|d| path.starts_with(d)) && !path.split('/').any(|c| c == "." || c == "..")
+    LIBRARIES.iter().chain(crate::compat::LIBRARIES.iter()).any(|d| path.starts_with(d)) && !path.split('/').any(|c| c == "." || c == "..")
 }
 
 pub fn library_allowed(path: &str, exe: &str) -> bool {
@@ -186,6 +399,10 @@ const ELF_RELA: usize = 24;
 const ELF_STACK: u64 = 8 << 20;
 const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
+/// The machine this kernel loads, and the name the message uses.
+const EM_HOST: u16 = if cfg!(feature = "wyse") { EM_X86_64 } else { EM_AARCH64 };
+const ARCH_NAME: &str = if cfg!(feature = "wyse") { "x86_64 (amd64)" } else { "arm64 (aarch64)" };
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
@@ -206,6 +423,14 @@ const DT_FLAGS: u64 = 30;
 const DF_TEXTREL: u64 = 4;
 const R_AARCH64_NONE: u32 = 0;
 const R_AARCH64_RELATIVE: u32 = 1027;
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_RELATIVE: u32 = 8;
+/// Relocation types of this kernel's architecture. The RELA entry is the same
+/// on both (r_offset, r_info with the type in its low 32 bits, r_addend), so
+/// only the numbers below change; see docs/arch.md.
+const REL_NONE: u32 = if cfg!(feature = "wyse") { R_X86_64_NONE } else { R_AARCH64_NONE };
+const REL_RELATIVE: u32 = if cfg!(feature = "wyse") { R_X86_64_RELATIVE } else { R_AARCH64_RELATIVE };
+const REL_RELATIVE_NAME: &str = if cfg!(feature = "wyse") { "R_X86_64_RELATIVE" } else { "R_AARCH64_RELATIVE" };
 const DYNAMIC_MAX: u64 = 64 << 10;
 
 struct Header {
@@ -230,22 +455,20 @@ struct Layout {
     image_size: u64,
 }
 
-fn layout(file: &[u8]) -> Result<Layout, String> {
-    if file.len() < 64 || file[4] != 2 || file[5] != 1 || file[6] != 1 {
-        return Err(elf_err("it is not a 64-bit little-endian ELF file"));
+fn layout(file: &Program) -> Result<Layout, String> {
+    let head = file.get(0..64).filter(|h| h[4] == 2 && h[5] == 1 && h[6] == 1).ok_or_else(|| elf_err("it is not a 64-bit little-endian ELF file"))?;
+    if u16_at(head, 18) != EM_HOST {
+        return Err(elf_err(&format!("it is not built for {ARCH_NAME}")));
     }
-    if u16_at(file, 18) != EM_AARCH64 {
-        return Err(elf_err("it is not built for arm64 (aarch64)"));
-    }
-    if u16_at(file, 16) != ET_DYN {
+    if u16_at(head, 16) != ET_DYN {
         return Err(elf_err("it is not position-independent; link it with -static-pie"));
     }
-    let (phoff, phentsize, phnum) = (u64_at(file, 32), u16_at(file, 54) as u64, u16_at(file, 56));
+    let (phoff, phentsize, phnum) = (u64_at(head, 32), u16_at(head, 54) as u64, u16_at(head, 56));
     if phentsize != PHENT || phnum == 0 || phnum > PHNUM_MAX {
         return Err(elf_err("bad program headers"));
     }
-    let table = phoff.checked_add(phnum as u64 * PHENT).filter(|&end| end <= file.len() as u64).ok_or_else(|| elf_err("program headers outside the file"))?;
-    let headers: Vec<Header> = headers(&file[phoff as usize..table as usize]);
+    let table = phoff.checked_add(phnum as u64 * PHENT).filter(|&end| end <= file.size() as u64).ok_or_else(|| elf_err("program headers outside the file"))?;
+    let headers: Vec<Header> = headers(file.get(phoff as usize..table as usize).ok_or_else(|| elf_err("program headers outside the file"))?);
     let loads: Vec<&Header> = headers.iter().filter(|h| h.kind == PT_LOAD && h.memsz > 0).collect();
     if loads.is_empty() || loads.len() as u64 > SEGMENTS_MAX {
         return Err(elf_err("it has no loadable segments, or too many"));
@@ -261,8 +484,8 @@ fn layout(file: &[u8]) -> Result<Layout, String> {
         let at = h.vaddr - base - delta;
         let size = h.memsz.checked_add(delta).ok_or_else(|| elf_err(&format!("segment {i} is malformed")))?;
         let start = h.offset - delta;
-        let file_end = h.offset.checked_add(h.filesz).filter(|&e| e <= file.len() as u64).ok_or_else(|| elf_err(&format!("segment {i} runs past the end of the file")))?;
-        let end = at.checked_add(size).filter(|&e| e <= IMAGE_MAX).ok_or_else(|| elf_err("it is larger than 64 MiB"))?;
+        let file_end = h.offset.checked_add(h.filesz).filter(|&e| e <= file.size() as u64).ok_or_else(|| elf_err(&format!("segment {i} runs past the end of the file")))?;
+        let end = at.checked_add(size).filter(|&e| e <= IMAGE_MAX).ok_or_else(|| elf_err("it is larger than 256 MiB"))?;
         let flags = (if h.flags & PF_R != 0 { READ } else { 0 }) | (if h.flags & PF_W != 0 { WRITE } else { 0 }) | (if h.flags & PF_X != 0 { EXECUTE } else { 0 });
         if flags & WRITE != 0 && flags & EXECUTE != 0 {
             return Err(format!("refused (segment {i} is writable and executable)"));
@@ -294,10 +517,10 @@ fn to_file(headers: &[Header], vaddr: u64, len: u64) -> Option<usize> {
         .map(|h| (h.offset + vaddr - h.vaddr) as usize)
 }
 
-fn dynamic<'f>(file: &'f [u8], headers: &[Header]) -> Result<&'f [u8], String> {
+fn dynamic<'f>(file: &'f Program, headers: &[Header]) -> Result<&'f [u8], String> {
     let Some(d) = headers.iter().find(|h| h.kind == PT_DYNAMIC) else { return Ok(&[]) };
     let at = to_file(headers, d.vaddr, d.filesz).ok_or_else(|| elf_err("its dynamic section is outside the file"))?;
-    Ok(&file[at..at + d.filesz as usize])
+    file.get(at..at + d.filesz as usize).ok_or_else(|| elf_err("its dynamic section is outside the file"))
 }
 
 fn interpreter(name: &[u8]) -> Result<Interp, String> {
@@ -306,13 +529,14 @@ fn interpreter(name: &[u8]) -> Result<Interp, String> {
     if !system_library(name) {
         return Err(elf_err(&format!("its dynamic linker {name} is not in /lib or /usr/lib")));
     }
+    let at = crate::compat::loader(name);
     let found = crate::vfs::with(|fs| {
-        let id = fs.resolve(crate::vfs::ROOT, name).ok()?;
-        Some((fs.path(id), fs.read(id).ok()?))
+        let id = fs.resolve(crate::vfs::ROOT, at.as_deref().unwrap_or(name)).ok()?;
+        Some((fs.path(id), Program::whole(fs.read(id).ok()?)))
     })
     .flatten();
     let Some((real, file)) = found else {
-        return Err(elf_err(&format!("it needs the dynamic linker {name}, which is not installed")));
+        return Err(elf_err(&crate::compat::missing_loader(name).unwrap_or_else(|| format!("it needs the dynamic linker {name}, which is not installed"))));
     };
     if !system_library(&real) {
         return Err(elf_err(&format!("its dynamic linker {name} leads to {real}, outside /lib and /usr/lib")));
@@ -325,16 +549,16 @@ fn interpreter(name: &[u8]) -> Result<Interp, String> {
     if textrel(dynamic(&file, &l.headers).map_err(inside)?) {
         return Err(inside(elf_err(TEXTREL)));
     }
-    let entry = u64_at(&file, 24).wrapping_sub(l.base);
+    let entry = u64_at(file.head(), 24).wrapping_sub(l.base);
     if !entry.is_multiple_of(4) || !l.segments.iter().any(|s| s.flags & EXECUTE != 0 && s.at <= entry && entry < s.at + s.size) {
         return Err(inside(damaged(&format!("entry point {entry:#x} is not in an execute segment"))));
     }
-    Ok(Interp { segments: l.segments, image_size: l.image_size, entry, file })
+    Ok(Interp { path: real, segments: l.segments, image_size: l.image_size, entry, file: file.into_vec() })
 }
 
-fn parse_elf(file: &[u8], permissions: u32, linker: bool) -> Result<App<'_>, String> {
+fn parse_elf(file: &Program, permissions: u32, linker: bool) -> Result<App<'_>, String> {
     let Layout { headers, base, phoff, table, segments, image_size } = layout(file)?;
-    let phnum = u16_at(file, 56);
+    let phnum = u16_at(file.head(), 56);
     let phdr = match headers.iter().find(|h| h.kind == PT_PHDR) {
         Some(h) => h.vaddr.wrapping_sub(base),
         None => headers
@@ -367,6 +591,11 @@ fn parse_elf(file: &[u8], permissions: u32, linker: bool) -> Result<App<'_>, Str
             DT_FLAGS if value & DF_TEXTREL != 0 => return Err(elf_err(TEXTREL)),
             _ if dynamic_program => {}
             DT_NEEDED => return Err(elf_err("it needs shared libraries but names no dynamic linker; link it with -static-pie")),
+            // DT_REL, DT_RELRSZ and DT_RELR carry the same numbers on aarch64
+            // and x86_64 (they are generic ELF tags, not processor-specific
+            // ones), so refusing packed RELR and plain REL is the same here
+            // whatever the target; only the RELA types above follow the
+            // architecture.
             DT_REL | DT_RELRSZ => return Err(elf_err("it uses REL or RELR relocations, which are not supported")),
             DT_RELA => rela = Some(value),
             DT_RELASZ => relasz = value,
@@ -379,38 +608,65 @@ fn parse_elf(file: &[u8], permissions: u32, linker: bool) -> Result<App<'_>, Str
             return Err(elf_err("bad relocation table"));
         }
         let at = to_file(&headers, rela, relasz).ok_or_else(|| elf_err("its relocation table is outside the file"))?;
-        relocs = &file[at..at + relasz as usize];
+        relocs = file.get(at..at + relasz as usize).ok_or_else(|| elf_err("its relocation table is outside the file"))?;
         for (i, r) in relocs.as_chunks::<ELF_RELA>().0.iter().enumerate() {
             let kind = u32_at(r, 8);
-            if kind != R_AARCH64_RELATIVE && kind != R_AARCH64_NONE {
-                return Err(elf_err(&format!("relocation {i} has type {kind}; only R_AARCH64_RELATIVE is supported")));
+            if kind != REL_RELATIVE && kind != REL_NONE {
+                return Err(elf_err(&format!("relocation {i} has type {kind}; only {REL_RELATIVE_NAME} is supported")));
             }
         }
     }
-    let app = App { entry: u64_at(file, 24).wrapping_sub(base), image_size, stack_size, phdr, phnum, permissions, segments, interp, relocs, rela_base: Some(base) };
+    let permissions = if crate::jitnote::wants_jit(file, headers.iter().map(|h| (h.kind, h.offset, h.filesz))) { permissions | PERM_JIT } else { permissions };
+    let app = App { entry: u64_at(file.head(), 24).wrapping_sub(base), image_size, stack_size, phdr, phnum, permissions, segments, interp, relocs, rela_base: Some(base) };
     check_entry(&app)?;
     check_relocs(&app)?;
     Ok(app)
 }
 
-fn image_interp(file: &[u8], segments: &[Segment], phdr: u64, phnum: u16) -> Result<Option<Interp>, String> {
-    let bytes = |at: u64, len: u64| {
-        segments
-            .iter()
-            .find(|s| s.at <= at && at.checked_add(len).is_some_and(|e| e <= s.at + s.file.len() as u64))
-            .map(|s| &file[s.file.start + (at - s.at) as usize..][..len as usize])
+fn image_interp(file: &Source, segments: &[Segment], phdr: u64, phnum: u16) -> Result<Option<Interp>, String> {
+    let bytes = |at: u64, len: u64| match segments.iter().find(|s| s.at <= at && at.checked_add(len).is_some_and(|e| e <= s.at + s.file.len() as u64)) {
+        Some(s) => file.read(s.file.start + (at - s.at) as usize..s.file.start + (at - s.at + len) as usize).map(Some),
+        None => Ok(None),
     };
-    let Some(table) = bytes(phdr, phnum as u64 * PHENT) else { return Ok(None) };
-    let headers = headers(table);
+    let Some(table) = bytes(phdr, phnum as u64 * PHENT)? else { return Ok(None) };
+    let headers = headers(&table);
     let Some(i) = headers.iter().find(|h| h.kind == PT_INTERP) else { return Ok(None) };
     let base = headers.iter().find(|h| h.kind == PT_PHDR).map(|h| h.vaddr.wrapping_sub(phdr)).ok_or_else(|| damaged("it names a dynamic linker but has no PT_PHDR"))?;
-    let name = bytes(i.vaddr.wrapping_sub(base), i.filesz).ok_or_else(|| damaged("the name of its dynamic linker is outside the image"))?;
+    let name = bytes(i.vaddr.wrapping_sub(base), i.filesz)?.ok_or_else(|| damaged("the name of its dynamic linker is outside the image"))?;
     if let Some(d) = headers.iter().find(|h| h.kind == PT_DYNAMIC)
-        && bytes(d.vaddr.wrapping_sub(base), d.filesz).is_some_and(textrel)
+        && bytes(d.vaddr.wrapping_sub(base), d.filesz)?.is_some_and(|d| textrel(&d))
     {
         return Err(elf_err(TEXTREL));
     }
-    interpreter(name).map(Some)
+    interpreter(&name).map(Some)
+}
+
+enum Source<'a> {
+    Flat(&'a [u8]),
+    Sparse(&'a Program),
+}
+
+impl<'a> Source<'a> {
+    fn get(&self, r: Range<usize>) -> Result<&'a [u8], String> {
+        match *self {
+            Source::Flat(f) => f.get(r),
+            Source::Sparse(p) => p.get(r),
+        }
+        .ok_or_else(|| damaged("it could not be read"))
+    }
+
+    fn read(&self, r: Range<usize>) -> Result<Cow<'a, [u8]>, String> {
+        if let Ok(d) = self.get(r.clone()) {
+            return Ok(Cow::Borrowed(d));
+        }
+        let mut buf = Vec::new();
+        let Source::Sparse(p) = *self else { return Err(damaged("it could not be read")) };
+        if r.len() as u64 > PIECE_MAX || buf.try_reserve_exact(r.len()).is_err() {
+            return Err(damaged("it could not be read"));
+        }
+        buf.resize(r.len(), 0);
+        if p.copy(r, &mut |at, d| buf[at..at + d.len()].copy_from_slice(d)) { Ok(Cow::Owned(buf)) } else { Err(damaged("it could not be read")) }
+    }
 }
 
 fn u16_at(d: &[u8], at: usize) -> u16 {
@@ -458,19 +714,45 @@ fn tree_path(p: &str) -> bool {
     p.len() <= PATH_MAX && p.starts_with("usr/") && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255 && !c.chars().any(char::is_control))
 }
 
-pub fn tree(file: &[u8]) -> Result<Tree, String> {
-    let body = check_header(file, FILES)?;
-    if file[24..44].iter().any(|&b| b != 0) || file[68..HEADER].iter().any(|&b| b != 0) {
+fn tree_regions(head: &[u8], body: usize) -> Result<[Range<usize>; 3], String> {
+    if head[24..44].iter().any(|&b| b != 0) || head[68..HEADER].iter().any(|&b| b != 0) {
         return Err(damaged("bad header"));
     }
-    let manifest_len = u32_at(file, 48) as u64;
+    let manifest_len = u32_at(head, 48) as u64;
     if manifest_len > MANIFEST_MAX {
         return Err(damaged("the manifest is over 128 KiB"));
     }
-    let manifest = region(body, u32_at(file, 44) as u64, manifest_len, 1, "manifest")?;
-    let list = region(body, u32_at(file, 52) as u64, u32_at(file, 56) as u64, 1, "file list")?;
-    let data = region(body, u32_at(file, 60) as u64, u32_at(file, 64) as u64, 1, "file data")?;
-    let text = core::str::from_utf8(&file[manifest]).map_err(|_| damaged("the manifest is not UTF-8"))?;
+    let manifest = region(body, u32_at(head, 44) as u64, manifest_len, 1, "manifest")?;
+    let list = region(body, u32_at(head, 52) as u64, u32_at(head, 56) as u64, 1, "file list")?;
+    let data = region(body, u32_at(head, 60) as u64, u32_at(head, 64) as u64, 1, "file data")?;
+    Ok([manifest, list, data])
+}
+
+pub fn tree(file: &[u8]) -> Result<Tree, String> {
+    let body = check_header(file, FILES)?;
+    let [manifest, list, data] = tree_regions(file, body)?;
+    tree_from(&file[manifest], &file[list], data)
+}
+
+pub fn tree_at(len: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Result<Tree, String> {
+    let mut head = [0u8; HEADER];
+    if len < (HEADER + HASH) as u64 || !read(0, &mut head) {
+        return Err(damaged(&format!("truncated: only {len} bytes")));
+    }
+    let body = check_head(&head, len, FILES)?;
+    let [manifest, list, data] = tree_regions(&head, body)?;
+    let mut fetch = |r: &Range<usize>| {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(r.len()).map_err(|_| damaged("the file list does not fit in memory"))?;
+        buf.resize(r.len(), 0);
+        if r.is_empty() || read(r.start as u64, &mut buf) { Ok(buf) } else { Err(damaged("it could not be read")) }
+    };
+    let (manifest, list) = (fetch(&manifest)?, fetch(&list)?);
+    tree_from(&manifest, &list, data)
+}
+
+fn tree_from(manifest: &[u8], list: &[u8], data: Range<usize>) -> Result<Tree, String> {
+    let text = core::str::from_utf8(manifest).map_err(|_| damaged("the manifest is not UTF-8"))?;
     let (mut name, mut version, mut kind, mut depends) = (None, None, None, None);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
@@ -494,7 +776,7 @@ pub fn tree(file: &[u8]) -> Result<Tree, String> {
         return Err(damaged("the manifest needs kind = files"));
     }
     let depends: Vec<String> = depends.unwrap_or_default().split(',').map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect();
-    let list = core::str::from_utf8(&file[list]).map_err(|_| damaged("the file list is not UTF-8"))?;
+    let list = core::str::from_utf8(list).map_err(|_| damaged("the file list is not UTF-8"))?;
     let mut entries: Vec<Entry> = Vec::new();
     let mut at = data.start;
     for line in list.lines() {
@@ -532,9 +814,27 @@ pub fn tree(file: &[u8]) -> Result<Tree, String> {
 
 pub fn parse(file: &[u8]) -> Result<App<'_>, String> {
     let body = check_header(file, VERSION)?;
+    build(Source::Flat(file), body)
+}
+
+pub fn parse_program(file: &Program) -> Result<App<'_>, String> {
+    if let Some(flat) = file.flat() {
+        return parse(flat);
+    }
+    let src = Source::Sparse(file);
+    let body = check_head(src.get(0..HEADER)?, file.size() as u64, VERSION)?;
+    let [sum, _] = file.sums().ok_or_else(|| damaged("it could not be read"))?;
+    if sum != *src.get(body..file.size())? {
+        return Err(damaged("hash does not match"));
+    }
+    build(src, body)
+}
+
+fn build(src: Source<'_>, body: usize) -> Result<App<'_>, String> {
+    let file = src.get(0..HEADER)?;
     let image_size = u64_at(file, 32);
     if image_size == 0 || image_size > IMAGE_MAX || !image_size.is_multiple_of(PAGE) {
-        return Err(damaged(&format!("image size {image_size:#x} is not a page multiple up to 64 MiB")));
+        return Err(damaged(&format!("image size {image_size:#x} is not a page multiple up to 256 MiB")));
     }
     let stack_size = u32_at(file, 40) as u64;
     if !(STACK_MIN..=STACK_MAX).contains(&stack_size) || !stack_size.is_multiple_of(PAGE) {
@@ -545,7 +845,7 @@ pub fn parse(file: &[u8]) -> Result<App<'_>, String> {
         return Err(damaged("the manifest is over 128 KiB"));
     }
     let manifest_at = region(body, u32_at(file, 44) as u64, manifest_len, 1, "manifest")?;
-    manifest(&file[manifest_at.clone()])?;
+    manifest(src.get(manifest_at.clone())?)?;
     let count = u32_at(file, 56) as u64;
     if count == 0 || count > SEGMENTS_MAX {
         return Err(damaged(&format!("{count} segments, expected 1 to {SEGMENTS_MAX}")));
@@ -565,8 +865,8 @@ pub fn parse(file: &[u8]) -> Result<App<'_>, String> {
     if phdr >= image_size || phdr.checked_add(phnum as u64 * PHENT).is_none_or(|end| end > image_size) {
         return Err(damaged(&format!("program header {phdr:#x} is outside the image")));
     }
-    let segments = segments(&file[table], body, image_size)?;
-    let interp = image_interp(file, &segments, phdr, phnum)?;
+    let segments = segments(src.get(table)?, body, image_size)?;
+    let interp = image_interp(&src, &segments, phdr, phnum)?;
     if interp.is_some() && !relocs.is_empty() {
         return Err(damaged("a program with a dynamic linker carries relocations for the kernel"));
     }
@@ -576,10 +876,10 @@ pub fn parse(file: &[u8]) -> Result<App<'_>, String> {
         stack_size,
         phdr,
         phnum,
-        permissions: permission_bits(&file[manifest_at])?,
+        permissions: permission_bits(src.get(manifest_at)?)?,
         segments,
         interp,
-        relocs: &file[relocs],
+        relocs: src.get(relocs)?,
         rela_base: None,
     };
     check_entry(&app)?;
@@ -672,6 +972,17 @@ fn check_header(file: &[u8], want: u16) -> Result<usize, String> {
     if file.len() < HEADER + HASH {
         return Err(damaged(&format!("truncated: only {} bytes", file.len())));
     }
+    let body = check_head(file, file.len() as u64, want)?;
+    if sha512::digest(&file[..body]) != file[body..] {
+        return Err(damaged("hash does not match"));
+    }
+    Ok(body)
+}
+
+fn check_head(file: &[u8], len: u64, want: u16) -> Result<usize, String> {
+    if &file[..MAGIC.len()] != MAGIC {
+        return Err("not a Bramble app".into());
+    }
     let version = u16_at(file, 8);
     if version == FILES && want == VERSION {
         return Err(String::from("a package of files for pkg to install, not an app"));
@@ -687,17 +998,13 @@ fn check_header(file: &[u8], want: u16) -> Result<usize, String> {
         return Err(damaged("bad header"));
     }
     let size = u64_at(file, 16);
-    if size > file.len() as u64 {
-        return Err(damaged(&format!("truncated: {} of {size} bytes", file.len())));
+    if size > len {
+        return Err(damaged(&format!("truncated: {len} of {size} bytes")));
     }
-    if size < file.len() as u64 {
-        return Err(damaged(&format!("{} bytes, the header says {size}", file.len())));
+    if size < len {
+        return Err(damaged(&format!("{len} bytes, the header says {size}")));
     }
-    let body = file.len() - HASH;
-    if sha512::digest(&file[..body]) != file[body..] {
-        return Err(damaged("hash does not match"));
-    }
-    Ok(body)
+    usize::try_from(len - HASH as u64).map_err(|_| damaged("too big"))
 }
 
 fn manifest(text: &[u8]) -> Result<(), String> {
@@ -752,6 +1059,7 @@ fn permission_bits(text: &[u8]) -> Result<u32, String> {
                     "window" => PERM_WINDOW,
                     "accounts" => PERM_ACCOUNTS,
                     "shell" => PERM_SHELL,
+                    "jit" => PERM_JIT,
                     _ => 0,
                 };
             }
@@ -800,7 +1108,13 @@ fn executable(app: &App, at: u64) -> Option<bool> {
 }
 
 fn check_entry(app: &App) -> Result<(), String> {
-    if app.entry.is_multiple_of(4) && executable(app, app.entry) == Some(true) {
+    // The arm64 build requires an instruction-aligned entry because an arm64
+    // branch cannot land elsewhere. x86 has no such rule - a jump has no
+    // alignment requirement and a hand-written or oddly linked Intel program
+    // can start at any byte - so the Intel build asks only the question that
+    // matters, whether the entry is in a segment the program may execute.
+    let aligned = cfg!(feature = "wyse") || app.entry.is_multiple_of(4);
+    if aligned && executable(app, app.entry) == Some(true) {
         Ok(())
     } else {
         Err(damaged(&format!("entry point {:#x} is not in an execute segment", app.entry)))

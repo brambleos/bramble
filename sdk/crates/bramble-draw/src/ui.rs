@@ -38,7 +38,7 @@ pub fn bezel(s: &mut Surface, m: &M, r: Rect, primary: bool, pressed: bool) {
         s.rounded(r, rad, fill);
         s.rounded_border(r, rad, 1.0, t.button_border);
         if t.dark {
-            s.fill(Rect::new(r.x + rad as i32, r.y, r.w - 2 * rad as i32, 1), rgba(255, 255, 255, 34));
+            s.blend_fill(Rect::new(r.x + rad as i32, r.y, r.w - 2 * rad as i32, 1), rgba(255, 255, 255, 34));
         }
     }
 }
@@ -52,9 +52,10 @@ pub fn button_state(s: &mut Surface, m: &M, r: Rect, text: &str, primary: bool, 
     bezel(s, m, r, primary && enabled, pressed && enabled);
     let clip = s.bounds();
     let (asc, desc) = font::metrics(Face::Regular, m.font);
-    let tw = font::measure(Face::Regular, m.font, text);
+    let text = ellipsize(Face::Regular, m.font, text, r.w - m.p(12.0));
+    let tw = font::measure(Face::Regular, m.font, &text);
     let ink = if primary && enabled { rgb(255, 255, 255) } else if enabled { theme::get().text } else { theme::get().faint };
-    font::draw(s, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, text, ink, clip);
+    font::draw(s, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, &text, ink, clip);
 }
 
 pub fn focus_ring(s: &mut Surface, m: &M, r: Rect, radius: f32) {
@@ -87,7 +88,8 @@ pub fn popup(s: &mut Surface, m: &M, r: Rect, text: &str, enabled: bool) {
     s.rounded(tip, m.f(4.0), if enabled { theme::accent() } else { t.faint });
     double_chevron(s, m, (tip.x + tip.w / 2) as f32, (tip.y + tip.h / 2) as f32, m.f(9.0), rgb(255, 255, 255));
     let inner = Rect::new(r.x + m.p(9.0), r.y, tip.x - r.x - m.p(12.0), r.h);
-    font::draw(s, inner.x as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, text, if enabled { t.text } else { t.faint }, inner.intersect(&clip));
+    let text = ellipsize(Face::Regular, m.font, text, inner.w);
+    font::draw(s, inner.x as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, &text, if enabled { t.text } else { t.faint }, inner.intersect(&clip));
 }
 
 pub fn popup_inline(s: &mut Surface, m: &M, right: i32, cy: i32, text: &str) -> Rect {
@@ -112,7 +114,7 @@ pub fn text_field(s: &mut Surface, m: &M, r: Rect, text: &str, placeholder: &str
     s.rounded(r, rad, t.field);
     s.rounded_border(r, rad, 1.0, t.button_border);
     if !t.dark {
-        s.fill(Rect::new(r.x + rad as i32, r.y, r.w - 2 * rad as i32, 1), rgba(0, 0, 0, 22));
+        s.blend_fill(Rect::new(r.x + rad as i32, r.y, r.w - 2 * rad as i32, 1), rgba(0, 0, 0, 22));
     }
     let (asc, desc) = font::metrics(Face::Regular, m.font);
     let base = r.y + (r.h + asc - desc) / 2;
@@ -120,6 +122,7 @@ pub fn text_field(s: &mut Surface, m: &M, r: Rect, text: &str, placeholder: &str
     let mut x = inner.x as f32;
     if text.is_empty() {
         font::draw(s, x, base, Face::Regular, m.font, placeholder, t.faint, inner);
+        x -= m.f(2.0);
     } else if secret {
         let step = m.f(8.0);
         let cy = (r.y + r.h / 2) as f32;
@@ -128,6 +131,10 @@ pub fn text_field(s: &mut Surface, m: &M, r: Rect, text: &str, placeholder: &str
             x += step;
         }
     } else {
+        let over = font::measure(Face::Regular, m.font, text) + m.p(3.0) - inner.w;
+        if focused && over > 0 {
+            x -= over as f32;
+        }
         x = font::draw(s, x, base, Face::Regular, m.font, text, t.text, inner);
     }
     if focused {
@@ -137,10 +144,18 @@ pub fn text_field(s: &mut Surface, m: &M, r: Rect, text: &str, placeholder: &str
 }
 
 pub fn magnifier(s: &mut Surface, m: &M, cx: f32, cy: f32, size: f32, color: u32) {
-    let r = size * 0.34;
-    let (x, y) = (cx - size * 0.1, cy - size * 0.1);
-    s.rounded_border(Rect::new(crate::round(x - r), crate::round(y - r), crate::round(2.0 * r), crate::round(2.0 * r)), r, m.f(1.4).max(1.0), color);
-    s.line(x + r * 0.72, y + r * 0.72, x + r * 1.75, y + r * 1.75, m.f(1.7), color);
+    search_glass(s, cx - size * 0.1, cy - size * 0.1, size * 0.34, m.f(1.4), color);
+}
+
+pub fn search_glass(s: &mut Surface, cx: f32, cy: f32, r: f32, width: f32, color: u32) {
+    let d = crate::round(2.0 * r).max(3);
+    let ring = Rect::new(crate::round(cx - d as f32 / 2.0), crate::round(cy - d as f32 / 2.0), d, d);
+    let lw = crate::snap_width(width) as f32;
+    let r = d as f32 / 2.0;
+    let (x, y) = (ring.x as f32 + r, ring.y as f32 + r);
+    s.rounded_border(ring, r, lw, color);
+    let k = (r - lw / 2.0) * core::f32::consts::FRAC_1_SQRT_2;
+    s.line(x + k, y + k, x + r * 1.68, y + r * 1.68, lw + 0.35, color);
 }
 
 pub fn search_field(s: &mut Surface, m: &M, r: Rect, text: &str, focused: bool) -> Option<Rect> {
@@ -160,9 +175,11 @@ pub fn search_field(s: &mut Surface, m: &M, r: Rect, text: &str, focused: bool) 
     let clear = (!text.is_empty()).then(|| Rect::new(r.right() - m.p(21.0), r.y + (r.h - m.p(15.0)) / 2, m.p(15.0), m.p(15.0)));
     let right = clear.map_or(r.right() - m.p(6.0), |c| c.x - m.p(4.0));
     let inner = Rect::new(r.x + m.p(25.0), r.y, right - r.x - m.p(25.0), r.h).intersect(&s.bounds());
-    let end = font::draw(s, inner.x as f32, base, Face::Regular, m.font, if text.is_empty() { "Search" } else { text }, if text.is_empty() { t.faint } else { t.text }, inner);
+    let over = if focused { font::measure(Face::Regular, m.font, text) + m.p(3.0) - inner.w } else { 0 };
+    let start = inner.x as f32 - over.max(0) as f32;
+    let end = font::draw(s, start, base, Face::Regular, m.font, if text.is_empty() { "Search" } else { text }, if text.is_empty() { t.dim } else { t.text }, inner);
     if focused {
-        let at = if text.is_empty() { inner.x } else { end as i32 + m.p(1.0) };
+        let at = if text.is_empty() { inner.x - m.p(2.0) } else { end as i32 + m.p(1.0) };
         s.fill(Rect::new(at, r.y + m.p(4.0), m.p(1.0).max(1), r.h - m.p(8.0)), t.text);
     }
     if let Some(c) = clear {
@@ -225,7 +242,7 @@ pub fn mac(m: [u8; 6]) -> String {
 }
 
 pub fn ellipsize(face: Face, size: f32, text: &str, width: i32) -> String {
-    if font::measure(face, size, text) <= width {
+    if text.is_empty() || font::measure(face, size, text) <= width {
         return text.to_string();
     }
     let mut t: String = text.to_string();
@@ -345,6 +362,7 @@ pub fn toggle(s: &mut Surface, m: &M, r: Rect, on: bool, enabled: bool) {
 }
 
 pub fn slider_track(m: &M, r: Rect, left: i32) -> Rect {
+    let left = left.max(r.x + r.w * 2 / 5);
     let w = (r.right() - m.p(22.0) - left).max(m.p(60.0));
     Rect::new(r.right() - m.p(22.0) - w, r.y + r.h / 2 - m.p(2.0), w, m.p(4.0).max(2))
 }
@@ -371,6 +389,31 @@ pub fn slider(s: &mut Surface, m: &M, track: Rect, value: f32, ends: Option<(&st
     }
 }
 
+pub fn scroller(s: &mut Surface, m: &M, area: Rect, view: i32, content: i32, offset: i32, alpha: u32) {
+    let max = content - view;
+    if max <= 0 || alpha == 0 || area.h < m.p(20.0) {
+        return;
+    }
+    let inset = m.p(3.0);
+    let track = area.h - 2 * inset;
+    let len = (track * view / content.max(1)).max(m.p(28.0)).min(track);
+    let pos = area.y + inset + (track - len) * offset.clamp(0, max) / max;
+    let w = m.p(7.0);
+    let r = Rect::new(area.right() - inset - w, pos, w, len);
+    let a = alpha.min(255);
+    let dark = theme::get().dark;
+    s.rounded(r, w as f32 / 2.0, crate::with_alpha(if dark { rgba(255, 255, 255, 110) } else { rgba(0, 0, 0, 115) }, a));
+    s.rounded_border(r, w as f32 / 2.0, 1.0, crate::with_alpha(if dark { rgba(0, 0, 0, 70) } else { rgba(255, 255, 255, 120) }, a));
+}
+
+pub fn scroller_alpha(idle_ms: u64) -> u32 {
+    match idle_ms {
+        0..=800 => 255,
+        801..=1100 => (255 * (1100 - idle_ms) / 300) as u32,
+        _ => 0,
+    }
+}
+
 pub fn slider_value(track: Rect, x: i32) -> f32 {
     ((x - track.x) as f32 / track.w.max(1) as f32).clamp(0.0, 1.0)
 }
@@ -394,8 +437,9 @@ pub fn segmented(s: &mut Surface, m: &M, r: Rect, labels: &[&str], selected: usi
         } else if i > 0 && i - 1 != selected {
             s.fill(Rect::new(seg.x, seg.y + m.p(5.0), 1, seg.h - m.p(10.0)), t.divider);
         }
-        let tw = font::measure(Face::Regular, size, l);
-        font::draw(s, (seg.x + (seg.w - tw) / 2) as f32, seg.y + (seg.h + asc - desc) / 2, Face::Regular, size, l, theme::get().text, clip);
+        let l = ellipsize(Face::Regular, size, l, seg.w - m.p(8.0));
+        let tw = font::measure(Face::Regular, size, &l);
+        font::draw(s, (seg.x + (seg.w - tw) / 2) as f32, seg.y + (seg.h + asc - desc) / 2, Face::Regular, size, &l, theme::get().text, clip);
         out.push(seg);
     }
     out

@@ -7,6 +7,7 @@ zlib_version=1.4
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 script=$dir/build.sh
 
 work=$(bramble_abs "$1")
@@ -46,13 +47,13 @@ make mandoc >make.log 2>&1 || { tail -30 make.log; exit 1; }
 ln -sf mandoc makewhatis
 
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 cat > configure.local <<EOF
 CC="$CC"
 AR="$AR"
-CFLAGS="-O2 -I$libz/include"
-LDFLAGS="-static -Wl,--strip-all -L$libz/lib"
+CFLAGS="${PORT_TUNE:+$PORT_TUNE }-O2 -I$libz/include"
+LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$libz/lib")"
 STATIC=-static
 OSENUM=MANDOC_OS_OTHER
 OSNAME=Bramble
@@ -104,7 +105,7 @@ HAVE_WCHAR=1
 EOF
 ./configure >configure.log 2>&1 || { tail -20 configure.log; exit 1; }
 make mandoc >make.log 2>&1 || { tail -30 make.log; exit 1; }
-file "$bin" | grep -q "ARM aarch64" || { echo "!! mandoc is not an aarch64 binary" >&2; exit 1; }
+file "$bin" | grep -q "$PORT_FILE_ARCH" || { echo "!! mandoc is not an $PORT_ARCH binary" >&2; exit 1; }
 
 for p in $pages; do
     bramble_man "$work" "$src/$p"

@@ -1,21 +1,25 @@
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::shelf::Shelf;
 use super::ui::Key;
-use super::{Kind, M, art, prefs};
+use super::{Kind, M, art, prefs, veil};
 use crate::app;
 use crate::gfx::font::{self, Face};
 use crate::gfx::{Rect, Surface, rgba};
+use crate::sync::SpinLock;
 use crate::vfs;
 
 const WHITE: u32 = 0xFFFF_FFFF;
-const BUILTIN: [(&str, Kind, Option<&str>); 1] = [
-    ("Disk Utility", Kind::Disks, Some("Utilities")),
-];
 const FOLDER_COLS: usize = 4;
 const FOLDER_ROWS: usize = 3;
 const NAME_MAX: usize = 32;
+const OPEN_US: f32 = 250_000.0;
+const CLOSE_US: f32 = 200_000.0;
+const ZOOM: f32 = 0.1;
+const DIM: u8 = 70;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Launch {
@@ -35,15 +39,17 @@ pub struct Installed {
     pub window: bool,
     pub hidden: bool,
     pub group: Option<String>,
+    pub stamp: (u64, u64, u64),
 }
 
 struct Item {
     name: String,
     lower: String,
     launch: Launch,
-    icon: Surface,
-    mini: Surface,
+    icon: Arc<Surface>,
+    mini: Arc<Surface>,
     group: Option<String>,
+    own: bool,
 }
 
 struct Folder {
@@ -81,6 +87,38 @@ enum Src {
 struct Drag {
     src: Src,
     target: Target,
+    home: Option<(String, usize, usize)>,
+}
+
+struct Fold {
+    blurred: Surface,
+    panel: Surface,
+    at: Rect,
+    from: Rect,
+    opening: bool,
+    start: u64,
+    start_pos: f32,
+    pos: f32,
+    shown: f32,
+    made_us: u64,
+    frames: Vec<u32>,
+}
+
+struct Show {
+    opening: bool,
+    start: u64,
+    from: f32,
+    pos: f32,
+    shown: f32,
+    frames: Vec<u32>,
+    done: bool,
+    under: Under,
+}
+
+enum Under {
+    Live,
+    Desk,
+    Cover(Surface),
 }
 
 struct Open {
@@ -99,8 +137,9 @@ struct Open {
 }
 
 pub struct Launchpad {
-    pub surface: Surface,
-    backdrop: Surface,
+    grid: Surface,
+    still: Surface,
+    backdrop: Arc<Surface>,
     items: Vec<Item>,
     entries: Vec<Entry>,
     query: String,
@@ -117,10 +156,50 @@ pub struct Launchpad {
     folder: Option<Open>,
     drag: Option<Drag>,
     drag_start: Option<(Surface, i32, i32)>,
+    fold: Option<Fold>,
+    frost_spare: Surface,
+    damage: Option<Rect>,
+    show: Show,
+    spans: Vec<(i32, i32)>,
+    serial: u64,
+    stocked: Option<(usize, usize)>,
+    spec: String,
+    size: (i32, i32),
+    pub whole: bool,
+    faded: bool,
 }
 
-fn peek(path: &str) -> Option<Installed> {
-    let head = app::manifest_head(path)?;
+struct Head {
+    path: String,
+    stamp: (u64, u64, u64),
+    head: Option<Arc<Vec<u8>>>,
+}
+
+static HEADS: SpinLock<Vec<Head>> = SpinLock::new(Vec::new());
+
+fn stamp(path: &str) -> Option<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok().filter(|m| !m.is_dir())?;
+    Some(((m.mtime().max(0) as u64) * 1_000_000_000 + m.mtime_nsec().max(0) as u64, m.len(), m.ino()))
+}
+
+pub fn head(path: &str) -> Option<Arc<Vec<u8>>> {
+    head_at(path, stamp(path)?)
+}
+
+fn head_at(path: &str, stamp: (u64, u64, u64)) -> Option<Arc<Vec<u8>>> {
+    if let Some(h) = HEADS.lock().iter().find(|h| h.path == path && h.stamp == stamp) {
+        return h.head.clone();
+    }
+    let head = app::manifest_head(path).map(Arc::new);
+    let mut heads = HEADS.lock();
+    heads.retain(|h| h.path != path);
+    heads.push(Head { path: String::from(path), stamp, head: head.clone() });
+    head
+}
+
+fn peek(path: &str, stamp: (u64, u64, u64)) -> Option<Installed> {
+    let head = head_at(path, stamp)?;
     let perms = app::manifest_value(&head, "permissions").unwrap_or_default();
     Some(Installed {
         title: app::display_name(&head, path),
@@ -128,35 +207,61 @@ fn peek(path: &str) -> Option<Installed> {
         window: perms.split(',').any(|p| p.trim() == "window"),
         hidden: app::manifest_value(&head, "launchpad").is_some_and(|v| v == "no"),
         group: app::manifest_value(&head, "group").filter(|g| app::group_name(g)),
+        stamp,
     })
 }
 
-pub fn apps(home: Option<&str>) -> Vec<Installed> {
+pub fn folders(home: Option<&str>) -> Vec<String> {
     let mut dirs: Vec<String> = alloc::vec![String::from("/System/Applications"), String::from("/Applications"), String::from(vfs::PACKAGES)];
     if let Some(h) = home {
         dirs.push(format!("{}/Applications", h.trim_end_matches('/')));
     }
+    dirs
+}
+
+pub fn apps(home: Option<&str>) -> Vec<Installed> {
     let mut found: Vec<Installed> = Vec::new();
-    for dir in dirs {
+    let mut seen: Vec<String> = Vec::new();
+    for dir in folders(home) {
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .map(|d| d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| !t.is_dir())).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".app")).collect())
             .unwrap_or_default();
         names.sort();
         for name in names {
             let path = format!("{}/{}", dir.trim_end_matches('/'), name);
-            let Some(a) = peek(&path) else { continue };
+            let Some(a) = stamp(&path).and_then(|st| peek(&path, st)) else { continue };
+            seen.push(path);
             if found.iter().any(|f| f.title == a.title) {
                 continue;
             }
             found.push(a);
         }
     }
+    HEADS.lock().retain(|h| seen.contains(&h.path));
     found.sort_by_key(|f| f.title.to_lowercase());
     found
 }
 
 pub fn installed(home: Option<&str>) -> Vec<(String, String, bool)> {
     apps(home).into_iter().map(|a| (a.title, a.path, a.window)).collect()
+}
+
+pub fn sizes(m: &M) -> (i32, i32) {
+    let icon = m.p(76.0);
+    let inner = icon - 2 * (icon / 12);
+    (icon, (inner - 2 * (inner * 14 / 100) - 2 * (inner * 5 / 100)) / 3)
+}
+
+pub fn backdrop(soft: &bramble_draw::art::Soft, w: i32, h: i32) -> Surface {
+    let mut b = Surface::new(w, h, 0xFF00_0000);
+    let bands = super::bands(&[b.bounds()], crate::pool::online());
+    let out = super::Shared(&mut b as *mut Surface as *const Surface);
+    crate::pool::parallel(bands.len(), &|i| {
+        let s = unsafe { &mut *(out.get() as *mut Surface) };
+        soft.paint(s, 0, 0, bands[i], bramble_draw::art::FROSTED);
+        s.blend_fill(bands[i], rgba(0, 0, 0, DIM));
+    });
+    b
 }
 
 fn copy(s: &Surface) -> Surface {
@@ -181,38 +286,13 @@ fn fit(name: &str, size: f32, width: i32) -> String {
 }
 
 impl Launchpad {
-    pub fn new(m: &M, w: i32, h: i32, frosted: &Surface, home: Option<&str>) -> Self {
-        let icon = m.p(76.0);
-        let inner = icon - 2 * (icon / 12);
-        let mini = (inner - 2 * (inner * 14 / 100) - 2 * (inner * 5 / 100)) / 3;
-        let mut items: Vec<Item> = BUILTIN
-            .iter()
-            .map(|&(name, k, group)| {
-                let icon = match k {
-                    Kind::Disks => art::disks_icon(icon),
-                    _ => art::settings_icon(icon),
-                };
-                let mini = art::scale(&icon, mini, mini);
-                Item { name: name.to_string(), lower: name.to_lowercase(), launch: Launch::Builtin(k), icon, mini, group: group.map(String::from) }
-            })
-            .collect();
-        let mut hidden = 0;
-        for a in apps(home) {
-            if a.hidden {
-                hidden += 1;
-                continue;
-            }
-            let icon = art::app_icon_for(icon, &a.path, &a.title);
-            let mini = art::scale(&icon, mini, mini);
-            items.push(Item { lower: a.title.to_lowercase(), name: a.title, launch: Launch::App { path: a.path, window: a.window }, icon, mini, group: a.group });
-        }
-        let mut backdrop = Surface::new(w, h, 0xFF00_0000);
-        backdrop.copy_from(frosted, 0, 0, backdrop.bounds());
-        backdrop.blend_fill(backdrop.bounds(), rgba(0, 0, 0, 70));
+    pub fn new(m: &M, backdrop: Arc<Surface>, shelf: Option<&Shelf>) -> Self {
+        let (w, h) = (backdrop.w, backdrop.h);
         let mut l = Self {
-            surface: Surface::new(w, h, 0),
+            grid: Surface::new(w, h, 0),
+            still: Surface::new(w, h, 0xFF00_0000),
             backdrop,
-            items,
+            items: Vec::new(),
             entries: Vec::new(),
             query: String::new(),
             shown: Vec::new(),
@@ -224,26 +304,122 @@ impl Launchpad {
             hover: None,
             pressed: None,
             press_at: (0, 0),
-            icon,
+            icon: sizes(m).0,
             folder: None,
             drag: None,
             drag_start: None,
+            fold: None,
+            frost_spare: Surface::new(1, 1, 0),
+            damage: None,
+            show: Show { opening: false, start: 0, from: 0.0, pos: 0.0, shown: 0.0, frames: Vec::new(), done: true, under: Under::Live },
+            spans: Vec::new(),
+            serial: 0,
+            stocked: None,
+            spec: String::new(),
+            size: (w, h),
+            whole: false,
+            faded: false,
         };
-        l.entries = l.layout(&prefs::get().launchpad);
-        for i in 0..l.entries.len() {
-            l.refresh_folder(i);
-        }
-        l.filter();
-        l.draw(m);
-        let icons = l.items.iter().filter(|i| matches!(&i.launch, Launch::App { path, .. } if art::has_app_icon(path))).count();
-        let folders = l.entries.iter().filter(|e| matches!(e, Entry::Folder(_))).count();
-        crate::println!(
-            "launchpad: {} apps, {} installed, {icons} with their own icons, {folders} folders, {hidden} hidden",
-            l.items.len(),
-            l.items.len() - BUILTIN.len()
-        );
-        l.log_tiles(m);
+        l.stock(m, shelf);
+        l.spans = veil::spans(&l.grid);
         l
+    }
+
+    fn stock(&mut self, m: &M, shelf: Option<&Shelf>) {
+        self.items = shelf
+            .map(|s| s.cards.iter().map(|c| Item { name: c.name.clone(), lower: c.name.to_lowercase(), launch: c.launch.clone(), icon: c.icon.clone(), mini: c.mini.clone(), group: c.group.clone(), own: c.own }).collect())
+            .unwrap_or_default();
+        self.serial = shelf.map_or(0, |s| s.serial);
+        self.stocked = shelf.map(|s| (s.builtin, s.hidden));
+        self.spec = prefs::get().launchpad;
+        self.entries = self.layout(&self.spec);
+        for i in 0..self.entries.len() {
+            self.refresh_folder(i);
+        }
+        self.filter();
+        self.draw(m);
+    }
+
+    fn log_open(&self, m: &M) {
+        let Some((builtin, hidden)) = self.stocked else { return };
+        let icons = self.items.iter().filter(|i| i.own).count();
+        let folders = self.entries.iter().filter(|e| matches!(e, Entry::Folder(_))).count();
+        crate::println!("launchpad: {} apps, {} installed, {icons} with their own icons, {folders} folders, {hidden} hidden", self.items.len(), self.items.len() - builtin);
+        self.log_tiles(m);
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub fn stocked(&self) -> bool {
+        self.stocked.is_some()
+    }
+
+    pub fn fits(&self, m: &M, serial: u64, w: i32, h: i32) -> bool {
+        self.icon == sizes(m).0 && self.size == (w, h) && self.serial == serial && self.stocked.is_some() && self.spec == prefs::get().launchpad
+    }
+
+    pub fn restock(&mut self, m: &M, shelf: &Shelf) -> bool {
+        if self.folder.is_some() || self.fold.is_some() || self.drag.is_some() || self.pressed.is_some() {
+            return false;
+        }
+        self.hover = None;
+        self.stock(m, Some(shelf));
+        if self.show.opening {
+            self.log_open(m);
+        } else {
+            self.spans = veil::spans(&self.grid);
+        }
+        true
+    }
+
+    fn fresh(&self) -> bool {
+        self.query.is_empty() && self.page == 0 && self.sel == 0 && self.hover.is_none() && self.pressed.is_none() && self.folder.is_none() && self.fold.is_none() && self.drag.is_none() && self.drag_start.is_none()
+    }
+
+    pub fn shed(&mut self) {
+        self.still = Surface::new(1, 1, 0xFF00_0000);
+        self.frost_spare = Surface::new(1, 1, 0);
+    }
+
+    pub fn reset(&mut self, m: &M) {
+        if self.fresh() {
+            return;
+        }
+        self.query.clear();
+        self.hover = None;
+        self.pressed = None;
+        self.folder = None;
+        self.drop_fold();
+        self.drag = None;
+        self.drag_start = None;
+        self.filter();
+        self.draw(m);
+        self.spans = veil::spans(&self.grid);
+    }
+
+    pub fn open(&mut self, m: &M, backdrop: Arc<Surface>, level: f32, desk: Option<&Surface>) {
+        self.backdrop = backdrop;
+        self.reset(m);
+        if self.spans.is_empty() {
+            self.spans = veil::spans(&self.grid);
+        }
+        let level = level.clamp(0.0, 1.0);
+        let from = 1.0 - (1.0 - level).cbrt();
+        let under = match desk.filter(|d| level <= 0.0 && (d.w, d.h) == self.size) {
+            Some(d) => {
+                if (self.still.w, self.still.h) != (d.w, d.h) {
+                    self.still = Surface::new(d.w, d.h, 0);
+                }
+                self.still.copy_from(d, 0, 0, d.bounds());
+                Under::Desk
+            }
+            None => Under::Live,
+        };
+        self.show = Show { opening: true, start: 0, from, pos: from, shown: level, frames: Vec::new(), done: false, under };
+        self.damage = Some(self.grid.bounds());
+        self.log_open(m);
     }
 
     fn log_tiles(&self, m: &M) {
@@ -292,7 +468,7 @@ impl Launchpad {
         entries
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         let spec: Vec<String> = self
             .entries
             .iter()
@@ -305,6 +481,7 @@ impl Launchpad {
             })
             .collect();
         let spec = spec.join(";");
+        self.spec.clone_from(&spec);
         prefs::update(|p| p.launchpad = spec);
     }
 
@@ -326,6 +503,11 @@ impl Launchpad {
         if let Some(Entry::Folder(f)) = self.entries.get_mut(e) {
             f.icon = s;
         }
+    }
+
+    pub fn erase(&mut self, all: bool) {
+        super::spotlight::erase(&mut self.query, all);
+        self.filter();
     }
 
     fn filter(&mut self) {
@@ -362,7 +544,7 @@ impl Launchpad {
     }
 
     fn grid(&self, m: &M) -> (Rect, i32, i32, i32, i32) {
-        let b = self.surface.bounds();
+        let b = self.grid.bounds();
         let top = m.p(110.0);
         let bottom = m.p(120.0);
         let cw = m.p(150.0);
@@ -409,21 +591,24 @@ impl Launchpad {
     }
 
     pub fn draw(&mut self, m: &M) {
+        if self.folder.is_some() && self.fold.is_some() {
+            self.draw_panel(m);
+            return;
+        }
         let (area, cols, _, cw, ch) = self.grid(m);
         let per = self.per_page(m);
         self.pages = self.shown.len().div_ceil(per).max(1);
         self.page = self.page.min(self.pages - 1);
-        let b = self.surface.bounds();
-        let mut s = core::mem::replace(&mut self.surface, Surface::new(0, 0, 0));
-        s.copy_from(&self.backdrop, 0, 0, b);
+        let b = self.grid.bounds();
+        let mut s = core::mem::replace(&mut self.grid, Surface::new(0, 0, 0));
+        s.fill(b, 0);
         let fw = m.p(240.0);
         let fh = m.p(30.0);
         let field = Rect::new((b.w - fw) / 2, m.p(44.0), fw, fh);
         s.rounded(field, fh as f32 / 2.0, rgba(255, 255, 255, 46));
         s.rounded_border(field, fh as f32 / 2.0, 1.0, rgba(255, 255, 255, 70));
         let (cx, cy, r) = (field.x as f32 + m.f(16.0), field.y as f32 + fh as f32 / 2.0 - m.f(1.0), m.f(5.5));
-        s.rounded_border(Rect::new((cx - r) as i32, (cy - r) as i32, (2.0 * r) as i32, (2.0 * r) as i32), r, m.f(1.6), rgba(255, 255, 255, 200));
-        s.line(cx + r * 0.7, cy + r * 0.7, cx + r * 1.5, cy + r * 1.5, m.f(1.8), rgba(255, 255, 255, 200));
+        super::ui::search_glass(&mut s, cx, cy, r, m.f(1.6), rgba(255, 255, 255, 200));
         let (asc, desc) = font::metrics(Face::Regular, m.font);
         let base = field.y + (fh + asc - desc) / 2;
         let tx = field.x + m.p(30.0);
@@ -482,14 +667,13 @@ impl Launchpad {
                 self.dots.push(Rect::new(x - gap / 2, y - d, d + gap, 2 * d));
             }
         }
-        if folder_open {
-            self.draw_folder(&mut s, m);
-        }
-        self.surface = s;
+        self.grid = s;
+        self.damage = Some(b);
+        self.spans = if self.show.done { Vec::new() } else { veil::spans(&self.grid) };
     }
 
-    fn draw_folder(&mut self, s: &mut Surface, m: &M) {
-        let b = s.bounds();
+    fn draw_panel(&mut self, m: &M) {
+        let b = self.grid.bounds();
         let (_, _, _, cw, ch) = self.grid(m);
         let Some(o) = &self.folder else { return };
         let Some(Entry::Folder(f)) = self.entries.get(o.entry) else { return };
@@ -504,26 +688,32 @@ impl Launchpad {
         let pw = FOLDER_COLS as i32 * cw + 2 * pad;
         let ph = title_h + rows * ch + dots_h + pad / 2;
         let panel = Rect::new((b.w - pw) / 2, (b.h - ph) / 2, pw, ph);
-        s.blend_fill(b, rgba(0, 0, 0, 80));
+        let at = panel.grow(m.p(2.0));
+        let (ox, oy) = (at.x, at.y);
+        let mut canvas = Surface::new(at.w, at.h, 0);
+        let s = &mut canvas;
+        let b = s.bounds();
         let radius = m.f(30.0);
-        s.rounded(panel, radius, rgba(255, 255, 255, 52));
-        s.rounded_border(panel, radius, 1.0, rgba(255, 255, 255, 80));
+        s.rounded(panel.offset(-ox, -oy), radius, rgba(255, 255, 255, 46));
+        s.rounded_border(panel.offset(-ox, -oy), radius, 1.0, rgba(255, 255, 255, 110));
         let big = m.font * 1.75;
-        let (basc, bdesc) = font::metrics(Face::Regular, big);
+        let (basc, bdesc) = font::metrics(Face::Bold, big);
         let o = self.folder.as_mut().expect("open folder");
         o.pages = pages;
         o.page = o.page.min(pages - 1);
         o.panel = panel;
         let text = o.rename.clone().unwrap_or(name);
-        let tw = font::measure(Face::Regular, big, &text).max(m.p(40.0));
+        let tw = font::measure(Face::Bold, big, &text).max(m.p(40.0));
         let title = Rect::new(panel.x + (panel.w - tw) / 2 - m.p(12.0), panel.y + m.p(14.0), tw + m.p(24.0), basc + bdesc + m.p(12.0));
         o.title = title;
-        let base = title.y + m.p(6.0) + basc;
+        let lt = title.offset(-ox, -oy);
+        let base = lt.y + m.p(6.0) + basc;
         if o.rename.is_some() {
-            s.rounded(title, m.f(10.0), rgba(255, 255, 255, 50));
-            s.rounded_border(title, m.f(10.0), 1.0, rgba(255, 255, 255, 120));
+            s.rounded(lt, m.f(10.0), rgba(255, 255, 255, 50));
+            s.rounded_border(lt, m.f(10.0), 1.0, rgba(255, 255, 255, 120));
         }
-        let end = font::draw(s, (title.x + m.p(12.0)) as f32, base, Face::Regular, big, &text, WHITE, b);
+        font::draw(s, (lt.x + m.p(12.0)) as f32 + m.f(0.8), base + m.p(1.0), Face::Bold, big, &text, rgba(0, 0, 0, 90), b);
+        let end = font::draw(s, (lt.x + m.p(12.0)) as f32, base, Face::Bold, big, &text, WHITE, b);
         if o.rename.is_some() {
             s.fill(Rect::new(end as i32 + 1, base - basc, m.p(2.0).max(1), basc + bdesc.max(0)), WHITE);
         }
@@ -541,11 +731,12 @@ impl Launchpad {
                 cells.push(Rect::new(cell.x + (cw - self.icon) / 2 - m.p(8.0), cell.y + m.p(2.0), self.icon + m.p(16.0), self.icon + m.p(30.0)));
                 continue;
             }
+            let cell = cell.offset(-ox, -oy);
             if dragging.is_some_and(|(_, t)| t == Target::Before(n)) {
                 s.rounded(Rect::new(cell.x - m.p(2.0), cell.y + m.p(10.0), m.p(4.0), self.icon), m.f(2.0), rgba(255, 255, 255, 200));
             }
             let lit = dragging.is_none() && (hover == Some(n) || sel == n && hover.is_none());
-            cells.push(self.draw_tile(s, m, cell, Tile::Item(i), (lit, dragging.is_none() && pressed == Some(n), false)));
+            cells.push(self.draw_tile(s, m, cell, Tile::Item(i), (lit, dragging.is_none() && pressed == Some(n), false)).offset(ox, oy));
         }
         let mut dots = Vec::new();
         if pages > 1 {
@@ -555,13 +746,330 @@ impl Launchpad {
             let y = panel.bottom() - m.p(18.0);
             for p in 0..pages {
                 let x = panel.x + (panel.w - total) / 2 + p as i32 * (d + gap);
-                s.circle(x as f32 + d as f32 / 2.0, y as f32, d as f32 / 2.0, if p == page { WHITE } else { rgba(255, 255, 255, 90) });
+                s.circle((x - ox) as f32 + d as f32 / 2.0, (y - oy) as f32, d as f32 / 2.0, if p == page { WHITE } else { rgba(255, 255, 255, 90) });
                 dots.push(Rect::new(x - gap / 2, y - d, d + gap, 2 * d));
             }
         }
         let o = self.folder.as_mut().expect("open folder");
         o.cells = cells;
         o.dots = dots;
+        if let Some(f) = &mut self.fold {
+            let old = f.at;
+            f.panel = canvas;
+            f.at = at;
+            let r = if old.is_empty() { at } else { old.union(&at) };
+            self.damage = Some(self.damage.map_or(r, |d| d.union(&r)));
+        }
+    }
+
+    fn drop_fold(&mut self) {
+        if let Some(f) = self.fold.take() {
+            self.frost_spare = f.blurred;
+        }
+    }
+
+    fn frost(&mut self) -> Surface {
+        if matches!(self.show.under, Under::Desk) {
+            self.show.under = Under::Live;
+            (self.show.from, self.show.pos, self.show.shown) = (1.0, 1.0, 1.0);
+        }
+        let mut sharp = core::mem::replace(&mut self.still, Surface::new(1, 1, 0));
+        if (sharp.w, sharp.h) != self.size {
+            sharp = Surface::new(self.size.0, self.size.1, 0);
+        }
+        self.base(&mut sharp, self.grid.bounds());
+        self.still = sharp;
+        let mut small = veil::shrink(&self.still);
+        veil::blur(&mut small, veil::RADIUS, veil::PASSES);
+        let (w, h) = (self.grid.w, self.grid.h);
+        let mut out = super::reuse(&mut self.frost_spare, w, h, 0);
+        let bands = crate::pool::online().max(1) * 2;
+        let rows = (h as usize).div_ceil(bands) as i32;
+        let dst = super::Shared(out.px.as_mut_ptr() as *const u32);
+        let src = &small;
+        crate::pool::parallel(bands, &|i| {
+            let (y0, y1) = ((i as i32 * rows).min(h), ((i as i32 + 1) * rows).min(h));
+            if y0 < y1 {
+                let rows = unsafe { core::slice::from_raw_parts_mut((dst.get() as *mut u32).add((y0 * w) as usize), ((y1 - y0) * w) as usize) };
+                veil::grow_rows(src, w, h, veil::DARK, rows, y0, y1);
+            }
+        });
+        out
+    }
+
+    fn folder_icon_rect(&self, m: &M, e: usize) -> Rect {
+        let start = self.page * self.per_page(m);
+        match self.shown.iter().position(|&t| t == Tile::Entry(e)).and_then(|n| n.checked_sub(start)).and_then(|n| self.cells.get(n)) {
+            Some(r) => Rect::new(r.x + m.p(8.0), r.y + m.p(6.0), self.icon, self.icon),
+            None => {
+                let b = self.grid.bounds();
+                Rect::new(b.w / 2 - self.icon / 2, b.h / 2 - self.icon / 2, self.icon, self.icon)
+            }
+        }
+    }
+
+    fn start_close(&mut self) {
+        if let Some(f) = &mut self.fold
+            && f.opening
+        {
+            f.opening = false;
+            f.start = crate::timer::now();
+            f.start_pos = f.pos;
+            f.frames.clear();
+        }
+        self.damage = Some(self.grid.bounds());
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.show.done || self.fold.as_ref().is_some_and(|f| !f.opening || f.pos < 1.0)
+    }
+
+    pub fn hide(&mut self, desk: Option<&mut Surface>) {
+        let under = match &mut self.fold {
+            Some(f) if f.shown >= 1.0 => {
+                let mut cover = core::mem::replace(&mut f.blurred, Surface::new(1, 1, 0));
+                cover.blit(&f.panel, f.at.x, f.at.y, cover.bounds());
+                Under::Cover(cover)
+            }
+            Some(_) => {
+                let mut cover = Surface::new(self.grid.w, self.grid.h, 0);
+                self.paint_still(&mut cover, self.grid.bounds());
+                Under::Cover(cover)
+            }
+            None if self.show.opening => Under::Live,
+            None => core::mem::replace(&mut self.show.under, Under::Live),
+        };
+        let s = &mut self.show;
+        let at = if s.opening { s.shown.clamp(0.0, 1.0).cbrt() } else { s.pos };
+        let under = match (under, desk) {
+            (Under::Desk | Under::Live, Some(d)) if (d.w, d.h) == self.size => {
+                core::mem::swap(&mut self.still, d);
+                Under::Desk
+            }
+            (Under::Desk, _) => Under::Live,
+            (u, _) => u,
+        };
+        *s = Show { opening: false, start: 0, from: at.clamp(0.0, 1.0), pos: at, shown: s.shown, frames: Vec::new(), done: false, under };
+        if self.spans.is_empty() {
+            self.spans = veil::spans(&self.grid);
+        }
+        self.damage = Some(self.grid.bounds());
+    }
+
+    pub fn gone(&self) -> bool {
+        !self.show.opening && self.show.done
+    }
+
+    pub fn level(&self) -> f32 {
+        self.show.shown
+    }
+
+    fn tick_show(&mut self, now: u64) {
+        let s = &mut self.show;
+        if s.done {
+            return;
+        }
+        if s.start == 0 {
+            s.start = now.saturating_sub(16_667).max(1);
+        }
+        let dt = now.saturating_sub(s.start) as f32;
+        if s.opening {
+            s.pos = (s.from + dt / OPEN_US).min(1.0);
+            s.shown = veil::ease(s.pos);
+        } else {
+            s.pos = (s.from - dt / CLOSE_US).max(0.0);
+            s.shown = 1.0 - veil::ease(1.0 - s.pos);
+        }
+        if self.whole {
+            self.faded = true;
+        } else {
+            self.damage = Some(self.grid.bounds());
+        }
+        if if s.opening { s.pos < 1.0 } else { s.pos > 0.0 } {
+            return;
+        }
+        s.done = true;
+        s.under = Under::Live;
+        let mut v = core::mem::take(&mut s.frames);
+        v.sort_unstable();
+        let med = v.get(v.len() / 2).copied().unwrap_or(0);
+        let worst = v.last().copied().unwrap_or(0);
+        crate::println!(
+            "launchpad: {} in {} frames, frame time median {}.{} ms, worst {}.{} ms",
+            if s.opening { "opened" } else { "closed" },
+            v.len(),
+            med / 1000,
+            med % 1000 / 100,
+            worst / 1000,
+            worst % 1000 / 100
+        );
+    }
+
+    pub fn tick(&mut self, now: u64) {
+        self.tick_show(now);
+        let Some(f) = &mut self.fold else { return };
+        if f.opening && f.pos >= 1.0 {
+            return;
+        }
+        let dt = now.saturating_sub(f.start) as f32;
+        f.pos = if f.opening { (f.start_pos + dt / veil::OPEN_US).min(1.0) } else { (f.start_pos - dt / veil::CLOSE_US).max(0.0) };
+        f.shown = veil::ease(f.pos);
+        self.damage = Some(self.grid.bounds());
+        let done = if f.opening { f.pos >= 1.0 } else { f.pos <= 0.0 };
+        if done {
+            let mut v = f.frames.clone();
+            v.sort_unstable();
+            let med = v.get(v.len() / 2).copied().unwrap_or(0);
+            let worst = v.last().copied().unwrap_or(0);
+            let what = if f.opening { "opened" } else { "closed" };
+            crate::println!(
+                "launchpad: folder {what} in {} frames, frame time median {}.{} ms, worst {}.{} ms, backdrop blurred in {}.{} ms",
+                v.len(),
+                med / 1000,
+                med % 1000 / 100,
+                worst / 1000,
+                worst % 1000 / 100,
+                f.made_us / 1000,
+                f.made_us % 1000 / 100
+            );
+            if !f.opening {
+                self.drop_fold();
+            }
+        }
+    }
+
+    pub fn note_frame(&mut self, us: u64) {
+        let us = us.min(u32::MAX as u64) as u32;
+        if !self.show.done && self.show.frames.len() < 512 {
+            self.show.frames.push(us);
+        }
+        if let Some(f) = &mut self.fold
+            && (!f.opening || f.pos < 1.0)
+            && f.frames.len() < 512
+        {
+            f.frames.push(us);
+        }
+    }
+
+    pub fn take_damage(&mut self) -> Option<Rect> {
+        self.damage.take()
+    }
+
+    pub fn take_fade(&mut self) -> bool {
+        core::mem::take(&mut self.faded)
+    }
+
+    fn base(&self, back: &mut Surface, r: Rect) {
+        back.copy_from(&self.backdrop, 0, 0, r);
+        back.blit(&self.grid, 0, 0, r);
+    }
+
+    fn fade_base(&self, back: &mut Surface, t: u32, r: Rect) {
+        let r = r.intersect(&back.bounds()).intersect(&self.grid.bounds());
+        if r.is_empty() {
+            return;
+        }
+        let mut line = Surface::new(r.w, 1, 0);
+        for y in r.y..r.bottom() {
+            let b = line.bounds();
+            line.copy_from(&self.backdrop, -r.x, -y, b);
+            line.blit(&self.grid, -r.x, -y, b);
+            veil::mix_line(back, &line.px, t, r.x, y);
+        }
+    }
+
+    fn paint_still(&self, back: &mut Surface, r: Rect) {
+        let Some(f) = &self.fold else {
+            self.base(back, r);
+            return;
+        };
+        let t = f.shown;
+        if t >= 1.0 {
+            back.copy_from(&f.blurred, 0, 0, r);
+            back.blit(&f.panel, f.at.x, f.at.y, r);
+        } else if t <= 0.0 {
+            self.base(back, r);
+        } else {
+            veil::mix_into(back, &self.still, &f.blurred, (t * 256.0) as u32, r);
+            veil::scaled_into(back, &f.panel, veil::lerp_rect(f.from, f.at, t), ((t * 1.6).min(1.0) * 255.0) as u32, r);
+        }
+    }
+
+    pub fn opaque(&self) -> bool {
+        matches!(self.show.under, Under::Desk) || self.show.shown >= 1.0
+    }
+
+    pub fn split(&self) -> Option<bool> {
+        match self.show.under {
+            Under::Desk => None,
+            _ => Some(!self.whole && (self.show.shown < 1.0 || self.fold.is_none())),
+        }
+    }
+
+    pub fn alpha(&self) -> u32 {
+        let t = (self.show.shown.clamp(0.0, 1.0) * 256.0) as u32;
+        (t * 255 + 128) / 256
+    }
+
+    pub fn grid_shown(&self) -> bool {
+        !matches!(self.show.under, Under::Cover(_)) && self.split() == Some(true)
+    }
+
+    pub fn under_key(&self) -> u64 {
+        match (&self.show.under, self.split()) {
+            (Under::Cover(c), _) => c.px.as_ptr() as u64,
+            (_, Some(false)) => 1,
+            _ => self.backdrop.px.as_ptr() as u64,
+        }
+    }
+
+    pub fn paint_under(&self, back: &mut Surface, r: Rect) {
+        match (&self.show.under, self.split()) {
+            (Under::Cover(c), _) => back.copy_from(c, 0, 0, r),
+            (_, Some(false)) => self.paint_still(back, r),
+            _ => back.copy_from(&self.backdrop, 0, 0, r),
+        }
+    }
+
+    pub fn paint_grid(&self, back: &mut Surface, r: Rect) {
+        let v = self.show.shown.min(1.0);
+        if v > 0.0 && self.grid_shown() {
+            self.zoom_grid(back, v, r);
+        }
+    }
+
+    fn zoom_grid(&self, back: &mut Surface, v: f32, r: Rect) {
+        let g = &self.grid;
+        let k = 1.0 + ZOOM * (1.0 - v);
+        let (w, h) = (g.w as f32 * k, g.h as f32 * k);
+        let (l, t) = ((g.w as f32 - w) / 2.0, (g.h as f32 - h) / 2.0);
+        veil::zoom_into(back, g, &self.spans, (l, t, l + w, t + h), (v * 255.0) as u32, r);
+    }
+
+    pub fn paint(&self, back: &mut Surface, r: Rect) {
+        let v = self.show.shown;
+        if let Under::Cover(cover) = &self.show.under {
+            if v > 0.0 {
+                veil::mix_over(back, cover, (v.min(1.0) * 256.0) as u32, r);
+            }
+            return;
+        }
+        if v >= 1.0 {
+            self.paint_still(back, r);
+            return;
+        }
+        match &self.show.under {
+            Under::Desk => veil::mix_into(back, &self.still, &self.backdrop, (v.max(0.0) * 256.0) as u32, r),
+            Under::Live if v > 0.0 && self.whole => {
+                self.fade_base(back, (v * 256.0) as u32, r);
+                return;
+            }
+            Under::Live if v > 0.0 => veil::mix_over(back, &self.backdrop, (v * 256.0) as u32, r),
+            _ => {}
+        }
+        if v > 0.0 {
+            self.zoom_grid(back, v, r);
+        }
     }
 
     fn at(&self, m: &M, x: i32, y: i32) -> Option<usize> {
@@ -578,6 +1086,7 @@ impl Launchpad {
         if !matches!(self.entries.get(e), Some(Entry::Folder(_))) {
             return;
         }
+        let from = self.folder_icon_rect(m, e);
         self.folder = Some(Open {
             entry: e,
             page: 0,
@@ -593,13 +1102,22 @@ impl Launchpad {
             outside: false,
         });
         self.hover = None;
+        self.pressed = None;
+        self.drop_fold();
         self.draw(m);
+        let started = crate::timer::now();
+        let blurred = self.frost();
+        let made_us = crate::timer::now().saturating_sub(started);
+        self.fold = Some(Fold { blurred, panel: Surface::new(1, 1, 0), at: Rect::default(), from, opening: true, start: crate::timer::now(), start_pos: 0.0, pos: 0.0, shown: 0.0, made_us, frames: Vec::new() });
+        self.draw_panel(m);
+        self.damage = Some(self.grid.bounds());
         if let Some(Entry::Folder(f)) = self.entries.get(e) {
             crate::println!("launchpad: opened folder {} with {} apps", f.name, f.apps.len());
         }
         if let Some(o) = &self.folder {
-            let t = o.title;
+            let (t, p) = (o.title, o.panel);
             crate::println!("launchpad: folder title at {},{}", t.x + t.w / 2, t.y + t.h / 2);
+            crate::println!("launchpad: folder panel at {} {} {}x{}", p.x, p.y, p.w, p.h);
         }
     }
 
@@ -607,6 +1125,7 @@ impl Launchpad {
         self.finish_rename(true);
         if self.folder.take().is_some() {
             crate::println!("launchpad: closed folder");
+            self.start_close();
             self.draw(m);
             self.log_tiles(m);
         }
@@ -632,6 +1151,49 @@ impl Launchpad {
         self.drag.is_some()
     }
 
+    pub fn drag_launch(&self) -> Option<(String, Launch)> {
+        let d = self.drag.as_ref()?;
+        let i = match d.src {
+            Src::Top(e) => match self.entries.get(e)? {
+                Entry::App(i) => *i,
+                Entry::Folder(_) => return None,
+            },
+            Src::Folder(e, n) => match self.entries.get(e)? {
+                Entry::Folder(f) => *f.apps.get(n)?,
+                Entry::App(_) => return None,
+            },
+            Src::Loose(i) => i,
+        };
+        let it = self.items.get(i)?;
+        Some((it.name.clone(), it.launch.clone()))
+    }
+
+    pub fn cancel_drag(&mut self, m: &M) {
+        let Some(d) = self.drag.take() else { return };
+        self.pressed = None;
+        self.hover = None;
+        if let Src::Loose(i) = d.src {
+            let back = d.home.as_ref().and_then(|(name, _, _)| self.entries.iter().position(|e| matches!(e, Entry::Folder(f) if f.name == *name)));
+            match (back, d.home) {
+                (Some(e), Some((_, n, _))) => {
+                    if let Some(Entry::Folder(f)) = self.entries.get_mut(e) {
+                        f.apps.insert(n.min(f.apps.len()), i);
+                    }
+                    self.refresh_folder(e);
+                }
+                (None, Some((name, _, e))) => {
+                    let at = e.min(self.entries.len());
+                    self.entries.insert(at, Entry::Folder(Folder { name, apps: alloc::vec![i], icon: Surface::new(0, 0, 0) }));
+                    self.refresh_folder(at);
+                }
+                _ => self.entries.push(Entry::App(i)),
+            }
+            self.save();
+            self.filter();
+        }
+        self.draw(m);
+    }
+
     pub fn take_drag_start(&mut self) -> Option<(Surface, i32, i32)> {
         self.drag_start.take()
     }
@@ -647,7 +1209,7 @@ impl Launchpad {
             let e = o.entry;
             let Some(Entry::Folder(f)) = self.entries.get(e) else { return false };
             let icon = copy(&self.items[f.apps[n]].icon);
-            self.drag = Some(Drag { src: Src::Folder(e, n), target: Target::None });
+            self.drag = Some(Drag { src: Src::Folder(e, n), target: Target::None, home: None });
             self.drag_start = Some((icon, px - cell.x - m.p(8.0), py - cell.y - m.p(6.0)));
             return true;
         }
@@ -658,7 +1220,7 @@ impl Launchpad {
         let Some(&Tile::Entry(e)) = self.shown.get(at) else { return false };
         let cell = self.cells[at - self.page * self.per_page(m)];
         let icon = copy(self.tile_icon(Tile::Entry(e)));
-        self.drag = Some(Drag { src: Src::Top(e), target: Target::None });
+        self.drag = Some(Drag { src: Src::Top(e), target: Target::None, home: None });
         self.drag_start = Some((icon, px - cell.x - m.p(8.0), py - cell.y - m.p(6.0)));
         true
     }
@@ -723,18 +1285,19 @@ impl Launchpad {
                 && let Some(o) = &self.folder
                 && !o.panel.contains(x, y)
             {
-                let item = match self.entries.get_mut(e) {
-                    Some(Entry::Folder(f)) => f.apps.remove(n),
+                let (item, home) = match self.entries.get_mut(e) {
+                    Some(Entry::Folder(f)) => (f.apps.remove(n), Some((f.name.clone(), n, e))),
                     _ => return false,
                 };
                 self.folder = None;
+                self.start_close();
                 if matches!(self.entries.get(e), Some(Entry::Folder(f)) if f.apps.is_empty()) {
                     self.entries.remove(e);
                 } else {
                     self.refresh_folder(e);
                 }
                 self.filter();
-                self.drag = Some(Drag { src: Src::Loose(item), target: Target::None });
+                self.drag = Some(Drag { src: Src::Loose(item), target: Target::None, home });
                 self.draw(m);
                 return true;
             }
@@ -1021,6 +1584,7 @@ impl Launchpad {
             Key::PageUp => o.sel = o.sel.saturating_sub(per),
             Key::Char(_) => {
                 self.folder = None;
+                self.start_close();
                 return None;
             }
             _ => return Some(Action::None),

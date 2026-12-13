@@ -1,0 +1,891 @@
+diff -ruN a/modules/Makefile.in b/modules/Makefile.in
+--- a/modules/Makefile.in
++++ b/modules/Makefile.in
+@@ -32141,11 +32141,11 @@
+ 	$(AM_V_GEN)$(WAYLAND_SCANNER) code $< $@
+ 
+ video_output/wayland/xdg-shell-client-protocol.h: \
+-		$(WAYLAND_PROTOCOLS)/unstable/xdg-shell/xdg-shell-unstable-v5.xml
++		$(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml
+ 	$(AM_V_GEN)$(WAYLAND_SCANNER) client-header $< $@
+ 
+ video_output/wayland/xdg-shell-protocol.c: \
+-		$(WAYLAND_PROTOCOLS)/unstable/xdg-shell/xdg-shell-unstable-v5.xml
++		$(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml
+ 	$(AM_V_GEN)$(WAYLAND_SCANNER) code $< $@
+ 
+ video_output/wayland/server-decoration-client-protocol.h: \
+diff -ruN a/modules/audio_output/oss.c b/modules/audio_output/oss.c
+--- a/modules/audio_output/oss.c
++++ b/modules/audio_output/oss.c
+@@ -38,6 +38,7 @@
+ #else
+ # include <sys/soundcard.h>
+ #endif
++#include "oss4.h"
+ 
+ #ifndef SNDCTL_DSP_HALT
+ # define SNDCTL_DSP_HALT SNDCTL_DSP_RESET
+diff -ruN a/modules/audio_output/oss4.h b/modules/audio_output/oss4.h
+--- a/modules/audio_output/oss4.h
++++ b/modules/audio_output/oss4.h
+@@ -0,0 +1,94 @@
++#ifndef BRAMBLE_OSS4_H
++#define BRAMBLE_OSS4_H
++
++#include <sys/ioctl.h>
++
++#ifndef AFMT_S32_LE
++# define AFMT_S32_LE 0x00001000
++#endif
++#ifndef AFMT_S32_BE
++# define AFMT_S32_BE 0x00002000
++#endif
++#ifndef AFMT_S32_NE
++# if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#  define AFMT_S32_NE AFMT_S32_BE
++# else
++#  define AFMT_S32_NE AFMT_S32_LE
++# endif
++#endif
++
++#ifndef SNDCTL_DSP_SILENCE
++# define SNDCTL_DSP_SILENCE _IO('P', 31)
++#endif
++#ifndef SNDCTL_DSP_SKIP
++# define SNDCTL_DSP_SKIP _IO('P', 32)
++#endif
++
++#ifndef PCM_CAP_INPUT
++# define PCM_CAP_INPUT  0x00010000
++# define PCM_CAP_OUTPUT 0x00020000
++# define PCM_CAP_HIDDEN 0x08000000
++# define PCM_CAP_MODEM  0x20000000
++#endif
++
++#ifndef SNDCTL_SYSINFO
++typedef struct oss_sysinfo
++{
++    char product[32];
++    char version[32];
++    int versionnum;
++    char options[128];
++    int numaudios;
++    int openedaudio[8];
++    int numsynths;
++    int nummidis;
++    int numtimers;
++    int nummixers;
++    int openedmidi[8];
++    int numcards;
++    int numaudioengines;
++    char license[16];
++    char revision_info[256];
++    int filler[172];
++} oss_sysinfo;
++
++typedef struct oss_audioinfo
++{
++    int dev;
++    char name[64];
++    int busy;
++    int pid;
++    int caps;
++    int iformats;
++    int oformats;
++    int magic;
++    char cmd[64];
++    int card_number;
++    int port_number;
++    int mixer_dev;
++    int legacy_device;
++    int enabled;
++    int flags;
++    int min_rate;
++    int max_rate;
++    int min_channels;
++    int max_channels;
++    int binding;
++    int rate_source;
++    char handle[32];
++    unsigned int nrates;
++    unsigned int rates[20];
++    char song_name[64];
++    char label[16];
++    int latency;
++    char devnode[32];
++    int next_play_engine;
++    int next_rec_engine;
++    int filler[184];
++} oss_audioinfo;
++
++# define SNDCTL_SYSINFO   _IOR('X', 1, oss_sysinfo)
++# define SNDCTL_AUDIOINFO _IOWR('X', 7, oss_audioinfo)
++#endif
++
++#endif
+diff -ruN a/modules/video_output/wayland/xdg-shell.c b/modules/video_output/wayland/xdg-shell.c
+--- a/modules/video_output/wayland/xdg-shell.c
++++ b/modules/video_output/wayland/xdg-shell.c
+@@ -20,33 +20,52 @@
+  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
+  *****************************************************************************/
+ 
++/*
++ * Changed for the Bramble SDK port on 11 December 2026: stable xdg_wm_base
++ * instead of xdg-shell unstable v5, wl_seat keyboard (xkbcommon) and pointer
++ * events for hotkeys and the mouse, and closing the window quits VLC.
++ */
++
+ #ifdef HAVE_CONFIG_H
+ # include <config.h>
+ #endif
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <stdarg.h>
+ #include <stdint.h>
+ #include <string.h>
+ #include <poll.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include <wayland-client.h>
++#include <xkbcommon/xkbcommon.h>
+ #include "xdg-shell-client-protocol.h"
+-#include "server-decoration-client-protocol.h"
+ 
+ #include <vlc_common.h>
+ #include <vlc_plugin.h>
+ #include <vlc_vout_window.h>
++#include <vlc_actions.h>
++#include <vlc_mouse.h>
++#include <vlc_interface.h>
+ 
+-static_assert (XDG_SHELL_VERSION_CURRENT == 5, "XDG shell version mismatch");
++#define BUTTON_LEFT   0x110
++#define BUTTON_RIGHT  0x111
++#define BUTTON_MIDDLE 0x112
+ 
+ struct vout_window_sys_t
+ {
+     struct wl_compositor *compositor;
+-    struct xdg_shell *shell;
++    struct xdg_wm_base *wm_base;
+     struct xdg_surface *surface;
+-    struct org_kde_kwin_server_decoration_manager *deco_manager;
+-    struct org_kde_kwin_server_decoration *deco;
++    struct xdg_toplevel *toplevel;
++    struct wl_seat *seat;
++    struct wl_keyboard *keyboard;
++    struct wl_pointer *pointer;
++    struct xkb_context *xkb;
++    struct xkb_keymap *keymap;
++    struct xkb_state *state;
+ 
+     vlc_thread_t thread;
+ };
+@@ -58,7 +77,6 @@
+     wl_display_cancel_read(display);
+ }
+ 
+-/** Background thread for Wayland shell events handling */
+ static void *Thread(void *data)
+ {
+     vout_window_t *wnd = data;
+@@ -87,8 +105,6 @@
+     }
+     vlc_assert_unreachable();
+     vlc_cleanup_pop();
+-    //vlc_restorecancel(canc);
+-    //return NULL;
+ }
+ 
+ static int Control(vout_window_t *wnd, int cmd, va_list ap)
+@@ -106,14 +122,6 @@
+             unsigned width = va_arg(ap, unsigned);
+             unsigned height = va_arg(ap, unsigned);
+ 
+-            /* Unlike X11, the client basically gets to choose its size, which
+-             * is the size of the buffer attached to the surface.
+-             * Note that it is unspecified who "wins" in case of a race
+-             * (e.g. if trying to resize the window, and changing the zoom
+-             * at the same time). With X11, the race is arbitrated by the X11
+-             * server. With Wayland, it is arbitrated in the client windowing
+-             * code. In this case, it is arbitrated by the window core code.
+-             */
+             vout_window_ReportSize(wnd, width, height);
+             xdg_surface_set_window_geometry(sys->surface, 0, 0, width, height);
+             break;
+@@ -124,12 +132,15 @@
+             bool fs = va_arg(ap, int);
+ 
+             if (fs)
+-                xdg_surface_set_fullscreen(sys->surface, NULL);
++                xdg_toplevel_set_fullscreen(sys->toplevel, NULL);
+             else
+-                xdg_surface_unset_fullscreen(sys->surface);
++                xdg_toplevel_unset_fullscreen(sys->toplevel);
+             break;
+         }
+ 
++        case VOUT_WINDOW_HIDE_MOUSE:
++            return VLC_SUCCESS;
++
+         default:
+             msg_Err(wnd, "request %d not implemented", cmd);
+             return VLC_EGENERIC;
+@@ -139,54 +150,400 @@
+     return VLC_SUCCESS;
+ }
+ 
+-static void xdg_surface_configure_cb(void *data, struct xdg_surface *surface,
+-                                     int32_t width, int32_t height,
+-                                     struct wl_array *states,
+-                                     uint32_t serial)
++static uint_fast32_t ConvertKeySym(xkb_keysym_t sym)
+ {
++    if ((sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff))
++        return sym;
++    if (sym >= 0x1000100 && sym <= 0x110ffff)
++        return sym - 0x1000000;
++    if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12)
++        return KEY_F1 + ((sym - XKB_KEY_F1) << 16);
++
++    switch (sym)
++    {
++        case XKB_KEY_BackSpace:     return KEY_BACKSPACE;
++        case XKB_KEY_Tab:
++        case XKB_KEY_ISO_Left_Tab:  return KEY_TAB;
++        case XKB_KEY_Return:
++        case XKB_KEY_KP_Enter:      return KEY_ENTER;
++        case XKB_KEY_Escape:        return KEY_ESC;
++        case XKB_KEY_Home:          return KEY_HOME;
++        case XKB_KEY_End:           return KEY_END;
++        case XKB_KEY_Left:          return KEY_LEFT;
++        case XKB_KEY_Right:         return KEY_RIGHT;
++        case XKB_KEY_Up:            return KEY_UP;
++        case XKB_KEY_Down:          return KEY_DOWN;
++        case XKB_KEY_Prior:         return KEY_PAGEUP;
++        case XKB_KEY_Next:          return KEY_PAGEDOWN;
++        case XKB_KEY_Insert:        return KEY_INSERT;
++        case XKB_KEY_Delete:        return KEY_DELETE;
++        case XKB_KEY_Menu:          return KEY_MENU;
++        case XKB_KEY_Pause:         return KEY_PAUSE;
++        case XKB_KEY_Print:         return KEY_PRINT;
++        case XKB_KEY_XF86AudioPlay: return KEY_MEDIA_PLAY_PAUSE;
++        case XKB_KEY_XF86AudioStop: return KEY_MEDIA_STOP;
++        case XKB_KEY_XF86AudioNext: return KEY_MEDIA_NEXT_TRACK;
++        case XKB_KEY_XF86AudioPrev: return KEY_MEDIA_PREV_TRACK;
++        case XKB_KEY_XF86AudioMute: return KEY_VOLUME_MUTE;
++        case XKB_KEY_XF86AudioLowerVolume: return KEY_VOLUME_DOWN;
++        case XKB_KEY_XF86AudioRaiseVolume: return KEY_VOLUME_UP;
++    }
++    return KEY_UNSET;
++}
++
++static void keyboard_keymap_cb(void *data, struct wl_keyboard *keyboard,
++                               uint32_t format, int32_t fd, uint32_t size)
++{
+     vout_window_t *wnd = data;
++    vout_window_sys_t *sys = wnd->sys;
++
++    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || sys->xkb == NULL)
++    {
++        close(fd);
++        return;
++    }
++
++    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
++    close(fd);
++    if (map == MAP_FAILED)
++    {
++        msg_Err(wnd, "cannot map the keymap: %s", vlc_strerror_c(errno));
++        return;
++    }
++
++    struct xkb_keymap *keymap = xkb_keymap_new_from_buffer(sys->xkb, map,
++                                    strnlen(map, size),
++                                    XKB_KEYMAP_FORMAT_TEXT_V1,
++                                    XKB_KEYMAP_COMPILE_NO_FLAGS);
++    munmap(map, size);
++    if (keymap == NULL)
++    {
++        msg_Err(wnd, "cannot compile the keymap");
++        return;
++    }
++
++    struct xkb_state *state = xkb_state_new(keymap);
++    if (state == NULL)
++    {
++        xkb_keymap_unref(keymap);
++        return;
++    }
++
++    if (sys->state != NULL)
++        xkb_state_unref(sys->state);
++    if (sys->keymap != NULL)
++        xkb_keymap_unref(sys->keymap);
++    sys->keymap = keymap;
++    sys->state = state;
++    msg_Dbg(wnd, "keymap loaded");
++    (void) keyboard;
++}
++
++static void keyboard_enter_cb(void *data, struct wl_keyboard *keyboard,
++                              uint32_t serial, struct wl_surface *surface,
++                              struct wl_array *keys)
++{
++    (void) data; (void) keyboard; (void) serial; (void) surface; (void) keys;
++}
++
++static void keyboard_leave_cb(void *data, struct wl_keyboard *keyboard,
++                              uint32_t serial, struct wl_surface *surface)
++{
++    (void) data; (void) keyboard; (void) serial; (void) surface;
++}
++
++static void keyboard_key_cb(void *data, struct wl_keyboard *keyboard,
++                            uint32_t serial, uint32_t time, uint32_t key,
++                            uint32_t state)
++{
++    vout_window_t *wnd = data;
++    vout_window_sys_t *sys = wnd->sys;
++
++    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || sys->state == NULL)
++        return;
++
++    xkb_keycode_t code = key + 8;
++    xkb_layout_index_t layout = xkb_state_key_get_layout(sys->state, code);
++    const xkb_keysym_t *syms;
++    int n = xkb_keymap_key_get_syms_by_level(sys->keymap, code,
++                                             layout == XKB_LAYOUT_INVALID ? 0 : layout,
++                                             0, &syms);
++    if (n <= 0)
++        return;
++
++    uint_fast32_t vk = ConvertKeySym(syms[0]);
++
++    msg_Dbg(wnd, "key: 0x%08"PRIxFAST32" (keysym 0x%04"PRIx32")", vk, syms[0]);
++    if (vk == KEY_UNSET)
++        return;
++
++    if (xkb_state_mod_name_is_active(sys->state, XKB_MOD_NAME_SHIFT,
++                                     XKB_STATE_MODS_EFFECTIVE) > 0)
++        vk |= KEY_MODIFIER_SHIFT;
++    if (xkb_state_mod_name_is_active(sys->state, XKB_MOD_NAME_CTRL,
++                                     XKB_STATE_MODS_EFFECTIVE) > 0)
++        vk |= KEY_MODIFIER_CTRL;
++    if (xkb_state_mod_name_is_active(sys->state, XKB_MOD_NAME_ALT,
++                                     XKB_STATE_MODS_EFFECTIVE) > 0)
++        vk |= KEY_MODIFIER_ALT;
++    if (xkb_state_mod_name_is_active(sys->state, XKB_MOD_NAME_LOGO,
++                                     XKB_STATE_MODS_EFFECTIVE) > 0)
++        vk |= KEY_MODIFIER_META;
++
++    var_SetInteger(wnd->obj.libvlc, "key-pressed", vk);
++    (void) keyboard; (void) serial; (void) time;
++}
++
++static void keyboard_modifiers_cb(void *data, struct wl_keyboard *keyboard,
++                                  uint32_t serial, uint32_t depressed,
++                                  uint32_t latched, uint32_t locked,
++                                  uint32_t group)
++{
++    vout_window_t *wnd = data;
++    vout_window_sys_t *sys = wnd->sys;
++
++    if (sys->state != NULL)
++        xkb_state_update_mask(sys->state, depressed, latched, locked,
++                              0, 0, group);
++    (void) keyboard; (void) serial;
++}
++
++static void keyboard_repeat_info_cb(void *data, struct wl_keyboard *keyboard,
++                                    int32_t rate, int32_t delay)
++{
++    (void) data; (void) keyboard; (void) rate; (void) delay;
++}
++
++static const struct wl_keyboard_listener keyboard_cbs =
++{
++    .keymap = keyboard_keymap_cb,
++    .enter = keyboard_enter_cb,
++    .leave = keyboard_leave_cb,
++    .key = keyboard_key_cb,
++    .modifiers = keyboard_modifiers_cb,
++    .repeat_info = keyboard_repeat_info_cb,
++};
++
++static void pointer_enter_cb(void *data, struct wl_pointer *pointer,
++                             uint32_t serial, struct wl_surface *surface,
++                             wl_fixed_t sx, wl_fixed_t sy)
++{
++    vout_window_t *wnd = data;
++
++    vout_window_ReportMouseMoved(wnd, wl_fixed_to_int(sx),
++                                 wl_fixed_to_int(sy));
++    (void) pointer; (void) serial; (void) surface;
++}
++
++static void pointer_leave_cb(void *data, struct wl_pointer *pointer,
++                             uint32_t serial, struct wl_surface *surface)
++{
++    (void) data; (void) pointer; (void) serial; (void) surface;
++}
++
++static void pointer_motion_cb(void *data, struct wl_pointer *pointer,
++                              uint32_t time, wl_fixed_t sx, wl_fixed_t sy)
++{
++    vout_window_t *wnd = data;
++
++    vout_window_ReportMouseMoved(wnd, wl_fixed_to_int(sx),
++                                 wl_fixed_to_int(sy));
++    (void) pointer; (void) time;
++}
++
++static void pointer_button_cb(void *data, struct wl_pointer *pointer,
++                              uint32_t serial, uint32_t time,
++                              uint32_t button, uint32_t state)
++{
++    vout_window_t *wnd = data;
++    int vlc_button;
++
++    switch (button)
++    {
++        case BUTTON_LEFT:   vlc_button = MOUSE_BUTTON_LEFT;   break;
++        case BUTTON_RIGHT:  vlc_button = MOUSE_BUTTON_RIGHT;  break;
++        case BUTTON_MIDDLE: vlc_button = MOUSE_BUTTON_CENTER; break;
++        default: return;
++    }
++
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
++        vout_window_ReportMousePressed(wnd, vlc_button);
++    else
++        vout_window_ReportMouseReleased(wnd, vlc_button);
++    (void) pointer; (void) serial; (void) time;
++}
++
++static void pointer_axis_cb(void *data, struct wl_pointer *pointer,
++                            uint32_t time, uint32_t axis, wl_fixed_t value)
++{
++    vout_window_t *wnd = data;
++    int vlc_button;
++
++    if (value == 0)
++        return;
++    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
++        vlc_button = value < 0 ? MOUSE_BUTTON_WHEEL_UP : MOUSE_BUTTON_WHEEL_DOWN;
++    else
++        vlc_button = value < 0 ? MOUSE_BUTTON_WHEEL_LEFT : MOUSE_BUTTON_WHEEL_RIGHT;
++
++    vout_window_ReportMousePressed(wnd, vlc_button);
++    vout_window_ReportMouseReleased(wnd, vlc_button);
++    (void) pointer; (void) time;
++}
++
++static void pointer_frame_cb(void *data, struct wl_pointer *pointer)
++{
++    (void) data; (void) pointer;
++}
++
++static void pointer_axis_source_cb(void *data, struct wl_pointer *pointer,
++                                   uint32_t source)
++{
++    (void) data; (void) pointer; (void) source;
++}
++
++static void pointer_axis_stop_cb(void *data, struct wl_pointer *pointer,
++                                 uint32_t time, uint32_t axis)
++{
++    (void) data; (void) pointer; (void) time; (void) axis;
++}
++
++static void pointer_axis_discrete_cb(void *data, struct wl_pointer *pointer,
++                                     uint32_t axis, int32_t discrete)
++{
++    (void) data; (void) pointer; (void) axis; (void) discrete;
++}
++
++static const struct wl_pointer_listener pointer_cbs =
++{
++    .enter = pointer_enter_cb,
++    .leave = pointer_leave_cb,
++    .motion = pointer_motion_cb,
++    .button = pointer_button_cb,
++    .axis = pointer_axis_cb,
++    .frame = pointer_frame_cb,
++    .axis_source = pointer_axis_source_cb,
++    .axis_stop = pointer_axis_stop_cb,
++    .axis_discrete = pointer_axis_discrete_cb,
++};
++
++static void seat_capabilities_cb(void *data, struct wl_seat *seat,
++                                 uint32_t caps)
++{
++    vout_window_t *wnd = data;
++    vout_window_sys_t *sys = wnd->sys;
++
++    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && sys->keyboard == NULL
++     && var_InheritBool(wnd, "keyboard-events"))
++    {
++        sys->keyboard = wl_seat_get_keyboard(seat);
++        if (sys->keyboard != NULL)
++            wl_keyboard_add_listener(sys->keyboard, &keyboard_cbs, wnd);
++    }
++    else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && sys->keyboard != NULL)
++    {
++        wl_keyboard_destroy(sys->keyboard);
++        sys->keyboard = NULL;
++    }
++
++    if ((caps & WL_SEAT_CAPABILITY_POINTER) && sys->pointer == NULL
++     && var_InheritBool(wnd, "mouse-events"))
++    {
++        sys->pointer = wl_seat_get_pointer(seat);
++        if (sys->pointer != NULL)
++            wl_pointer_add_listener(sys->pointer, &pointer_cbs, wnd);
++    }
++    else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && sys->pointer != NULL)
++    {
++        wl_pointer_destroy(sys->pointer);
++        sys->pointer = NULL;
++    }
++}
++
++static void seat_name_cb(void *data, struct wl_seat *seat, const char *name)
++{
++    (void) data; (void) seat; (void) name;
++}
++
++static const struct wl_seat_listener seat_cbs =
++{
++    .capabilities = seat_capabilities_cb,
++    .name = seat_name_cb,
++};
++
++static void xdg_toplevel_configure_cb(void *data,
++                                      struct xdg_toplevel *toplevel,
++                                      int32_t width, int32_t height,
++                                      struct wl_array *states)
++{
++    vout_window_t *wnd = data;
+     const uint32_t *state;
+ 
+-    msg_Dbg(wnd, "new configuration: %"PRId32"x%"PRId32" (serial: %"PRIu32")",
+-            width, height, serial);
++    msg_Dbg(wnd, "new configuration: %"PRId32"x%"PRId32, width, height);
+     wl_array_for_each(state, states)
+     {
+         msg_Dbg(wnd, " - state 0x%04"PRIX32, *state);
+     }
+ 
+-    /* Zero width or zero height means client (we) should choose.
+-     * DO NOT REPORT those values to video output... */
+     if (width != 0 && height != 0)
+-        vout_window_ReportSize(wnd,  width, height);
+-
+-    /* TODO: report fullscreen state, not implemented in VLC */
+-    xdg_surface_ack_configure(surface, serial);
++        vout_window_ReportSize(wnd, width, height);
++    (void) toplevel;
+ }
+ 
+-static void xdg_surface_close_cb(void *data, struct xdg_surface *surface)
++static void xdg_toplevel_close_cb(void *data, struct xdg_toplevel *toplevel)
+ {
+     vout_window_t *wnd = data;
+ 
++    msg_Dbg(wnd, "window closed, quitting");
+     vout_window_ReportClose(wnd);
+-    (void) surface;
++    libvlc_Quit(wnd->obj.libvlc);
++    (void) toplevel;
+ }
+ 
++static void xdg_toplevel_configure_bounds_cb(void *data,
++                                             struct xdg_toplevel *toplevel,
++                                             int32_t width, int32_t height)
++{
++    (void) data; (void) toplevel; (void) width; (void) height;
++}
++
++static void xdg_toplevel_wm_capabilities_cb(void *data,
++                                            struct xdg_toplevel *toplevel,
++                                            struct wl_array *caps)
++{
++    (void) data; (void) toplevel; (void) caps;
++}
++
++static const struct xdg_toplevel_listener xdg_toplevel_cbs =
++{
++    .configure = xdg_toplevel_configure_cb,
++    .close = xdg_toplevel_close_cb,
++    .configure_bounds = xdg_toplevel_configure_bounds_cb,
++    .wm_capabilities = xdg_toplevel_wm_capabilities_cb,
++};
++
++static void xdg_surface_configure_cb(void *data, struct xdg_surface *surface,
++                                     uint32_t serial)
++{
++    xdg_surface_ack_configure(surface, serial);
++    (void) data;
++}
++
+ static const struct xdg_surface_listener xdg_surface_cbs =
+ {
+-    xdg_surface_configure_cb,
+-    xdg_surface_close_cb,
++    .configure = xdg_surface_configure_cb,
+ };
+ 
+-static void xdg_shell_ping_cb(void *data, struct xdg_shell *shell,
+-                              uint32_t serial)
++static void xdg_wm_base_ping_cb(void *data, struct xdg_wm_base *wm_base,
++                                uint32_t serial)
+ {
+     (void) data;
+-    xdg_shell_pong(shell, serial);
++    xdg_wm_base_pong(wm_base, serial);
+ }
+ 
+-static const struct xdg_shell_listener xdg_shell_cbs =
++static const struct xdg_wm_base_listener xdg_wm_base_cbs =
+ {
+-    xdg_shell_ping_cb,
++    .ping = xdg_wm_base_ping_cb,
+ };
+ 
+ static void registry_global_cb(void *data, struct wl_registry *registry,
+@@ -202,12 +559,14 @@
+                                            &wl_compositor_interface,
+                                            (vers < 2) ? vers : 2);
+     else
+-    if (!strcmp(iface, "xdg_shell"))
+-        sys->shell = wl_registry_bind(registry, name, &xdg_shell_interface, 1);
++    if (!strcmp(iface, "xdg_wm_base"))
++        sys->wm_base = wl_registry_bind(registry, name,
++                                        &xdg_wm_base_interface,
++                                        (vers < 5) ? vers : 5);
+     else
+-    if (!strcmp(iface, "org_kde_kwin_server_decoration_manager"))
+-        sys->deco_manager = wl_registry_bind(registry, name,
+-                         &org_kde_kwin_server_decoration_manager_interface, 1);
++    if (!strcmp(iface, "wl_seat") && sys->seat == NULL)
++        sys->seat = wl_registry_bind(registry, name, &wl_seat_interface,
++                                     (vers < 5) ? vers : 5);
+ }
+ 
+ static void registry_global_remove_cb(void *data, struct wl_registry *registry,
+@@ -225,27 +584,43 @@
+     registry_global_remove_cb,
+ };
+ 
+-/**
+- * Creates a Wayland shell surface.
+- */
++static void Release(vout_window_sys_t *sys)
++{
++    if (sys->keyboard != NULL)
++        wl_keyboard_destroy(sys->keyboard);
++    if (sys->pointer != NULL)
++        wl_pointer_destroy(sys->pointer);
++    if (sys->seat != NULL)
++        wl_seat_destroy(sys->seat);
++    if (sys->state != NULL)
++        xkb_state_unref(sys->state);
++    if (sys->keymap != NULL)
++        xkb_keymap_unref(sys->keymap);
++    if (sys->xkb != NULL)
++        xkb_context_unref(sys->xkb);
++    if (sys->toplevel != NULL)
++        xdg_toplevel_destroy(sys->toplevel);
++    if (sys->surface != NULL)
++        xdg_surface_destroy(sys->surface);
++    if (sys->wm_base != NULL)
++        xdg_wm_base_destroy(sys->wm_base);
++    if (sys->compositor != NULL)
++        wl_compositor_destroy(sys->compositor);
++}
++
+ static int Open(vout_window_t *wnd, const vout_window_cfg_t *cfg)
+ {
+     if (cfg->type != VOUT_WINDOW_TYPE_INVALID
+      && cfg->type != VOUT_WINDOW_TYPE_WAYLAND)
+         return VLC_EGENERIC;
+ 
+-    vout_window_sys_t *sys = malloc(sizeof (*sys));
++    vout_window_sys_t *sys = calloc(1, sizeof (*sys));
+     if (unlikely(sys == NULL))
+         return VLC_ENOMEM;
+ 
+-    sys->compositor = NULL;
+-    sys->shell = NULL;
+-    sys->surface = NULL;
+-    sys->deco_manager = NULL;
+-    sys->deco = NULL;
+     wnd->sys = sys;
++    wnd->info.has_double_click = false;
+ 
+-    /* Connect to the display server */
+     char *dpy_name = var_InheritString(wnd, "wl-display");
+     struct wl_display *display = wl_display_connect(dpy_name);
+ 
+@@ -257,7 +632,8 @@
+         return VLC_EGENERIC;
+     }
+ 
+-    /* Find the interesting singleton(s) */
++    wnd->display.wl = display;
++
+     struct wl_registry *registry = wl_display_get_registry(display);
+     if (registry == NULL)
+         goto error;
+@@ -266,91 +642,83 @@
+     wl_display_roundtrip(display);
+     wl_registry_destroy(registry);
+ 
+-    if (sys->compositor == NULL || sys->shell == NULL)
++    if (sys->compositor == NULL || sys->wm_base == NULL)
+         goto error;
+ 
+-    xdg_shell_use_unstable_version(sys->shell, XDG_SHELL_VERSION_CURRENT);
+-    xdg_shell_add_listener(sys->shell, &xdg_shell_cbs, NULL);
++    xdg_wm_base_add_listener(sys->wm_base, &xdg_wm_base_cbs, NULL);
+ 
+-    /* Create a surface */
++    sys->xkb = xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES
++                             | XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
++    if (sys->seat != NULL)
++        wl_seat_add_listener(sys->seat, &seat_cbs, wnd);
++
+     struct wl_surface *surface = wl_compositor_create_surface(sys->compositor);
+     if (surface == NULL)
+         goto error;
+ 
+-    struct xdg_surface *xdg_surface =
+-        xdg_shell_get_xdg_surface(sys->shell, surface);
+-    if (xdg_surface == NULL)
++    sys->surface = xdg_wm_base_get_xdg_surface(sys->wm_base, surface);
++    if (sys->surface == NULL)
++    {
++        wl_surface_destroy(surface);
+         goto error;
++    }
++    xdg_surface_add_listener(sys->surface, &xdg_surface_cbs, wnd);
+ 
+-    sys->surface = xdg_surface;
++    sys->toplevel = xdg_surface_get_toplevel(sys->surface);
++    if (sys->toplevel == NULL)
++    {
++        xdg_surface_destroy(sys->surface);
++        sys->surface = NULL;
++        wl_surface_destroy(surface);
++        goto error;
++    }
++    xdg_toplevel_add_listener(sys->toplevel, &xdg_toplevel_cbs, wnd);
+ 
+-    xdg_surface_add_listener(xdg_surface, &xdg_surface_cbs, wnd);
+-
+     char *title = var_InheritString(wnd, "video-title");
+-    xdg_surface_set_title(xdg_surface,
+-                          (title != NULL) ? title : _("VLC media player"));
++    xdg_toplevel_set_title(sys->toplevel,
++                           (title != NULL) ? title : _("VLC media player"));
+     free(title);
+ 
+     char *app_id = var_InheritString(wnd, "app-id");
+     if (app_id != NULL)
+     {
+-        xdg_surface_set_app_id(xdg_surface, app_id);
++        xdg_toplevel_set_app_id(sys->toplevel, app_id);
+         free(app_id);
+     }
+ 
+-    xdg_surface_set_window_geometry(xdg_surface, 0, 0,
++    xdg_surface_set_window_geometry(sys->surface, 0, 0,
+                                     cfg->width, cfg->height);
+     vout_window_ReportSize(wnd, cfg->width, cfg->height);
+ 
+-    const uint_fast32_t deco_mode =
+-        var_InheritBool(wnd, "video-deco")
+-            ? ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER
+-            : ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT;
+-
+-    if (sys->deco_manager != NULL)
+-        sys->deco = org_kde_kwin_server_decoration_manager_create(
+-                                                   sys->deco_manager, surface);
+-    if (sys->deco != NULL)
+-        org_kde_kwin_server_decoration_request_mode(sys->deco, deco_mode);
+-    else if (deco_mode == ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)
+-        msg_Err(wnd, "server-side decoration not supported");
+-
+-    //if (var_InheritBool (wnd, "keyboard-events"))
+-    //    do_something();
+-
+-    wl_display_flush(display);
+-
+     wnd->type = VOUT_WINDOW_TYPE_WAYLAND;
+     wnd->handle.wl = surface;
+-    wnd->display.wl = display;
+     wnd->control = Control;
+ 
+-    vout_window_SetFullScreen(wnd, cfg->is_fullscreen);
++    wl_surface_commit(surface);
++    wl_display_roundtrip(display);
+ 
++    if (cfg->is_fullscreen)
++        xdg_toplevel_set_fullscreen(sys->toplevel, NULL);
++    wl_display_flush(display);
++
+     if (vlc_clone(&sys->thread, Thread, wnd, VLC_THREAD_PRIORITY_LOW))
+-        goto error;
++    {
++        Release(sys);
++        wl_surface_destroy(surface);
++        wl_display_disconnect(display);
++        free(sys);
++        return VLC_EGENERIC;
++    }
+ 
+     return VLC_SUCCESS;
+ 
+ error:
+-    if (sys->deco != NULL)
+-        org_kde_kwin_server_decoration_destroy(sys->deco);
+-    if (sys->deco_manager != NULL)
+-        org_kde_kwin_server_decoration_manager_destroy(sys->deco_manager);
+-    if (sys->surface != NULL)
+-        xdg_surface_destroy(sys->surface);
+-    if (sys->shell != NULL)
+-        xdg_shell_destroy(sys->shell);
+-    if (sys->compositor != NULL)
+-        wl_compositor_destroy(sys->compositor);
++    Release(sys);
+     wl_display_disconnect(display);
+     free(sys);
+     return VLC_EGENERIC;
+ }
+ 
+-/**
+- * Destroys a XDG shell surface.
+- */
+ static void Close(vout_window_t *wnd)
+ {
+     vout_window_sys_t *sys = wnd->sys;
+@@ -358,14 +726,8 @@
+     vlc_cancel(sys->thread);
+     vlc_join(sys->thread, NULL);
+ 
+-    if (sys->deco != NULL)
+-        org_kde_kwin_server_decoration_destroy(sys->deco);
+-    if (sys->deco_manager != NULL)
+-        org_kde_kwin_server_decoration_manager_destroy(sys->deco_manager);
+-    xdg_surface_destroy(sys->surface);
++    Release(sys);
+     wl_surface_destroy(wnd->handle.wl);
+-    xdg_shell_destroy(sys->shell);
+-    wl_compositor_destroy(sys->compositor);
+     wl_display_disconnect(wnd->display.wl);
+     free(sys);
+ }

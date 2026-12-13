@@ -2,6 +2,7 @@ mod bridge;
 mod client;
 mod draw;
 mod keymap;
+mod shared;
 mod surface;
 mod sys;
 mod wire;
@@ -68,6 +69,7 @@ fn main() {
         }
     };
     let mut b = Bridge::new(listen);
+    b.run = dir;
     window::set_app_menus(&[Menu::new("Window", vec![MenuItem::key("Close Window", 'w'), MenuItem::new("Zoom", ZOOM)])]);
     println!("wayland: listening on {path}, screen {}x{} at scale {:.2}", b.screen.0, b.screen.1, b.scale);
     loop {

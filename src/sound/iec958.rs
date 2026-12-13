@@ -1,5 +1,5 @@
 pub const BLOCK: usize = 192;
-pub const PREAMBLE_B: u32 = 0b0001;
+pub const PREAMBLE_B: u32 = 0b1000;
 pub const PREAMBLE_M: u32 = 0b0010;
 pub const PREAMBLE_W: u32 = 0b0100;
 const VALIDITY: u32 = 1 << 28;

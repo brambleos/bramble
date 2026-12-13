@@ -2,7 +2,16 @@ pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
-const EM_AARCH64: u16 = 183;
+pub const EM_AARCH64: u16 = 183;
+pub const EM_X86_64: u16 = 62;
+
+pub fn machine_name(m: u16) -> &'static str {
+    match m {
+        EM_AARCH64 => "aarch64",
+        EM_X86_64 => "x86_64",
+        _ => "another",
+    }
+}
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
@@ -31,7 +40,9 @@ const DF_TEXTREL: u64 = 4;
 const TEXTREL: &str = "it has text relocations, which would make its code writable; rebuild it with -fPIC";
 
 const R_AARCH64_RELATIVE: u64 = 1027;
+const R_X86_64_RELATIVE: u64 = 8;
 
+#[derive(Debug)]
 pub struct Load {
     pub vaddr: u64,
     pub offset: u64,
@@ -40,12 +51,15 @@ pub struct Load {
     pub flags: u32,
 }
 
+#[derive(Debug)]
 pub struct Reloc {
     pub place: u64,
     pub addend: u64,
 }
 
+#[derive(Debug)]
 pub struct Elf {
+    pub machine: u16,
     pub entry: u64,
     pub phdr: u64,
     pub phnum: u16,
@@ -79,8 +93,9 @@ fn check_header(data: &[u8]) -> Result<(), String> {
     if bytes(data, 4, 2)? != [2, 1] {
         return Err("it is not a 64-bit little-endian ELF file".into());
     }
-    if u16_at(data, 18)? != EM_AARCH64 {
-        return Err("it is not an aarch64 program".into());
+    let machine = u16_at(data, 18)?;
+    if machine != EM_AARCH64 && machine != EM_X86_64 {
+        return Err(format!("it is not an aarch64 or x86_64 program (machine {machine})"));
     }
     match u16_at(data, 16)? {
         ET_DYN => Ok(()),
@@ -141,12 +156,14 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
         }
         None => None,
     };
+    let machine = u16_at(data, 18)?;
+    let x86 = machine == EM_X86_64;
     let relocs = match dynamic {
         Some(d) if interp.is_some() => {
             text_relocations(data, &d)?;
             Vec::new()
         }
-        Some(d) => relocations(data, &loads, &d)?,
+        Some(d) => relocations(data, &loads, &d, x86)?,
         None => Vec::new(),
     };
     let phdr = match phdr {
@@ -156,7 +173,7 @@ pub fn parse(data: &[u8]) -> Result<Elf, String> {
             None => return Err("its program headers are not mapped by any PT_LOAD".into()),
         },
     };
-    Ok(Elf { entry, phdr, phnum, loads, relocs, interp })
+    Ok(Elf { machine, entry, phdr, phnum, loads, relocs, interp })
 }
 
 fn text_relocations(data: &[u8], dynamic: &Load) -> Result<(), String> {
@@ -181,7 +198,7 @@ fn file_offset(loads: &[Load], vaddr: u64, len: u64) -> Result<u64, String> {
         .ok_or_else(|| format!("the relocation table at {vaddr:#x} is not in the file"))
 }
 
-fn relocations(data: &[u8], loads: &[Load], dynamic: &Load) -> Result<Vec<Reloc>, String> {
+fn relocations(data: &[u8], loads: &[Load], dynamic: &Load, x86: bool) -> Result<Vec<Reloc>, String> {
     let (mut rela, mut relasz, mut relaent) = (0, 0, RELA_SIZE);
     for i in 0..dynamic.filesz / DYN_SIZE {
         let at = dynamic.offset + i * DYN_SIZE;
@@ -207,15 +224,15 @@ fn relocations(data: &[u8], loads: &[Load], dynamic: &Load) -> Result<Vec<Reloc>
         return Err(format!("its relocation entries are {relaent} bytes, expected {RELA_SIZE}"));
     }
     let table = file_offset(loads, rela, relasz)?;
-    (0..relasz / RELA_SIZE).map(|i| reloc(data, table + i * RELA_SIZE, i)).collect()
+    (0..relasz / RELA_SIZE).map(|i| reloc(data, table + i * RELA_SIZE, i, x86)).collect()
 }
 
-fn reloc(data: &[u8], at: u64, index: u64) -> Result<Reloc, String> {
+fn reloc(data: &[u8], at: u64, index: u64, x86: bool) -> Result<Reloc, String> {
     let (place, info, addend) = (u64_at(data, at)?, u64_at(data, at + 8)?, u64_at(data, at + 16)?);
     let kind = info & 0xffff_ffff;
-    if kind != R_AARCH64_RELATIVE || info >> 32 != 0 {
+    if kind != if x86 { R_X86_64_RELATIVE } else { R_AARCH64_RELATIVE } || info >> 32 != 0 {
         return Err(format!(
-            "relocation {index} at {place:#x} is {}; only R_AARCH64_RELATIVE is allowed",
+            "relocation {index} at {place:#x} is {}; only the relative relocation is allowed",
             reloc_name(kind)
         ));
     }
@@ -232,6 +249,125 @@ fn reloc_name(kind: u64) -> String {
         1030 => "R_AARCH64_TLS_TPREL64".into(),
         1031 => "R_AARCH64_TLSDESC".into(),
         1032 => "R_AARCH64_IRELATIVE".into(),
+        8 => "R_X86_64_RELATIVE with a symbol".into(),
         other => format!("relocation type {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{machine_name, parse, EM_AARCH64, EM_X86_64};
+
+    const R_AARCH64_RELATIVE: u64 = 1027;
+    const R_X86_64_RELATIVE: u64 = 8;
+
+    fn put_u16(d: &mut [u8], at: usize, v: u16) {
+        d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u32(d: &mut [u8], at: usize, v: u32) {
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(d: &mut [u8], at: usize, v: u64) {
+        d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A minimal 64-bit little-endian ELF: one RX PT_LOAD over the whole file
+    /// plus a PT_DYNAMIC holding a single entry, with or without one
+    /// relocation.
+    fn minimal_elf(machine: u16, reloc: Option<u64>) -> Vec<u8> {
+        const CODE: usize = 176;
+        const DYN: usize = 192;
+        const RELA: usize = 256;
+        let total = if reloc.is_some() { RELA + 24 } else { DYN + 64 };
+        let mut d = vec![0u8; total];
+        d[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        d[4] = 2;
+        d[5] = 1;
+        d[6] = 1;
+        put_u16(&mut d, 16, 3); // ET_DYN
+        put_u16(&mut d, 18, machine);
+        put_u32(&mut d, 20, 1);
+        put_u64(&mut d, 24, 0x1000);
+        put_u64(&mut d, 32, 64);
+        put_u16(&mut d, 52, 64);
+        put_u16(&mut d, 54, 56);
+        put_u16(&mut d, 56, 2);
+        // The RX segment covers the whole file so the dynamic and rela
+        // tables are in it.
+        put_u32(&mut d, 64, 1);
+        put_u32(&mut d, 68, 5);
+        put_u64(&mut d, 72, 0);
+        put_u64(&mut d, 80, 0x1000);
+        put_u64(&mut d, 88, 0x1000);
+        put_u64(&mut d, 96, total as u64);
+        put_u64(&mut d, 104, total as u64);
+        put_u64(&mut d, 112, 0x1000);
+        // PT_DYNAMIC over the dynamic table only.
+        put_u32(&mut d, 120, 2);
+        put_u32(&mut d, 124, 3);
+        put_u64(&mut d, 128, DYN as u64);
+        put_u64(&mut d, 136, (0x1000 + DYN) as u64);
+        put_u64(&mut d, 144, (0x1000 + DYN) as u64);
+        put_u64(&mut d, 152, 64);
+        put_u64(&mut d, 160, 64);
+        put_u64(&mut d, 168, 0x1000);
+        // The dynamic table: DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL.
+        put_u64(&mut d, DYN, 7);
+        put_u64(&mut d, DYN + 8, (0x1000 + RELA) as u64);
+        put_u64(&mut d, DYN + 16, 8);
+        put_u64(&mut d, DYN + 24, if reloc.is_some() { 24 } else { 0 });
+        put_u64(&mut d, DYN + 32, 9);
+        put_u64(&mut d, DYN + 40, 24);
+        if let Some(kind) = reloc {
+            // (r_offset, r_info, r_addend)
+            put_u64(&mut d, RELA, 0x1000);
+            put_u64(&mut d, RELA + 8, kind);
+            put_u64(&mut d, RELA + 16, 0x2000);
+        }
+        d
+    }
+
+    #[test]
+    fn accepts_an_aarch64_static_pie_with_relative_relocs() {
+        let elf = parse(&minimal_elf(EM_AARCH64, Some(R_AARCH64_RELATIVE))).expect("aarch64 parses");
+        assert_eq!(elf.machine, EM_AARCH64);
+        assert_eq!(elf.relocs.len(), 1);
+        assert_eq!(elf.relocs[0].place, 0x1000);
+        assert_eq!(elf.relocs[0].addend, 0x2000);
+    }
+
+    #[test]
+    fn accepts_an_x86_64_static_pie_with_relative_relocs() {
+        let elf = parse(&minimal_elf(EM_X86_64, Some(R_X86_64_RELATIVE))).expect("x86_64 parses");
+        assert_eq!(elf.machine, EM_X86_64);
+        assert_eq!(elf.relocs.len(), 1);
+        assert_eq!(elf.relocs[0].addend, 0x2000);
+    }
+
+    #[test]
+    fn rejects_an_aarch64_elf_with_x86_64_relocs() {
+        let error = parse(&minimal_elf(EM_AARCH64, Some(R_X86_64_RELATIVE))).unwrap_err();
+        assert!(error.contains("only the relative relocation"), "{error}");
+    }
+
+    #[test]
+    fn rejects_an_x86_64_elf_with_aarch64_relocs() {
+        let error = parse(&minimal_elf(EM_X86_64, Some(R_AARCH64_RELATIVE))).unwrap_err();
+        assert!(error.contains("only the relative relocation"), "{error}");
+    }
+
+    #[test]
+    fn rejects_another_machine() {
+        let error = parse(&minimal_elf(3, None)).unwrap_err(); // i386
+        assert!(error.contains("not an aarch64 or x86_64"), "{error}");
+    }
+
+    #[test]
+    fn machine_names_match() {
+        assert_eq!(machine_name(EM_AARCH64), "aarch64");
+        assert_eq!(machine_name(EM_X86_64), "x86_64");
+        assert_eq!(machine_name(3), "another");
     }
 }

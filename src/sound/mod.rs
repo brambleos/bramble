@@ -1,8 +1,16 @@
+#[cfg(feature = "pi5")]
+#[allow(dead_code)]
+pub mod bcm2712;
 #[cfg(feature = "pi3")]
 pub mod bcmdma;
 pub mod dsp;
 pub mod edid;
+#[cfg(feature = "pi5")]
+#[allow(dead_code)]
+mod fdt;
 mod hdmi;
+#[cfg(feature = "pi5")]
+pub mod hdmi5;
 #[allow(dead_code)]
 pub mod iec958;
 pub mod oss;
@@ -44,6 +52,7 @@ pub struct Output {
     pub key: String,
     pub name: String,
     pub rate: u32,
+    pub auto: bool,
 }
 
 struct Stream {
@@ -107,6 +116,7 @@ struct State {
     ramp: Ramp,
     mix: Vec<[f32; 2]>,
     active: Option<u32>,
+    pinned: Option<u32>,
     announced: Option<u32>,
     null_start: u64,
     null_done: u64,
@@ -130,6 +140,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     ramp: Ramp::new(0.0),
     mix: Vec::new(),
     active: None,
+    pinned: None,
     announced: None,
     null_start: 0,
     null_done: 0,
@@ -143,16 +154,17 @@ impl State {
         let chosen = self
             .outputs
             .iter()
-            .find(|o| !self.choice.is_empty() && o.key == self.choice)
+            .find(|o| Some(o.id) == self.pinned)
+            .or_else(|| self.outputs.iter().find(|o| !self.choice.is_empty() && o.key == self.choice))
             .or_else(|| self.outputs.iter().find(|o| o.key.starts_with("usb")))
-            .or_else(|| self.outputs.first())
+            .or_else(|| self.outputs.iter().find(|o| o.auto))
             .map(|o| o.id);
         self.active = chosen;
         if self.announced != chosen {
             self.announced = chosen;
             match self.outputs.iter().find(|o| Some(o.id) == chosen) {
                 Some(o) => println!("sound: output is {} at {} Hz", o.name, o.rate),
-                None => println!("sound: no output device; sound is mixed and dropped"),
+                None => println!("sound: no output device; sound is mixed and dropped. {} {PLUG_IN}", why_none()),
             }
         }
     }
@@ -245,7 +257,9 @@ pub fn init() {
     let screen = hdmi::probe();
     #[cfg(any(feature = "pi3", feature = "pi4"))]
     let firmware = vcaudio::init(&screen);
-    #[cfg(not(any(feature = "pi3", feature = "pi4")))]
+    #[cfg(feature = "pi5")]
+    let firmware = hdmi5::init(&screen);
+    #[cfg(feature = "virt")]
     let firmware = {
         drop(screen);
         false
@@ -259,13 +273,59 @@ pub fn init() {
     st.choose();
 }
 
+static DECLINED: SpinLock<Vec<(String, String)>> = SpinLock::new(Vec::new());
+
+pub const PLUG_IN: &str = "Plug in USB speakers, a USB headset or a USB sound adapter.";
+
+pub fn why_none() -> &'static str {
+    if cfg!(feature = "pi5") {
+        "The Raspberry Pi 5 has no headphone jack, and HDMI sound didn't start (see dmesg)."
+    } else if cfg!(feature = "pi4") {
+        "The Raspberry Pi firmware's sound service didn't answer, so HDMI and the headphone jack can't be used."
+    } else if cfg!(feature = "pi3") {
+        "The Raspberry Pi firmware's sound service didn't answer and the headphone jack didn't start, so there's no built-in output."
+    } else {
+        "This computer has no built-in sound output."
+    }
+}
+
+pub fn decline(place: &str, text: &str) {
+    let mut d = DECLINED.lock();
+    d.retain(|x| x.0 != place);
+    d.push((String::from(place), String::from(text)));
+}
+
+pub fn forget(place: &str) {
+    DECLINED.lock().retain(|x| x.0 != place);
+}
+
+pub fn declined() -> Vec<String> {
+    DECLINED.lock().iter().map(|x| x.1.clone()).collect()
+}
+
 pub fn register(key: &str, name: &str, rate: u32) -> u32 {
+    register_with(key, name, rate, true)
+}
+
+pub fn register_with(key: &str, name: &str, rate: u32, auto: bool) -> u32 {
     let mut st = STATE.lock();
     let id = st.next_output;
     st.next_output += 1;
-    st.outputs.push(Output { id, key: String::from(key), name: String::from(name), rate });
+    st.outputs.push(Output { id, key: String::from(key), name: String::from(name), rate, auto });
     st.choose();
     id
+}
+
+#[cfg_attr(not(feature = "pi5"), allow(dead_code))]
+pub fn pin(id: Option<u32>) {
+    let mut st = STATE.lock();
+    st.pinned = id;
+    st.choose();
+}
+
+#[cfg(feature = "pi5")]
+pub fn on_irq() {
+    hdmi5::on_irq();
 }
 
 pub fn unregister(id: u32) {
@@ -321,6 +381,8 @@ pub fn poll(now: u64) {
     pwm::poll(now);
     #[cfg(any(feature = "pi3", feature = "pi4"))]
     vcaudio::poll(now);
+    #[cfg(feature = "pi5")]
+    hdmi5::poll(now);
 }
 
 pub fn next_wake(now: u64) -> u64 {
@@ -331,6 +393,8 @@ pub fn next_wake(now: u64) -> u64 {
     let running = running || pwm::running();
     #[cfg(any(feature = "pi3", feature = "pi4"))]
     let running = running || vcaudio::running();
+    #[cfg(feature = "pi5")]
+    let running = running || hdmi5::running();
     if running { now.saturating_add(timer::us_to_ticks(WAKE_US)) } else { u64::MAX }
 }
 

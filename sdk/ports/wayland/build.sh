@@ -18,7 +18,7 @@ bramble_fetch "$work" "wayland-$version.tar.xz" "$sha256" \
     "https://gitlab.freedesktop.org/-/project/121/uploads/5f5d2e19a230e8b8250d9a7c2f280846/wayland-$version.tar.xz"
 bramble_wayland_scanner
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start wayland "$version" libffi
 cd "$work/wayland-$version"
 unset PKG_CONFIG_SYSROOT_DIR

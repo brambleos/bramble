@@ -1,5 +1,5 @@
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::framebuffer::Framebuffer;
 use crate::sync::SpinLock;
@@ -51,6 +51,8 @@ struct Pointer {
 
 struct Screen {
     active: bool,
+    held: bool,
+    drawing: bool,
     fb: Framebuffer,
     scale: u32,
     cols: usize,
@@ -65,6 +67,8 @@ impl Screen {
     const fn new() -> Self {
         Self {
             active: false,
+            held: false,
+            drawing: true,
             fb: Framebuffer::EMPTY,
             scale: 0,
             cols: 0,
@@ -129,6 +133,13 @@ impl Screen {
     }
 
     fn attach(&mut self, fb: Framebuffer) {
+        self.measure(fb);
+        fb.fill(BACKGROUND);
+        self.active = self.cols > 0 && self.rows > 0;
+        self.held = false;
+    }
+
+    fn measure(&mut self, fb: Framebuffer) {
         self.scale = (fb.height / 360).clamp(1, 6);
         let cell = GLYPH * self.scale;
         self.cols = ((fb.width / cell) as usize).min(MAX_COLS);
@@ -137,8 +148,23 @@ impl Screen {
         self.col = 0;
         self.row = 0;
         self.grid.fill(b' ');
-        fb.fill(BACKGROUND);
-        self.active = self.cols > 0 && self.rows > 0;
+    }
+
+    fn replay(&mut self, log: &Log) {
+        if !self.active {
+            return;
+        }
+        self.drawing = false;
+        if log.full {
+            log.data[log.head..].iter().for_each(|&b| self.put(b));
+        }
+        log.data[..log.head].iter().for_each(|&b| self.put(b));
+        self.drawing = true;
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                self.draw(col, row);
+            }
+        }
     }
 
     fn put(&mut self, b: u8) {
@@ -192,7 +218,9 @@ impl Screen {
 
     fn set(&mut self, col: usize, row: usize, b: u8) {
         self.grid[row * self.cols + col] = b;
-        self.draw(col, row);
+        if self.drawing {
+            self.draw(col, row);
+        }
     }
 
     fn draw(&self, col: usize, row: usize) {
@@ -210,6 +238,9 @@ impl Screen {
         let used = self.cols * self.rows;
         self.grid.copy_within(self.cols..used, 0);
         self.grid[used - self.cols..used].fill(b' ');
+        if !self.drawing {
+            return;
+        }
         for row in 0..self.rows {
             for col in 0..self.cols {
                 self.draw(col, row);
@@ -245,6 +276,9 @@ impl Write for Writer<'_> {
         if let Some(mut log) = LOG.try_lock() {
             log.push(s);
         }
+        if !in_session() {
+            kmsg_push(s);
+        }
         for b in s.bytes() {
             if b == b'\n' {
                 uart::putc(b'\r');
@@ -264,13 +298,20 @@ pub fn attach_screen(fb: Framebuffer) {
     SCREEN.lock().attach(fb);
 }
 
+pub fn hold_screen(fb: Framebuffer) {
+    let mut screen = SCREEN.lock();
+    screen.measure(fb);
+    fb.fill(0);
+    screen.held = screen.cols > 0 && screen.rows > 0;
+}
+
 pub fn screen_size() -> Option<(usize, usize)> {
     if let Some(slot) = sink_slot() {
         let v = TERM_SIZE[slot].load(Ordering::Relaxed);
         return (v != 0).then_some(((v >> 16) as usize, (v & 0xFFFF) as usize));
     }
     let screen = SCREEN.lock();
-    screen.active.then_some((screen.cols, screen.rows))
+    (screen.active || screen.held).then_some((screen.cols, screen.rows))
 }
 
 pub const TERMINALS: usize = 32;
@@ -314,6 +355,138 @@ pub fn log_line(s: &str) {
         log.push(s);
         log.push("\n");
     }
+    kmsg_push(s);
+    kmsg_push("\n");
+}
+
+const KMSG_LEN: usize = 64 << 10;
+const CORES: usize = 8;
+
+static KMSG: SpinLock<Kmsg> = SpinLock::new(Kmsg { data: [0; KMSG_LEN], head: 0, full: false, lines: 0, start: true });
+static ORIGIN: AtomicU64 = AtomicU64::new(0);
+static SESSION: [AtomicBool; CORES] = [const { AtomicBool::new(false) }; CORES];
+
+struct Kmsg {
+    data: [u8; KMSG_LEN],
+    head: usize,
+    full: bool,
+    lines: u64,
+    start: bool,
+}
+
+impl Kmsg {
+    fn byte(&mut self, b: u8) {
+        self.data[self.head] = b;
+        self.head = (self.head + 1) % KMSG_LEN;
+        self.full |= self.head == 0;
+    }
+
+    fn push(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if b == b'\r' || (self.start && b == b'\n') {
+                continue;
+            }
+            if self.start {
+                self.start = false;
+                let mut stamp = Stamp([0; 24], 0);
+                let us = kernel_uptime_us();
+                let _ = write!(stamp, "[{:5}.{:06}] ", us / 1_000_000, us % 1_000_000);
+                for &c in &stamp.0[..stamp.1] {
+                    self.byte(c);
+                }
+            }
+            self.byte(b);
+            if b == b'\n' {
+                self.lines += 1;
+                self.start = true;
+            }
+        }
+    }
+
+    fn text(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(KMSG_LEN);
+        if self.full {
+            let tail = &self.data[self.head..];
+            let cut = tail.iter().position(|&b| b == b'\n').map_or(tail.len(), |i| i + 1);
+            out.extend_from_slice(&tail[cut..]);
+        }
+        out.extend_from_slice(&self.data[..self.head]);
+        out
+    }
+}
+
+struct Stamp([u8; 24], usize);
+
+impl Write for Stamp {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.1 < self.0.len() {
+                self.0[self.1] = b;
+                self.1 += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn origin() -> u64 {
+    let now = crate::timer::now();
+    match ORIGIN.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(o) => o,
+    }
+}
+
+fn kmsg_push(s: &str) {
+    if let Some(mut k) = KMSG.try_lock() {
+        k.push(s);
+    }
+}
+
+fn in_session() -> bool {
+    SESSION[crate::smp::core_id() % CORES].load(Ordering::Relaxed)
+}
+
+pub struct Context(usize, bool);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        SESSION[self.0].store(self.1, Ordering::Relaxed);
+    }
+}
+
+fn context(session: bool) -> Context {
+    let core = crate::smp::core_id() % CORES;
+    Context(core, SESSION[core].swap(session, Ordering::Relaxed))
+}
+
+pub fn session_output() -> Context {
+    context(true)
+}
+
+pub fn kernel_output() -> Context {
+    context(false)
+}
+
+pub fn kernel_uptime_us() -> u64 {
+    crate::timer::ticks_to_us(crate::timer::now().saturating_sub(origin()))
+}
+
+pub fn kernel_text() -> Vec<u8> {
+    KMSG.lock().text()
+}
+
+pub fn kernel_lines() -> (u64, Vec<u8>) {
+    let k = KMSG.lock();
+    let text = k.text();
+    let done = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let complete = &text[..done];
+    let count = complete.iter().filter(|&&b| b == b'\n').count() as u64;
+    (k.lines.saturating_sub(count), complete.to_vec())
+}
+
+pub fn log_ends_line() -> bool {
+    LOG.try_lock().is_none_or(|log| log.total == 0 || log.data[(log.head + LOG_LEN - 1) % LOG_LEN] == b'\n')
 }
 
 pub fn log_total() -> u64 {
@@ -357,6 +530,9 @@ impl Write for Dmesg {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if let Some(mut log) = LOG.try_lock() {
             log.push(s);
+        }
+        if !in_session() {
+            kmsg_push(s);
         }
         Ok(())
     }
@@ -448,20 +624,29 @@ pub fn discard_output(slot: usize) {
 }
 
 pub fn restore_screen() {
+    show_log();
+    SINK.store(SINK_SCREEN, Ordering::Relaxed);
+}
+
+pub fn show_log() {
     if let Some(mut screen) = SCREEN.try_lock()
         && !screen.active
         && screen.fb.base != 0
     {
         let fb = screen.fb;
         screen.attach(fb);
+        if let Some(log) = LOG.try_lock() {
+            screen.replay(&log);
+        }
+        screen.show_pointer();
     }
-    SINK.store(SINK_SCREEN, Ordering::Relaxed);
 }
 
 pub fn detach_screen() {
     let mut screen = SCREEN.lock();
     screen.hide_pointer();
     screen.active = false;
+    screen.held = false;
     SINK.store(SINK_LOG, Ordering::Relaxed);
 }
 
@@ -499,27 +684,152 @@ impl Write for TermWriter {
 
 pub fn mirror(bytes: &[u8]) {
     #[cfg(feature = "qemu")]
-    for &b in bytes {
-        if b == b'\n' {
-            uart::putc(b'\r');
+    {
+        let screen = SINK.load(Ordering::Relaxed) == SINK_SCREEN;
+        let mut line = LINE.try_lock();
+        if let Some(l) = line.as_deref_mut()
+            && !l.held.is_empty()
+            && (!l.open || crate::timer::now() >= l.until)
+        {
+            release(l, screen);
         }
-        uart::putc(b);
+        for &b in bytes {
+            if b == b'\n' {
+                uart::putc(b'\r');
+            }
+            uart::putc(b);
+        }
+        if let Some(l) = line.as_deref_mut()
+            && let Some(&b) = bytes.last()
+        {
+            l.open = b != b'\n';
+            if !l.open && !l.held.is_empty() {
+                release(l, screen);
+            }
+        }
     }
     #[cfg(not(feature = "qemu"))]
     let _ = bytes;
 }
 
+const HOLD_US: u64 = 250_000;
+const HELD_MAX: usize = 16 << 10;
+
+struct Line {
+    open: bool,
+    held: alloc::string::String,
+    until: u64,
+}
+
+static LINE: SpinLock<Line> = SpinLock::new(Line { open: false, held: alloc::string::String::new(), until: 0 });
+static POLLING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub struct Polling(bool);
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        POLLING.store(self.0, Ordering::Relaxed);
+    }
+}
+
+pub fn polling() -> Polling {
+    Polling(POLLING.swap(true, Ordering::Relaxed))
+}
+
+struct Track<'a, 'b>(&'a mut Writer<'b>, Option<u8>);
+
+impl Write for Track<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if let Some(&b) = s.as_bytes().last() {
+            self.1 = Some(b);
+        }
+        self.0.write_str(s)
+    }
+}
+
+struct Held<'a>(&'a mut alloc::string::String);
+
+impl Write for Held<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.try_reserve(s.len()).map_err(|_| fmt::Error)?;
+        self.0.push_str(s);
+        Ok(())
+    }
+}
+
+fn out(screen: bool, write: &mut dyn FnMut(&mut Writer)) {
+    if screen {
+        let mut s = SCREEN.lock();
+        s.hide_pointer();
+        write(&mut Writer { screen: Some(&mut s) });
+        s.show_pointer();
+    } else {
+        write(&mut Writer { screen: None });
+    }
+}
+
+fn release(line: &mut Line, screen: bool) {
+    let _kernel = kernel_output();
+    let text = core::mem::take(&mut line.held);
+    let fresh = core::mem::replace(&mut line.open, false);
+    out(screen, &mut |w| {
+        let _ = w.write_str(if fresh { "\n" } else { "" });
+        let _ = w.write_str(&text);
+    });
+}
+
+fn stream(screen: bool, args: fmt::Arguments) {
+    let kernel = POLLING.load(Ordering::Relaxed) || crate::smp::core_id() != 0;
+    let Some(mut line) = LINE.try_lock() else {
+        out(screen, &mut |w| {
+            let _ = w.write_fmt(args);
+        });
+        return;
+    };
+    if !line.held.is_empty() && (!line.open || crate::timer::now() >= line.until) {
+        release(&mut line, screen);
+    }
+    if kernel && line.open {
+        if line.held.is_empty() {
+            line.until = crate::timer::deadline_us(HOLD_US);
+        }
+        let before = line.held.len();
+        if Held(&mut line.held).write_fmt(args).is_ok() && line.held.len() <= HELD_MAX {
+            return;
+        }
+        line.held.truncate(before);
+        release(&mut line, screen);
+    }
+    let mut last = None;
+    out(screen, &mut |w| {
+        let mut t = Track(w, None);
+        let _ = t.write_fmt(args);
+        last = t.1;
+    });
+    if let Some(b) = last {
+        line.open = !kernel && b != b'\n';
+    }
+    if !line.open && !line.held.is_empty() {
+        release(&mut line, screen);
+    }
+}
+
+pub fn settle(now: u64) -> Option<u64> {
+    let mut line = LINE.try_lock()?;
+    if line.held.is_empty() {
+        return None;
+    }
+    if now < line.until {
+        return Some(line.until);
+    }
+    release(&mut line, SINK.load(Ordering::Relaxed) == SINK_SCREEN);
+    None
+}
+
 pub fn print(args: fmt::Arguments) {
     match SINK.load(Ordering::Relaxed) {
-        SINK_SCREEN => {
-            let mut screen = SCREEN.lock();
-            screen.hide_pointer();
-            let _ = Writer { screen: Some(&mut screen) }.write_fmt(args);
-            screen.show_pointer();
-        }
-        SINK_LOG => {
-            let _ = Writer { screen: None }.write_fmt(args);
-        }
+        SINK_SCREEN => stream(true, args),
+        SINK_LOG => stream(false, args),
         SINK_CAPTURE => {
             let _ = Capture.write_fmt(args);
         }
@@ -564,6 +874,7 @@ pub fn pointer() -> Option<(i32, i32, u8)> {
 }
 
 pub fn print_unlocked(args: fmt::Arguments) {
+    uart::sync_output();
     match SCREEN.try_lock() {
         Some(mut screen) => {
             screen.hide_pointer();

@@ -63,7 +63,7 @@ Only these names at the top of the boot partition are ever opened, written or re
 - `bramble-update.txt`: the state (`ready`, `trying`, `committed`, `failed`), the files with their sizes and SHA-512, and the highest serial seen.
 - `bramble-BOARD-a.img`, `bramble-BOARD-a.cpio`, `bramble-BOARD-b.img`, `bramble-BOARD-b.cpio`, and each of these names with `.part` while it is written.
 
-The factory `bramble-BOARD.img` and `bramble-firmware.cpio`, the other boards' files, the firmware, the `bramble` folder and anything else people keep on the card are never touched.
+The factory `bramble-BOARD.img` and `bramble-firmware.cpio`, the card's packages in `bramble-packages.cpio`, the other boards' files, the firmware, the `bramble` folder and anything else people keep on the card are never touched. A release initramfs holds no packages: after an update Bramble reads the card's `bramble-packages.cpio` as before.
 
 Steps:
 

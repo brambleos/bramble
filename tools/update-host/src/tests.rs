@@ -350,6 +350,7 @@ fn only_its_own_files_are_touched() {
         "My Notes.txt",
         "system.bfs",
         "bramble-devtools.cpio",
+        "bramble-packages.cpio",
         "config.txt.bak",
         "cmdline.txt",
         "autoboot.txt",

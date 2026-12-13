@@ -7,24 +7,36 @@ const TARGET: &str = "aarch64-unknown-linux-musl";
 
 const STACK: &str = "1M";
 
-const USAGE: &str = "usage: bramble-app new rust|c NAME | bramble-app build [--release] | bramble-app port | bramble-app env";
+const USAGE: &str = "usage: bramble-app new rust|c NAME | bramble-app build [--release] [--target aarch64-unknown-linux-musl|x86_64-unknown-linux-musl] | bramble-app port | bramble-app env [--target aarch64-unknown-linux-musl|x86_64-unknown-linux-musl]";
 
 const RUST_MISSING: &str = "Rust is not installed. Install it from https://rustup.rs, then run:\n  rustup target add aarch64-unknown-linux-musl";
 
 const RUST_FLAGS: &str = r#"target.aarch64-unknown-linux-musl.rustflags=["-C","relocation-model=pie","-C","linker=rust-lld","-C","link-self-contained=yes","-C","link-arg=-pie","-C","link-arg=--no-dynamic-linker","-C","link-arg=-z","-C","link-arg=max-page-size=4096"]"#;
 
-const WRAPPERS: [(&str, &str); 4] = [
-    ("cc", "#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig cc -target aarch64-linux-musl $pic $link \"$@\"\n"),
-    ("c++", "#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig c++ -target aarch64-linux-musl $pic $link \"$@\"\n"),
-    ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n"),
-    ("ranlib", "#!/bin/sh\nexec zig ranlib \"$@\"\n"),
-];
+/// The compiler wrappers carry the zig target, so they are written for the target being built and
+/// one folder cannot hold two arches' wrappers at once.
+fn wrappers_for(zig_target: &str) -> [(&'static str, String); 4] {
+    let cc = format!("#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig cc -target {zig_target} $pic $link \"$@\"\n");
+    let cxx = format!("#!/bin/sh\nlink=-pie\npic=-fPIE\nfor a in \"$@\"; do case \"$a\" in -c|-S|-E) link= ;; -shared) link= pic=-fPIC ;; esac; done\nexec zig c++ -target {zig_target} $pic $link \"$@\"\n");
+    [
+        ("cc", cc),
+        ("c++", cxx),
+        ("ar", String::from("#!/bin/sh\nexec zig ar \"$@\"\n")),
+        ("ranlib", String::from("#!/bin/sh\nexec zig ranlib \"$@\"\n")),
+    ]
+}
 
 const ZIG_MISSING: &str = "zig is not installed. Install it from https://ziglang.org/download and put it on your PATH";
 
 fn fail(message: impl AsRef<str>) -> ExitCode {
     eprintln!("bramble-app: {}", message.as_ref());
     ExitCode::FAILURE
+}
+
+/// The CARGO environment variable names the cargo to run, matching what
+/// cargo itself sets for the processes it launches.
+fn cargo_command() -> Command {
+    Command::new(env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo")))
 }
 
 fn template(kind: &str) -> Option<&'static str> {
@@ -126,23 +138,40 @@ fn run(command: &mut Command, what: &str, hint: &str) -> Result<(), String> {
     }
 }
 
-fn build(release: bool) -> Result<(), String> {
+fn target_of(value: &str) -> Result<(&'static str, &'static str), String> {
+    match value {
+        "aarch64-unknown-linux-musl" => Ok(("aarch64-unknown-linux-musl", "aarch64-linux-musl")),
+        "x86_64-unknown-linux-musl" => Ok(("x86_64-unknown-linux-musl", "x86_64-linux-musl")),
+        other => Err(format!("--target must be aarch64-unknown-linux-musl or x86_64-unknown-linux-musl, got {other}")),
+    }
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let release = args.iter().any(|a| a == "--release");
+    let (mut rust_target, mut zig_target) = (TARGET, "aarch64-linux-musl");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--target" {
+            let t = it.next().ok_or("--target needs a value")?;
+            (rust_target, zig_target) = target_of(t)?;
+        }
+    }
     let dir = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
     let manifest = dir.join("Bramble.toml");
     let text = fs::read_to_string(&manifest).map_err(|_| String::from("there is no Bramble.toml in this folder"))?;
     let name = setting(&text, "name").ok_or("Bramble.toml needs a name")?;
     let profile = if release { "release" } else { "debug" };
     let elf = if dir.join("Cargo.toml").is_file() {
-        let mut command = Command::new("cargo");
-        command.args(["build", "--target", TARGET]).current_dir(&dir).env("CARGO_TARGET_DIR", dir.join("target")).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+        let mut command = cargo_command();
+        command.args(["build", "--target", rust_target]).current_dir(&dir).env("CARGO_TARGET_DIR", dir.join("target")).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
         if release {
             command.arg("--release");
         }
         run(&mut command, "cargo build", RUST_MISSING)?;
-        dir.join("target").join(TARGET).join(profile).join(&name)
+        dir.join("target").join(rust_target).join(profile).join(&name)
     } else if dir.join("main.c").is_file() {
         let mut command = Command::new("zig");
-        command.args(["cc", "-target", "aarch64-linux-musl", "-fPIE", "-pie"]).arg(if release { "-O2" } else { "-O0" });
+        command.args(["cc", "-target", zig_target, "-fPIE", "-pie"]).arg(if release { "-O2" } else { "-O0" });
         command.args(["main.c", "-o"]).arg(&name).current_dir(&dir);
         run(&mut command, "zig cc", ZIG_MISSING)?;
         dir.join(&name)
@@ -202,10 +231,10 @@ fn pack_app(dir: &Path, text: &str, elf: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn wrappers(dir: &Path) -> Result<PathBuf, String> {
+fn wrappers(dir: &Path, zig_target: &str) -> Result<PathBuf, String> {
     let bin = dir.join(".bramble").join("bin");
     fs::create_dir_all(&bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
-    for (name, script) in WRAPPERS {
+    for (name, script) in wrappers_for(zig_target) {
         let path = bin.join(name);
         fs::write(&path, script).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         #[cfg(unix)]
@@ -217,17 +246,18 @@ fn wrappers(dir: &Path) -> Result<PathBuf, String> {
     Ok(bin)
 }
 
-fn tool_env(bin: &Path) -> Vec<(String, String)> {
+fn tool_env(bin: &Path, rust_target: &str) -> Vec<(String, String)> {
     let path = env::var("PATH").unwrap_or_default();
     let at = |n: &str| bin.join(n).display().to_string();
+    let prefixed = rust_target.replace('-', "_");
     vec![
         (String::from("CC"), at("cc")),
         (String::from("CXX"), at("c++")),
         (String::from("AR"), at("ar")),
         (String::from("RANLIB"), at("ranlib")),
-        (String::from("CC_aarch64_unknown_linux_musl"), at("cc")),
-        (String::from("CXX_aarch64_unknown_linux_musl"), at("c++")),
-        (String::from("AR_aarch64_unknown_linux_musl"), at("ar")),
+        (format!("CC_{prefixed}"), at("cc")),
+        (format!("CXX_{prefixed}"), at("c++")),
+        (format!("AR_{prefixed}"), at("ar")),
         (String::from("PATH"), format!("{}:{path}", bin.display())),
     ]
 }
@@ -249,15 +279,15 @@ fn port() -> Result<(), String> {
     let dir = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
     let text = fs::read_to_string(dir.join("Bramble.toml")).map_err(|_| String::from("there is no Bramble.toml in this folder; add one with at least name and version"))?;
     let name = setting(&text, "name").ok_or("Bramble.toml needs a name")?;
-    let bin = wrappers(&dir)?;
-    let vars = tool_env(&bin);
+    let bin = wrappers(&dir, "aarch64-linux-musl")?;
+    let vars = tool_env(&bin, TARGET);
     let (default, how) = if let Some(script) = setting(&text, "build") {
         let mut command = Command::new("sh");
         command.args(["-c", &script]).current_dir(&dir).envs(vars.iter().cloned());
         run(&mut command, "the build command", "sh is not installed")?;
         (dir.join(&name), "its build command")
     } else if dir.join("Cargo.toml").is_file() {
-        let mut command = Command::new("cargo");
+        let mut command = cargo_command();
         command.args(["build", "--release", "--target", TARGET, "--config", RUST_FLAGS]).current_dir(&dir).envs(vars.iter().cloned());
         command.env("CARGO_TARGET_DIR", dir.join("target")).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
         run(&mut command, "cargo build", RUST_MISSING)?;
@@ -291,14 +321,19 @@ fn port() -> Result<(), String> {
     pack_app(&dir, &text, &elf)
 }
 
-fn print_env() -> Result<(), String> {
+fn print_env(args: &[String]) -> Result<(), String> {
+    let (rust_target, zig_target) = match args.iter().position(|a| a == "--target") {
+        Some(at) => target_of(args.get(at + 1).map(String::as_str).ok_or("--target needs a value")?)?,
+        None => (TARGET, "aarch64-linux-musl"),
+    };
     let dir = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
-    let bin = wrappers(&dir)?;
-    for (k, v) in tool_env(&bin) {
+    let bin = wrappers(&dir, zig_target)?;
+    for (k, v) in tool_env(&bin, rust_target) {
         println!("export {k}='{}'", v.replace('\'', "'\\''"));
     }
-    println!("# configure scripts: ./configure --host=aarch64-linux-musl --disable-shared");
-    println!("# cargo: cargo build --release --target {TARGET} --config '{RUST_FLAGS}'");
+    println!("# configure scripts: ./configure --host={zig_target} --disable-shared");
+    let flags = RUST_FLAGS.replacen("aarch64-unknown-linux-musl", rust_target, 1);
+    println!("# cargo: cargo build --release --target {rust_target} --config '{flags}'");
     Ok(())
 }
 
@@ -318,9 +353,9 @@ fn main() -> ExitCode {
             (Some(kind), Some(name)) => new_app(kind, name),
             _ => return fail(USAGE),
         },
-        Some("build") => build(args.iter().any(|a| a == "--release")),
+        Some("build") => build(&args[1..]),
         Some("port") => port(),
-        Some("env") => print_env(),
+        Some("env") => print_env(&args[1..]),
         _ => return fail(USAGE),
     };
     match result {

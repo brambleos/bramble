@@ -1,0 +1,4 @@
+# The kernel sources pulled in by path are no_std, but the tests run on the
+# machine that compiles them, so this crate wants the host triple.
+[build]
+target = "aarch64-apple-darwin"

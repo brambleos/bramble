@@ -22,6 +22,7 @@ zlib_version=1.4
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -38,18 +39,18 @@ fi
 bramble_fetch "$work" "libarchive-$version.tar.xz" "$sha256" \
     "https://github.com/libarchive/libarchive/releases/download/v${version}/libarchive-$version.tar.xz" \
     "https://libarchive.org/downloads/libarchive-$version.tar.xz"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 
 # Every --without here is a library Bramble does not have: bzip2, lz4, zstd, xz, the two XML readers
 # for xar, the hash libraries for mtree, and libb2. gzip members use the static libz above.
-./configure --host=aarch64-linux-musl --prefix=/usr \
+./configure --host=$PORT_HOST --prefix=/usr \
     --disable-shared --enable-static \
     --enable-bsdtar=static --enable-bsdcpio=static --enable-bsdunzip=static --disable-bsdcat \
     --with-zlib --without-bz2lib --without-libb2 --without-lz4 --without-zstd --without-lzma \
     --without-lzo2 --without-xml2 --without-expat --without-nettle --without-openssl --without-md \
     --without-mbedtls --without-cng --without-iconv --with-pic \
-    CPPFLAGS="-I$libz/include" LDFLAGS="-static -Wl,--strip-all -L$libz/lib" \
+    CPPFLAGS="-I$libz/include" LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$libz/lib")" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j4 >make.log 2>&1 || { tail -40 make.log; exit 1; }
 
@@ -71,12 +72,12 @@ for app in bsdtar:tar bsdcpio:cpio bsdunzip:unzip; do
     sub=${app##*:}
     where=""
     for cand in "$src/$name" "$src/$sub/$name" "$src/$sub/.libs/$name" "$src/.libs/$name"; do
-        if [ -x "$cand" ] && file "$cand" | grep -q "ARM aarch64"; then
+        if [ -x "$cand" ] && file "$cand" | grep -q "$PORT_FILE_ARCH"; then
             where=$cand
             break
         fi
     done
-    [ -n "$where" ] || { echo "!! no aarch64 $name was built" >&2; exit 1; }
+    [ -n "$where" ] || { echo "!! no $PORT_ARCH $name was built" >&2; exit 1; }
     "$pack" "$where" "$out/$name.app" --name "$name" --version "$version" \
         --permissions home,drives --launchpad no --stack 4M
     echo "$version" > "$out/$name.version"

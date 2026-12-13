@@ -13,6 +13,7 @@ zlib_version=1.4
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -31,14 +32,14 @@ fi
 # directory at all, so there is no --disable-nls to pass and it would error out if there were.
 bramble_fetch "$work" "gzip-$version.tar.xz" "$sha256" \
     "https://ftp.gnu.org/gnu/gzip/gzip-$version.tar.xz"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 
-./configure --host=aarch64-linux-musl --prefix=/usr \
-    CPPFLAGS="-I$libz/include" LDFLAGS="-static -Wl,--strip-all -L$libz/lib" \
+./configure --host=$PORT_HOST --prefix=/usr \
+    CPPFLAGS="-I$libz/include" LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$libz/lib")" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 
-# gzip.h defines a macro called `head`, which musl's signal.h needs as a struct member on aarch64.
+# gzip.h defines a macro called `head`, which musl's signal.h needs as a struct member.
 # The collision is a syntax error inside a system header, and it only appears once gzip.h has been
 # reached, so the fix is to make signal.h get parsed first: a one-line prelude forced in with
 # -include. It goes on the make command line, not the configure one, because the prelude includes
@@ -47,7 +48,7 @@ cd "$src"
 printf '#include "config.h"\n#include <signal.h>\n' > prelude.h
 make -j4 CPPFLAGS="-include$src/prelude.h -I$libz/include" >make.log 2>&1 \
     || { tail -40 make.log; exit 1; }
-file "$gzip_bin" | grep -q "ARM aarch64" || { echo "!! gzip is not an aarch64 binary" >&2; exit 1; }
+file "$gzip_bin" | grep -q "$PORT_FILE_ARCH" || { echo "!! gzip is not an $PORT_ARCH binary" >&2; exit 1; }
 
 # One binary, several names: gzip dispatches on argv[0], and Bramble resolves `gunzip` by looking for
 # gunzip.app, so the flags have to be used instead (gzip -d, gzip -dc). That is documented in

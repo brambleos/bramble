@@ -8,6 +8,7 @@ curses_sha256=355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 script=$dir/build.sh
 
 work=$(bramble_abs "$1")
@@ -50,9 +51,9 @@ cp progs/tic progs/infocmp "$curses/host/"
 
 hostcc=$(command -v cc)
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$curses/cross"
-./configure --host=aarch64-linux-musl --build="$build" --prefix="$curses/sysroot" \
+./configure --host=$PORT_HOST --build="$build" --prefix="$curses/sysroot" \
     --without-shared --without-debug --without-ada --without-cxx --without-cxx-binding --without-manpages \
     --without-progs --without-tests --without-pkg-config --with-termlib \
     --enable-widec --disable-database --disable-db-install --disable-home-terminfo --disable-stripping \
@@ -62,12 +63,12 @@ cd "$curses/cross"
 make -j4 libs >make.log 2>&1 && make install.libs >>make.log 2>&1 || { tail -20 make.log; exit 1; }
 
 cd "$src"
-./configure --host=aarch64-linux-musl --build="$build" --prefix=/usr --with-regex=posix --with-editor=nano \
+./configure --host=$PORT_HOST --build="$build" --prefix=/usr --with-regex=posix --with-editor=nano \
     CPPFLAGS="-I$curses/sysroot/include/ncursesw -I$curses/sysroot/include" \
-    LDFLAGS="-static -Wl,--strip-all -L$curses/sysroot/lib" >configure.log 2>&1 \
+    LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$curses/sysroot/lib")" >configure.log 2>&1 \
     || { tail -20 configure.log; exit 1; }
 make -j4 less >make.log 2>&1 || { tail -30 make.log; exit 1; }
-file "$bin" | grep -q "ARM aarch64" || { echo "!! less is not an aarch64 binary" >&2; exit 1; }
+file "$bin" | grep -q "$PORT_FILE_ARCH" || { echo "!! less is not an $PORT_ARCH binary" >&2; exit 1; }
 bramble_man "$work" "$src/less.nro=less.1"
 pack_all
 bramble_built "$work" less "$script"

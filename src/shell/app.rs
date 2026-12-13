@@ -23,9 +23,7 @@ pub(super) const HOME_US: u64 = 200;
 const WRITE_MAX: u64 = 64 << 10;
 const SIGACTION: u64 = 32;
 const SIGSET: u64 = 8;
-const STACK_T: u64 = 24;
 const ROBUST_LIST: u64 = 24;
-const SS_DISABLE: i32 = 2;
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const RLIMIT_NOFILE: u64 = 7;
@@ -45,6 +43,7 @@ const POLLIN: u16 = 1;
 const POLLOUT: u16 = 4;
 const POLLERR: u16 = 8;
 const POLLHUP: u16 = 16;
+const TIMER_ABSTIME: u64 = 1;
 const TIOCSWINSZ: u64 = 0x5414;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
@@ -103,8 +102,6 @@ const PR_SET_DUMPABLE: u64 = 4;
 const PR_GET_DUMPABLE: u64 = 3;
 const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
-const PR_SET_NO_NEW_PRIVS: u64 = 38;
-const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const NAME_LEN: u64 = 16;
 
 const SIGILL: i32 = 4;
@@ -178,6 +175,10 @@ pub(super) struct Loaded {
 }
 
 pub(super) fn load(ctx: &mut Ctx, path: &str, args: &[String]) -> Result<Loaded, i32> {
+    load_script(ctx, path, args, 0)
+}
+
+fn load_script(ctx: &mut Ctx, path: &str, args: &[String], hops: u32) -> Result<Loaded, i32> {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
     let file = match commands::read_program(ctx, path) {
         Ok(file) => file,
@@ -186,6 +187,12 @@ pub(super) fn load(ctx: &mut Ctx, path: &str, args: &[String]) -> Result<Loaded,
             return Err(if matches!(e, Error::NotFound) { 127 } else { 126 });
         }
     };
+    if hops < 4
+        && let Some((interp, argv)) = super::shebang::split(file.head(), path, args)
+        && super::shebang::runnable(&interp)
+    {
+        return load_script(ctx, &interp, &argv, hops + 1);
+    }
     let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{path}", ctx.cwd) };
     let full = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or(full);
     if let Err(why) = super::pkg::check(&full, &file) {
@@ -200,7 +207,7 @@ pub(super) fn load(ctx: &mut Ctx, path: &str, args: &[String]) -> Result<Loaded,
     let limit = memory_limit(ctx);
     let parsed = app::open_program(&file, app::PERM_PROGRAM, &full);
     let permissions = parsed.as_ref().map(|a| a.permissions).unwrap_or(0);
-    if permissions & app::PERM_WINDOW != 0 && crate::input::desktop_active() {
+    if permissions & app::PERM_WINDOW != 0 && super::unavail::desktop_active() {
         drop(parsed);
         super::proc::request(&full, args.get(1..).unwrap_or(&[]), ctx.user);
         println!("{name}: opening in its own window");
@@ -362,9 +369,9 @@ pub(super) fn memory_limit(ctx: &Ctx) -> u64 {
     let total = ctx.info.ram_bytes;
     let (heap_used, _) = heap::usage();
     let (_, pool) = crate::dma::usage();
-    let used = mmu::kernel_size() + pool as u64 + heap_used as u64;
+    let used = (mmu::kernel_size() + pool as u64 + heap_used as u64).saturating_sub(task::cache_bytes());
     let free = total.saturating_sub(used);
-    task::LIMIT_CAP.min(free / 2 + crate::swap::totals().1).max(task::MIN_LIMIT)
+    task::LIMIT_CAP.min(crate::swap::process_limit(free)).max(task::MIN_LIMIT)
 }
 
 pub(super) fn environment(ctx: &Ctx) -> Vec<String> {
@@ -384,10 +391,16 @@ pub(super) fn environment(ctx: &Ctx) -> Vec<String> {
     if !ctx.env.iter().any(|(k, _)| k == "TZ") {
         env.push(format!("TZ={}", crate::tz::env_value()));
     }
-    if !ctx.env.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
-        env.push(format!("XDG_RUNTIME_DIR={}", super::runtime::dir(&ctx.user)));
+    env.extend(session_environment(&ctx.user, |name| ctx.env.iter().any(|(k, _)| k == name)));
+    env
+}
+
+pub(super) fn session_environment(user: &crate::accounts::Account, set: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut env = Vec::new();
+    if !set("XDG_RUNTIME_DIR") {
+        env.push(format!("XDG_RUNTIME_DIR={}", super::runtime::dir(user)));
     }
-    if crate::input::desktop_active() && !ctx.env.iter().any(|(k, _)| k == "WAYLAND_DISPLAY") {
+    if super::unavail::desktop_active() && !set("WAYLAND_DISPLAY") {
         env.push(String::from("WAYLAND_DISPLAY=wayland-0"));
     }
     env
@@ -398,13 +411,31 @@ pub(super) struct Usage {
     pub(super) away: u64,
     pub(super) local: u64,
     pub(super) at: u64,
+    spent: u64,
 }
 
 impl Usage {
+    pub(super) fn new() -> Self {
+        Usage { away: 0, local: 0, at: timer::now(), spent: 0 }
+    }
+
     pub(super) fn report(&mut self, pid: u32, task: &Task, core: Option<usize>) {
-        let now = timer::now();
-        crate::process::account(pid, self.away, self.local, now.saturating_sub(self.at), task.memory(), core);
-        *self = Usage { away: 0, local: 0, at: now };
+        let (away, local, span) = self.take(timer::now());
+        crate::process::account(pid, away, local, span, task.memory(), core);
+    }
+
+    pub(super) fn take(&mut self, now: u64) -> (u64, u64, u64) {
+        let taken = (self.away, self.local, now.saturating_sub(self.at));
+        *self = Usage { away: 0, local: 0, at: now, spent: self.spent + self.away + self.local };
+        taken
+    }
+
+    pub(super) fn total(&self) -> u64 {
+        self.spent + self.away + self.local
+    }
+
+    pub(super) fn unreported(&self) -> u64 {
+        self.away + self.local
     }
 }
 
@@ -414,22 +445,34 @@ pub(super) struct State {
     pub(super) sigactions: Vec<(u64, [u8; SIGACTION as usize])>,
     pub(super) sigmask: [u8; SIGSET as usize],
     name: [u8; NAME_LEN as usize],
-    no_new_privs: u64,
+    pub(super) seccomp: super::seccomp::Seccomp,
     pub(super) nice: i32,
     pub(super) admin: super::admin::Local,
+    pub(super) alt: super::altstack::Alt,
+    pub(super) pdeathsig: u32,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { umask: 0o022, sigactions: Vec::new(), sigmask: [0; SIGSET as usize], name: [0; NAME_LEN as usize], no_new_privs: 0, nice: 0, admin: super::admin::Local::default() }
+        Self { umask: 0o022, sigactions: Vec::new(), sigmask: [0; SIGSET as usize], name: [0; NAME_LEN as usize], seccomp: Default::default(), nice: 0, admin: super::admin::Local::default(), alt: Default::default(), pdeathsig: 0 }
     }
 }
 
 pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, table: &mut files::Table, call: Call) -> Result<i64, i32> {
+    crate::vfs::missed();
+    match run_one(ctx, task, out, state, table, call) {
+        Ok(v) if (-4095..0).contains(&v) && crate::vfs::missed() && crate::vfs::taken() => Ok(files::BLOCK),
+        r => r,
+    }
+}
+
+fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, table: &mut files::Table, call: Call) -> Result<i64, i32> {
+    files::drain_notes();
     let [a0, a1, a2, a3, a4, a5, ..] = task.regs().x;
+    let path_of = super::compat::path_of;
     match call {
         Call::Exit | Call::ExitGroup => Err(ctx.end(a0 as u8 as i32)),
-        Call::Nanosleep => nanosleep(ctx, task, a0),
+        Call::Nanosleep => nanosleep(ctx, task, a0, 0),
         Call::ClockGettime => Ok(clock_gettime(task, a0, a1)),
         Call::ClockGetres => Ok(match syscall::resolution(a0) {
             Some(res) if a1 == 0 || task.write(a1, &res) => 0,
@@ -443,8 +486,25 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::GetTid | Call::GetPid => Ok(1),
         Call::Getrusage => Ok(ENOSYS),
         Call::GetPpid => Ok(0),
+        // The sound, hat and window-server calls answer ENOSYS on a
+        // machine without those subsystems; the arms are out there.
+        #[cfg(feature = "wyse")]
+        Call::Sound(_) | Call::Hat | Call::WinServer(_) => Ok(ENOSYS),
+        #[cfg(not(feature = "wyse"))]
         Call::Sound(n) => Ok(crate::sound::syscall(&mut table.sound, task, n, [a0, a1, a2, a3])),
-        Call::WinServer(n) => Ok(crate::winserver::syscall(task, table.permissions, n, [a0, a1, a2, a3, a4, a5])),
+        #[cfg(not(feature = "wyse"))]
+        Call::Hat => Ok(crate::hat::core0(table.uid(), [a0, a1, a2, a3])),
+        #[cfg(not(feature = "wyse"))]
+        Call::WinServer(n) => {
+            let began = timer::now();
+            let r = crate::winserver::syscall(task, table.permissions, n, [a0, a1, a2, a3, a4, a5]);
+            if n == 1051 {
+                let k = a0.min(7) as usize;
+                WS_TIME[k].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                WS_TIME[8 + k].fetch_add(timer::now() - began, core::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(r)
+        }
         Call::GetUid => Ok(table.ruid as i64),
         Call::GetEuid => Ok(table.uid() as i64),
         Call::GetGid => Ok(table.rgid as i64),
@@ -468,6 +528,7 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             state.umask = a0 as u16 & 0o777;
             Ok(old as i64)
         }
+        Call::Prctl if super::seccomp::prctl_option(a0) => Ok(super::seccomp::prctl(task, (super::admin::caller(ctx).1, &mut state.seccomp), &state.admin, table, [a0, a1, a2, a3, a4])),
         Call::Prctl => prctl(task, state, a0, a1),
         Call::Getrandom => getrandom(task, a0, a1, a2),
         Call::SchedYield => Ok(0),
@@ -477,7 +538,8 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::Setrlimit => Ok(rlimit(task, table, a0, a1, 0)),
         Call::Membarrier => Ok(if a0 == 0 && a1 == 0 { 0 } else { EINVAL }),
         Call::Rseq | Call::Clone3 => Ok(ENOSYS),
-        Call::MemfdCreate => Ok(super::shm::memfd_create(task, table, a0, a1)),
+        Call::Compat(n) => Ok(super::compat::call(task, table, n, [a0, a1, a2, a3, a4, a5])),
+        Call::MemfdCreate => Ok(super::shm::memfd_create(task, table, a0, a1 as u32 as u64)),
         Call::Fallocate => Ok(files::fallocate(table, a0, a1, a2, a3)),
         Call::Msync => Ok(if !a0.is_multiple_of(task::PAGE) || a2 & !7 != 0 || a2 & 5 == 5 {
             EINVAL
@@ -503,17 +565,7 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         }
         Call::RtSigaction => sigaction(task, state, a0, a1, a2),
         Call::RtSigprocmask => rt_sigprocmask(task, state, a0, a1, a2, a3),
-        Call::Sigaltstack => {
-            if a0 != 0 && task.read(a0, STACK_T).is_none() {
-                return Ok(EFAULT);
-            }
-            if a1 == 0 {
-                return Ok(0);
-            }
-            let mut old = [0; STACK_T as usize];
-            old[8..12].copy_from_slice(&SS_DISABLE.to_le_bytes());
-            write_out(task, a1, &old)
-        }
+        Call::Sigaltstack => Ok(state.alt.call(task, a0, a1)),
         Call::SetRobustList => {
             if a0 != 0 && a1 != 0 && task.read(a0, ROBUST_LIST).is_none() {
                 return Ok(EFAULT);
@@ -542,7 +594,13 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             MADV_DONTNEED | MADV_FREE => task.discard(a0, a1).map_or_else(code, |()| 0),
             _ => 0,
         }),
-        Call::Write => Ok(files::write(ctx, task, out, table, a0, a1, a2)),
+        Call::Write => Ok(match files::resume_sync(task, table, a0) {
+            Some(r) => r,
+            None => {
+                let n = files::write(ctx, task, out, table, a0, a1, a2);
+                files::after_write(task, table, a0, n, false)
+            }
+        }),
         Call::Openat => {
             let Some(path) = path_of(task, a1) else { return Ok(EFAULT) };
             if let Some(r) = files::open_own(task, table, dirfd(a0), &path, a2) {
@@ -551,7 +609,13 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(files::open(table, dirfd(a0), &path, a2, a3 & !(state.umask as u64)))
         }
         Call::Pread64 => Ok(files::pread(task, table, a0, a1, a2, a3)),
-        Call::Pwrite64 => Ok(files::pwrite(task, table, a0, a1, a2, a3)),
+        Call::Pwrite64 => Ok(match files::resume_sync(task, table, a0) {
+            Some(r) => r,
+            None => {
+                let n = files::pwrite(task, table, a0, a1, a2, a3);
+                files::after_write(task, table, a0, n, false)
+            }
+        }),
         Call::Lseek => Ok(files::lseek(table, a0, a1 as i32 as i64, a2)),
         Call::Fstat => Ok(files::stat(table, task, a0, a1)),
         Call::Newfstatat => {
@@ -584,7 +648,14 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(files::truncate_path(table, &path, a1))
         }
         Call::Preadv | Call::Preadv2 => Ok(splice::preadv(ctx, task, table, a0, a1, a2, a3, if matches!(call, Call::Preadv2) { a5 } else { 0 }, matches!(call, Call::Preadv2))),
-        Call::Pwritev | Call::Pwritev2 => Ok(splice::pwritev(ctx, task, out, table, a0, a1, a2, a3, if matches!(call, Call::Pwritev2) { a5 } else { 0 }, matches!(call, Call::Pwritev2))),
+        Call::Pwritev | Call::Pwritev2 => Ok(match files::resume_sync(task, table, a0) {
+            Some(r) => r,
+            None => {
+                let flags = if matches!(call, Call::Pwritev2) { a5 } else { 0 };
+                let n = splice::pwritev(ctx, task, out, table, a0, a1, a2, a3, flags, matches!(call, Call::Pwritev2));
+                files::after_write(task, table, a0, n, splice::wants_sync(flags))
+            }
+        }),
         Call::Sendfile => Ok(splice::sendfile(ctx, out, task, table, a0, a1, a2, a3)),
         Call::Splice => Ok(splice::splice(ctx, out, task, table, a0, a1, a2, a3, a4, a5)),
         Call::Tee => Ok(splice::tee(table, a0, a1, a2, a3)),
@@ -602,12 +673,13 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::Renameat => {
             let Some(old) = path_of(task, a1) else { return Ok(EFAULT) };
             let Some(new) = path_of(task, a3) else { return Ok(EFAULT) };
-            Ok(files::rename(table, dirfd(a0), &old, dirfd(a2), &new, 0))
+            Ok(files::card_wait(task, || files::rename(table, dirfd(a0), &old, dirfd(a2), &new, 0)).unwrap_or(files::BLOCK))
         }
         Call::Renameat2 => {
             let Some(old) = path_of(task, a1) else { return Ok(EFAULT) };
             let Some(new) = path_of(task, a3) else { return Ok(EFAULT) };
-            Ok(files::rename(table, dirfd(a0), &old, dirfd(a2), &new, task.regs().x[4]))
+            let flags = task.regs().x[4];
+            Ok(files::card_wait(task, || files::rename(table, dirfd(a0), &old, dirfd(a2), &new, flags)).unwrap_or(files::BLOCK))
         }
         Call::Getcwd => Ok(files::getcwd(table, task, a0, a1)),
         Call::Chdir => {
@@ -661,22 +733,21 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             Ok(files::link(table, dirfd(a0), &old, dirfd(a2), &new, task.regs().x[4]))
         }
         Call::Ftruncate => Ok(files::truncate(table, a0, a1)),
-        Call::Fsync | Call::Fdatasync => Ok(files::fsync(table, a0)),
-        Call::Sync => {
-            let _ = vfs::sync();
-            Ok(0)
-        }
-        Call::Syncfs => Ok(match table.is_open(a0).then(vfs::sync) {
-            Some(Ok(())) => 0,
-            Some(Err(e)) => files::code(e),
-            None => EBADF,
+        Call::Fsync | Call::Fdatasync => Ok(files::fsync_wait(task, table, a0)),
+        Call::Sync => Ok(match files::sync_parked(task) {
+            r if r == files::BLOCK => r,
+            _ => 0,
         }),
-        Call::SyncFileRange => Ok(files::sync_range(table, a0, a1 as i64, a2 as i64, a3)),
+        Call::Syncfs => Ok(if table.is_open(a0) { files::sync_parked(task) } else { EBADF }),
+        Call::SyncFileRange => Ok(files::sync_range(task, table, a0, a1 as i64, a2 as i64, a3)),
         Call::Times => Ok(times(task, a0)),
         Call::CloseRange => Ok(files::close_range(table, a0 as u32 as u64, a1 as u32 as u64, a2, |_| {})),
         Call::Read => Ok(files::read(ctx, task, table, a0, a1, a2)),
         Call::Readv => readv(ctx, task, table, a0, a1, a2),
-        Call::Writev => writev(ctx, task, out, table, a0, a1, a2),
+        Call::Writev => match files::resume_sync(task, table, a0) {
+            Some(r) => Ok(r),
+            None => writev(ctx, task, out, table, a0, a1, a2).map(|n| files::after_write(task, table, a0, n, false)),
+        },
         Call::Close => {
             if let Some(f) = table.get(a0) {
                 files::drop_locks(ctx.pid as u64, Some(f.id));
@@ -695,6 +766,10 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::EpollCreate1 => Ok(super::event::epoll_create(table, a0)),
         Call::EpollCtl => Ok(super::event::epoll_ctl(task, table, a0, a1, a2, a3)),
         Call::EpollPwait => {
+            let why = if a4 != 0 { 1 } else if table.retry_until.is_some() { 2 } else if RAN_LOCAL.load(core::sync::atomic::Ordering::Relaxed) { 3 } else { 4 };
+            EPOLL_WHY[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            EPOLL_WHY[why].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            origin(true);
             let ms = a3 as i32;
             super::event::epoll_wait(ctx, task, table, a0, a1, a2 as i32 as i64 as u64, (ms >= 0).then(|| ms as u64 * 1000))
         }
@@ -709,17 +784,16 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
             super::event::epoll_wait(ctx, task, table, a0, a1, a2 as i32 as i64 as u64, timeout)
         }
         Call::Ioctl => ioctl(ctx, task, table, a0, a1 as u32 as u64, a2),
-        Call::BrambleRun if table.permissions & crate::app::PERM_SHELL == 0 => Ok(syscall::EPERM),
+        Call::BrambleRun if table.permissions & crate::app::PERM_SHELL == 0 || state.seccomp.on() => Ok(syscall::EPERM),
         Call::BrambleRun => run_command(ctx, task, table, a0, a1, a2, a3, a4),
+        #[cfg(feature = "wyse")]
+        Call::BrambleOpenApp => Ok(ENOSYS),
+        #[cfg(not(feature = "wyse"))]
         Call::BrambleOpenApp => Ok(super::gui_jobs::open(task, table, [a0, a1, a2, a3, a4])),
         Call::ClockNanosleep => {
-            if syscall::clock(a0).is_none() {
-                return Ok(EINVAL);
-            }
-            if a2 != 0 && syscall::duration_us(&task.read(a2, TIMESPEC).unwrap_or_default()).is_none() {
-                return Ok(EINVAL);
-            }
-            nanosleep(ctx, task, a3)
+            let Some(now) = syscall::clock(a0) else { return Ok(EINVAL) };
+            let since = if a1 & TIMER_ABSTIME != 0 { syscall::duration_us(&now).unwrap_or(0) } else { 0 };
+            nanosleep(ctx, task, a2, since)
         }
         Call::Futex => {
             let fifth = task.regs().x[4];
@@ -764,6 +838,12 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         Call::SchedSetparam | Call::SchedSetscheduler | Call::SchedGetscheduler | Call::SchedGetparam | Call::SchedRrGetInterval => {
             Ok(super::admin::sched(ctx, task, table, &mut state.admin, call, [a0, a1, a2]))
         }
+        Call::SchedSetattr | Call::SchedGetattr if a0 != 0 && a0 as u32 != super::admin::caller(ctx).1 && a0 as u32 != crate::process::current() => Ok(syscall::ESRCH),
+        Call::SchedSetattr => {
+            let admin = super::admin::nice_admin(&state.admin, table);
+            Ok(super::schedattr::set(task, state, table, admin, a1, a2))
+        }
+        Call::SchedGetattr => Ok(super::schedattr::get(task, state, a1, a2, a3)),
         Call::SchedGetPriorityMax => Ok(super::admin::priority_bound(a0, true)),
         Call::SchedGetPriorityMin => Ok(super::admin::priority_bound(a0, false)),
         Call::Mlock => Ok(super::admin::mlock(task, table, &mut state.admin, a0, a1, 0)),
@@ -802,15 +882,44 @@ pub(super) fn run_call(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mu
         | Call::RtSigpending
         | Call::Ptrace
         | Call::ProcessVmReadv
-        | Call::ProcessVmWritev => Ok(ENOSYS),
+        | Call::ProcessVmWritev
+        | Call::Seccomp
+        | Call::IoUring => Ok(ENOSYS),
     }
 }
 
-fn map_file(task: &mut Task, table: &files::Table, [at, len, prot, flags, fd, offset]: [u64; 6]) -> i64 {
+static MAPS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+
+fn map_part(i: usize, since: u64) -> u64 {
+    let now = timer::now();
+    MAPS[2 * i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    MAPS[2 * i + 1].fetch_add(now.saturating_sub(since), core::sync::atomic::Ordering::Relaxed);
+    now
+}
+
+pub fn map_parts() -> [u64; 16] {
+    core::array::from_fn(|i| {
+        let v = MAPS[i].load(core::sync::atomic::Ordering::Relaxed);
+        if i % 2 == 1 { timer::ticks_to_us(v) } else { v }
+    })
+}
+
+fn map_file(task: &mut Task, table: &files::Table, args: [u64; 6]) -> i64 {
+    let t = timer::now();
+    let r = map_file_inner(task, table, args);
+    let [_, _, prot, flags, _, _] = args;
+    map_part(if matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE) { 0 } else if prot & PROT_EXEC != 0 { 1 } else { 2 }, t);
+    r
+}
+
+fn map_file_inner(task: &mut Task, table: &files::Table, [at, len, prot, flags, fd, offset]: [u64; 6]) -> i64 {
     let Some(desc) = table.desc(fd) else { return EBADF };
     if matches!(&*desc.borrow(), files::Desc::Device(super::dev::Device::Zero)) {
         return task.mmap(at, len, prot, flags | MAP_ANON).map_or_else(code, |b| b as i64);
     }
+    // The 3D GPU descriptor only exists where the GPU does; on the Wyse
+    // no process can hold one, so the arm is out.
+    #[cfg(not(feature = "wyse"))]
     if let files::Desc::Device(super::dev::Device::Gpu(client)) = &*desc.borrow() {
         if flags & MAP_TYPE != MAP_SHARED || prot & PROT_EXEC != 0 {
             return EINVAL;
@@ -844,11 +953,20 @@ fn map_file(task: &mut Task, table: &files::Table, [at, len, prot, flags, fd, of
         let Some(object) = task::file_object(vfs::inode(file.id), node.len) else { return syscall::ENOMEM };
         return task.map_object(at, len, prot, flags, (object, offset, file.writable)).map_or_else(code, |b| b as i64);
     }
-    if prot & PROT_EXEC != 0
-        && let Err(e) = library(table, file.id)
-    {
-        return e;
+    let t = timer::now();
+    let path = vfs::with(|fs| fs.path(file.id)).unwrap_or_default();
+    map_part(5, t);
+    if prot & PROT_EXEC != 0 {
+        match files::card_wait(task, || library(table, file.id, &path)) {
+            None => return files::BLOCK,
+            Some(Err(e)) => return e,
+            Some(Ok(())) => map_part(3, t),
+        };
     }
+    if let Some(v) = super::lazymap::map(task, file.id, &path, [at, len, prot, flags, offset]) {
+        return v;
+    }
+    map_part(4, timer::now());
     let base = match task.mmap(at, len, PROT_READ | PROT_WRITE, (flags & !MAP_TYPE) | MAP_PRIVATE | MAP_ANON) {
         Ok(b) => b,
         Err(e) => return code(e),
@@ -883,9 +1001,8 @@ fn map_file(task: &mut Task, table: &files::Table, [at, len, prot, flags, fd, of
     base as i64
 }
 
-fn library(table: &files::Table, id: usize) -> Result<(), i64> {
-    let path = vfs::with(|fs| fs.path(id)).unwrap_or_default();
-    if !app::library_allowed(&path, &table.exe) {
+fn library(table: &files::Table, id: usize, path: &str) -> Result<(), i64> {
+    if !app::library_allowed(path, &table.exe) {
         println!("{path}: refused, libraries load only from /lib, /usr/lib and the program's own folder");
         return Err(syscall::EACCES);
     }
@@ -893,7 +1010,17 @@ fn library(table: &files::Table, id: usize) -> Result<(), i64> {
         let mut buf = alloc::vec![0u8; len];
         vfs::with(|fs| fs.read_at(id, at, &mut buf)).and_then(Result::ok).filter(|&n| n == len).map(|_| buf)
     };
-    if app::text_relocations(&mut read) {
+    let textrel = vfs::names::verdict(id).unwrap_or_else(|| {
+        let t = timer::now();
+        vfs::names::begin_verdict(id);
+        let v = app::text_relocations(&mut read);
+        if !task::pagein::waiting() && vfs::names::keep_verdict(id, v) {
+            map_part(7, t);
+        }
+        map_part(6, t);
+        v
+    });
+    if textrel {
         println!("{path}: refused, it has text relocations, which would make its code writable; rebuild it with -fPIC");
         return Err(syscall::EACCES);
     }
@@ -987,6 +1114,7 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
             files::Desc::Proc(_) => 0,
             files::Desc::Event(e) => e.access() | if e.nonblock { files::O_NONBLOCK as i64 } else { 0 },
             files::Desc::Shm(m) => (if m.writable { if m.readable { 2 } else { 1 } } else { 0 }) | if m.append { O_APPEND as i64 } else { 0 },
+            #[cfg(not(feature = "wyse"))]
             files::Desc::Sound(s) => 1 | if s.nonblock() { files::O_NONBLOCK as i64 } else { 0 },
         },
         F_SETFL => {
@@ -995,6 +1123,7 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
                 files::Desc::Pipe(end) => end.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Socket(s) => s.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Pty(p) => p.nonblock = arg & files::O_NONBLOCK != 0,
+                #[cfg(not(feature = "wyse"))]
                 files::Desc::Sound(s) => s.set_nonblock(arg & files::O_NONBLOCK != 0),
                 _ => {}
             }
@@ -1004,11 +1133,65 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
     })
 }
 
+static PPOLL_WHY: [core::sync::atomic::AtomicU64; 19] = [const { core::sync::atomic::AtomicU64::new(0) }; 19];
+static EPOLL_WHY: [core::sync::atomic::AtomicU64; 5] = [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+static WS_TIME: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+
+pub fn epoll_whys() -> [u64; 5] {
+    EPOLL_WHY.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn ws_times() -> [u64; 16] {
+    WS_TIME.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+pub(super) static RAN_LOCAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(super) static ORIGIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static POLL_ORIGIN: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+
+pub fn poll_origins() -> [u64; 16] {
+    POLL_ORIGIN.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+static POLL_WASTED: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+
+pub fn poll_wasted() -> [u64; 16] {
+    POLL_WASTED.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub(super) fn wasted(nr: u64, why: usize) {
+    let base = match syscall::call(nr) {
+        Some(Call::Ppoll) => 0,
+        Some(Call::EpollPwait) => 8,
+        _ => return,
+    };
+    POLL_WASTED[base + why.min(7)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn origin(epoll: bool) {
+    let o = if RAN_LOCAL.load(core::sync::atomic::Ordering::Relaxed) { 7 } else { ORIGIN.load(core::sync::atomic::Ordering::Relaxed).min(7) };
+    POLL_ORIGIN[o + if epoll { 8 } else { 0 }].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ppoll_whys() -> [u64; 19] {
+    PPOLL_WHY.each_ref().map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, count: u64, timeout: u64) -> Result<i64, i32> {
-    if count > IOV_MAX {
+    if count > table.nofile[0].max(IOV_MAX) {
         return Ok(EINVAL);
     }
     let Some(raw) = task.read(fds, count * POLLFD) else { return Ok(EFAULT) };
+    PPOLL_WHY[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    origin(false);
+    if table.retry_until.is_some() {
+        PPOLL_WHY[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    let worst = raw.chunks(POLLFD as usize).filter_map(|c| table.desc(i32::from_le_bytes(c[..4].try_into().unwrap()) as u64)).map(|d| d.borrow().kind_of()).max().unwrap_or(2);
+    PPOLL_WHY[worst].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if worst == 2 {
+        let sub = if task.regs().x[3] != 0 { 14 } else if count > 64 { 15 } else if table.retry_until.is_some() { 16 } else if RAN_LOCAL.load(core::sync::atomic::Ordering::Relaxed) { 17 } else { 18 };
+        PPOLL_WHY[sub].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     let until = match table.retry_until.take() {
         Some(t) => Some(t),
         None if timeout == 0 => None,
@@ -1034,6 +1217,7 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
         };
         let mut ready = 0u64;
         let mut out = Vec::new();
+        let mut stirs = Some(files::Stirs::start());
         for chunk in raw.chunks(POLLFD as usize) {
             let fd = i32::from_le_bytes(chunk[..4].try_into().unwrap());
             let events = u16::from_le_bytes(chunk[4..6].try_into().unwrap());
@@ -1066,6 +1250,7 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
                             let (r, w) = e.poll();
                             revents |= mask((r, w, false), events);
                         }
+                        #[cfg(not(feature = "wyse"))]
                         files::Desc::Sound(s) => revents |= mask(s.poll(), events),
                         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => revents |= events & (POLLIN | POLLOUT),
                     },
@@ -1094,7 +1279,16 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
             return Ok(0);
         }
         if super::event::scheduled_wait(table) {
+            for chunk in raw.chunks(POLLFD as usize) {
+                let fd = i32::from_le_bytes(chunk[..4].try_into().unwrap());
+                if fd >= 0
+                    && let Some(desc) = table.desc(fd as u64)
+                {
+                    files::Stirs::add(&mut stirs, &desc.borrow());
+                }
+            }
             table.retry_until = until;
+            table.stirs = stirs;
             return Ok(files::BLOCK);
         }
         match until {
@@ -1145,17 +1339,21 @@ fn run_command(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, line: u
 
 fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, request: u64, arg: u64) -> Result<i64, i32> {
     let Some(desc) = table.desc(fd) else { return Ok(EBADF) };
-    let gpu = match *desc.borrow() {
-        files::Desc::Device(super::dev::Device::Gpu(client)) => Some(client),
-        _ => None,
-    };
-    if let Some(client) = gpu
-        && !matches!(request, FIOCLEX | FIONCLEX)
+    // The 3D GPU is out of the wyse build, so no ioctl can reach it.
+    #[cfg(not(feature = "wyse"))]
     {
-        let mut retry = table.retry_until.take();
-        let v = crate::v3d::ioctl(client, task, &mut retry, request, arg);
-        table.retry_until = if v.is_none() { retry } else { None };
-        return Ok(v.unwrap_or(files::BLOCK));
+        let gpu = match *desc.borrow() {
+            files::Desc::Device(super::dev::Device::Gpu(client)) => Some(client),
+            _ => None,
+        };
+        if let Some(client) = gpu
+            && !matches!(request, FIOCLEX | FIONCLEX)
+        {
+            let mut retry = table.retry_until.take();
+            let v = crate::v3d::ioctl(client, task, &mut retry, request, arg);
+            table.retry_until = if v.is_none() { retry } else { None };
+            return Ok(v.unwrap_or(files::BLOCK));
+        }
     }
     match request {
         FIONBIO => {
@@ -1165,6 +1363,7 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
                 files::Desc::Pipe(end) => end.nonblock = on,
                 files::Desc::Socket(s) => s.nonblock = on,
                 files::Desc::Pty(p) => p.nonblock = on,
+                #[cfg(not(feature = "wyse"))]
                 files::Desc::Sound(s) => s.set_nonblock(on),
                 _ => {}
             }
@@ -1192,6 +1391,7 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
             }
             return r;
         }
+        #[cfg(not(feature = "wyse"))]
         _ if matches!(*desc.borrow(), files::Desc::Sound(_)) => {
             let files::Desc::Sound(s) = &mut *desc.borrow_mut() else { return Ok(syscall::ENOTTY) };
             return Ok(super::oss::ioctl(task, s, request, arg));
@@ -1332,6 +1532,7 @@ fn select_ready(ctx: &mut Ctx, table: &files::Table, fd: u64, want_read: bool) -
             let (r, w) = e.poll();
             (r, w, false)
         }
+        #[cfg(not(feature = "wyse"))]
         files::Desc::Sound(s) => s.poll(),
         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => (true, true, false),
     })
@@ -1472,7 +1673,7 @@ fn rlimit(task: &mut Task, table: &mut files::Table, resource: u64, new: u64, ol
     0
 }
 
-fn code(e: MapError) -> i64 {
+pub(super) fn code(e: MapError) -> i64 {
     match e {
         MapError::Access => syscall::EACCES,
         MapError::Invalid => syscall::EINVAL,
@@ -1491,24 +1692,24 @@ fn write_out(task: &mut Task, ptr: u64, data: &[u8]) -> Result<i64, i32> {
 
 fn prctl(task: &mut Task, state: &mut State, option: u64, arg: u64) -> Result<i64, i32> {
     match option {
-        PR_SET_PDEATHSIG => Ok(0),
-        PR_GET_PDEATHSIG => write_out(task, arg, &[0; 4]),
+        PR_SET_PDEATHSIG if arg > 64 => Ok(EINVAL),
+        PR_SET_PDEATHSIG => {
+            state.pdeathsig = arg as u32;
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => write_out(task, arg, &state.pdeathsig.to_le_bytes()),
         PR_SET_DUMPABLE => Ok(0),
         PR_GET_DUMPABLE => Ok(1),
         PR_SET_NAME => {
             let Some(data) = task.read(arg, NAME_LEN) else { return Ok(EFAULT) };
             state.name = data.try_into().unwrap_or([0; NAME_LEN as usize]);
+            state.name[NAME_LEN as usize - 1] = 0;
             Ok(0)
         }
         PR_GET_NAME => {
             let name = state.name;
             write_out(task, arg, &name)
         }
-        PR_SET_NO_NEW_PRIVS => {
-            state.no_new_privs = 1;
-            Ok(0)
-        }
-        PR_GET_NO_NEW_PRIVS => Ok(state.no_new_privs as i64),
         _ => Ok(EINVAL),
     }
 }
@@ -1592,23 +1793,28 @@ pub(super) fn path_of(task: &Task, ptr: u64) -> Option<String> {
     let mut raw = Vec::new();
     let mut at = ptr;
     loop {
-        let byte = task.read(at, 1)?;
-        if byte[0] == 0 {
+        let room = (4096 - at % 4096).min((PATH_MAX + 2 - raw.len()) as u64);
+        let chunk = task.read(at, room)?;
+        if let Some(end) = chunk.iter().position(|&b| b == 0) {
+            raw.extend_from_slice(&chunk[..end]);
             break;
         }
-        if raw.len() > PATH_MAX {
+        raw.extend_from_slice(&chunk);
+        if raw.len() > PATH_MAX + 1 {
             return None;
         }
-        raw.push(byte[0]);
-        at += 1;
+        at += room;
+    }
+    if raw.len() > PATH_MAX + 1 {
+        return None;
     }
     String::from_utf8(raw).ok()
 }
 
-fn nanosleep(ctx: &mut Ctx, task: &Task, req: u64) -> Result<i64, i32> {
+fn nanosleep(ctx: &mut Ctx, task: &Task, req: u64, since: u64) -> Result<i64, i32> {
     let Some(timespec) = task.read(req, TIMESPEC) else { return Ok(EFAULT) };
     let Some(us) = syscall::duration_us(&timespec) else { return Ok(EINVAL) };
-    ctx.sleep_until(timer::deadline_us(us));
+    ctx.sleep_until(timer::deadline_us(us.saturating_sub(since)));
     if ctx.interrupted { Err(ctx.end(0)) } else { Ok(0) }
 }
 

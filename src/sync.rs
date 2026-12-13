@@ -1,6 +1,6 @@
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::cpu;
 
@@ -11,43 +11,52 @@ pub fn mmu_on() {
 }
 
 pub struct SpinLock<T> {
-    locked: AtomicBool,
+    ticket: AtomicU32,
     value: UnsafeCell<T>,
 }
+
+const NEXT: u32 = 1 << 16;
+const OWNER: u32 = 0xffff;
 
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
-        Self { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Self { ticket: AtomicU32::new(0), value: UnsafeCell::new(value) }
     }
 
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let daif = cpu::irq_save();
         if !MMU_ON.load(Ordering::Relaxed) {
-            self.locked.store(true, Ordering::Relaxed);
-            return SpinGuard { lock: self, daif };
+            return SpinGuard { lock: self, daif, held: false };
         }
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
+        let mine = (self.ticket.fetch_add(NEXT, Ordering::Acquire) >> 16) as u16;
+        while self.ticket.load(Ordering::Acquire) as u16 != mine {
+            core::hint::spin_loop();
         }
-        SpinGuard { lock: self, daif }
+        SpinGuard { lock: self, daif, held: true }
     }
 
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
         let daif = cpu::irq_save();
-        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            Some(SpinGuard { lock: self, daif })
+        let now = self.ticket.load(Ordering::Relaxed);
+        if (now >> 16) as u16 == now as u16 && self.ticket.compare_exchange(now, now.wrapping_add(NEXT), Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            Some(SpinGuard { lock: self, daif, held: true })
         } else {
             cpu::irq_restore(daif);
             None
+        }
+    }
+
+    fn unlock(&self) {
+        let mut now = self.ticket.load(Ordering::Relaxed);
+        loop {
+            let served = (now & !OWNER) | ((now as u16).wrapping_add(1) as u32);
+            match self.ticket.compare_exchange_weak(now, served, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(seen) => now = seen,
+            }
         }
     }
 }
@@ -55,6 +64,7 @@ impl<T> SpinLock<T> {
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
     daif: u64,
+    held: bool,
 }
 
 impl<T> Deref for SpinGuard<'_, T> {
@@ -72,7 +82,9 @@ impl<T> DerefMut for SpinGuard<'_, T> {
 
 impl<T> Drop for SpinGuard<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
+        if self.held {
+            self.lock.unlock();
+        }
         cpu::irq_restore(self.daif);
     }
 }

@@ -14,7 +14,7 @@ rm -rf "$work/libpng-$version"
 bramble_fetch "$work" "libpng-$version.tar.xz" "$sha256" \
     "https://download.sourceforge.net/libpng/libpng-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libpng "$version" zlib
 cd "$work/libpng-$version"
 bramble_lib_configure --with-pic --disable-tools --enable-hardware-optimizations

@@ -317,7 +317,7 @@ impl App {
     }
 
     fn title(&self) -> String {
-        format!("{} - Grapher", self.name())
+        if self.modified { format!("{} \u{2014} Edited", self.name()) } else { self.name() }
     }
 
     fn changed(&mut self) {

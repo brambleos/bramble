@@ -1,4 +1,5 @@
 use alloc::rc::{Rc, Weak};
+use alloc::sync::Arc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -6,11 +7,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::commands::Ctx;
 use super::files::{self, BLOCK, Desc, Table};
+use super::edge::Edge;
+use crate::sync::SpinLock;
 use crate::syscall::{self, EBADF, EFAULT, EINVAL};
 use crate::task::Task;
 use crate::{notify, timer};
 
 const COUNTER_MAX: u64 = u64::MAX - 1;
+
+static EPOLL_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub fn epoll_counts() -> [u64; 8] {
+    EPOLL_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+fn count(i: usize, n: u64) {
+    EPOLL_COUNTS[i].fetch_add(n, Ordering::Relaxed);
+}
 const EFD_SEMAPHORE: u64 = 1;
 const TFD_TIMER_ABSTIME: u64 = 1;
 const ITIMERSPEC: u64 = 32;
@@ -27,6 +40,8 @@ const EPOLLRDNORM: u32 = 0x040;
 const EPOLLWRNORM: u32 = 0x100;
 const EPOLLRDHUP: u32 = 0x2000;
 const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+const QUICK_EVENTS: usize = 64;
 const EVENTS_MAX: u64 = 1024;
 const WATCH_MAX: usize = 4096;
 const EPERM: i64 = -1;
@@ -36,21 +51,187 @@ const UNBLOCKABLE: u64 = 1 << 8 | 1 << 18;
 
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+pub struct Counter {
+    count: AtomicU64,
+    semaphore: bool,
+}
+
+impl Counter {
+    pub fn state(&self) -> (bool, bool, bool) {
+        let n = self.count.load(Ordering::Acquire);
+        (n > 0, n < COUNTER_MAX, false)
+    }
+
+    fn take(&self) -> Option<u64> {
+        let semaphore = self.semaphore;
+        let old = self.count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| match n {
+            0 => None,
+            n if semaphore => Some(n - 1),
+            _ => Some(0),
+        });
+        old.ok().map(|n| if semaphore { 1 } else { n })
+    }
+
+    fn add(&self, add: u64) -> bool {
+        self.count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (COUNTER_MAX - n >= add).then(|| n + add)).is_ok()
+    }
+
+    pub(super) fn key(&self) -> usize {
+        core::ptr::from_ref(self) as usize
+    }
+
+    pub fn quick_read(&self, ptr: u64, len: u64) -> Option<i64> {
+        if len < 8 || self.count.load(Ordering::Acquire) == 0 || !crate::exception::store_user(ptr, 0) {
+            return None;
+        }
+        let value = self.take()?;
+        if !crate::exception::store_user(ptr, value) {
+            let _ = self.count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_add(value).min(COUNTER_MAX)));
+            return None;
+        }
+        files::stir(self.key());
+        Some(8)
+    }
+
+    pub fn quick_write(&self, ptr: u64, len: u64) -> Option<i64> {
+        if len < 8 {
+            return None;
+        }
+        let add = crate::exception::load_user(ptr)?;
+        if add == u64::MAX || !self.add(add) {
+            return None;
+        }
+        files::stir(self.key());
+        Some(8)
+    }
+}
+
 pub enum Kind {
-    Counter { count: u64, semaphore: bool },
+    Counter(Arc<Counter>),
     Timer { clock: u64, at: Option<u64>, every: u64, fired: u64 },
-    Epoll(Vec<Watch>),
+    Epoll(Epoll),
     Inotify(crate::notify::Handle),
     Queue(super::mqueue::Mqd),
     Signal(u64),
 }
 
-pub struct Watch {
-    fd: u64,
-    desc: Weak<RefCell<Desc>>,
+pub struct Epoll {
+    descs: Vec<(u64, u64, Weak<RefCell<Desc>>)>,
+    set: Arc<Set>,
+}
+
+pub struct Set {
+    state: SpinLock<SetState>,
+}
+
+struct SetState {
+    watches: Vec<Shared>,
+    next: u64,
+    drops: u64,
+}
+
+struct Shared {
+    id: u64,
     events: u32,
     data: u64,
     armed: bool,
+    edge: Edge,
+    quick: Option<files::Quick>,
+}
+
+impl Set {
+    pub fn key(&self) -> usize {
+        core::ptr::from_ref(self) as usize
+    }
+}
+
+impl Epoll {
+    fn new() -> Self {
+        let state = SetState { watches: Vec::new(), next: 1, drops: files::drops() };
+        Epoll { descs: Vec::new(), set: Arc::new(Set { state: SpinLock::new(state) }) }
+    }
+
+    fn prune(&mut self) {
+        let drops = files::drops();
+        let before = self.descs.len();
+        self.descs.retain(|(_, _, d)| d.strong_count() > 0);
+        let mut st = self.set.state.lock();
+        if self.descs.len() != before {
+            let descs = &self.descs;
+            st.watches.retain(|w| descs.binary_search_by_key(&w.id, |d| d.0).is_ok());
+        }
+        st.drops = drops;
+    }
+
+    fn desc(&self, id: u64) -> Option<Rc<RefCell<Desc>>> {
+        let i = self.descs.binary_search_by_key(&id, |d| d.0).ok()?;
+        self.descs[i].2.upgrade()
+    }
+
+    fn watched(&self) -> Vec<Rc<RefCell<Desc>>> {
+        let st = self.set.state.lock();
+        st.watches.iter().filter(|w| w.armed).filter_map(|w| self.desc(w.id)).collect()
+    }
+}
+
+fn bits(r: bool, w: bool, hup: bool, err: bool) -> u32 {
+    (if r { EPOLLIN | EPOLLRDNORM } else { 0 }) | (if w { EPOLLOUT | EPOLLWRNORM } else { 0 }) | (if hup { EPOLLHUP | EPOLLRDHUP } else { 0 }) | if err { EPOLLERR } else { 0 }
+}
+
+pub fn quick_wait(set: &Set, at: u64, max: usize) -> Option<usize> {
+    let r = quick_scan(set, at, max);
+    count(match r {
+        Some(0) => 6,
+        Some(_) => 5,
+        None => 7,
+    }, 1);
+    r
+}
+
+fn quick_scan(set: &Set, at: u64, max: usize) -> Option<usize> {
+    let max = max.min(QUICK_EVENTS);
+    let mut st = set.state.lock();
+    if st.drops != files::drops() {
+        return None;
+    }
+    let mut seen: Vec<(usize, u32, bool, u64, u64)> = Vec::new();
+    seen.try_reserve(st.watches.len()).ok()?;
+    let mut hits = 0;
+    for (i, w) in st.watches.iter().enumerate() {
+        if hits >= max {
+            break;
+        }
+        if !w.armed {
+            continue;
+        }
+        let q = w.quick.as_ref()?;
+        let stamp = q.stamp();
+        let (r, wr, hup, err) = q.state()?;
+        let got = bits(r, wr, hup, err) & (w.events | EPOLLERR | EPOLLHUP) & !(EPOLLPRI | EPOLLONESHOT);
+        let hit = got != 0 && w.edge.fresh(w.events, got, stamp);
+        if hit {
+            let to = at + hits as u64 * EPOLL_EVENT;
+            if !crate::exception::store_user(to, got as u64) || !crate::exception::store_user(to + 8, w.data) {
+                return None;
+            }
+            hits += 1;
+        }
+        seen.push((i, got, hit, stamp, w.id));
+    }
+    for &(i, got, hit, stamp, _) in &seen {
+        let w = &mut st.watches[i];
+        w.edge.seen(got, hit, stamp);
+        if hit && w.events & EPOLLONESHOT != 0 {
+            w.armed = false;
+        }
+    }
+    for &(_, _, _, _, id) in seen.iter().filter(|s| s.2) {
+        if let Some(i) = st.watches.iter().position(|w| w.id == id) {
+            let w = st.watches.remove(i);
+            st.watches.push(w);
+        }
+    }
+    Some(hits)
 }
 
 pub struct Event {
@@ -79,12 +260,50 @@ impl Event {
 
     pub fn poll(&self) -> (bool, bool) {
         match &self.kind {
-            Kind::Counter { count, .. } => (*count > 0, *count < COUNTER_MAX),
+            Kind::Counter(c) => {
+                let (r, w, _) = c.state();
+                (r, w)
+            }
             Kind::Timer { at, fired, .. } => (*fired > 0 || at.is_some_and(|t| timer::now() >= t), false),
             Kind::Epoll(_) => (false, false),
             Kind::Inotify(h) => (h.ready(), false),
             Kind::Queue(q) => q.poll(),
             Kind::Signal(mask) => (PENDING.load(Ordering::Relaxed) & mask != 0, false),
+        }
+    }
+
+    pub fn stir_key(&self) -> Option<(usize, u64)> {
+        match &self.kind {
+            Kind::Counter(c) => Some((c.key(), u64::MAX)),
+            Kind::Timer { at, .. } => Some((0, at.unwrap_or(u64::MAX))),
+            Kind::Inotify(_) | Kind::Signal(_) => Some((0, u64::MAX)),
+            Kind::Epoll(_) | Kind::Queue(_) => None,
+        }
+    }
+
+    pub fn poll_class(&self) -> usize {
+        match &self.kind {
+            Kind::Inotify(_) => 10,
+            Kind::Timer { .. } | Kind::Signal(_) => 11,
+            _ => 12,
+        }
+    }
+
+    pub fn wakes(&self) -> files::Wakes {
+        match &self.kind {
+            Kind::Counter(_) => files::Wakes::Keyed,
+            Kind::Timer { .. } => files::Wakes::Keyless,
+            Kind::Inotify(_) => files::Wakes::Notify,
+            _ => files::Wakes::Any,
+        }
+    }
+
+    pub fn quick(&self) -> Option<files::Quick> {
+        match &self.kind {
+            Kind::Counter(c) => Some(files::Quick::Counter(c.clone())),
+            Kind::Inotify(h) => Some(files::Quick::Notify(h.quick())),
+            Kind::Epoll(ep) => Some(files::Quick::Epoll(ep.set.clone())),
+            _ => None,
         }
     }
 
@@ -131,16 +350,20 @@ pub fn read(task: &mut Task, e: &mut Event, ptr: u64, len: u64) -> i64 {
         return EINVAL;
     }
     e.tick();
+    let key = match &e.kind {
+        Kind::Counter(c) => c.key(),
+        _ => core::ptr::from_ref(e) as usize,
+    };
     let value = match &mut e.kind {
-        Kind::Counter { count: 0, .. } | Kind::Timer { fired: 0, .. } => return e.wait(),
-        Kind::Counter { count, semaphore: true } => {
-            *count -= 1;
-            1
-        }
-        Kind::Counter { count, .. } | Kind::Timer { fired: count, .. } => core::mem::take(count),
+        Kind::Counter(c) => match c.take() {
+            Some(v) => v,
+            None => return e.wait(),
+        },
+        Kind::Timer { fired: 0, .. } => return e.wait(),
+        Kind::Timer { fired: count, .. } => core::mem::take(count),
         Kind::Epoll(_) | Kind::Inotify(_) | Kind::Queue(_) | Kind::Signal(_) => return EINVAL,
     };
-    files::wake();
+    files::stir(key);
     if task.write(ptr, &value.to_le_bytes()) { 8 } else { EFAULT }
 }
 
@@ -151,15 +374,14 @@ pub fn write(task: &Task, e: &mut Event, ptr: u64, len: u64) -> i64 {
     let Some(raw) = task.read(ptr, 8) else { return EFAULT };
     let add = u64::from_le_bytes(raw[..8].try_into().unwrap());
     let wait = e.wait();
-    let Kind::Counter { count, .. } = &mut e.kind else { return EINVAL };
+    let Kind::Counter(c) = &e.kind else { return EINVAL };
     if add == u64::MAX {
         return EINVAL;
     }
-    if COUNTER_MAX - *count < add {
+    if !c.add(add) {
         return wait;
     }
-    *count += add;
-    files::wake();
+    files::stir(c.key());
     8
 }
 
@@ -172,7 +394,8 @@ pub fn eventfd(table: &mut Table, initial: u64, flags: u64) -> i64 {
     if flags & !(files::O_CLOEXEC | files::O_NONBLOCK | EFD_SEMAPHORE) != 0 {
         return EINVAL;
     }
-    install(table, Kind::Counter { count: initial & 0xffff_ffff, semaphore: flags & EFD_SEMAPHORE != 0 }, flags)
+    let counter = Counter { count: AtomicU64::new(initial & 0xffff_ffff), semaphore: flags & EFD_SEMAPHORE != 0 };
+    install(table, Kind::Counter(Arc::new(counter)), flags)
 }
 
 pub fn timerfd(table: &mut Table, clock: u64, flags: u64) -> i64 {
@@ -334,7 +557,7 @@ pub fn epoll_create(table: &mut Table, flags: u64) -> i64 {
     if flags & !files::O_CLOEXEC != 0 {
         return EINVAL;
     }
-    install(table, Kind::Epoll(Vec::new()), flags)
+    install(table, Kind::Epoll(Epoll::new()), flags)
 }
 
 pub fn epoll_ctl(task: &Task, table: &Table, epfd: u64, op: u64, fd: u64, at: u64) -> i64 {
@@ -356,28 +579,46 @@ pub fn epoll_ctl(task: &Task, table: &Table, epfd: u64, op: u64, fd: u64, at: u6
         let Some(raw) = task.read(at, EPOLL_EVENT) else { return EFAULT };
         (u32::from_le_bytes(raw[0..4].try_into().unwrap()), u64::from_le_bytes(raw[8..16].try_into().unwrap()))
     };
+    let quick = files::quick_desc(&target.borrow());
     with_event(table, epfd, |e| {
-        let Kind::Epoll(list) = &mut e.kind else { return EINVAL };
-        list.retain(|w| w.desc.strong_count() > 0);
-        let found = list.iter().position(|w| w.fd == fd && w.desc.upgrade().is_some_and(|d| Rc::ptr_eq(&d, &target)));
+        let Kind::Epoll(ep) = &mut e.kind else { return EINVAL };
+        ep.prune();
+        let found = ep.descs.iter().position(|(_, f, d)| *f == fd && d.upgrade().is_some_and(|d| Rc::ptr_eq(&d, &target)));
         match (op, found) {
             (EPOLL_CTL_ADD, Some(_)) => EEXIST,
             (EPOLL_CTL_ADD, None) => {
-                if list.len() >= WATCH_MAX {
+                if ep.descs.len() >= WATCH_MAX || ep.descs.try_reserve(1).is_err() {
                     return syscall::ENOMEM;
                 }
-                list.retain(|w| w.fd != fd);
-                list.push(Watch { fd, desc: Rc::downgrade(&target), events, data, armed: true });
+                let mut st = ep.set.state.lock();
+                if st.watches.try_reserve(1).is_err() {
+                    return syscall::ENOMEM;
+                }
+                let stale: Vec<u64> = ep.descs.iter().filter(|(_, f, _)| *f == fd).map(|(id, _, _)| *id).collect();
+                st.watches.retain(|w| !stale.contains(&w.id));
+                ep.descs.retain(|(_, f, _)| *f != fd);
+                let id = st.next;
+                st.next += 1;
+                st.watches.push(Shared { id, events, data, armed: true, edge: Edge::default(), quick });
+                drop(st);
+                ep.descs.push((id, fd, Rc::downgrade(&target)));
+                files::stir(ep.set.key());
                 0
             }
             (EPOLL_CTL_MOD, Some(i)) => {
-                list[i].events = events;
-                list[i].data = data;
-                list[i].armed = true;
+                let id = ep.descs[i].0;
+                if let Some(w) = ep.set.state.lock().watches.iter_mut().find(|w| w.id == id) {
+                    w.events = events;
+                    w.data = data;
+                    w.armed = true;
+                    w.edge = Edge::default();
+                }
+                files::stir(ep.set.key());
                 0
             }
             (EPOLL_CTL_DEL, Some(i)) => {
-                list.remove(i);
+                let (id, _, _) = ep.descs.remove(i);
+                ep.set.state.lock().watches.retain(|w| w.id != id);
                 0
             }
             (EPOLL_CTL_MOD | EPOLL_CTL_DEL, None) => ENOENT,
@@ -388,9 +629,6 @@ pub fn epoll_ctl(task: &Task, table: &Table, epfd: u64, op: u64, fd: u64, at: u6
 }
 
 fn readiness(ctx: &mut Ctx, table: &Table, desc: &Desc) -> Option<u32> {
-    let bits = |r: bool, w: bool, hup: bool, err: bool| {
-        (if r { EPOLLIN | EPOLLRDNORM } else { 0 }) | (if w { EPOLLOUT | EPOLLWRNORM } else { 0 }) | (if hup { EPOLLHUP | EPOLLRDHUP } else { 0 }) | if err { EPOLLERR } else { 0 }
-    };
     Some(match desc {
         Desc::Terminal => bits(table.tty.borrow_mut().readable(ctx)?, true, false, false),
         Desc::Pipe(end) => {
@@ -409,6 +647,7 @@ fn readiness(ctx: &mut Ctx, table: &Table, desc: &Desc) -> Option<u32> {
             let (r, w) = e.poll();
             bits(r, w, false, false)
         }
+        #[cfg(not(feature = "wyse"))]
         Desc::Sound(s) => {
             let (r, w, hup) = s.poll();
             bits(r, w, hup, false)
@@ -417,38 +656,87 @@ fn readiness(ctx: &mut Ctx, table: &Table, desc: &Desc) -> Option<u32> {
     })
 }
 
+pub fn watched(table: &Table, epfd: u64) -> Option<(Vec<Rc<RefCell<Desc>>>, usize)> {
+    match &*table.desc(epfd)?.borrow() {
+        Desc::Event(Event { kind: Kind::Epoll(ep), .. }) => Some((ep.watched(), ep.set.key())),
+        _ => None,
+    }
+}
+
+pub fn all_quick(table: &Table, epfd: u64) -> bool {
+    let Some(desc) = table.desc(epfd) else { return false };
+    let Ok(d) = desc.try_borrow() else { return false };
+    let Desc::Event(Event { kind: Kind::Epoll(ep), .. }) = &*d else { return false };
+    let st = ep.set.state.lock();
+    st.drops == files::drops() && st.watches.iter().filter(|w| w.armed).all(|w| w.quick.as_ref().is_some_and(|q| !matches!(q, files::Quick::Epoll(_))))
+}
+
+pub fn wait_stirs(table: &Table, epfd: u64, mut stirs: Option<files::Stirs>) -> Option<files::Stirs> {
+    let (descs, key) = watched(table, epfd)?;
+    for d in descs {
+        files::Stirs::add(&mut stirs, &d.borrow());
+    }
+    files::Stirs::add_key(&mut stirs, key);
+    stirs
+}
+
+type Scanned = (u64, Rc<RefCell<Desc>>, u32, Edge);
+
 fn scan(ctx: &mut Ctx, table: &Table, epfd: u64, max: usize) -> Result<Vec<(u32, u64)>, i64> {
     let desc = table.desc(epfd).ok_or(EBADF)?;
-    let watches: Vec<(usize, Rc<RefCell<Desc>>, u32)> = match &mut *desc.borrow_mut() {
-        Desc::Event(Event { kind: Kind::Epoll(list), .. }) => {
-            list.retain(|w| w.desc.strong_count() > 0);
-            list.iter().enumerate().filter(|(_, w)| w.armed).filter_map(|(i, w)| w.desc.upgrade().map(|d| (i, d, w.events))).collect()
+    let (set, watches): (Arc<Set>, Vec<Scanned>) = match &mut *desc.borrow_mut() {
+        Desc::Event(Event { kind: Kind::Epoll(ep), .. }) => {
+            ep.prune();
+            let st = ep.set.state.lock();
+            let list = st.watches.iter().filter(|w| w.armed).filter_map(|w| ep.desc(w.id).map(|d| (w.id, d, w.events, w.edge))).collect();
+            drop(st);
+            (ep.set.clone(), list)
         }
         _ => return Err(EINVAL),
     };
-    let mut hits = Vec::new();
-    for (i, d, wanted) in watches {
-        if hits.len() >= max {
+    let began = timer::now();
+    count(0, 1);
+    count(1, watches.len() as u64);
+    let mut seen = Vec::new();
+    let mut hits = 0;
+    for (id, d, wanted, edge) in watches {
+        if hits >= max {
             break;
         }
+        let stamp = super::edge::stamp(&d.borrow());
         let Some(now) = readiness(ctx, table, &d.borrow()) else { return Err(syscall::EINTR) };
         let got = now & (wanted | EPOLLERR | EPOLLHUP) & !(EPOLLPRI | EPOLLONESHOT);
-        if got != 0 {
-            hits.push((i, got));
+        let hit = got != 0 && edge.fresh(wanted, got, stamp);
+        let fresh = files::quick_desc(&d.borrow());
+        seen.push((id, edge, got, hit, stamp, fresh));
+        hits += hit as usize;
+    }
+    let mut out = Vec::with_capacity(hits);
+    let mut reported = Vec::with_capacity(hits);
+    let mut st = set.state.lock();
+    for (id, before, got, hit, stamp, fresh) in seen {
+        let Some(w) = st.watches.iter_mut().find(|w| w.id == id) else { continue };
+        w.quick = fresh;
+        if w.events & (EPOLLET | EPOLLONESHOT) != 0 && (w.edge != before || !w.armed) {
+            continue;
+        }
+        w.edge.seen(got, hit, stamp);
+        if hit {
+            out.push((got, w.data));
+            reported.push(id);
+            if w.events & EPOLLONESHOT != 0 {
+                w.armed = false;
+            }
         }
     }
-    let mut d = desc.borrow_mut();
-    let Desc::Event(Event { kind: Kind::Epoll(list), .. }) = &mut *d else { return Err(EINVAL) };
-    let mut out = Vec::with_capacity(hits.len());
-    for &(i, got) in &hits {
-        let w = &mut list[i];
-        out.push((got, w.data));
-        if w.events & EPOLLONESHOT != 0 {
-            w.armed = false;
+    for id in reported {
+        if let Some(i) = st.watches.iter().position(|w| w.id == id) {
+            let w = st.watches.remove(i);
+            st.watches.push(w);
         }
     }
-    let reported: Vec<Watch> = hits.iter().rev().map(|&(i, _)| list.remove(i)).collect();
-    list.extend(reported.into_iter().rev());
+    drop(st);
+    count(2, timer::ticks_to_us(timer::now().saturating_sub(began)));
     Ok(out)
 }
 
@@ -461,6 +749,7 @@ pub fn epoll_wait(ctx: &mut Ctx, task: &mut Task, table: &mut Table, epfd: u64, 
         None => timeout.map(timer::deadline_us),
     };
     loop {
+        let stirs = Some(files::Stirs::start());
         let hits = match scan(ctx, table, epfd, max.min(EVENTS_MAX) as usize) {
             Ok(h) => h,
             Err(e) if e == syscall::EINTR && ctx.interrupted => return Err(ctx.end(128 + 2)),
@@ -483,6 +772,8 @@ pub fn epoll_wait(ctx: &mut Ctx, task: &mut Task, table: &mut Table, epfd: u64, 
         }
         if scheduled_wait(table) {
             table.retry_until = until;
+            table.stirs = wait_stirs(table, epfd, stirs);
+            count(if until.is_none() { 3 } else { 4 }, 1);
             return Ok(BLOCK);
         }
         timer::wake_at(until.map_or(timer::deadline_us(SLICE_US), |t| t.min(timer::deadline_us(SLICE_US))));

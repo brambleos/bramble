@@ -48,7 +48,7 @@ fi
 
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start erlang "$version"
 mkdir -p "$work/cc"
 cat > "$work/cc/cc" <<WRAP
@@ -56,7 +56,7 @@ cat > "$work/cc/cc" <<WRAP
 dep=
 for a in "\$@"; do
     case "\$a" in
-        -shared) exec zig cc -target aarch64-linux-musl -fPIC "\$@" ;;
+        -shared) exec zig cc -target $PORT_HOST -fPIC "\$@" ;;
         -M|-MM) dep=1 ;;
     esac
 done
@@ -72,7 +72,7 @@ for a in "\$@"; do
     esac
 done
 for f in \$files; do
-    eval "zig cc -target aarch64-linux-musl \$flags \"\\\$f\"" || exit 1
+    eval "zig cc -target $PORT_HOST \$flags \"\\\$f\"" || exit 1
 done
 WRAP
 chmod 755 "$work/cc/cc"
@@ -89,10 +89,10 @@ without=
 for a in wx odbc javac observer debugger et megaco jinterface diameter snmp eldap ftp tftp mnesia reltool common_test dialyzer edoc os_mon xmerl ssh; do
     without="$without --without-$a"
 done
-./configure --host=aarch64-unknown-linux-musl --build="$(sh make/autoconf/config.guess)" --prefix=/usr \
+./configure --host=$PORT_RUST_TRIPLE --build="$(sh make/autoconf/config.guess)" --prefix=/usr \
     --disable-jit --enable-static-nifs --enable-static-drivers --enable-builtin-zlib --disable-sctp \
     --disable-dynamic-ssl-lib --with-ssl="$libs/usr" --with-termcap $without erl_xcomp_sysroot="$libs" \
-    CFLAGS="-O2 -g0 -DBRAMBLE" CPPFLAGS="-I$curses/include" LDFLAGS="-L$curses/lib" LIBS="$libs/usr/lib/libcrypto.a" \
+    CFLAGS="${PORT_TUNE:+$PORT_TUNE }-O2 -g0 -DBRAMBLE" CPPFLAGS="-I$curses/include" LDFLAGS="-L$curses/lib" LIBS="$libs/usr/lib/libcrypto.a" \
     >configure.log 2>&1 || { tail -40 configure.log; exit 1; }
 grep -q "static crypto library in" configure.log || { echo "!! crypto is not linked with the static openssl" >&2; exit 1; }
 make -j8 >make.log 2>&1 || { tail -40 make.log; exit 1; }
@@ -124,9 +124,9 @@ find "$stage" -type d -empty -delete
     io:format("stripped ~b modules~n", [length(Fs)]),
     halt().' -extra "$stage/usr/lib/erlang/lib"
 
-strip_tool=$(ls "$("$HOME/.cargo/bin/rustc" --print sysroot)"/lib/rustlib/*/bin/llvm-strip | head -1)
+strip_tool=$(bramble_strip)
 program() {
-    file -b "$1" | grep -q "ARM aarch64.*static" || { echo "!! $1 is not a static aarch64 program" >&2; exit 1; }
+    file -b "$1" | grep -q "$PORT_FILE_ARCH.*static" || { echo "!! $1 is not a static $PORT_ARCH program" >&2; exit 1; }
     "$strip_tool" --strip-all -o "$work/strip.tmp" "$1"
     mkdir -p "$(dirname "$2")"
     "$pack" "$work/strip.tmp" "$2" --name "$3" --version "$version" --permissions home,drives,network,shell --launchpad no --stack 8M >/dev/null
@@ -138,7 +138,7 @@ for p in beam.smp:beam erlexec:erlexec erl_child_setup:erl-child-setup inet_geth
 done
 program "$root/$erts/bin/erlc" "$stage/usr/bin/erlc" erlc
 program "$root/$erts/bin/escript" "$stage/usr/bin/escript" escript
-zig cc -target aarch64-linux-musl -fPIE -pie -O2 -DERTS="\"${erts#erts-}\"" -o "$work/erl" "$dir/erl.c"
+zig cc -target $PORT_HOST -fPIE -pie -O2 -DERTS="\"${erts#erts-}\"" -o "$work/erl" "$dir/erl.c"
 program "$work/erl" "$stage/usr/bin/erl" erl
 cp "$stage/usr/bin/erl" "$stage/usr/lib/erlang/bin/erl"
 grep -rlF "$work" "$stage" >/dev/null 2>&1 && { echo "!! build paths leaked into the erlang tree: $(grep -rlF "$work" "$stage" | head -3)" >&2; exit 1; }

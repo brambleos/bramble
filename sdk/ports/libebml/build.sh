@@ -15,7 +15,7 @@ rm -rf "$work/libebml-$version"
 bramble_fetch "$work" "libebml-$version.tar.xz" "$sha256" \
     "https://dl.matroska.org/downloads/libebml/libebml-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libebml "$version"
 cd "$work/libebml-$version"
 bramble_lib_cxx

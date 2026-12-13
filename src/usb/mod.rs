@@ -3,16 +3,23 @@ mod audio;
 pub mod dwc2;
 pub mod hid;
 mod lan;
+#[cfg_attr(feature = "pi3", allow(dead_code))]
+pub mod rootwatch;
 mod net;
 mod storage;
 pub mod uac;
 #[cfg(not(feature = "pi3"))]
 pub mod xhci;
+#[cfg(feature = "wyse")]
+pub mod xhci_pci;
 
 use alloc::string::String;
 use core::fmt;
 
 use crate::sync::Owned;
+#[cfg(feature = "wyse")]
+use core::sync::atomic::Ordering;
+
 use crate::{input, println, timer};
 use storage::Storage;
 
@@ -20,7 +27,7 @@ pub const MAX_DEVICES: usize = 16;
 pub const MAX_ENDPOINTS: usize = 5;
 const MAX_FUNCTIONS: usize = 3;
 const MAX_DEPTH: u8 = 5;
-const NONE: u8 = 0xFF;
+pub(crate) const NONE: u8 = 0xFF;
 
 const ROOT_POLL_US: u64 = 250_000;
 const DEBOUNCE_US: u64 = 100_000;
@@ -144,6 +151,7 @@ pub enum EpKind {
     BulkIn,
     BulkOut,
     IsochOut,
+    IsochIn,
 }
 
 #[derive(Clone, Copy)]
@@ -166,10 +174,12 @@ pub struct HubParams {
     pub think_time: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RootPort {
     pub connected: bool,
     pub changed: bool,
+    pub sc: Option<u32>,
+    pub notes: rootwatch::Notes,
 }
 
 #[derive(Clone, Copy)]
@@ -258,7 +268,32 @@ pub trait Host {
     fn iso_report(&self, _pipe: u8) -> Option<(u32, u32, u32)> {
         None
     }
+    fn audio_class2(&self) -> bool {
+        false
+    }
+    fn feedback_start(&mut self, _pipe: u8) -> bool {
+        false
+    }
+    fn feedback_value(&mut self, _pipe: u8) -> Option<([u8; 4], usize, u32)> {
+        None
+    }
+    fn feedback_stop(&mut self, _pipe: u8) {}
     fn iso_limit(&self, _dev: &DeviceInfo) -> Option<usize> {
+        None
+    }
+    /// The interrupt path's registers, for the boot report. Empty unless a host
+    /// has interrupters of its own to show.
+    #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+    fn interrupt_debug(&mut self) -> String {
+        String::new()
+    }
+
+    /// Drain interrupter `n` because the interrupt that names it arrived, and
+    /// say how many events came off its ring and whether one of them completed
+    /// an endpoint that polls. The host every Pi uses has one interrupter and no
+    /// way to be told to look at it, so the default is that nothing happened.
+    #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+    fn irq_service(&mut self, _n: u8) -> Option<(u64, bool)> {
         None
     }
 }
@@ -378,6 +413,8 @@ pub struct Bus<H: Host> {
     host: H,
     devices: [Device; MAX_DEVICES],
     root_pending: u32,
+    root_scanned: u32,
+    root_gone: u32,
     root_ready: u64,
     next_root_poll: u64,
     last_restart: Option<u64>,
@@ -390,6 +427,8 @@ impl<H: Host> Bus<H> {
             host,
             devices: [Device::EMPTY; MAX_DEVICES],
             root_pending: 0,
+            root_scanned: 0,
+            root_gone: 0,
             root_ready: 0,
             next_root_poll: 0,
             last_restart: None,
@@ -433,6 +472,22 @@ impl<H: Host> Bus<H> {
         kinds
     }
 
+    /// Take the events one interrupter holds, from the interrupt that names it.
+    ///
+    /// No waiting, no scan of the root ports, no transfer submitted: what a
+    /// handler may not do is call back into the state machine that owns the
+    /// controller, because a keyboard report read here would need a control
+    /// transfer for its LEDs and a control transfer waits. It drains the ring,
+    /// which sets the pipe's state, and the next `poll` turns that into bytes.
+    /// The only thing that makes the handler special rather than a second poll
+    /// is that it runs on the core the message named, so the ring is read by the
+    /// core it was written for.
+    #[cfg(feature = "wyse")]
+    pub fn service_interrupter(&mut self, n: u8, core: usize) -> xhci_pci::Served {
+        let (events, input) = self.host.irq_service(n).unwrap_or((0, false));
+        xhci_pci::Served { core, events, input }
+    }
+
     fn list(&self, w: &mut dyn core::fmt::Write) -> bool {
         let mut any = false;
         for d in self.devices.iter().filter(|d| d.used) {
@@ -474,7 +529,7 @@ impl<H: Host> Bus<H> {
             } else {
                 "empty"
             };
-            let link = ["U0", "U1", "U2", "U3", "disabled", "RxDetect", "inactive", "polling", "recovery", "hot reset", "compliance", "test", "12", "13", "14", "resume"][((sc >> 5) & 0xF) as usize];
+            let link = rootwatch::link(sc);
             ports += &alloc::format!("{}{port} USB {major} {state} ({link}, {sc:08x})", if ports.is_empty() { "" } else { "; " });
         }
         if !ports.is_empty() {
@@ -547,10 +602,25 @@ impl<H: Host> Bus<H> {
         for port in 1..=self.host.root_ports() {
             let status = self.host.root_port(port);
             let present = self.child(NONE, port);
+            self.note_port(port, &status);
+            let first = self.root_scanned & (1 << port) == 0;
+            self.root_scanned |= 1 << port;
             if status.changed || status.connected != present.is_some() {
+                if let Some(sc) = status.sc
+                    && (status.connected || present.is_some() || !first)
+                {
+                    let path = self.path(NONE, port);
+                    let had = present.is_some() || self.root_gone & (1 << port) != 0;
+                    match (had, status.connected) {
+                        (_, true) => println!("{path}: connected ({})", rootwatch::state(sc)),
+                        (true, false) => println!("{path}: connection dropped, {} ({})", rootwatch::dropped(sc), rootwatch::state(sc)),
+                        (false, false) => println!("{path}: a device came and went before it could be set up ({})", rootwatch::state(sc)),
+                    }
+                }
                 if let Some(d) = present {
                     self.detach(d);
                 }
+                self.root_gone &= !(1 << port);
                 if status.connected {
                     self.root_pending |= 1 << port;
                     self.root_ready = now + timer::us_to_ticks(DEBOUNCE_US);
@@ -561,12 +631,47 @@ impl<H: Host> Bus<H> {
 
     fn check_root_port(&mut self, port: u8, now: u64) {
         let status = self.host.root_port(port);
-        if !status.connected || self.child(NONE, port).is_some() {
+        self.note_port(port, &status);
+        if self.child(NONE, port).is_some() {
+            return;
+        }
+        if !status.connected {
+            if let Some(sc) = status.sc {
+                println!("{}: the device left before it could be set up ({})", self.path(NONE, port), rootwatch::state(sc));
+            }
             return;
         }
         match self.host.reset_root_port(port) {
             Ok(speed) => self.attach(NONE, port, speed, now),
-            Err(e) => println!("{}: port reset failed: {e}", self.path(NONE, port)),
+            Err(e) => match self.host.port_info(port) {
+                Some((_, sc)) => println!("{}: port reset failed: {e} ({})", self.path(NONE, port), rootwatch::state(sc)),
+                None => println!("{}: port reset failed: {e}", self.path(NONE, port)),
+            },
+        }
+    }
+
+    fn note_port(&self, port: u8, status: &RootPort) {
+        let (Some(sc), n) = (status.sc, status.notes) else { return };
+        if !n.any() {
+            return;
+        }
+        let path = self.path(NONE, port);
+        if let Some(active) = n.over_current {
+            if active {
+                println!("{path}: over-current ({}); the port stays off until it clears", rootwatch::state(sc));
+            } else {
+                println!("{path}: over-current cleared ({})", rootwatch::state(sc));
+            }
+        }
+        if n.repowered {
+            println!("{path}: port power back on after the over-current");
+        }
+        if n.link_error {
+            println!("{path}: the SuperSpeed link could not be configured ({})", rootwatch::state(sc));
+        }
+        if let Some((tries, delay)) = n.warm {
+            let link = rootwatch::link(sc);
+            println!("{path}: SuperSpeed link {link} (portsc {sc:08x}), warm reset {tries}; again in {} s if it stays {link}", delay / 1_000_000);
         }
     }
 
@@ -595,12 +700,19 @@ impl<H: Host> Bus<H> {
         self.devices[index] = Device { used: true, info, parent, port, ..Device::EMPTY };
         if let Err(e) = self.host.address(&mut info) {
             self.devices[index].info = info;
-            println!("{path}: {} device did not take an address: {e}", speed.name());
+            println!("{path}: {} device did not take an address: {e}{}; enumeration stopped", speed.name(), self.root_state(parent, port));
             return;
         }
         self.devices[index].info = info;
         if let Err(e) = self.configure(index, now) {
-            println!("{path}: setting up the device failed: {e}");
+            println!("{path}: setting up the device failed: {e}{}; enumeration stopped", self.root_state(parent, port));
+        }
+    }
+
+    fn root_state(&self, parent: u8, port: u8) -> String {
+        match (parent, self.host.port_info(port)) {
+            (NONE, Some((_, sc))) => alloc::format!(" ({})", rootwatch::state(sc)),
+            _ => String::new(),
         }
     }
 
@@ -655,7 +767,7 @@ impl<H: Host> Bus<H> {
                 || parsed.functions.iter().any(Option::is_some)
                 || parsed.storage.is_some()
                 || parsed.nic.is_some_and(|n| n.ins.is_some() && n.out.is_some())
-                || sound.as_ref().is_some_and(|a| !a.version2 && a.choose().is_some());
+                || sound.as_ref().is_some_and(|a| if a.version2 { self.host.audio_class2() && !a.candidates().is_empty() } else { a.choose().is_some() });
             if usable || which + 1 >= desc[17].min(4) {
                 break (config[5], parsed, sound);
             }
@@ -705,9 +817,17 @@ impl<H: Host> Bus<H> {
             Some(a) if storage.is_none() && nic.is_none() && count < MAX_ENDPOINTS => self.audio_plan(index, &a, &path, &ids),
             _ => None,
         };
-        if let Some((_, ep)) = &sound {
+        let mut feedback_at = None;
+        if let Some((_, ep, fb)) = &sound {
             endpoints[count] = *ep;
             count += 1;
+            if let Some(fb) = fb
+                && count < MAX_ENDPOINTS
+            {
+                endpoints[count] = *fb;
+                feedback_at = Some(count);
+                count += 1;
+            }
         }
         if count == 0 {
             match parsed.other_storage {
@@ -765,8 +885,8 @@ impl<H: Host> Bus<H> {
             }
             next += 2;
         }
-        if let Some((a, _)) = sound {
-            self.setup_audio(index, &a, pipes[next], &path, &ids);
+        if let Some((a, _, _)) = sound {
+            self.setup_audio(index, &a, pipes[next], feedback_at.map_or(NONE, |i| pipes[i]), &path, &ids);
         }
         Ok(())
     }
@@ -972,6 +1092,9 @@ impl<H: Host> Bus<H> {
             self.detach(c);
         }
         let d = self.devices[index];
+        if d.parent == NONE {
+            self.root_gone |= 1u32 << d.port.min(31);
+        }
         if d.functions.iter().flatten().any(|f| f.kind == Kind::Keyboard) {
             input::release_all();
         }
@@ -979,8 +1102,17 @@ impl<H: Host> Bus<H> {
             s.unregister();
         }
         if let Some(a) = d.audio {
+            // The mixer lives in `sound`, which the Wyse build does not compile
+            // yet: a USB audio class that cannot be heard still has to let go of
+            // its device slot cleanly, so the unregister is what is gated, not
+            // the detach.
+            #[cfg(not(feature = "wyse"))]
             crate::sound::unregister(a.output);
+            #[cfg(feature = "wyse")]
+            let _ = a;
         }
+        #[cfg(not(feature = "wyse"))]
+        crate::sound::forget(&alloc::format!("{}", self.path(d.parent, d.port)));
         self.host.release(&d.info);
         if d.nic.is_some() {
             net::down();
@@ -991,6 +1123,8 @@ impl<H: Host> Bus<H> {
         self.devices[index].audio = None;
         if d.vendor != 0 || d.product != 0 {
             println!("{}: {} disconnected", self.path(d.parent, d.port), Ids(d.vendor, d.product));
+        } else if d.parent == NONE {
+            println!("{}: a device that was not set up yet disconnected", self.path(d.parent, d.port));
         }
     }
 }
@@ -1250,6 +1384,150 @@ fn controllers(found: &mut [Option<Controller>; MAX_BUSES]) {
     }
 }
 
+/// The Wyse build's xHCI controllers are ordinary PCI functions (class 0x0C0330,
+/// Gemini Lake 8086:31a8), so the front end in `xhci_pci` takes them from the
+/// table the PCI step scanned: it claims each one, which is what sets memory
+/// decode and bus master enable and disables INTx, and hands the window and the
+/// messages to the driver. One controller per bus slot, in scan order.
+#[cfg(feature = "wyse")]
+fn controllers(found: &mut [Option<Controller>; MAX_BUSES]) {
+    xhci_pci::attach_all(found);
+}
+
+/// Bring up the Wyse's controllers and everything under them.
+///
+/// One line in `devices::init`, after `pci::init` - which has scanned the table
+/// and mapped the BARs - and before anything reads a keyboard. `init` is the same
+/// function the Pi runs: the port scan, the enumeration, the same seconds of boot
+/// work on the core that boots, and it ends. Nothing on the running path waits.
+#[cfg(feature = "wyse")]
+pub fn init_pci() {
+    init();
+    report();
+}
+
+/// What the bus layer came up with, once, at boot: the input devices by kind,
+/// every block device with its capacity and its partition table, and what the
+/// interrupt path actually did on each controller.
+///
+/// The block lines cover every device in the registry, not just USB's, and are
+/// prefixed `block:` rather than `usb:` because a disk found by the SATA or eMMC
+/// driver must not be credited to this one. The interrupt line is the proof that
+/// the messages arrived: a controller that enumerated over interrupts and reports
+/// zero took its events from a poll, which is the thing this step exists to stop.
+#[cfg(feature = "wyse")]
+fn report() {
+    use crate::block;
+    let (keyboards, mice) = input_devices();
+    println!("input: {keyboards} keyboard(s), {mice} mouse/mice, serial console");
+    for info in block::list() {
+        println!(
+            "block: {} {}, {} blocks of {} bytes, {}{}",
+            info.name,
+            info.model,
+            info.blocks,
+            info.block_size,
+            block::size_text(info.bytes() as u128),
+            if info.removable { ", removable" } else { "" }
+        );
+        let Some(handle) = block::open(info.id) else {
+            println!("block: {} cannot be opened for its partition table", info.name);
+            continue;
+        };
+        for p in crate::fs::part::scan(&handle) {
+            println!(
+                "block: {}{} {} at {} for {} blocks ({})",
+                info.name,
+                p.index,
+                match p.kind {
+                    crate::fs::part::PartKind::Efi => "esp",
+                    crate::fs::part::PartKind::Fat => "fat",
+                    crate::fs::part::PartKind::Exfat => "exfat",
+                    crate::fs::part::PartKind::Ntfs => "ntfs",
+                    crate::fs::part::PartKind::Ext => "ext",
+                    crate::fs::part::PartKind::Linux => "linux",
+                    crate::fs::part::PartKind::Other => "other",
+                },
+                p.start,
+                p.blocks,
+                p.name.unwrap_or_else(|| alloc::string::String::from("-"))
+            );
+        }
+    }
+    for bus in 0..MAX_BUSES {
+        if let Some((interrupts, events, skipped, cores)) = interrupt_report(bus) {
+            let mut mask = String::new();
+            for core in 0..32 {
+                if cores >> core & 1 != 0 {
+                    if !mask.is_empty() {
+                        mask.push(' ');
+                    }
+                    mask.push_str(&alloc::format!("{core}"));
+                }
+            }
+            println!(
+                "usb{bus}: {interrupts} interrupt(s), {events} event(s) drained by them, {skipped} found the controller elsewhere, cores {}",
+                if mask.is_empty() { "-" } else { &mask }
+            );
+            if let Some(text) = interrupt_debug(bus) {
+                for line in text.lines() {
+                    println!("usb{bus}: {line}");
+                }
+            }
+        }
+    }
+}
+
+/// Take the events one xHCI interrupter holds, from the interrupt whose message
+/// names it, on the core that message names.
+///
+/// `None` means the controller is in use on another core, which is the handler's
+/// cue to leave the events where they are: the interrupter's pending bit stays
+/// set, and the core holding the controller drains every interrupter it has
+/// before it returns, so a skipped interrupt costs one poll and loses nothing. A
+/// handler that waited here would be a core waiting on another core with
+/// interrupts off, and this kernel's whole case for existing is that core 0 never
+/// waits.
+#[cfg(feature = "wyse")]
+pub fn service_interrupter(bus: usize, interrupter: u8) -> Option<xhci_pci::Served> {
+    let mut buses = BUSES.take()?;
+    let bus = buses.get_mut(bus)?.as_mut()?;
+    Some(bus.service_interrupter(interrupter, crate::cpu::core_id()))
+}
+
+/// What the interrupt path has done on one controller since boot: interrupts
+/// taken, events drained by them, interrupts that found the controller held
+/// elsewhere, and the mask of cores that answered. For the boot report and for
+/// `usb io` in the shell, because a controller whose first number stays at zero
+/// is one that is still being polled, and one whose second number is zero has a
+/// message that never arrived.
+#[cfg(feature = "wyse")]
+pub fn interrupt_report(bus: usize) -> Option<(u64, u64, u64, u32)> {
+    // The guard is taken and dropped without touching the controller: this says
+    // only whether there is a controller in that slot at all.
+    let buses = BUSES.take()?;
+    if buses.get(bus)?.as_ref().is_none() {
+        return None;
+    }
+    drop(buses);
+    Some(xhci_pci::interrupts(bus))
+}
+
+/// The interrupters a controller routes slots to, so a report can say how many of
+/// them have a message behind them.
+/// The interrupt path's registers for one controller, for the boot report.
+#[cfg(feature = "wyse")]
+pub fn interrupt_debug(bus: usize) -> Option<String> {
+    let mut buses = BUSES.take()?;
+    let text = buses.get_mut(bus)?.as_mut()?.host.interrupt_debug();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(feature = "wyse")]
+pub fn interrupters(bus: usize) -> Option<u8> {
+    Some(BUSES.take()?.get(bus)?.as_ref()?.host.interrupters())
+}
+
 #[cfg(feature = "virt")]
 fn controllers(found: &mut [Option<Controller>; MAX_BUSES]) {
     match crate::pcie::find_xhci() {
@@ -1283,7 +1561,59 @@ pub fn init() {
     }
 }
 
+/// One pass over every bus, from the shell's run loop.
+///
+/// On a board whose controllers interrupt, this returns on a single atomic load
+/// when no interrupt has arrived since the last pass and nothing of its own is
+/// due: the mask the handler sets is the announcement that there is something to
+/// take, and the deadline below is the timer that says a pass is due however
+/// quiet the controller is. A controller with no message behind it never sets the
+/// mask, so its own `next_wake` cadence still runs it, and the Pi's DWC2 - one
+/// interrupter, no way to be told to look - keeps the pass it has always had.
+///
+/// What the saving is not: the dispatch of what an interrupt brought is still a
+/// call of the bus state machine on this core, under this lock. The interrupt
+/// takes the events off the ring on the core their message named; choosing which
+/// device that event belongs to, reading its pipe and handing the bytes to the
+/// tty is the part that has never moved off the core that runs the loop. So the
+/// remaining cost of a keystroke is the wake, the lock, and the pass; what is gone
+/// is the pass that would have happened anyway four milliseconds later with
+/// nothing in the queue.
 pub fn poll(now: u64) {
+    #[cfg(feature = "wyse")]
+    if xhci::WORK.load(Ordering::Relaxed) != 0 || now >= NEXT_POLL.load(Ordering::Relaxed) {
+        poll_buses(now);
+    }
+    #[cfg(not(feature = "wyse"))]
+    poll_buses(now);
+}
+
+/// Every bus, once, and the next time one of them needs a sight of this core even
+/// if no interrupt says so - the deadline behind the idle return above.
+#[cfg(feature = "wyse")]
+fn poll_buses(now: u64) {
+    // The mask is taken and not examined. Which interrupter flagged is not worth
+    // branching on here: this pass drains every ring of every bus anyway, so the
+    // only thing the bits decide is whether to come here at all, and taking them
+    // before the pass is what keeps an interrupt that arrives mid-pass from being
+    // answered by a pass that already finished.
+    let _work = xhci::take_work();
+    let Some(mut buses) = BUSES.take() else { return };
+    let mut next = u64::MAX;
+    for bus in buses.iter_mut().flatten() {
+        bus.poll(now);
+        next = next.min(bus.next_wake(now));
+    }
+    NEXT_POLL.store(now.max(next), Ordering::Relaxed);
+}
+
+/// When a controller that interrupts will next be looked at with nothing having
+/// arrived: the earliest deadline the buses gave at the last pass.
+#[cfg(feature = "wyse")]
+static NEXT_POLL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(feature = "wyse"))]
+fn poll_buses(now: u64) {
     if let Some(mut buses) = BUSES.take() {
         for bus in buses.iter_mut().flatten() {
             bus.poll(now);

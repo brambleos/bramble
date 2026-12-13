@@ -14,7 +14,7 @@ rm -rf "$work/util-linux-$version"
 bramble_fetch "$work" "util-linux-$version.tar.xz" "$sha256" \
     "https://www.kernel.org/pub/linux/utils/util-linux/v${version%.*}/util-linux-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libuuid "$version"
 cd "$work/util-linux-$version"
 bramble_lib_configure --disable-all-programs --enable-libuuid --disable-nls --without-python --without-systemd \

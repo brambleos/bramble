@@ -17,8 +17,8 @@ use crate::gfx::rgb;
 use crate::{accounts, block, board, clock, cpu, dma, gpu, heap, initrd, mailbox, mmu, net, shell, smp, timer, usb, vfs, wifi};
 
 const SECTIONS: [&str; 7] = ["Overview", "Hardware", "Memory", "Displays", "Storage", "Network", "Software"];
-const CLOCK_ARM: u32 = 1;
-const CLOCK_CORE: u32 = 2;
+const CLOCK_ARM: u32 = mailbox::CLOCK_ARM;
+const CLOCK_CORE: u32 = mailbox::CLOCK_CORE;
 const LABEL: usize = 22;
 
 const KERNEL: u32 = rgb(48, 128, 255);
@@ -212,6 +212,8 @@ struct Facts {
     dma_pool: u64,
     files: u64,
     quota: u64,
+    card: (usize, usize, u64),
+    swap: (u64, u64),
     nodes: usize,
     node_limit: usize,
     temp: Option<u32>,
@@ -308,6 +310,8 @@ fn facts(info: &SysInfo, user: &str) -> Facts {
         dma_pool: dma_pool as u64,
         files: files as u64,
         quota: quota as u64,
+        card: vfs::layers(),
+        swap: crate::swap::totals(),
         nodes,
         node_limit,
         temp: mailbox::temperature(),
@@ -436,6 +440,13 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Open files and folders", format!("{} of {} nodes", f.nodes, f.node_limit)),
                 ],
             );
+            if f.card.0 > 0 {
+                b.rows.push((String::from("Package files"), format!("{} in {} packages, read from the SD card, not held in memory", size(f.card.2), f.card.0)));
+            }
+            b.rows.push((String::from("Swap"), match f.swap {
+                (0, _) => String::from("off"),
+                (total, free) => format!("{} of {} in use", size(total.saturating_sub(free)), size(total)),
+            }));
             b.bar = vec![
                 Part { label: "Kernel", bytes: f.kernel, color: KERNEL },
                 Part { label: "Heap", bytes: f.heap_used, color: HEAP },
@@ -446,7 +457,7 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
             b.total = f.ram;
             let mut how = Block::plain("How Bramble uses it");
             how.note = Some(String::from(
-                "There is no swap and no demand paging, so all of it is really there. The kernel heap holds structures, the DMA pool holds buffers devices read into, and files in memory are the folders that are not kept on the SD card.",
+                "The kernel heap holds the kernel's structures and the memory of running programs. When it runs low, file pages read from the SD card are dropped first, then pages programs have not touched lately go to swap and come back when they are touched. The DMA pool holds buffers devices read into, and files in memory are the folders that are not kept on the SD card.",
             ));
             vec![b, how]
         }

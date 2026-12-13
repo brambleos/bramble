@@ -38,7 +38,7 @@ pub const UTSNAME: u64 = 390;
 pub const SYSINFO: u64 = 112;
 const SYSNAME: &str = "Bramble";
 const NODENAME: &str = "bramble";
-const MACHINE: &str = "aarch64";
+const MACHINE: &str = if cfg!(feature = "wyse") { "x86_64" } else { "aarch64" };
 const RELEASE: &str = "6.6.0-bramble";
 const VERSION: &str = "#1 SMP PREEMPT";
 const DOMAIN: &str = "";
@@ -246,6 +246,7 @@ pub enum Call {
     BrambleOpenApp,
     Sound(u64),
     WinServer(u64),
+    Hat,
     MemfdCreate,
     Msync,
     Shmget,
@@ -272,9 +273,14 @@ pub enum Call {
     CloseRange,
     Swapon,
     Swapoff,
+    SchedSetattr,
+    SchedGetattr,
+    IoUring,
+    Compat(u64),
+    Seccomp,
 }
 
-const CALLS: [(u64, Call); 239] = [
+const CALLS: [(u64, Call); 253] = [
     (64, Call::Write),
     (93, Call::Exit),
     (94, Call::ExitGroup),
@@ -414,6 +420,7 @@ const CALLS: [(u64, Call); 239] = [
     (1044, Call::Sound(1044)),
     (1045, Call::Sound(1045)),
     (1046, Call::Sound(1046)),
+    (1060, Call::Hat),
     (291, Call::Statx),
     (103, Call::Setitimer),
     (107, Call::TimerCreate),
@@ -514,6 +521,19 @@ const CALLS: [(u64, Call); 239] = [
     (1054, Call::WinServer(1054)),
     (1055, Call::WinServer(1055)),
     (1056, Call::WinServer(1056)),
+    (274, Call::SchedSetattr),
+    (275, Call::SchedGetattr),
+    (425, Call::IoUring),
+    (426, Call::IoUring),
+    (427, Call::IoUring),
+    (169, Call::Compat(169)),
+    (138, Call::Compat(138)),
+    (213, Call::Compat(213)),
+    (30, Call::Compat(30)),
+    (31, Call::Compat(31)),
+    (452, Call::Compat(452)),
+    (269, Call::Compat(269)),
+    (277, Call::Seccomp),
 ];
 
 pub fn fixed_string(out: &mut [u8], text: &str) {
@@ -575,20 +595,7 @@ pub fn sysinfo(free_ram: u64, total_ram: u64, procs: u16) -> [u8; SYSINFO as usi
 }
 
 pub fn getrandom(buf: &mut [u8]) {
-    let mut hash = crate::sha512::Sha512::new();
-    hash.update(&timer::now().to_le_bytes());
-    hash.update(&(buf.as_ptr() as u64).to_le_bytes());
-    hash.update(&(buf.len() as u64).to_le_bytes());
-    hash.update(&crate::net::random().to_le_bytes());
-    let seed = hash.finish();
-    let mut x = u64::from_le_bytes(seed[..8].try_into().unwrap()) | 1;
-    for chunk in buf.chunks_mut(8) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let bytes = x.to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
+    crate::random::fill(buf);
 }
 
 pub fn is_stack_limit(resource: u64) -> bool {

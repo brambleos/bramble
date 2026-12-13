@@ -212,23 +212,3 @@ pub fn frames_from(pcm: &[u8], channels: u8) -> impl Iterator<Item = Frame> + '_
         [l, r]
     })
 }
-
-#[derive(Clone, Copy)]
-pub struct Pacer {
-    rate: u32,
-    per: u32,
-    acc: u32,
-}
-
-impl Pacer {
-    pub fn new(rate: u32, per_second: u32) -> Self {
-        Self { rate, per: per_second.max(1), acc: 0 }
-    }
-
-    pub fn next(&mut self) -> usize {
-        self.acc += self.rate;
-        let n = self.acc / self.per;
-        self.acc -= n * self.per;
-        n as usize
-    }
-}

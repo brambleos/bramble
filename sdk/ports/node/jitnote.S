@@ -1,0 +1,9 @@
+.section .note.bramble.jit,"a",%note
+.balign 4
+.long 8
+.long 4
+.long 1
+.asciz "Bramble"
+.balign 4
+.long 1
+.section .note.GNU-stack,"",%progbits

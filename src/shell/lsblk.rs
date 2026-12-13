@@ -50,8 +50,12 @@ pub fn blk(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 
     use crate::{println, sha512, timer};
 
     let num = |i: usize| a.get(i).and_then(|v| v.parse::<u64>().ok());
+    if a.first().is_some_and(|op| op == "queue") {
+        println!("blk: SD queue depth {}", crate::sd::set_depth(num(1).map(|n| n as usize)));
+        return 0;
+    }
     let (Some(op), Some(name), Some(lba), Some(count)) = (a.first(), a.get(1), num(2), num(3)) else {
-        usage_error("blk", "sum NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED");
+        usage_error("blk", "sum|time NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED | queue [DEPTH]");
         return 1;
     };
     let Some(handle) = block::list().iter().find(|i| i.name == *name).and_then(|i| block::open(i.id)) else {
@@ -62,8 +66,9 @@ pub fn blk(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 
     let per = ((1 << 20) / bs).max(1);
     let mut buf = alloc::vec![0u8; (per * bs) as usize];
     let fill = op == "fill";
-    if !fill && op != "sum" {
-        usage_error("blk", "sum NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED");
+    let timing = op == "time";
+    if !fill && !timing && op != "sum" {
+        usage_error("blk", "sum|time NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED | queue [DEPTH]");
         return 1;
     }
     let seed = if fill { num(4).unwrap_or(0) } else { 0 };
@@ -85,7 +90,9 @@ pub fn blk(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 
                 println!("blk: {name}: {}", e.text());
                 return 1;
             }
-            sha.update(part);
+            if !timing {
+                sha.update(part);
+            }
             done += n;
             if ctx.poll() {
                 return 130;
@@ -97,9 +104,11 @@ pub fn blk(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 
         }
         let us = timer::ticks_to_us(timer::now() - start).max(1);
         let bytes = count * bs;
-        let mut text = String::from("sha512 ");
-        for b in sha.finish() {
-            let _ = write!(text, "{b:02x}");
+        let mut text = String::from(if timing { "read" } else { "sha512 " });
+        if !timing {
+            for b in sha.finish() {
+                let _ = write!(text, "{b:02x}");
+            }
         }
         let rate = bytes * 10 / us;
         let _ = writeln!(text, " {bytes} bytes in {us} us, {}.{} MB/s", rate / 10, rate % 10);

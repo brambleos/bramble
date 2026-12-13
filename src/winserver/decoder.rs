@@ -111,8 +111,10 @@ fn queue(g: &mut Helper, key: Key) -> Ask {
     if g.info.is_none() {
         return Ask::Ready(Err(String::from("The desktop is not running.")));
     }
-    if g.queue.len() >= QUEUE_MAX {
-        g.queue.pop_front();
+    if g.queue.len() >= QUEUE_MAX
+        && let Some(old) = g.queue.pop_front()
+    {
+        crate::netfs::abandon(caller(&old));
     }
     g.queue.push_back(key);
     Ask::Waiting
@@ -173,17 +175,37 @@ pub fn busy() -> bool {
     HELPER.take().is_some_and(|g| g.busy.is_some() || !g.queue.is_empty())
 }
 
+pub fn working() -> bool {
+    HELPER.take().is_none_or(|g| !g.queue.is_empty() || g.busy.is_some() || g.proc.as_ref().is_some_and(|p| p.away()))
+}
+
+fn caller(key: &Key) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in key.path.bytes().chain(key.w.to_le_bytes()).chain(key.h.to_le_bytes()).chain([key.fill as u8, key.icon as u8]) {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    crate::netfs::kernel_id(h)
+}
+
 pub fn tick() -> bool {
     let Some(mut g) = HELPER.take() else { return false };
     let until = timer::deadline_us(TICK_US);
     let mut arrived = false;
+    let mut held = Vec::new();
     loop {
         if g.busy.is_none() {
-            let Some(key) = g.queue.pop_front() else { break };
+            let Some(key) = g.queue.pop_front() else {
+                settle(&mut g);
+                break;
+            };
+            let Some(data) = crate::netfs::attempt(caller(&key), || if key.icon { icon_data(&key.path) } else { read_file(&key.path) }) else {
+                held.push(key);
+                continue;
+            };
             let begun = if key.icon {
-                icon_data(&key.path).and_then(|data| begin(&mut g, DEC_NATURAL, 0, 0, false, &data))
+                data.and_then(|data| begin(&mut g, DEC_NATURAL, 0, 0, false, &data))
             } else {
-                read_file(&key.path).and_then(|data| begin(&mut g, DEC_PICTURE, key.w as u32, key.h as u32, key.fill, &data))
+                data.and_then(|data| begin(&mut g, DEC_PICTURE, key.w as u32, key.h as u32, key.fill, &data))
             };
             if let Err(why) = begun {
                 keep(&mut g, key, Err(why));
@@ -203,7 +225,20 @@ pub fn tick() -> bool {
             break;
         }
     }
+    for key in held.into_iter().rev() {
+        g.queue.push_front(key);
+    }
     arrived
+}
+
+fn settle(g: &mut Helper) {
+    let Some(p) = g.proc.as_mut() else { return };
+    if crate::smp::runners() == 0 || !p.away() {
+        return;
+    }
+    if p.collect(&mut Refuse).is_some() && p.start_slice(SLICE_US) {
+        p.post();
+    }
 }
 
 fn picture(d: Decoded) -> Result<Picture, String> {

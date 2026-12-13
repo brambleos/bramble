@@ -2,11 +2,19 @@ use std::{env, fs, path::Path};
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let base = if env::var_os("CARGO_FEATURE_VIRT").is_some() { "0x40280000" } else { "0x80000" };
-    println!("cargo:rustc-link-arg=--defsym=__kernel_base={base}");
-    println!("cargo:rustc-link-arg=-T{dir}/link.ld");
-    println!("cargo:rerun-if-changed=link.ld");
-    println!("cargo:rerun-if-changed=src/boot.s");
+    if env::var_os("CARGO_FEATURE_WYSE").is_some() {
+        // The UEFI loader places every PT_LOAD at its p_paddr and jumps to
+        // e_entry at physical 0x0100_0000; the script hard-codes the base.
+        println!("cargo:rustc-link-arg=-T{dir}/link-wyse.ld");
+        println!("cargo:rerun-if-changed=link-wyse.ld");
+        println!("cargo:rerun-if-changed=src/arch/x86_64/boot.S");
+    } else {
+        let base = if env::var_os("CARGO_FEATURE_VIRT").is_some() { "0x40280000" } else { "0x80000" };
+        println!("cargo:rustc-link-arg=--defsym=__kernel_base={base}");
+        println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+        println!("cargo:rerun-if-changed=link.ld");
+        println!("cargo:rerun-if-changed=src/arch/aarch64/boot.s");
+    }
 
     println!("cargo:rerun-if-changed=accounts");
     println!("cargo:rerun-if-changed=scripts/default-accounts");

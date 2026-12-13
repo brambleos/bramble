@@ -4,7 +4,8 @@
 #define ED25519_PRIV_FILENAME "/root/.dropbear/dropbear_ed25519_host_key"
 #define DROPBEAR_PIDFILE "/root/.dropbear/dropbear.pid"
 #define DROPBEAR_REEXEC 0
-#define DROPBEAR_SFTPSERVER 0
+#define DROPBEAR_SFTPSERVER 1
+#define SFTPSERVER_PATH "/usr/libexec/sftp-server"
 #define DEFAULT_PATH "/usr/bin:/bin:/Packages:/Applications"
 #define DEFAULT_ROOT_PATH "/usr/bin:/bin:/Packages:/Applications"
 #define DROPBEAR_PATH_SSH_PROGRAM "/Applications/dbclient.app"

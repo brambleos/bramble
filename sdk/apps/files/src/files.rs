@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
 use std::format;
 use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
 use crate::art::{self, Glyph};
+use crate::copier::{self, DELETING, End, Op, Plan, Task};
 use crate::connect::{self, NET};
 use bramble_draw::fileicons;
 use std::cell::RefCell;
@@ -30,17 +30,19 @@ const ROW: f32 = 22.0;
 const HEADER: f32 = 24.0;
 const STRIP: f32 = 92.0;
 const FILM: f32 = 76.0;
-const CHUNK: usize = 256 << 10;
 const BUDGET_US: u64 = 12_000;
 const REFRESH_US: u64 = 2_000_000;
+const WATCHED_US: u64 = 30_000_000;
 const TYPE_US: u64 = 1_000_000;
+const BUSY_LOAD_US: u64 = 500_000;
+const BUSY_TICK_US: u64 = 100_000;
 const BAR: f32 = 34.0;
 const NET_POLL_US: u64 = 100_000;
+const NET_THUMB_MAX: u64 = 512 << 10;
 const WATCH_MASK: u64 = 0xfcc;
 const IN_NONBLOCK_CLOEXEC: u64 = 0o4000 | 0o2000000;
 const HIDDEN: [&str; 3] = ["System Volume Information", "$RECYCLE.BIN", "lost+found"];
 pub const BIN: &str = ".Bin";
-const DELETING: &str = "Deleting";
 const BIN_INDEX: &str = ".places";
 
 pub fn bin_of(home: &str) -> String {
@@ -174,23 +176,6 @@ pub enum Sort {
     Date,
     Size,
     Kind,
-}
-
-enum Task {
-    Dir { dst: String },
-    Link { target: String, dst: String },
-    File { src: String, dst: String, off: u64, started: bool },
-    Remove(String),
-}
-
-struct Job {
-    tasks: VecDeque<Task>,
-    total: u64,
-    done: u64,
-    verb: &'static str,
-    count: usize,
-    buf: Vec<u8>,
-    select: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -399,7 +384,8 @@ pub struct Files {
     places: Vec<(Rect, Place)>,
     rename: Option<(usize, String)>,
     rename_whole: bool,
-    job: Option<Job>,
+    ops: Vec<u64>,
+    busy_load_at: u64,
     requests: Vec<Request>,
     icons: Icons,
     press: Option<Press>,
@@ -452,7 +438,8 @@ impl Files {
             places: Vec::new(),
             rename: None,
             rename_whole: false,
-            job: None,
+            ops: Vec::new(),
+            busy_load_at: 0,
             requests: Vec::new(),
             icons: Icons::new(m),
             press: None,
@@ -630,12 +617,12 @@ impl Files {
     }
 
     pub fn empty_bin(&mut self) {
-        if self.job.is_some() {
-            self.alert("Files is still busy.", "Wait for it to finish, then try again.");
+        if copier::live().iter().any(|o| o.verb == DELETING) {
+            self.alert("The Bin is already being emptied.", "Wait for it to finish, then try again.");
             return;
         }
         let bin = self.bin();
-        let mut job = Job { tasks: VecDeque::new(), total: 0, done: 0, verb: DELETING, count: 0, buf: Vec::new(), select: Vec::new() };
+        let mut job = Plan::new(DELETING, 0, &bin);
         vfs::with(|fs| {
             let Ok(id) = fs.resolve(vfs::ROOT, &bin) else { return };
             for c in fs.children(id).unwrap_or_default() {
@@ -650,7 +637,7 @@ impl Files {
             return;
         }
         println!("files: emptying the Bin ({} items)", job.count);
-        self.job = Some(job);
+        self.ops.push(copier::start(job));
         self.requests.push(Request::Activity);
     }
 
@@ -921,7 +908,7 @@ impl Files {
         }
         let mounts_changed = self.seen != vfs::generation();
         self.seen = vfs::generation();
-        self.refresh_at = timer::now() + timer::us_to_ticks(REFRESH_US);
+        self.refresh_at = timer::now() + timer::us_to_ticks(self.refresh_us());
         changed || fresh || mounts_changed
     }
 
@@ -980,6 +967,19 @@ impl Files {
         (self.notify >= 0).then_some(self.notify as i32)
     }
 
+    fn remote(&self) -> bool {
+        self.net_vols.iter().any(|v| self.path == *v || self.path.starts_with(&format!("{v}/")))
+    }
+
+    fn thumb_ok(&self, e: &Entry) -> bool {
+        e.kind == EntryKind::Image && (e.size <= NET_THUMB_MAX || !self.remote())
+    }
+
+    fn refresh_us(&self) -> u64 {
+        let watched = self.watching.as_ref().is_some_and(|(p, wd)| *wd >= 0 && *p == self.path);
+        if watched && !self.remote() && self.offline.is_none() { WATCHED_US } else { REFRESH_US }
+    }
+
     fn watch(&mut self) {
         if self.notify < 0 || self.watching.as_ref().is_some_and(|(p, _)| *p == self.path) {
             return;
@@ -1011,13 +1011,12 @@ impl Files {
             self.refresh_at = now;
         }
         let mut changed = self.poll_network();
-        if self.job.is_some() {
-            changed |= self.run_job(now);
-        }
-        if visible && (vfs::generation() != self.seen || now >= self.refresh_at) && self.rename.is_none() && self.dragging.is_none() {
+        let busy = copier::busy();
+        if visible && (!busy || now >= self.busy_load_at) && (vfs::generation() != self.seen || now >= self.refresh_at) && self.rename.is_none() && self.dragging.is_none() {
             changed |= self.load(false);
+            self.busy_load_at = now + timer::us_to_ticks(BUSY_LOAD_US);
         }
-        if visible && self.job.is_none() {
+        if visible && self.ops.is_empty() {
             let size = self.m.p(ICON);
             let end = now + timer::us_to_ticks(BUDGET_US);
             let mut waiting = Vec::new();
@@ -1049,7 +1048,10 @@ impl Files {
         if self.net.as_ref().is_some_and(|n| n.job.is_some()) {
             return Some(now + timer::us_to_ticks(NET_POLL_US));
         }
-        if self.job.is_some() || !self.thumb_want.is_empty() || self.big_wait.is_some() { Some(now) } else { Some(self.refresh_at.max(now)) }
+        if !self.ops.is_empty() {
+            return Some(now + timer::us_to_ticks(BUSY_TICK_US));
+        }
+        if !self.thumb_want.is_empty() || self.big_wait.is_some() { Some(now) } else { Some(self.refresh_at.max(now)) }
     }
 
     fn bar_h(&self, m: &M) -> i32 {
@@ -1677,12 +1679,8 @@ impl Files {
     }
 
     fn transfer(&mut self, paths: &[String], dest: &str, copy: bool) {
-        if self.job.is_some() {
-            self.alert("Files is still copying.", "Wait for the copy to finish, then try again.");
-            return;
-        }
         let (uid, gid) = (self.uid, self.gid);
-        let mut job = Job { tasks: VecDeque::new(), total: 0, done: 0, verb: if copy { "Copying" } else { "Moving" }, count: paths.len(), buf: Vec::new(), select: Vec::new() };
+        let mut job = Plan::new(if copy { copier::COPYING } else { copier::MOVING }, paths.len(), dest);
         let mut moved = Vec::new();
         let mut problem: Option<(String, Error)> = None;
         vfs::with(|fs| {
@@ -1740,107 +1738,48 @@ impl Files {
         }
         if !job.tasks.is_empty() {
             println!("files: {} {} item(s), {}", job.verb.to_lowercase(), job.count, human(job.total));
-            self.job = Some(job);
+            self.ops.push(copier::start(job));
             self.requests.push(Request::Activity);
         }
     }
 
-    fn run_job(&mut self, now: u64) -> bool {
-        let Some(mut job) = self.job.take() else { return false };
-        let end = now + timer::us_to_ticks(BUDGET_US);
-        let (uid, gid) = (self.uid, self.gid);
-        let mut failure: Option<(String, Error)> = None;
-        if job.buf.is_empty() {
-            job.buf = vec![0u8; CHUNK];
-        }
-        while timer::now() < end {
-            let Some(task) = job.tasks.front_mut() else { break };
-            let step = vfs::with(|fs| -> Result<bool, (String, Error)> {
-                match task {
-                    Task::Dir { dst } => {
-                        let (parent, name) = (parent_of(dst), base_name(dst).to_string());
-                        let p = fs.resolve(vfs::ROOT, &parent).map_err(|e| (dst.clone(), e))?;
-                        match fs.lookup(p, &name) {
-                            Ok(_) => {}
-                            Err(_) => {
-                                fs.create(p, &name, true, uid, gid).map_err(|e| (dst.clone(), e))?;
-                            }
-                        }
-                        Ok(true)
-                    }
-                    Task::Link { target, dst } => {
-                        let p = fs.resolve(vfs::ROOT, &parent_of(dst)).map_err(|e| (dst.clone(), e))?;
-                        fs.symlink(p, base_name(dst), target, uid, gid).map_err(|e| (dst.clone(), e))?;
-                        Ok(true)
-                    }
-                    Task::File { src, dst, off, started } => {
-                        let s = fs.resolve(vfs::ROOT, src).map_err(|e| (src.clone(), e))?;
-                        let d = if *started {
-                            fs.resolve(vfs::ROOT, dst).map_err(|e| (dst.clone(), e))?
-                        } else {
-                            let p = fs.resolve(vfs::ROOT, &parent_of(dst)).map_err(|e| (dst.clone(), e))?;
-                            let id = fs.create(p, base_name(dst), false, uid, gid).map_err(|e| (dst.clone(), e))?;
-                            *started = true;
-                            id
-                        };
-                        let n = fs.read_at(s, *off, &mut job.buf).map_err(|e| (src.clone(), e))?;
-                        if n == 0 {
-                            fs.flush(d).map_err(|e| (dst.clone(), e))?;
-                            return Ok(true);
-                        }
-                        let r = if fs.volume_of(d).is_none() { fs.write(d, &job.buf[..n], *off > 0) } else { fs.write_at(d, *off, &job.buf[..n]) };
-                        r.map_err(|e| (dst.clone(), e))?;
-                        *off += n as u64;
-                        job.done += n as u64;
-                        Ok(false)
-                    }
-                    Task::Remove(p) => {
-                        if let Ok(id) = fs.resolve_link(vfs::ROOT, p) {
-                            fs.remove(id, true).map_err(|e| (p.clone(), e))?;
-                        }
-                        Ok(true)
-                    }
+    pub fn owns(&self, id: u64) -> bool {
+        self.ops.contains(&id)
+    }
+
+    pub fn finished(&mut self, op: &Op, end: End) {
+        self.ops.retain(|&i| i != op.id);
+        let verb = op.verb.to_lowercase();
+        match end {
+            End::Failed(p, e) => {
+                let rest = if op.verb == DELETING { "The rest is still in the Bin." } else { "Items already copied stay where they are." };
+                println!("files: {verb} stopped at {p}: {}", why(e));
+                self.alert(&format!("{} stopped at “{}”.", op.verb, base_name(&p)), &format!("It failed because {}. {rest}", why(e)));
+                self.load(true);
+            }
+            End::Stopped(half) => {
+                match half {
+                    Some(h) => println!("files: {verb} stopped, removed the unfinished {h}"),
+                    None => println!("files: {verb} stopped"),
                 }
-            });
-            match step {
-                Some(Ok(true)) => {
-                    job.tasks.pop_front();
-                    if job.verb == DELETING {
-                        job.done += 1;
-                    }
+                self.load(true);
+            }
+            End::Done => {
+                println!("files: {verb} done");
+                if op.verb == DELETING {
+                    let bin = self.bin();
+                    let (uid, gid) = (self.uid, self.gid);
+                    vfs::with(|fs| {
+                        let _ = write_index(fs, &bin, &[], uid, gid);
+                    });
                 }
-                Some(Ok(false)) => {}
-                Some(Err(e)) => {
-                    failure = Some(e);
-                    break;
+                self.load(true);
+                if !op.select.is_empty() && op.select.iter().all(|p| parent_of(p) == self.path) {
+                    let select = op.select.clone();
+                    self.select_paths(&select);
                 }
-                None => break,
             }
         }
-        if let Some((p, e)) = failure {
-            let rest = if job.verb == DELETING { "The rest is still in the Bin." } else { "Items already copied stay where they are." };
-            self.alert(&format!("{} stopped at “{}”.", job.verb, base_name(&p)), &format!("It failed because {}. {rest}", why(e)));
-            self.load(true);
-            return true;
-        }
-        if job.tasks.is_empty() {
-            println!("files: {} done", job.verb.to_lowercase());
-            if job.verb == DELETING {
-                let bin = self.bin();
-                let (uid, gid) = (self.uid, self.gid);
-                vfs::with(|fs| {
-                    let _ = write_index(fs, &bin, &[], uid, gid);
-                });
-            }
-            let select = std::mem::take(&mut job.select);
-            self.load(true);
-            if select.iter().all(|p| parent_of(p) == self.path) {
-                self.select_paths(&select);
-            }
-            return true;
-        }
-        self.job = Some(job);
-        true
     }
 
     pub fn key(&mut self, m: &M, k: Key) -> bool {
@@ -2095,19 +2034,7 @@ impl Files {
         if let Some(f) = self.free {
             text.push_str(&format!(", {} available", human(f)));
         }
-        if let Some(job) = &self.job {
-            let pct = (job.done * 100).checked_div(job.total).unwrap_or(0);
-            let label = format!("{} {} item{}… {pct}%", job.verb, job.count, if job.count == 1 { "" } else { "s" });
-            font::draw(s, (st.x + m.p(12.0)) as f32, base, Face::Regular, m.small, &label, theme::get().text, clip);
-            let bar = Rect::new(st.right() - m.p(170.0), st.y + st.h / 2 - m.p(3.0), m.p(156.0), m.p(6.0));
-            s.rounded(bar, m.f(3.0), t.track);
-            let w = (bar.w as u64 * pct.min(100) / 100) as i32;
-            if w > 0 {
-                s.rounded(Rect::new(bar.x, bar.y, w.max(bar.h), bar.h), m.f(3.0), accent);
-            }
-        } else {
-            draw_centered(s, st.x + st.w / 2, base, Face::Regular, m.small, &text, theme::get().dim, clip);
-        }
+        draw_centered(s, st.x + st.w / 2, base, Face::Regular, m.small, &text, theme::get().dim, clip);
         s.fill(Rect::new(side, 0, b.w - side, tb), if active { t.toolbar } else { t.toolbar_off });
         s.fill(Rect::new(side, tb - 1, b.w - side, 1), t.line);
         let nav = nav_rects(m, side);
@@ -2223,7 +2150,7 @@ impl Files {
                 s.rounded(ir.grow(m.p(3.0)).intersect(&c), m.f(6.0), theme::get().hover);
             }
             let mut drawn = false;
-            if e.kind == EntryKind::Image {
+            if self.thumb_ok(e) {
                 let look = thumbs::draw(&e.path, e.mtime, icon, |p| {
                     let r = Rect::new(ir.x + (icon - p.w) / 2, ir.y + (icon - p.h) / 2, p.w, p.h);
                     s.fill(r.grow(1).intersect(&c), theme::get().divider);
@@ -2344,11 +2271,12 @@ impl Files {
             }
             let e = &self.entries[i];
             let tr = Rect::new(r.x + (r.w - icon) / 2, r.y + (r.h - icon) / 2, icon, icon);
-            if self.selected[i] {
+            let shown = self.selected[i] || pick == Some(i);
+            if shown {
                 s.rounded(tr.grow(m.p(4.0)).intersect(&strip), m.f(7.0), if active { with_alpha(accent, 70) } else { t.hover });
             }
             let mut drawn = false;
-            if e.kind == EntryKind::Image {
+            if self.thumb_ok(e) {
                 let look = thumbs::draw(&e.path, e.mtime, icon, |p| {
                     s.blit(p, tr.x + (icon - p.w) / 2, tr.y + (icon - p.h) / 2, strip);
                 });
@@ -2360,7 +2288,7 @@ impl Files {
             if !drawn {
                 s.blit(&self.icon_for(e, false), tr.x, tr.y, strip);
             }
-            if self.selected[i] {
+            if shown {
                 s.rounded_border(tr.grow(m.p(4.0)).intersect(&strip), m.f(7.0), m.f(2.0), if active { accent } else { t.dim });
             }
         }
@@ -2441,11 +2369,16 @@ impl Files {
         let names = ["Name", "Date Modified", "Size", "Kind"];
         let sorts = [Sort::Name, Sort::Date, Sort::Size, Sort::Kind];
         for k in 0..4 {
-            let x = cols[k] + if k == 0 { m.p(14.0) } else { m.p(6.0) };
             let on = self.sort.0 == sorts[k];
-            font::draw(s, x as f32, head.y + (head.h + a2 - d2) / 2, if on { Face::Bold } else { Face::Regular }, m.small, names[k], theme::get().dim, head);
+            let face = if on { Face::Bold } else { Face::Regular };
+            let tw = font::measure(face, m.small, names[k]);
+            let x = match k {
+                0 => cols[0] + m.p(14.0),
+                2 => cols[3] - m.p(12.0) - tw - if on { m.p(16.0) } else { 0 },
+                _ => cols[k] + m.p(6.0),
+            };
+            font::draw(s, x as f32, head.y + (head.h + a2 - d2) / 2, face, m.small, names[k], theme::get().dim, head);
             if on {
-                let tw = font::measure(Face::Bold, m.small, names[k]);
                 ui::chevron(s, m, (x + tw + m.p(9.0)) as f32, (head.y + head.h / 2) as f32, m.f(7.0), if self.sort.1 { 3 } else { 2 }, theme::get().dim);
             }
             if k > 0 {
@@ -2490,7 +2423,7 @@ pub enum ContextTarget {
     Drive(String),
 }
 
-fn plan(fs: &Vfs, src: vfs::Id, dst: &str, job: &mut Job) {
+fn plan(fs: &Vfs, src: vfs::Id, dst: &str, job: &mut Plan) {
     let mut stack = vec![(src, dst.to_string(), 0usize)];
     while let Some((id, to, depth)) = stack.pop() {
         let Some(n) = fs.node(id) else { continue };
@@ -2501,7 +2434,7 @@ fn plan(fs: &Vfs, src: vfs::Id, dst: &str, job: &mut Job) {
             continue;
         }
         if n.is_dir() {
-            job.tasks.push_back(Task::Dir { dst: to.clone() });
+            job.tasks.push_back(Task::Dir(to.clone()));
             if depth > 64 {
                 continue;
             }
@@ -2512,7 +2445,7 @@ fn plan(fs: &Vfs, src: vfs::Id, dst: &str, job: &mut Job) {
             }
         } else {
             job.total += n.len;
-            job.tasks.push_back(Task::File { src: fs.path(id), dst: to, off: 0, started: false });
+            job.tasks.push_back(Task::File { src: fs.path(id), dst: to });
         }
     }
 }
@@ -2533,5 +2466,29 @@ fn wrap2(text: &str, size: f32, width: i32) -> Vec<String> {
         first.truncate(sp + 1);
     }
     let rest: String = text[first.len()..].to_string();
-    vec![first.trim_end().to_string(), ui::ellipsize(Face::Regular, size, &rest, width)]
+    vec![first.trim_end().to_string(), middle(&rest, size, width)]
+}
+
+fn middle(text: &str, size: f32, width: i32) -> String {
+    if font::measure(Face::Regular, size, text) <= width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let ext = text.rfind('.').filter(|&d| text.len() - d <= 6).map_or(0, |d| text[d..].chars().count());
+    let tail = (ext + if ext > 0 { 3 } else { 4 }).min(chars.len());
+    let mut from = chars.len() - tail;
+    while from < chars.len() - ext && matches!(chars[from], ' ' | '.' | '-' | '_') {
+        from += 1;
+    }
+    let end: String = chars[from..].iter().collect();
+    let mut cut = chars.len() - tail;
+    while cut > 0 {
+        let head: String = chars[..cut].iter().collect();
+        let t = format!("{}…{end}", head.trim_end_matches([' ', '.', '-', '_']));
+        if font::measure(Face::Regular, size, &t) <= width {
+            return t;
+        }
+        cut -= 1;
+    }
+    ui::ellipsize(Face::Regular, size, text, width)
 }

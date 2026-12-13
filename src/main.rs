@@ -1,85 +1,136 @@
 #![no_std]
 #![no_main]
 #![cfg_attr(feature = "virt", allow(dead_code))]
+// The wyse build is a deliberate subset of the kernel until the matching
+// stage 1 steps land; its unwired modules must not spam dead-code warnings.
+#![cfg_attr(feature = "wyse", allow(dead_code))]
 
 extern crate alloc;
 
 mod accounts;
 mod app;
+#[cfg(feature = "wyse")]
+mod ahci;
+#[cfg(feature = "wyse")]
+mod ahci_pci;
+mod arch;
 mod block;
+#[cfg(not(feature = "wyse"))]
 mod bluetooth;
+#[cfg(not(feature = "wyse"))]
 mod board;
-mod cache;
 mod clock;
+mod compat;
 mod console;
-mod cpu;
+#[cfg(feature = "wyse")]
+mod acpi;
+#[cfg(not(feature = "wyse"))]
 mod cursor;
 mod crypt;
+#[cfg(not(feature = "wyse"))]
+mod display;
 mod dma;
+#[cfg(not(feature = "wyse"))]
+mod dtb;
 mod ed25519;
-mod exception;
 #[cfg(feature = "pi5")]
 mod fan;
-mod fiber;
 mod font;
 mod framebuffer;
+#[cfg(not(feature = "wyse"))]
 mod gpu;
+#[cfg(not(feature = "wyse"))]
+mod hat;
 mod fs;
+mod futex;
 mod gfx;
+#[cfg(feature = "wyse")]
+mod gpt;
+#[cfg(not(feature = "wyse"))]
 mod health;
 mod heap;
 mod initrd;
 mod input;
 mod irq;
+mod jitnote;
+#[cfg(not(feature = "wyse"))]
+mod kiosk;
+#[cfg(not(feature = "wyse"))]
 mod mailbox;
 mod mmio;
-mod mmu;
 mod net;
 mod netfs;
 mod notify;
-#[cfg(not(feature = "pi3"))]
+#[cfg(feature = "wyse")]
+mod pci;
+#[cfg(all(not(feature = "pi3"), not(feature = "wyse")))]
 mod pcie;
+#[cfg(not(feature = "wyse"))]
+mod power;
+#[cfg(feature = "wyse")]
+#[path = "arch/x86_64/power.rs"]
 mod power;
 mod prefs;
 mod process;
+mod random;
 mod ramfs;
+#[cfg(feature = "wyse")]
+mod saved;
 mod selftest;
-#[cfg(any(feature = "qemu-exit", feature = "sim"))]
-mod semihost;
-#[cfg(not(feature = "virt"))]
 mod sd;
 #[cfg(all(any(feature = "pi3", feature = "pi5"), not(feature = "qemu")))]
 mod sdio;
 mod sha1;
 mod sha512;
 mod shell;
+#[cfg(not(feature = "wyse"))]
 mod shutdown;
 mod smp;
+#[cfg(not(feature = "wyse"))]
 mod sound;
+#[cfg(not(feature = "wyse"))]
+mod splash;
 mod swap;
 mod sync;
 mod syscall;
+mod sysusers;
 mod task;
-mod timer;
 mod tz;
+#[cfg(not(feature = "wyse"))]
 mod uart;
+#[cfg(feature = "wyse")]
+#[path = "arch/x86_64/uart.rs"]
+mod uart;
+#[cfg(not(feature = "wyse"))]
 mod update;
 mod usb;
 #[cfg(any(feature = "pi3", feature = "pi4"))]
 mod vchiq;
+#[cfg(not(feature = "wyse"))]
 mod v3d;
 mod vfs;
+#[cfg(not(feature = "wyse"))]
 mod wifi;
+#[cfg(not(feature = "wyse"))]
 mod winserver;
+
+// The processor layer re-exports its modules (cpu, cache, mmu, exception,
+// timer, fiber, semihost) under their old crate-root names, so the rest of
+// the kernel is unaware of the processor.
+pub use arch::*;
 
 use alloc::collections::VecDeque;
 use core::panic::PanicInfo;
 
-core::arch::global_asm!(include_str!("boot.s"));
-
+#[cfg(not(feature = "wyse"))]
+const WATCHDOG_SECONDS: u32 = 15;
+// The Wyse has no BCM2835 watchdog; the arch power facade's pet is a no-op
+// and its start answers false, so shared callers that pass this never arm.
+#[cfg(feature = "wyse")]
 const WATCHDOG_SECONDS: u32 = 15;
 const TYPEAHEAD: usize = 256;
 
+#[cfg(not(feature = "wyse"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     let start = timer::now();
@@ -94,14 +145,17 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
         info.ram_end = end.clamp(info.ram_end, board::RAM_START + board::RAM_MAX);
     }
     mmu::init(&board::regions(&info));
-    if let Some(fb) = info.framebuffer {
-        console::attach_screen(fb);
-    }
+    board::clear_screen(&info);
+    let tree = dtb::init(dtb).or_else(|| if cfg!(feature = "virt") { dtb::init(board::RAM_START) } else { None });
+    splash::begin(info.framebuffer);
     gpu::init(info.framebuffer);
+    display::init(info.display);
     dma::init();
+    random::init();
     let found = initrd::locate(dtb, board::RAM_START, info.ram_end);
     let ram_total = setup_heap(&info, dtb);
     gfx::font::install();
+    splash::start();
     process::set_machine(board::name(info.revision), ram_total);
     process::init(start);
     clock::init();
@@ -120,6 +174,10 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
         heap::usage().1 >> 20,
         dma::POOL_SIZE >> 10
     );
+    match tree {
+        Some(n) => println!("device tree: {} KiB from the firmware kept for lookups", n.div_ceil(1024)),
+        None => println!("device tree: none from the firmware"),
+    }
     match (info.framebuffer, console::screen_size()) {
         (Some(fb), Some((cols, rows))) => println!(
             "display {}x{} at {:#x} (firmware address {:#x}, {} bytes a line), console {}x{} characters",
@@ -133,6 +191,9 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
             None => println!("no display"),
         },
     }
+    if let Some(r) = info.display {
+        println!("{}", r.line());
+    }
 
     match (found, initrd::range()) {
         (Some(how), Some((start, end))) => {
@@ -145,6 +206,7 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     irq::init();
     irq::enable(irq::Source::Timer);
     irq::enable(irq::Source::Uart);
+    #[cfg(not(feature = "pi3"))]
     v3d::init(dtb);
     cpu::irq_enable();
     smp::start();
@@ -155,18 +217,25 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
         println!("watchdog armed: {WATCHDOG_SECONDS} s");
     }
     #[cfg(not(feature = "virt"))]
+    mailbox::boost_arm();
     sd::init();
+    splash::step(splash::Step::Storage);
     #[cfg(feature = "pi5")]
     net::gem::probe();
     usb::init();
+    splash::step(splash::Step::Usb);
     sound::init();
     #[cfg(feature = "pi5")]
     fan::init();
     wifi::init();
     bluetooth::init();
+    #[cfg(feature = "pi3")]
+    v3d::init(dtb);
     let (keyboards, mice) = usb::input_devices();
     println!("input: {keyboards} keyboard(s), {mice} mouse/mice, serial console");
     net::init();
+    random::settle();
+    splash::step(splash::Step::Network);
     println!(
         "{} in {} us",
         if ok { "ready" } else { "self-test FAILED" },
@@ -180,11 +249,15 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     shell::link_programs();
     vfs::poll();
     swap::boot();
+    splash::step(splash::Step::Files);
     shell::restore_packages();
+    splash::step(splash::Step::Services);
     health::start();
     update::boot();
     net::load_config();
     tz::init();
+    kiosk::init();
+    hat::init();
     net::pf::load_config();
     shell::load_names();
     wifi::autojoin();
@@ -192,6 +265,7 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     save_log();
     let mut session = shell::Session::new(board::name(info.revision), ram_total, start);
     shell::start_at_boot(board::name(info.revision), ram_total, start);
+    splash::step(splash::Step::Launchd);
     winserver::init(shell::Info { board: board::name(info.revision), ram_bytes: ram_total, boot: start });
 
     #[cfg(feature = "qemu-exit")]
@@ -207,9 +281,11 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
         if winserver::installed() {
             println!("windowserver: launchd starts the window server");
         } else if info.framebuffer.is_some() {
+            splash::reveal("no window server is installed");
             println!("windowserver: no window server is installed; the text console has the screen");
         }
         session.start();
+        uart::queue_output();
         loop {
             match run(&mut session, None) {
                 Outcome::Reboot => {
@@ -227,6 +303,7 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
 }
 
 #[cfg(feature = "qemu-exit")]
+#[cfg(not(feature = "wyse"))]
 fn input_test(session: &mut shell::Session) -> bool {
     println!("input test: log in, type, move the mouse, then run poweroff");
     session.start();
@@ -245,6 +322,7 @@ fn input_test(session: &mut shell::Session) -> bool {
     matches!(outcome, Outcome::PowerOff)
 }
 
+#[cfg(not(feature = "wyse"))]
 enum Outcome {
     Reboot,
     PowerOff,
@@ -252,25 +330,33 @@ enum Outcome {
     TimedOut,
 }
 
+#[cfg(not(feature = "wyse"))]
 fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
     let mut ahead = VecDeque::new();
     loop {
+        smp::count_pass(0);
         let now = timer::now();
-        usb::poll(now);
-        sound::poll(now);
-        input::tick(now);
-        bluetooth::poll(now);
-        net::poll(now);
-        #[cfg(feature = "pi5")]
-        fan::poll(now);
-        health::poll(now);
-        vfs::poll();
-        session.tick(now);
-        shell::step_services();
-        winserver::poll(now);
-        shell::step_share_jobs(&mut |until| {
-            pump(&mut ahead, Some(until), shell::Want::Quiet);
-        });
+        polls(now);
+        {
+            let _part = smp::section(smp::LAP_SESSION);
+            let _session = console::session_output();
+            session.tick(now);
+        }
+        {
+            let _part = smp::section(smp::LAP_SERVICES);
+            shell::step_services();
+        }
+        {
+            let _part = smp::section(smp::LAP_WINSERVER);
+            winserver::poll(now);
+        }
+        {
+            let _part = smp::section(smp::LAP_SHARE);
+            shell::step_share_jobs(&mut |until| {
+                pump(&mut ahead, Some(until), shell::Want::Quiet);
+            });
+        }
+        let _console = smp::section(smp::LAP_CONSOLE);
         let mut action = shell::take_action();
         if action.is_none() && !winserver::owns_input() && input::take_power_key() {
             println!("input: power key; shutting down");
@@ -283,6 +369,7 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
         }
         while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(keyboard) {
             let mut tick = |until: Option<u64>, want: shell::Want| pump(&mut ahead, until, want);
+            let _session = console::session_output();
             match session.feed(b, timer::now(), &mut tick) {
                 shell::Action::None => {}
                 shell::Action::Reboot => return Outcome::Reboot,
@@ -290,6 +377,7 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
             }
         }
         power::watchdog_pet(WATCHDOG_SECONDS);
+        uart::drain();
         if deadline.is_some_and(|d| now > d) {
             return Outcome::TimedOut;
         }
@@ -297,14 +385,66 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
         for t in [session.next_deadline(), deadline, shell::service_wake(), winserver::next_wake()].into_iter().flatten() {
             wake = wake.min(t);
         }
+        drop(_console);
+        let _idle = smp::section(smp::LAP_IDLE);
         idle(now, wake);
     }
 }
 
-fn keyboard() -> Option<u8> {
-    if winserver::owns_input() { None } else { input::read_byte() }
+// Shared between the boards: the Pi's session loop (above) and the Wyse
+// console loop (shell::wyse) both step the devices this way. The laps for
+// subsystems the Wyse does not have yet (sound, bluetooth, health) are
+// cfg'd out inside, so neither board pays for a poll that cannot fire.
+fn polls(now: u64) {
+    {
+        let _part = smp::section(smp::LAP_USB);
+        usb::poll(now);
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
+        let _part = smp::section(smp::LAP_SOUND);
+        sound::poll(now);
+    }
+    {
+        let _part = smp::section(smp::LAP_INPUT);
+        input::tick(now);
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
+        let _part = smp::section(smp::LAP_BLUETOOTH);
+        bluetooth::poll(now);
+    }
+    {
+        let _part = smp::section(smp::LAP_NET);
+        net::poll(now);
+    }
+    #[cfg(feature = "pi5")]
+    {
+        let _part = smp::section(smp::LAP_FAN);
+        fan::poll(now);
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
+        let _part = smp::section(smp::LAP_HEALTH);
+        health::poll(now);
+    }
+    let _part = smp::section(smp::LAP_VFS);
+    vfs::poll();
+    shell::drain_notes();
 }
 
+// On the Wyse the window server never exists, so the input queue is
+// always readable; the check is the one that keeps the Pi's bytes out of
+// the console while the desktop owns the keyboard.
+fn keyboard() -> Option<u8> {
+    #[cfg(not(feature = "wyse"))]
+    if winserver::owns_input() {
+        return None;
+    }
+    input::read_byte()
+}
+
+#[cfg(not(feature = "wyse"))]
 fn shut_down(reboot: bool) {
     winserver::save_prefs();
     let mut s = shutdown::Shutdown::new(reboot);
@@ -315,6 +455,7 @@ fn shut_down(reboot: bool) {
         usb::poll(now);
         net::poll(now);
         vfs::poll();
+        shell::drain_notes();
         shell::step_services();
         winserver::poll(now);
         s.step(timer::now());
@@ -331,26 +472,43 @@ fn shut_down(reboot: bool) {
         e.update(&s);
     }
     health::end();
+    uart::sync_output();
 }
 
+// Shared between the boards, as polls is. The wake sources that belong to
+// subsystems the Wyse does not have yet (sound, bluetooth) are cfg'd out
+// inside; the 1 ms floor for the busy devices, the UART drain and the
+// sleep itself are the same on both.
 fn idle(now: u64, until: u64) {
+    #[cfg(not(feature = "wyse"))]
     let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now)).min(sound::next_wake(now));
+    #[cfg(feature = "wyse")]
+    let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now));
     #[cfg(feature = "pi5")]
     {
         wake = wake.min(fan::next_wake());
     }
-    if vfs::checking() || swap::busy() {
+    uart::drain();
+    if vfs::checking() || swap::busy() || uart::pending() || block::busy() {
         wake = wake.min(now.saturating_add(timer::us_to_ticks(1_000)));
     }
     if let Some(t) = input::next_deadline() {
         wake = wake.min(t);
     }
+    #[cfg(not(feature = "wyse"))]
     if let Some(t) = bluetooth::next_wake(now) {
+        wake = wake.min(t);
+    }
+    if let Some(t) = console::settle(now) {
         wake = wake.min(t);
     }
     cpu::irq_disable();
     let start = timer::now();
-    if !uart::has_input() && !input::has_input() && !bluetooth::has_input() && start < wake {
+    #[cfg(not(feature = "wyse"))]
+    let awake = !uart::has_input() && !input::has_input() && !bluetooth::has_input();
+    #[cfg(feature = "wyse")]
+    let awake = !uart::has_input() && !input::has_input();
+    if awake && start < wake {
         timer::wake_at(wake);
         if smp::waiting() {
             cpu::irq_enable();
@@ -363,37 +521,44 @@ fn idle(now: u64, until: u64) {
     cpu::irq_enable();
 }
 
+// Shared between the boards: it is the wait a command does while it runs.
+// The only Pi-only step inside is the window server's own poll, cfg'd out.
 fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shell::Poll {
+    let _kernel = console::kernel_output();
     loop {
         if let Some(p) = shell::from_queue(ahead, want) {
             return p;
         }
         let now = timer::now();
-        usb::poll(now);
-        sound::poll(now);
-        input::tick(now);
-        bluetooth::poll(now);
-        net::poll(now);
-        #[cfg(feature = "pi5")]
-        fan::poll(now);
-        health::poll(now);
-        vfs::poll();
+        let _polling = console::polling();
+        polls(now);
         power::watchdog_pet(WATCHDOG_SECONDS);
         while let Some(b) = uart::read_byte().or_else(keyboard) {
             shell::queue_key(ahead, b, TYPEAHEAD);
         }
-        shell::step_services();
-        winserver::poll(now);
+        {
+            let _part = smp::section(smp::LAP_SERVICES);
+            shell::step_services();
+        }
+        #[cfg(not(feature = "wyse"))]
+        {
+            let _part = smp::section(smp::LAP_WINSERVER);
+            winserver::poll(now);
+        }
         if let Some(p) = shell::from_queue(ahead, want) {
             return p;
         }
         match until {
-            Some(t) if timer::now() < t => idle(now, t.min(now.saturating_add(timer::us_to_ticks(1_000_000))).min(shell::service_wake().unwrap_or(u64::MAX))),
+            Some(t) if timer::now() < t => {
+                let _part = smp::section(smp::LAP_IDLE);
+                idle(now, t.min(now.saturating_add(timer::us_to_ticks(1_000_000))).min(shell::service_wake().unwrap_or(u64::MAX)));
+            }
             _ => return shell::Poll::Idle,
         }
     }
 }
 
+#[cfg(not(feature = "wyse"))]
 fn setup_heap(info: &board::Info, dtb: u64) -> u64 {
     let floor = dma::pool_range().1;
     let map = initrd::memory(dtb, board::RAM_START, info.ram_end);
@@ -471,7 +636,15 @@ pub fn save_log() {
     });
 }
 
+#[cfg(not(feature = "wyse"))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     power::panic(info)
+}
+
+// On wyse the shared console and power paths arrive with stage 1 step 5.
+#[cfg(feature = "wyse")]
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    entry_panic(info)
 }

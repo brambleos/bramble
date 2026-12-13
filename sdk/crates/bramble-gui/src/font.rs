@@ -105,16 +105,24 @@ impl Raster {
         }
     }
 
-    fn mask(&self) -> Mask {
+    fn mask(&self, table: &[u8; 256]) -> Mask {
         let mut mask = Mask::new(self.w as i32, self.h as i32);
         let mut sum = 0.0f32;
         for (i, a) in mask.a.iter_mut().enumerate() {
             sum += self.acc[i];
-            let v = sum.abs().min(1.0);
-            let v = v + 0.3 * v * (1.0 - v);
-            *a = (v * 255.0 + 0.5) as u8;
+            *a = table[(sum.abs().min(1.0) * 255.0 + 0.5) as usize];
         }
         mask
+    }
+
+    fn coverage(&self) -> Vec<f32> {
+        let mut out = alloc::vec![0.0; self.w * self.h];
+        let mut sum = 0.0f32;
+        for (i, a) in out.iter_mut().enumerate() {
+            sum += self.acc[i];
+            *a = sum.abs().min(1.0);
+        }
+        out
     }
 }
 
@@ -144,6 +152,7 @@ pub struct Font {
     cmap: usize,
     cmap_format: u16,
     ascii: [u16; 256],
+    x_height: f32,
 }
 
 impl Font {
@@ -191,11 +200,23 @@ impl Font {
             cmap: cmap_off,
             cmap_format,
             ascii: [0; 256],
+            x_height: 0.0,
         };
         for c in 0..256u32 {
             font.ascii[c as usize] = font.lookup(c);
         }
+        font.x_height = font.range(font.ascii[b'x' as usize]).map_or(0.0, |(a, _)| i16_at(data, a + 8) as f32);
         Some(font)
+    }
+
+    fn y_scale(&self, size: f32) -> f32 {
+        let s = size / self.units;
+        let px = self.x_height * s;
+        if px < 4.0 {
+            return s;
+        }
+        let k = (px + 0.5).floor() / px;
+        if (k - 1.0).abs() > 0.05 { s } else { s * k }
     }
 
     pub fn metrics(&self, size: f32) -> (i32, i32) {
@@ -422,37 +443,83 @@ pub struct Glyph {
     pub mask: Mask,
 }
 
-fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
-    let scale = size / font.units;
-    let advance = font.advance_glyph(g, size);
-    let mut contours = Vec::new();
-    font.outline(g, [scale, 0.0, 0.0, -scale, 0.0, 0.0], &mut contours, 0);
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for c in &contours {
-        for &(x, y, _) in c {
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
+const PHASES: f32 = 4.0;
+const TONE_STEPS: [u32; 3] = [64, 128, 204];
+const FINE: usize = 4;
+
+fn tone(color: u32) -> usize {
+    let (r, g, b) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+    let y = (54 * r + 183 * g + 19 * b) >> 8;
+    TONE_STEPS.iter().filter(|&&t| y >= t).count()
+}
+
+fn darkening(size: f32) -> (f32, f32) {
+    let x = (0.2 + 0.012 * size).min(1.3);
+    (x, x * 0.5)
+}
+
+fn area(c: &[(f32, f32, bool)]) -> f32 {
+    let n = c.len();
+    (0..n).map(|i| c[i].0 * c[(i + 1) % n].1 - c[(i + 1) % n].0 * c[i].1).sum()
+}
+
+fn overlapping(contours: &[Vec<(f32, f32, bool)>]) -> bool {
+    if contours.len() < 2 {
+        return false;
+    }
+    let boxes: Vec<(f32, f32, f32, f32, bool)> = contours
+        .iter()
+        .map(|c| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y, _) in c {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            (x0, y0, x1, y1, area(c) >= 0.0)
+        })
+        .collect();
+    boxes.iter().enumerate().any(|(i, a)| boxes[i + 1..].iter().any(|b| a.4 == b.4 && a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3))
+}
+
+fn embolden(contours: &mut [Vec<(f32, f32, bool)>], sx: f32, sy: f32) {
+    let total: f32 = contours.iter().map(|c| area(c)).sum();
+    let sign = if total >= 0.0 { 0.5 } else { -0.5 };
+    let unit = |dx: f32, dy: f32| {
+        let l = crate::ui::sqrt(dx * dx + dy * dy);
+        if l < 1e-4 { None } else { Some((dx / l, dy / l)) }
+    };
+    for c in contours.iter_mut() {
+        let n = c.len();
+        if n < 3 {
+            continue;
+        }
+        let pts: Vec<(f32, f32)> = c.iter().map(|p| (p.0, p.1)).collect();
+        for i in 0..n {
+            let cur = pts[i];
+            let prev = (1..n).map(|k| pts[(i + n - k) % n]).find(|p| unit(cur.0 - p.0, cur.1 - p.1).is_some());
+            let next = (1..n).map(|k| pts[(i + k) % n]).find(|p| unit(p.0 - cur.0, p.1 - cur.1).is_some());
+            let (Some(prev), Some(next)) = (prev, next) else { continue };
+            let (Some(a), Some(b)) = (unit(cur.0 - prev.0, cur.1 - prev.1), unit(next.0 - cur.0, next.1 - cur.1)) else { continue };
+            let (n1, n2) = ((a.1, -a.0), (b.1, -b.0));
+            let d = (1.0 + n1.0 * n2.0 + n1.1 * n2.1).max(0.5);
+            let (ox, oy) = ((n1.0 + n2.0) / d, (n1.1 + n2.1) / d);
+            c[i].0 += ox * sx * sign;
+            c[i].1 += oy * sy * sign;
         }
     }
-    if contours.is_empty() || x1 <= x0 || y1 <= y0 || x1 - x0 > 1024.0 || y1 - y0 > 1024.0 {
-        return Glyph { left: 0, top: 0, advance, mask: Mask::new(1, 1) };
-    }
-    let left = x0.floor() as i32 - 1;
-    let top = y0.floor() as i32 - 1;
-    let w = (x1.ceil() as i32 - left + 2) as usize;
-    let h = (y1.ceil() as i32 - top + 2) as usize;
-    let mut r = Raster::new(w, h);
-    let (ox, oy) = (left as f32, top as f32);
-    for c in &contours {
+}
+
+fn trace(r: &mut Raster, contours: &[Vec<(f32, f32, bool)>], ox: f32, oy: f32, k: f32) {
+    for c in contours {
         let n = c.len();
         if n < 2 {
             continue;
         }
         let pt = |i: usize| {
             let (x, y, on) = c[i % n];
-            ((x - ox, y - oy), on)
+            (((x - ox) * k, (y - oy) * k), on)
         };
         let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let start_idx = (0..n).find(|&i| c[i].2);
@@ -462,8 +529,8 @@ fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
         };
         let mut cur = start;
         let mut ctrl: Option<(f32, f32)> = None;
-        for k in 1..=n {
-            let (p, on) = pt(first + k);
+        for j in 1..=n {
+            let (p, on) = pt(first + j);
             if on {
                 match ctrl.take() {
                     Some(cp) => r.quad(cur, cp, p),
@@ -484,7 +551,55 @@ fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
             None => r.line(cur.0, cur.1, start.0, start.1),
         }
     }
-    Glyph { left, top, advance, mask: r.mask() }
+}
+
+fn rasterize(font: &Font, g: u16, size: f32, phase: u32, tone: usize) -> Glyph {
+    let scale = size / font.units;
+    let advance = font.advance_glyph(g, size);
+    let mut contours = Vec::new();
+    font.outline(g, [scale, 0.0, 0.0, -font.y_scale(size), phase as f32 / PHASES, 0.0], &mut contours, 0);
+    let (sx, sy) = darkening(size);
+    embolden(&mut contours, sx, sy);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for c in &contours {
+        for &(x, y, _) in c {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if contours.is_empty() || x1 <= x0 || y1 <= y0 || x1 - x0 > 1024.0 || y1 - y0 > 1024.0 {
+        return Glyph { left: 0, top: 0, advance, mask: Mask::new(1, 1) };
+    }
+    let left = x0.floor() as i32 - 1;
+    let top = y0.floor() as i32 - 1;
+    let w = (x1.ceil() as i32 - left + 2) as usize;
+    let h = (y1.ceil() as i32 - top + 2) as usize;
+    let table = &crate::tone::TONES[tone.min(3)];
+    let (ox, oy) = (left as f32, top as f32);
+    if !overlapping(&contours) {
+        let mut r = Raster::new(w, h);
+        trace(&mut r, &contours, ox, oy, 1.0);
+        return Glyph { left, top, advance, mask: r.mask(table) };
+    }
+    let (fw, fh) = (w * FINE, h * FINE);
+    let mut r = Raster::new(fw, fh);
+    trace(&mut r, &contours, ox, oy, FINE as f32);
+    let cover = r.coverage();
+    let mut mask = Mask::new(w as i32, h as i32);
+    let k = 1.0 / (FINE * FINE) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0.0;
+            for fy in 0..FINE {
+                let row = (y * FINE + fy) * fw + x * FINE;
+                sum += cover[row..row + FINE].iter().sum::<f32>();
+            }
+            mask.a[y * w + x] = table[((sum * k).min(1.0) * 255.0 + 0.5) as usize];
+        }
+    }
+    Glyph { left, top, advance, mask }
 }
 
 struct Cached {
@@ -497,15 +612,15 @@ impl Cached {
         Self { font, glyphs: BTreeMap::new() }
     }
 
-    fn glyph(&mut self, size: f32, c: char) -> Option<&Glyph> {
+    fn glyph(&mut self, size: f32, c: char, phase: u32, tone: usize) -> Option<&Glyph> {
         let g = self.font.glyph(c);
         let g = if g == 0 && c != ' ' { self.font.glyph('?') } else { g };
-        let key = ((size * 4.0) as u64 & 0xFFFF) << 16 | g as u64;
+        let key = (tone as u64) << 44 | (phase as u64) << 40 | ((size * 4.0) as u64 & 0xFFFF) << 16 | g as u64;
         if !self.glyphs.contains_key(&key) {
-            if self.glyphs.len() >= 4096 {
+            if self.glyphs.len() >= 8192 {
                 self.glyphs.clear();
             }
-            let glyph = rasterize(&self.font, g, size);
+            let glyph = rasterize(&self.font, g, size, phase, tone);
             self.glyphs.insert(key, glyph);
         }
         self.glyphs.get(&key)
@@ -521,29 +636,24 @@ impl Cached {
 
     fn draw(&mut self, dst: &mut [u32], stride: i32, h: i32, x: f32, baseline: i32, size: f32, text: &str, color: u32) -> f32 {
         let mut pen = x;
+        let tone = tone(color);
+        let h = h.min(dst.len() as i32 / stride.max(1));
         for c in text.chars() {
-            let px = (pen + 0.5).floor() as i32;
-            let adv = match self.glyph(size, c) {
+            let at = (pen * PHASES + 0.5).floor();
+            let px = (at / PHASES).floor() as i32;
+            let phase = (at - px as f32 * PHASES) as u32 % 4;
+            let adv = match self.glyph(size, c, phase, tone) {
                 Some(g) => {
                     let gx = px + g.left;
                     let gy = baseline + g.top;
-                    for row in 0..g.mask.h {
-                        let y = gy + row;
-                        if y < 0 || y >= h {
-                            continue;
-                        }
-                        for col in 0..g.mask.w {
-                            let a = g.mask.a[(row * g.mask.w + col) as usize];
-                            if a == 0 {
-                                continue;
-                            }
-                            let xx = gx + col;
-                            if xx < 0 || xx >= stride {
-                                continue;
-                            }
-                            let at = (y * stride + xx) as usize;
-                            if at < dst.len() {
-                                dst[at] = blend(dst[at], with_alpha(color, a as u32));
+                    let (c0, c1) = ((-gx).max(0), (stride - gx).min(g.mask.w));
+                    let (r0, r1) = ((-gy).max(0), (h - gy).min(g.mask.h));
+                    for row in r0..if c0 < c1 { r1 } else { r0 } {
+                        let src = &g.mask.a[(row * g.mask.w + c0) as usize..(row * g.mask.w + c1) as usize];
+                        let at = ((gy + row) * stride + gx + c0) as usize;
+                        for (d, &a) in dst[at..at + src.len()].iter_mut().zip(src) {
+                            if a != 0 {
+                                *d = blend(*d, with_alpha(color, a as u32));
                             }
                         }
                     }

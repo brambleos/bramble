@@ -64,6 +64,35 @@ impl Stats {
 
 static STATS: SpinLock<Stats> = SpinLock::new(Stats::new(0));
 
+static LAPS: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub fn lap(ran: bool, ticks: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    LAPS[usize::from(ran)].fetch_add(1, Relaxed);
+    LAPS[2].fetch_add(ticks, Relaxed);
+}
+
+static HELLO: [core::sync::atomic::AtomicU64; 18] = [const { core::sync::atomic::AtomicU64::new(0) }; 18];
+const HELLO_NAMES: [&str; 9] = ["hello", "log", "power", "prefs", "set_prefs", "status", "do", "frame", "report"];
+
+pub fn hello(op: u64, ticks: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let i = (op as usize).min(8);
+    HELLO[i].fetch_add(1, Relaxed);
+    HELLO[9 + i].fetch_add(ticks, Relaxed);
+}
+
+pub fn speed_line() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut out = format!("window server poll: {} turns skipped, {} run, {} us running\n", LAPS[0].load(Relaxed), LAPS[1].load(Relaxed), timer::ticks_to_us(LAPS[2].load(Relaxed)));
+    out += "window server call 1050:";
+    for (i, name) in HELLO_NAMES.iter().enumerate() {
+        out += &format!(" {name} {}/{}us", HELLO[i].load(Relaxed), timer::ticks_to_us(HELLO[9 + i].load(Relaxed)));
+    }
+    out.push('\n');
+    out
+}
+
 pub fn frame(start: u64, end: u64) {
     let mut s = STATS.lock();
     if s.since == 0 {
@@ -120,5 +149,8 @@ pub fn report(ram: u64) -> String {
         apps.len(),
         crate::vfs::human(ram)
     );
+    out.push_str(&speed_line());
+    #[cfg(feature = "gpu-sim")]
+    out.push_str(&crate::gpu::sim_summary());
     out
 }

@@ -1,0 +1,6 @@
+# The kernel is built for aarch64-unknown-none by the config at the root of the
+# tree; this crate checks the Intel program loader on the machine it is
+# developed on, so it wants the host triple. A --target on the command line
+# still wins, which is how the Makefile runs it.
+[build]
+target = "aarch64-apple-darwin"

@@ -1,19 +1,36 @@
 mod admin;
+mod altstack;
 mod app;
 mod cores;
+mod cputime;
 mod files;
 mod group;
 mod sock;
+mod schedattr;
+mod seccomp;
+mod lazymap;
+mod shebang;
+mod streamrecv;
 mod shm;
+pub mod speed;
 mod splice;
 mod swapcmd;
 mod dev;
 mod event;
+mod faultcode;
+pub mod fast;
+mod edge;
 mod service;
+// The sound and USB-audio paths are Pi-only until the Wyse's USB stack
+// ships an audio class; their /dev/snd and command surface are gated out
+// of this build (see unavail).
+#[cfg(not(feature = "wyse"))]
 mod sound;
 mod systemsetup;
+#[cfg(not(feature = "wyse"))]
 mod oss;
 mod commands;
+mod compat;
 mod ctl_files;
 mod ctl;
 mod extra;
@@ -26,20 +43,38 @@ mod parse;
 mod pattern;
 mod pfctl;
 mod pkg;
+mod pkgetc;
+#[cfg(not(feature = "wyse"))]
 mod softwareupdate;
 pub mod procfs;
 pub mod proc;
 pub mod surface;
 mod runtime;
+mod script;
+#[cfg(not(feature = "wyse"))]
 mod bluetooth;
 mod top;
 mod tty;
 mod turn;
+mod threads;
+mod ownproc;
 mod users;
+#[cfg(not(feature = "wyse"))]
 mod wifi;
+#[cfg(not(feature = "wyse"))]
 mod gui_jobs;
 mod remote_login;
+#[cfg(not(feature = "wyse"))]
+mod hatctl;
+#[cfg(not(feature = "wyse"))]
+mod kioskctl;
 mod ending;
+// The one place that knows which subsystems this machine does not have
+// yet; shared by both boards (see the module docs).
+mod unavail;
+// The x86 boot hands off to the console here instead of halting.
+#[cfg(feature = "wyse")]
+pub(crate) mod wyse;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -49,9 +84,20 @@ use crate::accounts::{self, Account};
 use crate::{console, print, println, timer, vfs};
 
 pub use commands::Info;
-pub use shm::futex_post;
+// The re-exports below exist for the window server and the desktop;
+// without a window server on the Wyse the only live one is drain_notes.
+#[cfg(not(feature = "wyse"))]
+pub use shm::{futex_post, futex_posts};
+#[cfg(not(feature = "wyse"))]
+pub use files::{drain_notes, events as file_events};
+#[cfg(feature = "wyse")]
+pub use files::drain_notes;
+#[cfg(not(feature = "wyse"))]
 pub use ending::{signal_all, survivors};
-pub use service::{Seat, launchd_running, login, logout, next_wake as service_wake, start_at_boot, step as step_services, stop_launchd};
+#[cfg(not(feature = "wyse"))]
+pub use service::{Seat, launchd_running, login, logout, next_wake as service_wake, program, program_ended, start_at_boot, step as step_services, stop_launchd};
+#[cfg(feature = "wyse")]
+pub use service::{Seat, next_wake as service_wake, start_at_boot, step as step_services};
 pub use ctl_files::step as step_share_jobs;
 pub use pkg::restore as restore_packages;
 
@@ -75,6 +121,7 @@ static REQUESTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::n
 
 pub fn process_gone(pid: u32) {
     files::drop_locks(pid as u64, None);
+    script::gone(pid);
 }
 
 pub fn request_action(a: &Action) {
@@ -248,6 +295,7 @@ pub struct Session {
     remote: bool,
     local: bool,
     quiet: bool,
+    ending: bool,
     pid: u32,
     seat: Option<(u32, Seat)>,
 }
@@ -302,8 +350,15 @@ impl Session {
     }
 
     pub fn run_once(&mut self, line: &str, tick: Tick) -> (Action, i32) {
+        self.ending = true;
         let action = self.execute(line, tick);
         (action, self.status)
+    }
+
+    pub fn finish(&mut self, tick: Tick) {
+        let line = if self.quiet && self.mode == Mode::Shell { core::mem::take(&mut self.line) } else { String::new() };
+        self.ending = true;
+        self.execute(&line, tick);
     }
 
     pub fn status(&self) -> i32 {
@@ -345,6 +400,7 @@ impl Session {
             remote: false,
             local: false,
             quiet: false,
+            ending: false,
             pid: 0,
             seat: None,
         }
@@ -716,6 +772,7 @@ impl Session {
             keep_interrupt: false,
         };
         let status = parse::run_line(line, &mut ctx);
+        let status = if ctx.logout || self.ending { script::on_exit(&mut ctx, status) } else { status };
         let (action, logout) = (ctx.action.take(), ctx.logout);
         self.status = status;
         let valid = vfs::with(|fs| fs.resolve(vfs::ROOT, &self.cwd).is_ok_and(|id| fs.node(id).is_some_and(|n| n.is_dir())));

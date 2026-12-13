@@ -1090,6 +1090,81 @@ fn exif(s: &[u8]) -> Option<u8> {
     None
 }
 
+pub fn exif_preview(d: &[u8]) -> Option<(&[u8], u8)> {
+    if d.get(0..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut p = 2;
+    while p + 4 <= d.len() {
+        if d[p] != 0xFF {
+            return None;
+        }
+        let m = d[p + 1];
+        if m == 0xFF {
+            p += 1;
+            continue;
+        }
+        if m == 0xDA || m == 0xD9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        let seg = d.get(p + 4..p + 2 + len)?;
+        if m == 0xE1 && seg.starts_with(b"Exif\0\0") {
+            return Some((tiff_preview(&seg[6..])?, exif(seg).unwrap_or(1)));
+        }
+        p += 2 + len;
+    }
+    None
+}
+
+pub fn reorient(img: Image, orient: u8) -> Image {
+    if !(2..=8).contains(&orient) {
+        return img;
+    }
+    let (w, h) = (img.w as usize, img.h as usize);
+    let mut out = alloc::vec![0u32; w * h];
+    for y in 0..h {
+        store(&mut out, &img.px[y * w..(y + 1) * w], y, w, h, orient);
+    }
+    let (ow, oh) = if orient >= 5 { (img.h, img.w) } else { (img.w, img.h) };
+    Image { w: ow, h: oh, px: out }
+}
+
+fn tiff_preview(t: &[u8]) -> Option<&[u8]> {
+    let le = match t.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let half = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let word = |o: usize| {
+        t.get(o..o + 4).map(|b| {
+            let a = [b[0], b[1], b[2], b[3]];
+            if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
+        })
+    };
+    let first = word(4)? as usize;
+    let second = word(first + 2 + 12 * half(first)? as usize)? as usize;
+    if second == 0 {
+        return None;
+    }
+    let (mut at, mut len) = (None, None);
+    for i in 0..half(second)? as usize {
+        let e = second + 2 + 12 * i;
+        match half(e)? {
+            0x0201 => at = word(e + 8),
+            0x0202 => len = word(e + 8),
+            _ => {}
+        }
+    }
+    let at = at? as usize;
+    let jpeg = t.get(at..at.checked_add(len? as usize)?)?;
+    jpeg.starts_with(&[0xFF, 0xD8]).then_some(jpeg)
+}
+
 pub fn probe(d: &[u8]) -> Option<(u32, u32)> {
     let mut pos = 2;
     let mut orient = 1;

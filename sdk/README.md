@@ -95,12 +95,14 @@ permissions = []
 
 `bramble-app build` reads the name and version from here and passes them to
 `pack`. `permissions` may list any of `home`, `drives`, `network`, `window`,
-`accounts` and `shell`, for example `permissions = ["home", "drives"]`. With no permissions an app can only read system files; with `home` it
+`accounts`, `shell` and `jit`, for example `permissions = ["home", "drives"]`. With no permissions an app can only read system files; with `home` it
 may read and write the user's home folder, with `drives` it may also reach USB
 drives and the SD card under /Volumes. An app without a permission that touches
 those paths fails with "Permission denied". `accounts` lets an app running as
 root become another user and read /etc/shadow, as an SSH server must; `shell`
 lets it start Bramble's shell, so `system()`, `popen()` and `sh -c` work.
+`jit` lets it map memory writable and executable at once, as JavaScript engines
+do (see `docs/webkit-kernel.md`).
 
 `opens` is a list of the file extensions the app opens, for example
 `opens = ["png", "jpg"]`; Files uses it for double-clicking files and for Open

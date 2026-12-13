@@ -89,7 +89,10 @@ const SB_LAST_ORPHAN: usize = 0xE8;
 const SB_FREE_BLOCKS_HI: usize = 0x158;
 const SB_CSUM: usize = 0x3FC;
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+// The table is what is left when there is no hardware CRC: on aarch64 the crc32c
+// instructions, on x86_64 the SSE4.2 crc32. Both gates have to agree with the
+// one on crc32c below.
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "crc"), all(target_arch = "x86_64", target_feature = "sse4.2"))))]
 static CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
     let mut i = 0;
@@ -120,7 +123,28 @@ fn crc32c(seed: u32, data: &[u8]) -> u32 {
     c
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+fn crc32c(seed: u32, data: &[u8]) -> u32 {
+    // SSE4.2 crc32 computes CRC32C, the Castagnoli polynomial ext4 uses, eight
+    // bytes per instruction - the same recurrence as the ARM __crc32cd, so the
+    // result is bit for bit the table's. Integer instruction, not floating
+    // point: it needs SSE enabled in the build, which is what -C
+    // target-cpu=goldmont-plus does for a target that allows SSE at all
+    // (x86_64-unknown-none does not, so the kernel keeps the table and this path
+    // serves the user programs and the host tests).
+    use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut c = seed;
+    let (words, rest) = data.as_chunks::<8>();
+    for w in words {
+        c = unsafe { _mm_crc32_u64(c as u64, u64::from_le_bytes(*w)) as u32 };
+    }
+    for &b in rest {
+        c = unsafe { _mm_crc32_u8(c, b) };
+    }
+    c
+}
+
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "crc"), all(target_arch = "x86_64", target_feature = "sse4.2"))))]
 fn crc32c(seed: u32, data: &[u8]) -> u32 {
     let mut c = seed;
     for &b in data {

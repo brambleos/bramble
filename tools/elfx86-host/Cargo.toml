@@ -1,0 +1,17 @@
+[package]
+name = "elfx86-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# The loader is asked what its target is through the same `wyse` feature the
+# kernel build passes, so turning it on here is what makes src/app.rs answer
+# for Intel while the test binary still runs on the Mac.
+default = ["wyse"]
+wyse = []
+
+[workspace]

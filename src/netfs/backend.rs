@@ -35,6 +35,18 @@ pub trait Backend: Send {
     fn stat(&mut self, path: &str, w: Wait) -> Result<Attr, Fail>;
     fn list(&mut self, path: &str, w: Wait) -> Result<Vec<(String, Option<Attr>)>, Fail>;
     fn read(&mut self, path: &str, off: u64, len: usize, w: Wait) -> Result<Vec<u8>, Fail>;
+    fn read_many(&mut self, path: &str, off: u64, len: usize, w: Wait) -> Result<Vec<u8>, Fail> {
+        let mut data = Vec::new();
+        data.try_reserve(len).map_err(|_| Fail::Proto("a reply is too big for memory"))?;
+        while data.len() < len {
+            let chunk = self.read(path, off + data.len() as u64, len - data.len(), w)?;
+            if chunk.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
     fn write(&mut self, path: &str, off: u64, data: &[u8], w: Wait) -> Result<usize, Fail>;
     fn truncate(&mut self, path: &str, size: u64, w: Wait) -> Result<(), Fail>;
     fn create(&mut self, path: &str, dir: bool, mode: u32, w: Wait) -> Result<Option<Attr>, Fail>;
@@ -65,6 +77,10 @@ pub trait Backend: Send {
     fn forget(&mut self, path: &str);
     fn moved(&mut self, from: &str, to: &str);
     fn drop_link(&mut self);
+    fn linked(&self) -> bool;
+    fn twin(&self) -> Option<Box<dyn Backend>> {
+        None
+    }
     fn endpoint(&self) -> (Ip, u16);
     fn reconnect(&mut self, link: Box<dyn Link>, w: Wait) -> Result<(), Fail>;
     fn close(&mut self, w: Wait);
@@ -215,6 +231,12 @@ impl Backend for SmbBack {
         self.s()?.read(&t, &fid, off, len.min(u32::MAX as usize) as u32, w)
     }
 
+    fn read_many(&mut self, path: &str, off: u64, len: usize, w: Wait) -> Result<Vec<u8>, Fail> {
+        let fid = self.handle(path, false, w)?;
+        let t = self.tree;
+        self.s()?.read_many(&t, &fid, off, len, w)
+    }
+
     fn write(&mut self, path: &str, off: u64, data: &[u8], w: Wait) -> Result<usize, Fail> {
         let fid = self.handle(path, true, w)?;
         let t = self.tree;
@@ -299,6 +321,24 @@ impl Backend for SmbBack {
     fn drop_link(&mut self) {
         self.smb = None;
         self.handles.clear();
+    }
+
+    fn linked(&self) -> bool {
+        self.smb.is_some()
+    }
+
+    fn twin(&self) -> Option<Box<dyn Backend>> {
+        Some(Box::new(SmbBack {
+            smb: None,
+            tree: self.tree,
+            server: self.server.clone(),
+            share: self.share.clone(),
+            login: self.login.clone(),
+            max: self.max,
+            ip: self.ip,
+            port: self.port,
+            handles: Vec::new(),
+        }))
     }
 
     fn endpoint(&self) -> (Ip, u16) {
@@ -581,6 +621,24 @@ impl Backend for NfsBack {
 
     fn drop_link(&mut self) {
         self.nfs = None;
+    }
+
+    fn linked(&self) -> bool {
+        self.nfs.is_some()
+    }
+
+    fn twin(&self) -> Option<Box<dyn Backend>> {
+        Some(Box::new(NfsBack {
+            nfs: None,
+            export: self.export.clone(),
+            root: self.root.clone(),
+            fhs: BTreeMap::new(),
+            cred: self.cred.clone(),
+            ip: self.ip,
+            port: self.port,
+            mount_port: self.mount_port,
+            reserved: self.reserved,
+        }))
     }
 
     fn endpoint(&self) -> (Ip, u16) {

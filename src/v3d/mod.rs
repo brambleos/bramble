@@ -296,11 +296,14 @@ pub fn init(dtb: u64) {
         faults: 0,
         resets: 0,
     };
+    let clock = crate::mailbox::clock_rate(5).unwrap_or(0) / 1_000_000;
     gpu.setup();
+    if crate::mailbox::board_revision().is_none() {
+        println!("v3d: the firmware stopped answering after the 3D set-up");
+    }
     let id1 = p.ident[1];
     let slices = (id1 >> 4) & 0xF;
     let qpus = slices * ((id1 >> 8) & 0xF);
-    let clock = crate::mailbox::clock_rate(5).unwrap_or(0) / 1_000_000;
     *GPU.lock() = Some(gpu);
     crate::irq::enable(crate::irq::Source::V3d);
     println!(
@@ -656,6 +659,9 @@ impl Gpu {
         r.write(SLCACTL, SLICE_CLEAR);
         r.write(BFC, 1);
         r.write(RFC, 1);
+        r.write(BPOA, bus(self.overflow));
+        r.write(BPOS, OVERFLOW_SIZE as u32);
+        r.write(INTCTL, 0xF);
         r.write(INTENA, INT_FRDONE | INT_OUTOMEM);
     }
 

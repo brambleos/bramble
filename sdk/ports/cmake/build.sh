@@ -15,7 +15,7 @@ bramble_fetch "$work" "cmake-$version.tar.gz" "$sha256" \
     "https://cmake.org/files/v4.5/cmake-$version.tar.gz" \
     "https://github.com/Kitware/CMake/releases/download/v$version/cmake-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start cmake "$version"
 cd "$work/cmake-$version"
 bramble_lib_cmake -DBUILD_TESTING=OFF -DBUILD_CursesDialog=OFF -DBUILD_QtDialog=OFF -DCMAKE_USE_OPENSSL=OFF \

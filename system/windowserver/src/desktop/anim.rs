@@ -42,6 +42,10 @@ impl Anim {
         Self { id, kind, snap, from, to, start: now, ticks: timer::us_to_ticks(us).max(1), t: 0.0, bbox: from.union(&to) }
     }
 
+    pub fn into_snap(self) -> Surface {
+        self.snap
+    }
+
     pub fn hides(&self) -> bool {
         self.kind != Kind::Minimize
     }

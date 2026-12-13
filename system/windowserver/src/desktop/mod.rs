@@ -6,19 +6,26 @@ pub mod art;
 mod decoder;
 mod client;
 mod display;
+mod dockedit;
 mod ending;
 mod files;
+mod intro;
+mod kiosk;
 mod picture;
 mod planes;
 pub mod prefs;
 mod settings;
+mod shot;
+mod png;
 mod launchpad;
+mod shelf;
 mod spotlight;
 mod surface;
 mod tabs;
 mod thumbs;
 pub mod theme;
 mod ui;
+mod veil;
 mod wayland;
 
 use alloc::boxed::Box;
@@ -39,11 +46,14 @@ use planes::Layer;
 use ui::Key;
 
 const FRAME_US: u64 = 16_667;
+const WHOLE_AREA: i64 = 6_000_000;
+const FRAME_GAP_US: u64 = 2_000;
 const LATE_DROP_US: u64 = 5_000_000;
 const FAIL_DELAY_US: u64 = 2_000_000;
 const LOCKOUT_US: u64 = 30_000_000;
 const LOCKOUT_AFTER: u32 = 5;
 const SHAKE_US: u64 = 450_000;
+const BLINK_US: u64 = 500_000;
 const MAGNIFY_US: f32 = 170_000.0;
 const BOUNCE_US: u64 = 520_000;
 const BOUNCES: u64 = 3;
@@ -119,6 +129,13 @@ impl Shadow {
                 self.half - 1
             }
         };
+        // The mask is the border of the frame and one repeated column through
+        // the middle, so a row of the band is at most three pieces: the left
+        // margin of the mask, a run that all has the coverage of column
+        // `half - 1`, and the right margin. Those are the shapes the surface
+        // draws a pixel vector at a time, and the ring of a window shadow is
+        // around a fifth of the screen for a window this size.
+        let (p1, p2) = (outer.x + self.half, outer.right() - self.half);
         for y in area.y..area.bottom() {
             let my = map(y - outer.y, outer.h).clamp(0, msz - 1);
             let (skip0, skip1) = if (!opaque || y >= frame.y + ri) && y >= frame.y && y < frame.bottom() && (!opaque || y < frame.bottom() - ri) {
@@ -128,18 +145,24 @@ impl Shadow {
             } else {
                 (0, 0)
             };
-            let row = (y * dst.w) as usize;
-            let mrow = (my * msz) as usize;
             for (x0, x1) in [(area.x, area.right().min(skip0.max(area.x))), (skip1.max(area.x).min(area.right()), area.right())] {
                 if skip1 <= skip0 && x0 != area.x {
                     continue;
                 }
-                for x in x0..x1 {
-                    let mx = map(x - outer.x, outer.w).clamp(0, msz - 1);
-                    let a = self.mask.a[mrow + mx as usize] as u32;
+                let row = Rect::new(x0, y, x1 - x0, 1);
+                let left = row.intersect(&Rect::new(area.x, y, (p1 - area.x).max(0), 1));
+                let right = row.intersect(&Rect::new(p2.max(area.x), y, (area.right() - p2).max(0), 1));
+                let mid = row.intersect(&Rect::new(p1.max(area.x), y, (p2.min(area.right()) - p1.max(area.x)).max(0), 1));
+                for (r, ox) in [(left, outer.x), (right, outer.right() - msz)] {
+                    if !r.is_empty() {
+                        // One row of the mask, at the column the row lines up with.
+                        dst.mask(&self.mask, ox, y - my, 0xFF00_0000, r);
+                    }
+                }
+                if !mid.is_empty() {
+                    let a = self.mask.a[(my * msz + self.half - 1) as usize] as u32;
                     if a != 0 {
-                        let p = &mut dst.px[row + x as usize];
-                        *p = blend(*p, a << 24);
+                        dst.blend_fill(mid, a << 24);
                     }
                 }
             }
@@ -279,6 +302,7 @@ const DOCK_ORDER: [&str; 8] = ["Files", "Launchpad", "Terminal", "Calendar", "Ac
 enum Slot {
     Kind(Kind),
     App { path: String, title: String },
+    Doc { path: String, name: String, folder: bool },
     Bin,
 }
 
@@ -290,6 +314,7 @@ fn slot_key(s: &Slot) -> String {
     match s {
         Slot::Kind(k) => String::from(kind_name(*k)),
         Slot::App { title, .. } => title.clone(),
+        Slot::Doc { path, .. } => path.clone(),
         Slot::Bin => String::from("Bin"),
     }
 }
@@ -298,6 +323,7 @@ fn slot_named(s: &Slot, name: &str) -> bool {
     match s {
         Slot::Kind(k) => kind_name(*k).eq_ignore_ascii_case(name),
         Slot::App { title, .. } => title.eq_ignore_ascii_case(name),
+        Slot::Doc { path, .. } => path == name,
         Slot::Bin => false,
     }
 }
@@ -371,11 +397,13 @@ struct Window {
     tab_hidden: bool,
     tab_hover: Option<tabs::Hit>,
     tab_titles: Vec<String>,
+    concealed: bool,
+    tiled: bool,
 }
 
 impl Window {
     fn hidden(&self) -> bool {
-        self.minimized || self.tab_hidden
+        self.minimized || self.tab_hidden || self.concealed
     }
 
     fn opaque(&self) -> bool {
@@ -406,6 +434,12 @@ enum Cmd {
     Close,
     Minimize,
     Zoom,
+    Tile(u8),
+    Hide,
+    HideOthers,
+    ShowAll,
+    Lock,
+    ShotSave(u8),
     BringAll,
     Copy,
     Paste,
@@ -419,11 +453,11 @@ enum Cmd {
     DockOpen(String),
     DockKeepInDock(String),
     DockRemoveFromDock(String),
+    DockReveal(String),
     DockHide(String),
     DockShowAll(String),
     DockQuit(String),
     DockForceQuit(String),
-    DockOrder(Vec<String>),
     Help,
     ConfirmRestart,
     ConfirmShutDown,
@@ -443,6 +477,11 @@ enum Cmd {
 }
 
 const STATUS: usize = 1000;
+const TILE_FILL: u8 = 0;
+const TILE_CENTRE: u8 = 1;
+const TILE_LEFT: u8 = 2;
+const TILE_RIGHT: u8 = 3;
+const TILE_BACK: u8 = 4;
 
 struct Item {
     label: String,
@@ -490,7 +529,7 @@ enum Drag {
     Move { id: u32, dx: i32, dy: i32 },
     Resize { id: u32, edges: u8, start: Rect, mx: i32, my: i32 },
     Light { id: u32, which: usize },
-    Dock { at: usize, x0: i32, moved: bool },
+    Dock { at: usize, x0: i32, y0: i32, moved: bool },
     Content(u32),
     Desk { x: i32, y: i32, moving: bool },
     Volume(Rect),
@@ -503,9 +542,11 @@ enum CursorKind {
     Ns,
     Nwse,
     Nesw,
+    Cross,
 }
 
 struct Login {
+    wall: Surface,
     accounts_gen: u64,
     accounts: Vec<Account>,
     avatars: Vec<Surface>,
@@ -514,15 +555,24 @@ struct Login {
     message: Option<String>,
     failures: u32,
     wait_until: u64,
+    queued: bool,
     shake_start: u64,
     shaking: bool,
     pressed: Option<usize>,
+    typed: u64,
+    caret_on: bool,
 }
 
 impl Login {
+    fn caret_wanted(&self, now: u64) -> bool {
+        let locked = self.wait_until > now && self.failures >= LOCKOUT_AFTER;
+        !self.accounts.is_empty() && !locked && (now.saturating_sub(self.typed) / timer::us_to_ticks(BLINK_US)).is_multiple_of(2)
+    }
+
     fn clear_field(&mut self) {
         unsafe { self.field.as_bytes_mut().fill(0) };
         self.field.clear();
+        self.queued = false;
     }
 }
 
@@ -535,7 +585,7 @@ pub struct Desktop {
     screen: Rect,
     m: M,
     back: Option<display::Buffer>,
-    walls: art::Wallpapers,
+    walls: art::Backdrop,
     cursors: art::Cursors,
     shadow_active: Shadow,
     shadow_inactive: Shadow,
@@ -559,6 +609,8 @@ pub struct Desktop {
     pad: Option<launchpad::Launchpad>,
     dock: Rect,
     dock_surface: Surface,
+    dock_glass: Surface,
+    snap_spare: Surface,
     dock_dirty: bool,
     dock_hover: Option<usize>,
     dock_pressed: Option<usize>,
@@ -584,9 +636,11 @@ pub struct Desktop {
     dock_area: Rect,
     dock_slots: Vec<Rect>,
     dock_logged: Vec<i32>,
+    dock_edit: dockedit::Edit,
     bin_full: bool,
     bin_check: u64,
     dock_big: Vec<Surface>,
+    dock_scaled: Vec<(usize, i32, Surface)>,
     dock_size: i32,
     dock_mag: f32,
     dock_mag_goal: f32,
@@ -623,15 +677,46 @@ pub struct Desktop {
     pinned: Vec<(String, String)>,
     dock_sync: bool,
     focus_sent: Option<u32>,
+    focus_drawn: Option<u32>,
+    drag_moved: bool,
     gpu: bool,
     planes: Vec<planes::PlaneImage>,
+    plane_pool: Vec<(display::Buffer, u64)>,
     ending: bool,
     planes_dirty: bool,
     plane_damage: Vec<Rect>,
+    plane_retry: bool,
+    base_front: Option<display::Buffer>,
+    base_age: Vec<Rect>,
+    base_free_at: u64,
+    base_failed: bool,
+    health_at: u64,
     check: Option<display::Buffer>,
     sim_dirty: bool,
     hints: Vec<(u32, Rect, u32)>,
+    tile: Option<Rect>,
+    last_frames: Vec<(String, Rect)>,
+    locked: bool,
+    shot: Option<shot::Shot>,
+    thumb: Option<shot::Thumb>,
+    shot_dir: u8,
+    cross: Option<(u32, art::Cursor)>,
     late_drop: Option<(u32, u32, i32, i32, u64)>,
+    intro: Option<intro::Intro>,
+    kiosk: Option<Box<kiosk::Kiosk>>,
+    wayland_at: u64,
+    wayland_quick: u32,
+    wayland_sync: u64,
+    wayland_files: [wayland::Stamp; 3],
+    pad_asked: Option<(u64, u64)>,
+    pad_out: Option<launchpad::Launchpad>,
+    pad_kept: Option<launchpad::Launchpad>,
+    pad_back: Option<alloc::sync::Arc<Surface>>,
+    pad_desk: Surface,
+    pad_in_base: bool,
+    pad_planes_off: bool,
+    fade_checks: u32,
+    pad_serial: u64,
 }
 
 
@@ -645,15 +730,17 @@ pub fn run(info: SysInfo) -> Action {
         sys::call(sys::WS_RELAY, [sys::R_GEOMETRY, (d.m.s).to_bits() as u64, ((a.x as u32 as u64) << 32) | a.y as u32 as u64, ((a.w as u32 as u64) << 32) | a.h as u32 as u64, 0, 0]);
     };
     geometry(&d);
-    if let Some(user) = accounts::current() {
+    if !d.kiosk_start()
+        && let Some(user) = accounts::current()
+    {
         d.resume(user);
     }
-    let mut area = d.visible_area();
+    let mut area = (d.visible_area(), d.m.s);
     loop {
         let now = timer::now();
         d.service(now);
-        if d.visible_area() != area {
-            area = d.visible_area();
+        if (d.visible_area(), d.m.s) != area {
+            area = (d.visible_area(), d.m.s);
             geometry(&d);
         }
         if let Some(a) = d.action.take() {
@@ -673,12 +760,13 @@ pub fn run(info: SysInfo) -> Action {
 impl Desktop {
     fn new(info: SysInfo) -> Self {
         let (w, h) = (info.width as i32, info.height as i32);
-        let m = M::new(h);
+        let m = M::chosen_for(w, h, prefs::get().scale);
         let p = prefs::defaults();
-        let walls = art::wallpapers(w, h, &p.wallpaper);
+        let walls = art::backdrop(w, h, &p.wallpaper);
         let (accounts_gen, accounts) = accounts::list();
         let avatar = m.p(76.0);
         let login = Login {
+            wall: walls.soft.surface(art::DIMMED),
             accounts_gen,
             avatars: accounts.iter().map(|a| art::avatar(avatar, a.name)).collect(),
             accounts,
@@ -687,9 +775,12 @@ impl Desktop {
             message: None,
             failures: 0,
             wait_until: 0,
+            queued: false,
             shake_start: 0,
             shaking: false,
             pressed: None,
+            typed: timer::now(),
+            caret_on: true,
         };
         let dock_size = dock_icon_size(&m, &p);
         let slots = base_slots();
@@ -702,8 +793,8 @@ impl Desktop {
             back: display::Buffer::new(w, h),
             walls,
             cursors: art::cursors(m.s),
-            shadow_active: Shadow::new(m.radius, &[(m.p(20.0), 105, m.p(14.0)), (m.p(3.0), 80, m.p(1.0))]),
-            shadow_inactive: Shadow::new(m.radius, &[(m.p(12.0), 62, m.p(7.0)), (m.p(2.0), 55, m.p(1.0))]),
+            shadow_active: shadow(&m, true),
+            shadow_inactive: shadow(&m, false),
             corners: Corners::new(m.radius),
             icons,
             mode: Mode::Login(Box::new(login)),
@@ -724,6 +815,8 @@ impl Desktop {
             pad: None,
             dock: Rect::default(),
             dock_surface: Surface::new(1, 1, 0),
+            dock_glass: Surface::new(1, 1, 0),
+            snap_spare: Surface::new(1, 1, 0),
             dock_dirty: true,
             dock_hover: None,
             dock_pressed: None,
@@ -749,9 +842,11 @@ impl Desktop {
             dock_area: Rect::default(),
             dock_slots: Vec::new(),
             dock_logged: Vec::new(),
+            dock_edit: dockedit::Edit::default(),
             bin_full: false,
             bin_check: 0,
             dock_big,
+            dock_scaled: Vec::new(),
             dock_mag: 0.0,
             dock_mag_goal: 0.0,
             dock_mag_t: 0,
@@ -788,15 +883,46 @@ impl Desktop {
             pinned: Vec::new(),
             dock_sync: false,
             focus_sent: None,
+            focus_drawn: None,
+            drag_moved: false,
             gpu: false,
             planes: Vec::new(),
+            plane_pool: Vec::new(),
             ending: false,
             planes_dirty: false,
             plane_damage: Vec::new(),
+            plane_retry: false,
+            base_front: None,
+            base_age: Vec::new(),
+            base_free_at: 0,
+            base_failed: false,
+            health_at: 0,
             check: None,
             sim_dirty: false,
             hints: Vec::new(),
+            tile: None,
+            last_frames: Vec::new(),
+            locked: false,
+            shot: None,
+            thumb: None,
+            shot_dir: 0,
+            cross: None,
             late_drop: None,
+            intro: sys::splash().then(|| intro::Intro::new(w, h)),
+            kiosk: None,
+            wayland_at: 0,
+            wayland_quick: 0,
+            wayland_sync: 0,
+            wayland_files: [None; 3],
+            pad_asked: None,
+            pad_out: None,
+            pad_kept: None,
+            pad_back: None,
+            pad_desk: Surface::new(1, 1, 0),
+            pad_in_base: false,
+            pad_planes_off: false,
+            fade_checks: 0,
+            pad_serial: 0,
         };
         theme::set_dark(prefs::wants_dark(&d.prefs, clock::now()));
         d.dock = d.dock_rect();
@@ -824,10 +950,8 @@ impl Desktop {
                 v.push(Slot::App { path: path.clone(), title: title.clone() });
             }
         }
+        self.kept_extras(&mut v);
         for p in self.procs.iter().filter(|p| p.exited.is_none() && !p.windows.is_empty()) {
-            if hidden(&p.display) || hidden(&p.name) {
-                continue;
-            }
             if !v.iter().any(|s| matches!(s, Slot::App { path, .. } if *path == p.path)) {
                 v.push(Slot::App { path: p.path.clone(), title: p.display.clone() });
             }
@@ -845,6 +969,7 @@ impl Desktop {
             out.extend(rest);
             v = out;
         }
+        self.add_docs(&mut v);
         v
     }
 
@@ -879,49 +1004,17 @@ impl Desktop {
                 let pids: Vec<u32> = self.procs.iter().filter(|p| p.path == *path && p.exited.is_none()).map(|p| p.id).collect();
                 self.windows.iter().filter(|w| match &w.app { App::Client(c) => pids.contains(&c.proc), _ => false }).map(|w| w.id).collect()
             }
-            Slot::Bin => Vec::new(),
+            Slot::Bin | Slot::Doc { .. } => Vec::new(),
         }
-    }
-
-    fn dock_hide(&self, name: &str) -> bool {
-        self.prefs.dock_hidden.iter().any(|h| h.eq_ignore_ascii_case(name))
-    }
-
-    fn persist_dock_order(&mut self) {
-        let names: Vec<String> = self.slots.iter().filter(|s| !matches!(s, Slot::Bin)).map(slot_key).collect();
-        prefs::update(|p| p.dock_order = names);
-    }
-
-    fn dock_reorder(&mut self, from: usize, to: usize) {
-        let bin = self.bin_slot();
-        if from >= bin || to >= bin || from == to {
-            return;
-        }
-        let s = self.slots.remove(from);
-        self.slots.insert(to, s);
-        self.dock_bounce = None;
-        self.icons = dock_icons(&self.slots, self.dock_size);
-        self.dock_big = if self.prefs.magnify { dock_icons(&self.slots, magnified_size(&self.m, &self.prefs, self.dock_size)) } else { Vec::new() };
-        self.dock_pressed = Some(to);
-        self.dock_dirty = true;
-        self.persist_dock_order();
-    }
-
-    fn dock_target(&self, x: i32) -> Option<usize> {
-        let bin = self.bin_slot();
-        let mut at = None;
-        for (i, r) in self.dock_slots.iter().take(bin).enumerate() {
-            if r.x + r.w / 2 <= x {
-                at = Some(i);
-            }
-        }
-        at
     }
 
     fn dock_menu(&self, i: usize) -> Vec<Item> {
         let Some(slot) = self.slots.get(i).cloned() else { return Vec::new() };
         if matches!(slot, Slot::Bin) {
             return vec![item("Open", "", Cmd::File(FileCmd::OpenBin), true), sep(), item("Empty Bin", "", Cmd::File(FileCmd::EmptyBin), self.bin_full)];
+        }
+        if let Slot::Doc { path, .. } = &slot {
+            return self.dock_doc_menu(path);
         }
         let name = slot_key(&slot);
         let running = self.slot_running(i);
@@ -936,7 +1029,9 @@ impl Desktop {
             }
             v.push(item("Show All Windows", "", Cmd::DockShowAll(name.clone()), true));
             v.push(sep());
-            v.push(item("Hide", "", Cmd::DockHide(name.clone()), true));
+            let ids = self.slot_windows(&slot);
+            let hidden = !ids.is_empty() && ids.iter().all(|&id| self.index(id).is_some_and(|i| self.windows[i].concealed));
+            v.push(if hidden { item("Show", "", Cmd::DockShowAll(name.clone()), true) } else { item("Hide", "", Cmd::DockHide(name.clone()), true) });
             v.push(item("Quit", "", Cmd::DockQuit(name.clone()), true));
             if matches!(slot, Slot::App { .. }) {
                 v.push(item("Force Quit", "", Cmd::DockForceQuit(name.clone()), true));
@@ -944,21 +1039,24 @@ impl Desktop {
         } else {
             v.push(item("Open", "", Cmd::DockOpen(name.clone()), true));
         }
+        let kept = self.dock_kept(&slot);
         let mut keep = item("Keep in Dock", "", Cmd::DockKeepInDock(name.clone()), true);
-        keep.check = !self.dock_hide(&name) && (running || self.pinned.iter().any(|(t, _)| t.eq_ignore_ascii_case(&name)));
+        keep.check = kept;
+        v.push(sep());
         v.push(keep);
-        v.push(item("Remove from Dock", "", Cmd::DockRemoveFromDock(name.clone()), !self.dock_hide(&name)));
+        v.push(item("Remove from Dock", "", Cmd::DockRemoveFromDock(name.clone()), kept && self.dock_removable(i)));
         v
     }
 
     fn sync_dock(&mut self) {
         let want = self.wanted_slots();
-        if want == self.slots {
+        if want == self.slots || self.dock_hold_sync() {
             return;
         }
-        self.slots = want;
-        self.icons = dock_icons(&self.slots, self.dock_size);
-        self.dock_big = if self.prefs.magnify { dock_icons(&self.slots, magnified_size(&self.m, &self.prefs, self.dock_size)) } else { Vec::new() };
+        let old = core::mem::replace(&mut self.slots, want);
+        self.icons = kept_icons(&old, core::mem::take(&mut self.icons), &self.slots, self.dock_size);
+        self.dock_big = if self.prefs.magnify { kept_icons(&old, core::mem::take(&mut self.dock_big), &self.slots, magnified_size(&self.m, &self.prefs, self.dock_size)) } else { Vec::new() };
+        self.dock_scaled.clear();
         self.dock_hover = None;
         self.dock_pressed = None;
         self.dock_dirty = true;
@@ -976,24 +1074,28 @@ impl Desktop {
         match self.slots.get(i) {
             Some(Slot::Kind(k)) => String::from(kind_name(*k)),
             Some(Slot::App { title, .. }) => title.clone(),
+            Some(Slot::Doc { name, .. }) => name.clone(),
             _ => String::from("Bin"),
         }
     }
 
     fn open_slot(&mut self, i: usize) {
         let starting = !self.slot_running(i);
-        if starting {
+        if starting && !matches!(self.slots.get(i), Some(Slot::Doc { .. } | Slot::Kind(Kind::Launchpad))) {
             self.start_bounce(i);
         }
         match self.slots.get(i).cloned() {
             Some(Slot::Kind(k)) => self.open_app(k),
-            Some(Slot::App { path, .. }) => self.open_path(&path),
+            Some(s @ (Slot::App { .. } | Slot::Doc { .. })) => self.open_dock_item(&s),
             Some(Slot::Bin) => self.file_command(FileCmd::OpenBin),
             None => {}
         }
     }
 
     fn open_path(&mut self, path: &str) {
+        if self.activate_app(path) {
+            return;
+        }
         let win = self.procs.iter().find(|p| p.path == path && p.exited.is_none()).and_then(|p| p.windows.first().copied());
         if let Some(w) = win {
             self.restore(w);
@@ -1031,10 +1133,10 @@ impl Desktop {
         let base = self.dock_size;
         let n = self.slots.len();
         let rest = self.dock_rect();
-        if self.dock_mag <= 0.0 || self.dock_big.is_empty() || !matches!(self.mode, Mode::Desktop) {
+        if self.dock_mag <= 0.0 || self.dock_big.is_empty() || !matches!(self.mode, Mode::Desktop) || self.dock_edit_active() {
             return (vec![base; n], rest.x);
         }
-        let bin = self.bin_slot();
+        let bin = self.divider();
         let big = self.dock_big[0].w;
         let a = self.dock_mag * self.dock_mag * (3.0 - 2.0 * self.dock_mag);
         let pad = self.m.p(6.0);
@@ -1096,7 +1198,9 @@ impl Desktop {
     }
 
     fn tick_dock(&mut self, now: u64) {
-        if self.dock_mag != self.dock_mag_goal {
+        if self.pad.as_ref().is_some_and(|lp| lp.animating()) {
+            self.dock_mag_t = now;
+        } else if self.dock_mag != self.dock_mag_goal {
             let dt = timer::ticks_to_us(now.saturating_sub(self.dock_mag_t)) as f32;
             self.dock_mag_t = now;
             let step = dt / MAGNIFY_US;
@@ -1114,6 +1218,7 @@ impl Desktop {
             }
             self.dock_dirty = true;
         }
+        self.tick_dock_edit(now);
     }
 
     fn start_bounce(&mut self, i: usize) {
@@ -1132,7 +1237,7 @@ impl Desktop {
     }
 
     fn wants_frame(&self) -> bool {
-        self.anim.is_some() || !self.damage.is_empty() || self.planes_dirty || self.menubar_dirty || self.dock_dirty || self.windows.iter().any(|w| w.redraw || matches!(&w.app, App::Client(c) if c.damage.is_some()))
+        self.anim.is_some() || self.intro.is_some() || self.dock_moving() || !self.damage.is_empty() || self.planes_dirty || self.menubar_dirty || self.dock_dirty || self.windows.iter().any(|w| w.redraw || matches!(&w.app, App::Client(c) if c.damage.is_some()))
     }
 
     fn apply_prefs(&mut self) {
@@ -1144,6 +1249,7 @@ impl Desktop {
         self.prefs_gen = current;
         let old = core::mem::replace(&mut self.prefs, prefs::get());
         let p = self.prefs.clone();
+        self.rescale();
         sys::call(sys::WS_CURSOR, [sys::C_GAIN, prefs::tracking_gain(&p).to_bits() as u64, self.m.s.to_bits() as u64, 0, 0, 0]);
         if old.layout != p.layout {
             self.menubar_dirty = true;
@@ -1167,11 +1273,16 @@ impl Desktop {
             self.full_damage();
             self.drives_gen = u64::MAX;
         }
+        if old.dock_keep != p.dock_keep || old.dock_hidden != p.dock_hidden || old.dock_items != p.dock_items || old.dock_order != p.dock_order {
+            self.refresh_pinned();
+            self.sync_dock();
+        }
         let size = dock_icon_size(&self.m, &p);
         if size != self.dock_size || old.magnify_size != p.magnify_size || old.magnify != p.magnify {
             self.dock_size = size;
             self.icons = dock_icons(&self.slots, size);
             self.dock_big = if p.magnify { dock_icons(&self.slots, magnified_size(&self.m, &p, size)) } else { Vec::new() };
+            self.dock_scaled.clear();
         }
         if old.accent != p.accent {
             for w in &mut self.windows {
@@ -1193,9 +1304,16 @@ impl Desktop {
         let started = timer::now();
         let (w, h) = (self.screen.w, self.screen.h);
         self.walls = match choice {
-            prefs::Wallpaper::Image(path) => picture::load(path, w, h, true).map(art::wallpapers_from)?,
-            other => art::wallpapers(w, h, other),
+            prefs::Wallpaper::Image(path) => picture::load(path, w, h, true).map(art::backdrop_from)?,
+            other => art::backdrop(w, h, other),
         };
+        if let Mode::Login(l) = &mut self.mode {
+            l.wall = self.walls.soft.surface(art::DIMMED);
+        }
+        self.pad_back = None;
+        if self.user.is_some() && matches!(self.mode, Mode::Desktop) {
+            self.pad_backdrop();
+        }
         crate::println!("desktop: wallpaper {choice:?} in {} ms", timer::ticks_to_us(timer::now() - started) / 1000);
         Ok(())
     }
@@ -1211,6 +1329,73 @@ impl Desktop {
         self.redraw_menu();
         self.dock_dirty = true;
         self.menubar_dirty = true;
+        self.full_damage();
+    }
+
+    fn rescale(&mut self) {
+        let m = M::chosen_for(self.screen.w, self.screen.h, self.prefs.scale);
+        if m.s == self.m.s || self.kiosk.is_some() {
+            return;
+        }
+        let k = m.s / self.m.s;
+        self.m = m;
+        crate::println!("desktop: interface scale {:.2}", m.s);
+        self.cursors = art::cursors(m.s);
+        self.update_cursor();
+        self.shadow_active = shadow(&m, true);
+        self.shadow_inactive = shadow(&m, false);
+        self.corners = Corners::new(m.radius);
+        self.dock_size = dock_icon_size(&m, &self.prefs);
+        self.icons = dock_icons(&self.slots, self.dock_size);
+        self.dock_big = if self.prefs.magnify { dock_icons(&self.slots, magnified_size(&m, &self.prefs, self.dock_size)) } else { Vec::new() };
+        self.dock_scaled.clear();
+        self.dock = self.dock_rect();
+        self.dock_area = self.dock;
+        self.close_menu();
+        self.close_spotlight();
+        self.pad = None;
+        self.pad_out = None;
+        self.pad_kept = None;
+        self.pad_back = None;
+        self.tooltip = None;
+        self.drag = None;
+        self.drives_gen = u64::MAX;
+        if let Mode::Login(l) = &mut self.mode {
+            let size = m.p(76.0);
+            l.avatars = l.accounts.iter().map(|a| art::avatar(size, a.name)).collect();
+        }
+        if let Some(a) = self.alert.take() {
+            self.ask(a.confirm, &a.title, &a.message, a.ok);
+            if let Some(b) = &mut self.alert {
+                b.single = a.single;
+            }
+        }
+        let area = self.visible_area();
+        let screen = self.screen;
+        let fit = |r: Rect| {
+            let (w, h) = (gfx::round(r.w as f32 * k).min(area.w), gfx::round(r.h as f32 * k).min(area.h));
+            Rect::new(r.x.clamp(0, (screen.w - w).max(0)), r.y.clamp(area.y, (area.bottom() - h).max(area.y)), w, h)
+        };
+        let mut resized = Vec::new();
+        for w in &mut self.windows {
+            w.restore = w.restore.map(fit);
+            w.frame = if w.restore.is_some() { area.grow(-m.p(4.0)) } else { fit(w.frame) };
+            w.surface = Surface::new(w.frame.w, w.frame.h, WHITE);
+            w.redraw = true;
+            let App::Client(c) = &w.app;
+            resized.push((c.proc, w.id, w.frame, c.top(&m)));
+        }
+        for (pid, id, f, top) in resized {
+            crate::println!("desktop: window {id} at {} {} {}x{} after the scale change", f.x, f.y, f.w, f.h);
+            self.send(pid, Event { kind: procs::EV_RESIZE, window: id, a: f.w as u32, b: (f.h - top).max(1) as u32, c: (m.s * 100.0) as u32, ..Event::default() });
+        }
+        if matches!(self.mode, Mode::Desktop) && self.user.is_some() {
+            self.prepare_pad();
+            self.pad_backdrop();
+        }
+        self.menubar_dirty = true;
+        self.dock_dirty = true;
+        self.planes_dirty = true;
         self.full_damage();
     }
 
@@ -1311,29 +1496,48 @@ impl Desktop {
     }
 
     fn show_banner(&mut self, title: &str, message: &str) {
+        if self.kiosk_quiet(title) {
+            return;
+        }
         let m = self.m;
         let w = m.p(340.0);
         let pad = m.p(12.0);
-        let icon = art::drive_icon(m.p(36.0), true);
+        let size = m.p(36.0);
+        let icon = if title.starts_with("Disk") {
+            art::drive_icon(size, true)
+        } else if message.starts_with('/') && message.ends_with(".app") {
+            art::app_icon_for(size, message, picture::file_name(message).trim_end_matches(".app"))
+        } else {
+            art::sysinfo_icon(size)
+        };
         let lines = wrap(message, Face::Regular, m.small, w - icon.w - 3 * pad);
         let h = (pad * 2 + m.p(18.0) + lines.len() as i32 * m.p(15.0)).max(icon.h + 2 * pad);
         let rect = Rect::new(self.screen.w - w - m.p(10.0), m.menu_h + m.p(10.0), w, h);
-        let mut s = Surface::new(w, h, 0);
-        s.rounded(s.bounds(), m.f(12.0), theme::get().alert);
-        s.rounded_border(s.bounds(), m.f(12.0), 1.0, theme::get().menu_border);
+        let blur = m.p(7.0);
+        let e = 2 * blur + m.p(3.0);
+        let mut s = Surface::new(w + 2 * e, h + 2 * e, 0);
         let clip = s.bounds();
-        s.blit(&icon, pad, (h - icon.h) / 2, clip);
-        let tx = pad * 2 + icon.w;
-        font::draw(&mut s, tx as f32, pad + m.p(12.0), Face::Bold, m.font, title, theme::get().text, clip);
-        let mut y = pad + m.p(30.0);
+        s.mask(&Mask::shadow(w, h, m.f(16.0), blur, 70), e - 2 * blur, e - 2 * blur + m.p(3.0), rgb(0, 0, 0), clip);
+        let card = Rect::new(e, e, w, h);
+        let t = theme::get();
+        s.rounded(card, m.f(16.0), solid(t.alert));
+        s.rounded_border(card, m.f(16.0), 1.0, t.menu_border);
+        if t.dark {
+            s.rounded_border(card.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 24));
+        }
+        s.blit(&icon, e + pad, e + (h - icon.h) / 2, clip);
+        let tx = e + pad * 2 + icon.w;
+        let text = Rect::new(tx, e, w - (tx - e) - pad, h);
+        font::draw(&mut s, tx as f32, e + pad + m.p(12.0), Face::Bold, m.font, title, t.text, text);
+        let mut y = e + pad + m.p(30.0);
         for l in lines {
-            font::draw(&mut s, tx as f32, y, Face::Regular, m.small, &l, theme::get().text, clip);
+            font::draw(&mut s, tx as f32, y, Face::Regular, m.small, &l, t.dim, text);
             y += m.p(15.0);
         }
         if let Some((old, _, _)) = self.banner.take() {
-            self.add_damage(old.grow(m.p(4.0)));
+            self.add_damage(old.grow(m.p(20.0)));
         }
-        self.add_damage(rect.grow(m.p(4.0)));
+        self.add_damage(rect.grow(m.p(20.0)));
         self.banner = Some((rect, s, timer::now() + timer::us_to_ticks(8_000_000)));
     }
 
@@ -1376,6 +1580,11 @@ impl Desktop {
             if l.wait_until > now {
                 t = Some(t.map_or(l.wait_until, |v: u64| v.min(l.wait_until)).min(now + second));
             }
+            if !l.accounts.is_empty() {
+                let step = timer::us_to_ticks(BLINK_US);
+                let flip = l.typed + (now.saturating_sub(l.typed) / step + 1) * step;
+                t = Some(t.map_or(flip, |v: u64| v.min(flip)));
+            }
         }
         if let Some(d) = self.desk.as_ref().filter(|_| matches!(self.mode, Mode::Desktop)).and_then(|d| d.deadline(now)) {
             t = Some(t.map_or(d, |v| v.min(d)));
@@ -1387,8 +1596,14 @@ impl Desktop {
                 t = Some(t.map_or(d, |v: u64| v.min(d)));
             }
         }
+        if let Some(k) = self.kiosk_next(now) {
+            t = Some(t.map_or(k, |v| v.min(k)));
+        }
         if let Some((_, _, until)) = &self.banner {
             t = Some(t.map_or(*until, |v| v.min(*until)));
+        }
+        if let Some(d) = self.thumb_deadline(now) {
+            t = Some(t.map_or(d, |v| v.min(d)));
         }
         t
     }
@@ -1414,10 +1629,12 @@ impl Desktop {
             }
         }
         self.run_procs();
+        self.wayland_lists(now);
         self.send_hints();
         self.tick_ui(now);
         self.handle_requests();
         self.check_bin(now);
+        self.kiosk_tick(now);
         if !self.ending {
             self.frame(now);
         }
@@ -1452,10 +1669,14 @@ impl Desktop {
     }
 
     fn tick_ui(&mut self, now: u64) {
+        self.tick_thumb(now);
+        self.tick_shelf();
         self.tick_dock(now);
         self.tick_anim(now);
+        self.tick_intro(now);
         let avatar = self.m.p(76.0);
-        if let Mode::Login(l) = &mut self.mode
+        if !self.locked
+            && let Mode::Login(l) = &mut self.mode
             && l.accounts_gen != accounts::generation()
         {
             l.accounts_gen = accounts::generation();
@@ -1478,9 +1699,11 @@ impl Desktop {
             let day = prefs::local(clock::now()) / 86_400;
             if day != self.icon_day {
                 self.icon_day = day;
+                shelf::recheck();
                 self.icons = dock_icons(&self.slots, self.dock_size);
                 if self.prefs.magnify {
                     self.dock_big = dock_icons(&self.slots, magnified_size(&self.m, &self.prefs, self.dock_size));
+                    self.dock_scaled.clear();
                 }
                 self.dock_dirty = true;
             }
@@ -1489,7 +1712,14 @@ impl Desktop {
             }
         }
         let mut login_damage = false;
+        let mut caret_damage = false;
+        let mut resubmit = false;
         if let Mode::Login(l) = &mut self.mode {
+            let want = l.caret_wanted(now);
+            if want != l.caret_on {
+                l.caret_on = want;
+                caret_damage = true;
+            }
             if l.shaking {
                 if now.saturating_sub(l.shake_start) > timer::us_to_ticks(SHAKE_US) {
                     l.shaking = false;
@@ -1500,6 +1730,7 @@ impl Desktop {
                 if now >= l.wait_until {
                     l.wait_until = 0;
                     l.message = None;
+                    resubmit = core::mem::take(&mut l.queued);
                 } else if l.failures >= LOCKOUT_AFTER {
                     let left = timer::ticks_to_us(l.wait_until - now) / 1_000_000 + 1;
                     let text = format!("Try again in {left} s");
@@ -1513,18 +1744,25 @@ impl Desktop {
         if login_damage {
             let r = self.login_field_band();
             self.add_damage(r);
+        } else if caret_damage {
+            let r = self.caret_rect();
+            self.add_damage(r);
+        }
+        if resubmit {
+            self.submit_login(now);
         }
         self.apply_prefs();
         self.refresh_drives();
         if matches!(self.mode, Mode::Desktop) {
             for name in vfs::take_pulled() {
+                crate::println!("desktop: disk {name} was not ejected properly");
                 self.show_banner("Disk not ejected properly", &format!("Eject “{name}” before you unplug it or switch it off."));
             }
         }
         if let Some((r, _, until)) = &self.banner
             && now >= *until
         {
-            let r = r.grow(self.m.p(4.0));
+            let r = r.grow(self.m.p(20.0));
             self.banner = None;
             self.add_damage(r);
         }
@@ -1566,6 +1804,9 @@ impl Desktop {
         self.planes_dirty = false;
         if self.gpu {
             self.frame_planes();
+            if self.sim {
+                self.sim_fade();
+            }
         } else {
             let rects = self.damage.take();
             if rects.is_empty() {
@@ -1574,20 +1815,35 @@ impl Desktop {
             }
             self.draw_base(&rects, &[]);
         }
-        sys::frame_done(timer::ticks_to_us(timer::now() - start), true);
+        let spent = timer::ticks_to_us(timer::now() - start);
+        sys::frame_done(spent, true);
+        if let Some((asked, built)) = self.pad_asked.take() {
+            let total = timer::now().saturating_sub(asked);
+            let what = if self.pad.is_some() { "first frame" } else { "first closing frame" };
+            crate::println!("launchpad: {what} {}.{} ms after the toggle (set up in {}.{} ms, frame {}.{} ms)", total / 1000, total % 1000 / 100, built / 1000, built % 1000 / 100, spent / 1000, spent % 1000 / 100);
+        }
+        if let Some(lp) = &mut self.pad {
+            lp.note_frame(spent);
+        }
+        if let Some(lp) = &mut self.pad_out {
+            lp.note_frame(spent);
+        }
+        self.dock_note_frame(spent);
         self.frames += 1;
-        self.next_frame = timer::now() + timer::us_to_ticks(FRAME_US);
+        let end = timer::now();
+        self.next_frame = if core::mem::take(&mut self.plane_retry) { end + timer::us_to_ticks(planes::RETRY_US) } else { (start + timer::us_to_ticks(FRAME_US)).max(end + timer::us_to_ticks(FRAME_GAP_US)) };
     }
 
     fn update_surfaces(&mut self) {
-        if self.menubar_dirty && matches!(self.mode, Mode::Desktop) {
+        if self.menubar_dirty && matches!(self.mode, Mode::Desktop) && self.kiosk.is_none() {
             self.render_menubar();
         }
         self.menubar_dirty = false;
-        if self.dock_dirty && matches!(self.mode, Mode::Desktop) {
+        if self.dock_dirty && matches!(self.mode, Mode::Desktop) && self.kiosk.is_none() {
             self.render_dock();
         }
         self.dock_dirty = false;
+        self.redraw_focus();
         let focused = self.focused();
         let m = self.m;
         let mut damage = Vec::new();
@@ -1650,12 +1906,18 @@ impl Desktop {
     }
 
     fn update_cursor(&mut self) {
-        let key = self.cursor as u64;
+        let key = self.cursor as u64 | ((self.m.s * 100.0) as u64) << 8;
         if key == self.cursor_key {
             return;
         }
         self.cursor_key = key;
-        let c = cursor_of(&self.cursors, self.cursor);
+        if self.cursor == CursorKind::Cross {
+            self.ensure_cross();
+        }
+        let c = match (&self.cross, self.cursor) {
+            (Some((_, c)), CursorKind::Cross) => c,
+            _ => cursor_of(&self.cursors, self.cursor),
+        };
         let size = ((c.surface.w as u64) << 16) | c.surface.h as u64;
         let hot = ((c.hot.0 as u64) << 16) | c.hot.1 as u64;
         sys::call(sys::WS_CURSOR, [sys::C_IMAGE, key, c.surface.px.as_ptr() as u64, size, hot, 0]);
@@ -1665,8 +1927,13 @@ impl Desktop {
         let up = |l: Layer| floated.contains(&l);
         match &self.mode {
             Mode::Login(l) => {
-                back.copy_from(&self.walls.dim, 0, 0, r);
+                back.copy_from(&l.wall, 0, 0, r);
                 draw_login(back, &self.m, l, r, timer::now());
+                if let Some(i) = &self.intro
+                    && !up(Layer::Intro)
+                {
+                    i.veil(back, r);
+                }
             }
             Mode::Desktop => {
                 let ri = self.corners.size;
@@ -1679,7 +1946,9 @@ impl Desktop {
                         && w.opaque()
                         && (inside(Rect::new(f.x, f.y + ri, f.w, f.h - 2 * ri)) || inside(Rect::new(f.x + ri, f.y, f.w - 2 * ri, f.h)))
                 });
-                if covered.is_none() {
+                let floated = up(Layer::PadBack);
+                let owned = !floated && self.pad.as_ref().is_some_and(|lp| lp.opaque());
+                if !owned && covered.is_none() && !self.kiosk_paint(back, r) {
                     back.copy_from(&self.walls.sharp, 0, 0, r);
                     for d in &self.drives {
                         if !d.rect.intersect(&r).is_empty() {
@@ -1688,7 +1957,16 @@ impl Desktop {
                     }
                 }
                 let focused = self.windows.iter().rev().find(|w| !w.hidden()).map(|w| w.id);
-                for w in &self.windows[covered.unwrap_or(0)..] {
+                let tile_under = match (self.tile, self.drag) {
+                    (Some(t), Some(Drag::Move { id, .. })) => Some((t, id)),
+                    _ => None,
+                };
+                for w in &self.windows[if owned { self.windows.len() } else { covered.unwrap_or(0) }..] {
+                    if let Some((t, id)) = tile_under
+                        && id == w.id
+                    {
+                        draw_tile_preview(back, &self.m, t, r);
+                    }
                     if w.hidden() || self.veiled(w.id) || up(Layer::Window(w.id)) {
                         continue;
                     }
@@ -1698,14 +1976,18 @@ impl Desktop {
                     }
                     self.corners.blit(back, &w.surface, w.frame, r, w.opaque());
                 }
-                if let Some(lp) = &self.pad {
-                    back.copy_from(&lp.surface, 0, 0, r);
+                if let Some(lp) = self.pad_out.as_ref().filter(|_| !floated) {
+                    lp.paint(back, r);
+                }
+                if let Some(lp) = self.pad.as_ref().filter(|_| !floated) {
+                    lp.paint(back, r);
                 }
                 for l in planes::OVERLAYS {
                     if !up(l) {
                         self.draw_layer(l, back, 0, 0, r);
                     }
                 }
+                self.draw_shot(back, r);
             }
         }
     }
@@ -1762,6 +2044,12 @@ impl Desktop {
                 self.escape_key();
                 return self.modal_key(b);
             }
+            (2, b'C') | (2, b'D') if self.menu.as_ref().is_some_and(|m| m.index < self.titles.len()) => {
+                self.esc = 0;
+                let n = self.titles.len();
+                let at = self.menu.as_ref().map_or(0, |m| m.index);
+                self.open_menu(if b == b'C' { (at + 1) % n } else { (at + n - 1) % n });
+            }
             (2, 0x40..=0x7E) => {
                 self.esc = 0;
                 if let Some(menu) = &mut self.menu
@@ -1799,11 +2087,14 @@ impl Desktop {
     }
 
     fn key(&mut self, b: u8, now: u64) {
+        if self.kiosk_key(b, now) {
+            return;
+        }
         if matches!(self.mode, Mode::Login(_)) {
             self.login_key(b, now);
             return;
         }
-        if self.spot.is_some() || self.pad.is_some() {
+        if self.spot.is_some() || self.pad.is_some() || self.shot.is_some() {
             if let Some(k) = self.decode_key(b) {
                 self.app_key(k);
             }
@@ -1897,6 +2188,14 @@ impl Desktop {
     }
 
     fn app_key(&mut self, k: Key) {
+        if self.shot.is_some() {
+            self.shot_key(k);
+            return;
+        }
+        if matches!(k, Key::Back) && client::mods() & 4 != 0 && (self.pad.is_some() || self.spot.is_some()) {
+            self.erase_search(false);
+            return;
+        }
         if self.pad.is_some() {
             self.pad_key(k);
             return;
@@ -1917,12 +2216,22 @@ impl Desktop {
     }
 
     fn shortcut(&mut self, c: u8) {
+        if self.kiosk_shortcut(c) {
+            return;
+        }
         if !matches!(self.mode, Mode::Desktop) || self.alert.is_some() {
+            return;
+        }
+        if self.shot_code(c) {
             return;
         }
         if c == b' ' {
             self.close_menu();
             self.toggle_spotlight();
+            return;
+        }
+        if c == 0x7F && (self.pad.is_some() || self.spot.is_some()) {
+            self.erase_search(true);
             return;
         }
         self.close_spotlight();
@@ -1943,7 +2252,11 @@ impl Desktop {
         let cmd = match c {
             b'H' => Cmd::File(FileCmd::Go("~")),
             b'C' => Cmd::File(FileCmd::Go("/")),
-            b'n' => Cmd::NewTerminal,
+            b'n' => Cmd::File(FileCmd::NewWindow),
+            b'N' if self.desk.is_some() => Cmd::File(FileCmd::DeskNewFolder),
+            b'h' => Cmd::Hide,
+            input::KEY_HIDE_OTHERS => Cmd::HideOthers,
+            input::KEY_LOCK => Cmd::Lock,
             b't' => Cmd::NewTab,
             b'{' | input::KEY_PREV_TAB => Cmd::PrevTab,
             b'}' | input::KEY_NEXT_TAB => Cmd::NextTab,
@@ -1959,20 +2272,233 @@ impl Desktop {
             b'-' => Cmd::Smaller,
             b'0' => Cmd::ActualSize,
             b',' => Cmd::Settings,
-            b'\t' | b'`' => {
+            b'`' => {
                 self.cycle_windows();
                 return;
             }
-            _ => return,
+            b'\t' | input::KEY_PREV_APP => {
+                self.switch_app(c == input::KEY_PREV_APP);
+                return;
+            }
+            _ => {
+                self.beep();
+                return;
+            }
         };
         self.command(cmd);
     }
 
+    fn erase_search(&mut self, all: bool) {
+        let m = self.m;
+        let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
+        if let Some(lp) = &mut self.pad {
+            lp.erase(all);
+            self.pad_damage();
+        } else if self.spot.is_some() {
+            self.spot_damage();
+            if let Some(sp) = &mut self.spot {
+                sp.erase(&m, screen, all);
+            }
+            self.spot_damage();
+        }
+    }
+
+    fn beep(&mut self) {
+        let _ = crate::status::act("alert");
+    }
+
+    fn owner(&self, w: &Window) -> Option<String> {
+        match &w.app {
+            App::Client(c) => self.procs.iter().find(|p| p.id == c.proc).map(|p| p.path.clone()),
+        }
+    }
+
+    fn focused_owner(&self) -> Option<String> {
+        let id = self.focused()?;
+        self.windows.iter().find(|w| w.id == id).and_then(|w| self.owner(w))
+    }
+
     fn cycle_windows(&mut self) {
-        let visible: Vec<u32> = self.windows.iter().filter(|w| !w.hidden()).map(|w| w.id).collect();
+        let Some(top) = self.focused_owner() else { return };
+        let visible: Vec<u32> = self.windows.iter().filter(|w| !w.hidden() && self.owner(w).as_deref() == Some(top.as_str())).map(|w| w.id).collect();
         if visible.len() > 1 {
             self.raise(visible[0]);
         }
+    }
+
+    fn switch_app(&mut self, back: bool) {
+        let mut apps: Vec<String> = Vec::new();
+        for w in self.windows.iter().rev().filter(|w| !w.tab_hidden) {
+            if let Some(p) = self.owner(w)
+                && !apps.contains(&p)
+            {
+                apps.push(p);
+            }
+        }
+        let front = self.focused_owner();
+        if let Some(f) = &front {
+            apps.retain(|p| p != f);
+            apps.insert(0, f.clone());
+        }
+        let pick = match (front.is_some(), back) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (_, true) => apps.len().saturating_sub(1),
+        };
+        if let Some(path) = apps.get(pick).filter(|p| Some(*p) != front.as_ref()).cloned() {
+            crate::println!("desktop: switched to {path}");
+            self.activate_app(&path);
+        }
+    }
+
+    fn activate_app(&mut self, path: &str) -> bool {
+        let ids: Vec<u32> = self.windows.iter().filter(|w| !w.tab_hidden && self.owner(w).as_deref() == Some(path)).map(|w| w.id).collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.reveal(&ids);
+        let shown: Vec<u32> = ids.iter().copied().filter(|&id| self.index(id).is_some_and(|i| !self.windows[i].minimized)).collect();
+        if shown.is_empty() {
+            self.restore(ids[0]);
+            self.raise(ids[0]);
+        } else {
+            for id in shown {
+                self.raise(id);
+            }
+        }
+        self.focus_changed();
+        true
+    }
+
+    fn reveal(&mut self, ids: &[u32]) {
+        let mut damage = Vec::new();
+        for w in self.windows.iter_mut().filter(|w| w.concealed && ids.contains(&w.id)) {
+            w.concealed = false;
+            w.redraw = true;
+            damage.push(w.frame);
+        }
+        for f in damage {
+            self.window_damage(f);
+        }
+    }
+
+    fn hide_where(&mut self, hide: impl Fn(Option<&str>) -> bool) {
+        let ids: Vec<u32> = self.windows.iter().filter(|w| hide(self.owner(w).as_deref())).map(|w| w.id).collect();
+        self.conceal(&ids);
+    }
+
+    fn conceal(&mut self, ids: &[u32]) {
+        let mut damage = Vec::new();
+        for w in self.windows.iter_mut().filter(|w| !w.hidden() && ids.contains(&w.id)) {
+            w.concealed = true;
+            damage.push(w.frame);
+        }
+        for f in damage {
+            self.window_damage(f);
+        }
+        self.focus_changed();
+    }
+
+    fn tile_rect(&self, which: u8, f: Rect) -> Option<Rect> {
+        let a = self.visible_area().grow(-self.m.p(4.0));
+        let half = (a.w - self.m.p(4.0)) / 2;
+        Some(match which {
+            TILE_FILL => a,
+            TILE_LEFT => Rect::new(a.x, a.y, half, a.h),
+            TILE_RIGHT => Rect::new(a.right() - half, a.y, half, a.h),
+            TILE_CENTRE => {
+                let (w, h) = (f.w.min(a.w), f.h.min(a.h));
+                Rect::new(a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h)
+            }
+            _ => return None,
+        })
+    }
+
+    fn tile_window(&mut self, id: u32, which: u8) {
+        let Some(i) = self.index(id) else { return };
+        let old = self.windows[i].frame;
+        let to = match which {
+            TILE_BACK => match self.windows[i].restore.take() {
+                Some(r) => r,
+                None => return,
+            },
+            _ => match self.tile_rect(which, old) {
+                Some(r) => r,
+                None => return,
+            },
+        };
+        if to == old {
+            return;
+        }
+        let w = &mut self.windows[i];
+        if which != TILE_BACK && which != TILE_CENTRE && w.restore.is_none() {
+            w.restore = Some(old);
+        }
+        w.tiled = which != TILE_BACK && which != TILE_CENTRE;
+        let snap = if self.windows[i].hidden() { None } else { self.snapshot(id) };
+        self.set_frame(id, to);
+        self.window_damage(old);
+        crate::println!("desktop: window {id} tiled to {} {} {}x{}", to.x, to.y, to.w, to.h);
+        self.start_anim(id, anim::Kind::Zoom, to, snap);
+    }
+
+    fn tile_zone(&self, x: i32, y: i32) -> Option<u8> {
+        let e = self.m.p(4.0);
+        if y < e {
+            Some(TILE_FILL)
+        } else if x < e {
+            Some(TILE_LEFT)
+        } else if x >= self.screen.w - e {
+            Some(TILE_RIGHT)
+        } else {
+            None
+        }
+    }
+
+    fn set_tile_preview(&mut self, r: Option<Rect>) {
+        if r == self.tile {
+            return;
+        }
+        let grow = self.m.p(2.0);
+        if let Some(old) = self.tile.take() {
+            self.add_damage(old.grow(grow));
+        }
+        if let Some(new) = r {
+            self.add_damage(new.grow(grow));
+        }
+        self.tile = r;
+    }
+
+    fn lock(&mut self) {
+        let Some(user) = self.user else { return };
+        self.close_menu();
+        self.close_spotlight();
+        self.close_launchpad();
+        self.alert = None;
+        self.drag = None;
+        self.tooltip = None;
+        self.tile = None;
+        let avatar = self.m.p(76.0);
+        self.mode = Mode::Login(Box::new(Login {
+            wall: self.walls.soft.surface(art::DIMMED),
+            accounts_gen: accounts::generation(),
+            avatars: vec![art::avatar(avatar, user.name)],
+            accounts: vec![user],
+            selected: 0,
+            field: String::new(),
+            message: None,
+            failures: 0,
+            wait_until: 0,
+            queued: false,
+            shake_start: 0,
+            shaking: false,
+            pressed: None,
+            typed: timer::now(),
+            caret_on: true,
+        }));
+        self.locked = true;
+        crate::println!("desktop: screen locked for {}", user.name);
+        self.full_damage();
     }
 
     fn command(&mut self, cmd: Cmd) {
@@ -2058,6 +2584,29 @@ impl Desktop {
                     self.zoom(id);
                 }
             }
+            Cmd::Tile(which) => {
+                if let Some(id) = focused {
+                    self.tile_window(id, which);
+                }
+            }
+            Cmd::Hide => {
+                let front = self.focused_owner();
+                self.hide_where(|o| o.is_some() && o.map(String::from) == front);
+            }
+            Cmd::HideOthers => {
+                let front = self.focused_owner();
+                self.hide_where(|o| o.map(String::from) != front);
+            }
+            Cmd::ShowAll => {
+                let ids: Vec<u32> = self.windows.iter().filter(|w| w.concealed).map(|w| w.id).collect();
+                self.reveal(&ids);
+                self.focus_changed();
+            }
+            Cmd::Lock => self.lock(),
+            Cmd::ShotSave(d) => {
+                self.shot_dir = d;
+                crate::println!("desktop: screenshots go to {}", ["Desktop", "Documents", "the clipboard"][d.min(2) as usize]);
+            }
             Cmd::BringAll => {
                 for w in &mut self.windows {
                     if w.minimized {
@@ -2091,37 +2640,21 @@ impl Desktop {
                 }
             }
             Cmd::DockKeepInDock(name) => {
-                let builtin = DOCK.iter().any(|k| kind_name(*k).eq_ignore_ascii_case(&name));
-                prefs::update(|p| {
-                    p.dock_hidden.retain(|h| !h.eq_ignore_ascii_case(&name));
-                    if !builtin && !p.dock_keep.iter().any(|k| k.eq_ignore_ascii_case(&name)) && !PINNED.iter().any(|t| *t == name) && p.dock_keep.len() < 32 {
-                        p.dock_keep.push(name.clone());
-                    }
-                });
-                self.refresh_pinned();
-                self.sync_dock();
+                let kept = self.slot_at(&name).is_some_and(|i| self.dock_kept(&self.slots[i]));
+                self.dock_command_keep(&name, !kept);
             }
-            Cmd::DockRemoveFromDock(name) => {
-                prefs::update(|p| {
-                    if !p.dock_hidden.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
-                        p.dock_hidden.push(name.clone());
-                    }
-                    p.dock_keep.retain(|k| !k.eq_ignore_ascii_case(&name));
-                });
-                self.refresh_pinned();
-                self.sync_dock();
-            }
+            Cmd::DockRemoveFromDock(name) => self.dock_command_keep(&name, false),
+            Cmd::DockReveal(path) => self.open_files(&path),
             Cmd::DockHide(name) => {
                 if let Some(slot) = self.slots.iter().find(|s| slot_named(s, &name)).cloned() {
                     let ids = self.slot_windows(&slot);
-                    for id in ids {
-                        self.minimize(id);
-                    }
+                    self.conceal(&ids);
                 }
             }
             Cmd::DockShowAll(name) => {
                 if let Some(slot) = self.slots.iter().find(|s| slot_named(s, &name)).cloned() {
                     let ids = self.slot_windows(&slot);
+                    self.reveal(&ids);
                     for id in ids {
                         if let Some(i) = self.index(id) {
                             if self.windows[i].tab_hidden {
@@ -2163,7 +2696,6 @@ impl Desktop {
                 }
                 _ => {}
             },
-            Cmd::DockOrder(names) => prefs::update(|p| p.dock_order = names),
             Cmd::Copy | Cmd::Paste | Cmd::SelectAll | Cmd::ClearScrollback | Cmd::Bigger | Cmd::Smaller | Cmd::ActualSize => {}
             Cmd::File(f) => self.file_command(f),
             Cmd::Help => self.open_terminal(Some("help")),
@@ -2310,6 +2842,8 @@ impl Desktop {
         self.desk = None;
         self.desk_sel = None;
         self.ghost = None;
+        self.pad_out = None;
+        self.pad_kept = None;
         self.drives_gen = u64::MAX;
         if let Some(user) = self.user.take() {
             crate::println!("desktop: {} logged out", user.name);
@@ -2322,6 +2856,7 @@ impl Desktop {
         accounts::each(|a| accounts.push(*a));
         let avatar = self.m.p(76.0);
         self.mode = Mode::Login(Box::new(Login {
+            wall: self.walls.soft.surface(art::DIMMED),
             accounts_gen: accounts::generation(),
             avatars: accounts.iter().map(|a| art::avatar(avatar, a.name)).collect(),
             accounts,
@@ -2330,9 +2865,12 @@ impl Desktop {
             message: None,
             failures: 0,
             wait_until: 0,
+            queued: false,
             shake_start: 0,
             shaking: false,
             pressed: None,
+            typed: timer::now(),
+            caret_on: true,
         }));
         self.menu = None;
         self.alert = None;
@@ -2342,6 +2880,9 @@ impl Desktop {
     }
 
     fn visible_area(&self) -> Rect {
+        if self.kiosk.is_some() {
+            return self.screen;
+        }
         let top = self.m.menu_h;
         let bottom = self.dock.y.min(self.screen.h) - self.m.p(4.0);
         Rect::new(0, top, self.screen.w, (bottom - top).max(100))
@@ -2372,6 +2913,8 @@ impl Desktop {
             tab_hidden: false,
             tab_hover: None,
             tab_titles: Vec::new(),
+            concealed: false,
+            tiled: false,
         });
         self.focus_changed();
         id
@@ -2428,25 +2971,43 @@ impl Desktop {
 
     fn raise(&mut self, id: u32) {
         let Some(i) = self.index(id) else { return };
+        if self.windows[i].concealed {
+            let owner = self.owner(&self.windows[i]);
+            let ids: Vec<u32> = self.windows.iter().filter(|w| w.concealed && self.owner(w) == owner).map(|w| w.id).collect();
+            self.reveal(&ids);
+        }
         if i + 1 == self.windows.len() && !self.windows[i].hidden() {
             return;
         }
         let w = self.windows.remove(i);
+        let f = w.frame;
         self.windows.push(w);
-        self.focus_changed();
+        self.menubar_dirty = true;
+        self.window_damage(f);
     }
 
     fn focus_changed(&mut self) {
-        let focused = self.focused();
-        for w in &mut self.windows {
-            let _ = focused;
-            w.redraw = true;
-        }
         self.menubar_dirty = true;
         self.dock_dirty = true;
-        let frames: Vec<Rect> = self.windows.iter().filter(|w| !w.hidden()).map(|w| self.shadow_active.bounds(w.frame).union(&w.frame)).collect();
-        for f in frames {
-            self.add_damage(f);
+        if let Some(i) = self.focused().and_then(|id| self.index(id)) {
+            let f = self.windows[i].frame;
+            self.window_damage(f);
+        }
+    }
+
+    fn redraw_focus(&mut self) {
+        let focused = self.focused();
+        if focused == self.focus_drawn {
+            return;
+        }
+        let was = core::mem::replace(&mut self.focus_drawn, focused);
+        for id in [was, focused].into_iter().flatten() {
+            let Some(i) = self.index(id) else { continue };
+            self.windows[i].redraw = true;
+            if !self.windows[i].hidden() {
+                let f = self.windows[i].frame;
+                self.window_damage(f);
+            }
         }
     }
 
@@ -2470,10 +3031,18 @@ impl Desktop {
         self.leave_group(id);
         let Some(i) = self.index(id) else { return };
         let w = self.windows.remove(i);
+        match &w.app {
+            App::Client(c) if !w.tab_hidden && !w.minimized && !c.app.is_empty() => {
+                self.last_frames.retain(|(a, _)| *a != c.app);
+                self.last_frames.push((c.app.clone(), w.frame));
+            }
+            _ => {}
+        }
         if let Some(Drag::Move { id: d, .. } | Drag::Resize { id: d, .. } | Drag::Light { id: d, .. } | Drag::Content(d)) = self.drag
             && d == id
         {
             self.drag = None;
+            self.set_tile_preview(None);
         }
         self.window_damage(w.frame);
         self.focus_changed();
@@ -2483,13 +3052,13 @@ impl Desktop {
         self.anim.as_ref().is_some_and(|a| a.id == id && a.hides())
     }
 
-    fn snapshot(&self, id: u32) -> Option<(Surface, Rect)> {
+    fn snapshot(&mut self, id: u32) -> Option<(Surface, Rect)> {
         let w = self.windows.iter().find(|w| w.id == id)?;
         let f = w.frame;
         if f.w <= 0 || f.h <= 0 || w.surface.w != f.w || w.surface.h != f.h {
             return None;
         }
-        let mut s = Surface::new(f.w, f.h, 0);
+        let mut s = reuse(&mut self.snap_spare, f.w, f.h, 0);
         let all = Rect::new(0, 0, f.w, f.h);
         self.corners.blit(&mut s, &w.surface, all, all, w.opaque());
         Some((s, f))
@@ -2549,6 +3118,7 @@ impl Desktop {
             let f = self.windows[i].frame;
             self.window_damage(f);
         }
+        self.snap_spare = a.into_snap();
     }
 
     fn restore(&mut self, id: u32) {
@@ -2826,6 +3396,8 @@ impl Desktop {
                     let n = l.accounts.len();
                     l.selected = if b == b'C' { (l.selected + 1) % n } else { (l.selected + n - 1) % n };
                     l.clear_field();
+                    l.typed = now;
+                    l.caret_on = l.caret_wanted(now);
                     self.full_damage();
                 }
                 return;
@@ -2833,7 +3405,7 @@ impl Desktop {
             (2, _) => return,
             _ => self.esc = 0,
         }
-        if l.wait_until > now || l.accounts.is_empty() {
+        if l.accounts.is_empty() || (l.wait_until > now && (l.queued || l.failures >= LOCKOUT_AFTER)) {
             return;
         }
         match b {
@@ -2849,6 +3421,8 @@ impl Desktop {
             _ => return,
         }
         l.message = None;
+        l.typed = now;
+        l.caret_on = l.caret_wanted(now);
         let r = self.login_field_band();
         self.add_damage(r);
     }
@@ -2856,17 +3430,27 @@ impl Desktop {
     fn submit_login(&mut self, now: u64) {
         let Mode::Login(l) = &mut self.mode else { return };
         let Some(account) = l.accounts.get(l.selected).copied() else { return };
-        let ok = accounts::login(account.name, l.field.as_bytes());
-        l.clear_field();
+        let ok = if self.locked { accounts::unlock(account.name, l.field.as_bytes()).map(|_| account) } else { accounts::login(account.name, l.field.as_bytes()) };
         if ok == Err(sys::EAGAIN) {
             let wait = sys::call(sys::WS_LOGIN, [sys::L_WAIT, 0, 0, 0, 0, 0]).max(0) as u64;
-            l.wait_until = timer::now() + timer::us_to_ticks(wait);
-            l.message = Some("Wait a moment, then try again".to_string());
+            l.wait_until = timer::now() + timer::us_to_ticks(wait.max(1));
+            l.queued = true;
+            l.message = Some("Checking the password in a moment".to_string());
+            crate::println!("desktop: login for {} waits {} ms after a wrong password", account.name, wait / 1000);
             let r = self.login_field_band();
             self.add_damage(r);
             return;
         }
+        l.clear_field();
         match ok.ok() {
+            Some(user) if self.locked => {
+                crate::println!("desktop: {} unlocked the screen", user.name);
+                self.locked = false;
+                self.mode = Mode::Desktop;
+                self.menubar_dirty = true;
+                self.dock_dirty = true;
+                self.full_damage();
+            }
             Some(user) => {
                 crate::println!("desktop: {} logged in", user.name);
                 self.user = Some(user);
@@ -2878,7 +3462,10 @@ impl Desktop {
                 self.dock_dirty = true;
                 self.full_damage();
                 self.refresh_pinned();
+                self.pad_backdrop();
+                self.prepare_pad();
                 self.open_terminal(None);
+                self.wayland_quick = 0;
                 self.start_wayland(user);
             }
             None => {
@@ -2906,6 +3493,8 @@ impl Desktop {
         self.dock_dirty = true;
         self.full_damage();
         self.refresh_pinned();
+        self.pad_backdrop();
+        self.prepare_pad();
     }
 
     fn send_hints(&mut self) {
@@ -2926,13 +3515,29 @@ impl Desktop {
         self.hints.retain(|h| windows.iter().any(|w| w.id == h.0));
     }
 
+    fn caret_rect(&self) -> Rect {
+        let Mode::Login(l) = &self.mode else { return Rect::default() };
+        let lay = login_layout(&self.m, self.screen, l.accounts.len());
+        login_caret(&self.m, lay.field, &l.field).grow(self.m.p(2.0))
+    }
+
     fn login_field_band(&self) -> Rect {
         let lay = login_layout(&self.m, self.screen, 1);
         Rect::new(0, lay.field.y - self.m.p(6.0), self.screen.w, lay.field.h + self.m.p(40.0))
     }
 
     fn mouse(&mut self, e: Mouse, now: u64) {
+        if self.kiosk_mouse(e, now) {
+            return;
+        }
         self.planes_dirty |= self.gpu;
+        if matches!(self.mode, Mode::Desktop) && self.thumb_mouse(e) {
+            return;
+        }
+        if matches!(self.mode, Mode::Desktop) && self.shot.is_some() && self.menu.is_none() {
+            self.shot_mouse(e);
+            return;
+        }
         if e.dx != 0 || e.dy != 0 {
             self.mx = e.x as f32;
             self.my = e.y as f32;
@@ -3038,12 +3643,25 @@ impl Desktop {
         }
         match self.drag {
             Some(Drag::Volume(track)) => self.set_volume_from(track, x),
-            Some(Drag::Move { id, dx, dy }) => {
+            Some(Drag::Move { id, mut dx, dy }) => {
                 if let Some(i) = self.index(id) {
-                    let f = self.windows[i].frame;
+                    let mut f = self.windows[i].frame;
+                    if self.windows[i].tiled
+                        && let Some(r) = self.windows[i].restore.take()
+                    {
+                        self.windows[i].tiled = false;
+                        dx = (dx * r.w / f.w.max(1)).clamp(0, (r.w - 1).max(0));
+                        self.drag = Some(Drag::Move { id, dx, dy });
+                        self.set_frame(id, Rect::new(x - dx, f.y, r.w, r.h));
+                        self.window_damage(f);
+                        f = self.windows[i].frame;
+                    }
+                    let zone = self.tile_zone(x, y).and_then(|z| self.tile_rect(z, f));
+                    self.set_tile_preview(zone);
                     let nx = (x - dx).clamp(-(f.w - self.m.p(80.0)), self.screen.w - self.m.p(80.0));
                     let ny = (y - dy).clamp(self.m.menu_h, self.screen.h - self.m.title_h);
                     if nx != f.x || ny != f.y {
+                        self.drag_moved = true;
                         self.windows[i].frame = Rect::new(nx, ny, f.w, f.h);
                         self.windows[i].restore = None;
                         if self.floated(Layer::Window(id)) {
@@ -3096,19 +3714,7 @@ impl Desktop {
                     }
                 }
             }
-            Some(Drag::Dock { at, x0, moved }) => {
-                if !moved {
-                    if gfx::abs(self.mx - x0 as f32) > self.m.p(8.0) as f32 {
-                        self.drag = Some(Drag::Dock { at, x0, moved: true });
-                    }
-                } else if at < self.bin_slot()
-                    && let Some(t) = self.dock_target(x)
-                    && t != at
-                {
-                    self.dock_reorder(at, t);
-                    self.drag = Some(Drag::Dock { at: t, x0, moved: true });
-                }
-            }
+            Some(Drag::Dock { at, x0, y0, moved }) => self.dock_drag_move(at, x0, y0, moved, x, y),
             Some(Drag::Desk { x: ox, y: oy, moving }) => {
                 let far = (x - ox).abs() > self.m.p(5.0) || (y - oy).abs() > self.m.p(5.0);
                 if !moving && far {
@@ -3253,13 +3859,13 @@ impl Desktop {
         if self.dock_item_at(x, y) == Some(self.bin_slot()) && self.user.is_some() {
             self.context_at = (x, y);
             let items = vec![item("Open", "", Cmd::File(FileCmd::OpenBin), true), sep(), item("Empty Bin", "", Cmd::File(FileCmd::EmptyBin), self.bin_full)];
-            self.open_popup(items, x, y);
+            self.dock_popup(self.bin_slot(), items);
             return;
         }
         if let Some(i) = self.dock_item_at(x, y).filter(|_| self.user.is_some()) {
             self.context_at = (x, y);
             let items = self.dock_menu(i);
-            self.open_popup(items, x, y);
+            self.dock_popup(i, items);
             return;
         }
         if y < self.m.menu_h || self.dock.contains(x, y) {
@@ -3311,6 +3917,7 @@ impl Desktop {
     }
 
     fn on_down(&mut self, now: u64) {
+        self.drag_moved = false;
         let (x, y) = (self.mx as i32, self.my as i32);
         let double = now.saturating_sub(self.last_click.0) < timer::us_to_ticks(prefs::double_click_us(&self.prefs))
             && (x - self.last_click.1).abs() < self.m.p(5.0)
@@ -3329,6 +3936,8 @@ impl Desktop {
                 } else if cmd == Cmd::File(FileCmd::ConfirmDelete) {
                     self.pending_delete = None;
                 }
+            } else if !alert.rect.contains(x, y) {
+                self.beep();
             }
             return;
         }
@@ -3389,7 +3998,7 @@ impl Desktop {
         if let Some((r, _, _)) = &self.banner
             && r.contains(x, y)
         {
-            let r = r.grow(self.m.p(4.0));
+            let r = r.grow(self.m.p(20.0));
             self.banner = None;
             self.add_damage(r);
             return;
@@ -3397,7 +4006,7 @@ impl Desktop {
         if let Some(i) = self.dock_item_at(x, y) {
             self.dock_pressed = Some(i);
             self.dock_dirty = true;
-            self.drag = Some(Drag::Dock { at: i, x0: x, moved: false });
+            self.drag = Some(Drag::Dock { at: i, x0: x, y0: y, moved: false });
             return;
         }
         if self.dock.contains(x, y) {
@@ -3462,6 +4071,9 @@ impl Desktop {
             return;
         }
         if self.pad.is_some() && self.drag.is_none() {
+            if self.dock_take_launch(x, y) {
+                return;
+            }
             let m = self.m;
             let action = self.pad.as_mut().map(|lp| lp.release(&m, x, y));
             self.clear_ghost();
@@ -3495,6 +4107,12 @@ impl Desktop {
             return;
         }
         match self.drag.take() {
+            Some(Drag::Move { id, .. }) => {
+                if let Some(zone) = self.tile_zone(x, y) {
+                    self.tile_window(id, zone);
+                }
+                self.set_tile_preview(None);
+            }
             Some(Drag::Light { id, which }) => {
                 if let Some(i) = self.index(id) {
                     self.windows[i].pressed = None;
@@ -3512,8 +4130,7 @@ impl Desktop {
                 self.dock_pressed = None;
                 self.dock_dirty = true;
                 if moved {
-                    let names: Vec<String> = self.slots.iter().filter(|s| !matches!(s, Slot::Bin)).map(slot_key).collect();
-                    self.command(Cmd::DockOrder(names));
+                    self.dock_drag_end(x, y);
                 } else if self.dock_item_at(x, y) == Some(at) {
                     self.open_slot(at);
                 }
@@ -3591,17 +4208,14 @@ impl Desktop {
     }
 
     fn move_ghost(&mut self, x: i32, y: i32) {
-        let Some(g) = &mut self.ghost else { return };
-        let old = g.rect;
-        g.rect = Rect::new(x - g.dx, y - g.dy, g.surface.w, g.surface.h);
-        let new = g.rect;
-        self.add_damage(old);
-        self.add_damage(new);
-        let hover = self.dock_item_at(x, y).filter(|&i| matches!(self.slots.get(i), Some(Slot::Bin | Slot::App { .. })));
-        if hover != self.dock_pressed {
-            self.dock_pressed = hover;
-            self.dock_dirty = true;
+        if let Some(g) = self.ghost.as_mut().filter(|g| g.dx != dockedit::OWN) {
+            let old = g.rect;
+            g.rect = Rect::new(x - g.dx, y - g.dy, g.surface.w, g.surface.h);
+            let new = g.rect;
+            self.add_damage(old);
+            self.add_damage(new);
         }
+        self.dock_offer(x, y);
     }
 
     fn clear_ghost(&mut self) {
@@ -3647,6 +4261,9 @@ impl Desktop {
     }
 
     fn drop_paths(&mut self, paths: Vec<String>, x: i32, y: i32, from: Option<u32>) {
+        if self.dock_take_paths(&paths, x, y) {
+            return;
+        }
         if let Some(slot) = self.dock_item_at(x, y) {
             match self.slots.get(slot).cloned() {
                 Some(Slot::Bin) => self.bin_paths(&paths),
@@ -3703,16 +4320,15 @@ impl Desktop {
     fn render_dock(&mut self) {
         let m = self.m;
         let pad = m.p(6.0);
-        let gap = m.p(4.0);
         let base = self.dock_size;
         let (sizes, left) = self.dock_layout();
         let now = timer::now();
         let lifts: Vec<i32> = (0..sizes.len()).map(|i| self.bounce_lift(i, now)).collect();
-        let n = self.slots.len() as i32;
         let bin = self.bin_slot();
-        let sep_w = m.p(SEPARATOR);
+        let div = self.divider();
         let tallest = sizes.iter().zip(&lifts).map(|(s, l)| s + l).max().unwrap_or(base).max(if self.dock_bounce.is_some() { base + gfx::round(base as f32 * 0.55) } else { base });
-        let w = sizes.iter().sum::<i32>() + (n - 1) * gap + 2 * pad + sep_w;
+        let (xs, sep_x, w) = self.dock_xs(&sizes);
+        let left = self.dock_left(left, w);
         let panel_h = base + 2 * pad;
         let bottom = self.screen.h - m.p(4.0);
         let panel = Rect::new(left, bottom - panel_h, w, panel_h);
@@ -3721,9 +4337,10 @@ impl Desktop {
         let old = self.dock_area;
         self.dock = panel;
         self.dock_area = area;
-        let mut s = Surface::new(w, area_h, 0);
-        let mut glass = Surface::new(w, panel_h, 0);
-        glass.copy_from(&self.walls.frosted, -panel.x, -panel.y, glass.bounds());
+        let mut s = reuse(&mut self.dock_surface, w, area_h, 0);
+        let mut glass = reuse(&mut self.dock_glass, w, panel_h, 0);
+        let gb = glass.bounds();
+        self.walls.soft.paint(&mut glass, -panel.x, -panel.y, gb, art::FROSTED);
         let dark = theme::get().dark;
         glass.blend_fill(glass.bounds(), if dark { rgba(0, 0, 0, 90) } else { rgba(255, 255, 255, 70) });
         let radius = m.f(18.0);
@@ -3737,34 +4354,42 @@ impl Desktop {
         }
         s.rounded_border(Rect::new(0, py, w, panel_h), radius, 1.0, if dark { rgba(255, 255, 255, 50) } else { rgba(255, 255, 255, 90) });
         let clip = s.bounds();
-        let mut x = pad;
         self.dock_slots.clear();
+        let lx = sep_x as f32;
+        s.line(lx, (py + pad) as f32, lx, (area_h - pad) as f32, m.f(1.0), if dark { rgba(255, 255, 255, 70) } else { rgba(0, 0, 0, 45) });
         for (i, &size) in sizes.iter().enumerate().take(self.slots.len()) {
             let y = area_h - pad - size - lifts[i];
-            if i == bin {
-                let lx = (x - gap / 2 + sep_w / 2) as f32;
-                s.line(lx, (py + pad) as f32, lx, (area_h - pad) as f32, m.f(1.0), if dark { rgba(255, 255, 255, 70) } else { rgba(0, 0, 0, 45) });
-                x += sep_w;
-            }
+            let x = xs[i];
             let at = if i == bin { bin + self.bin_full as usize } else { i };
-            if size == base || self.dock_big.len() != self.icons.len() {
+            let shown = self.dock_shows(i);
+            if shown && (size == base || self.dock_big.len() != self.icons.len()) {
                 s.blit(&self.icons[at], x, y, clip);
-            } else {
-                let icon = art::scale(&self.dock_big[at], size, size);
-                s.blit(&icon, x, y, clip);
+            } else if shown {
+                let k = match self.dock_scaled.iter().position(|(a, z, _)| *a == at && *z == size) {
+                    Some(k) => k,
+                    None => {
+                        if self.dock_scaled.len() >= 64 {
+                            self.dock_scaled.remove(0);
+                        }
+                        self.dock_scaled.push((at, size, art::scale(&self.dock_big[at], size, size)));
+                        self.dock_scaled.len() - 1
+                    }
+                };
+                s.blit(&self.dock_scaled[k].2, x, y, clip);
             }
             if self.dock_pressed == Some(i) {
                 let r = Rect::new(x, y, size, size).grow(-(size as f32 * 0.08) as i32);
                 s.rounded(r, art::squircle_radius(r.w as f32), rgba(0, 0, 0, 70));
             }
-            if self.prefs.indicators && i < bin && self.slot_running(i) {
+            if self.prefs.indicators && i < div && self.slot_running(i) && shown {
                 s.circle(x as f32 + size as f32 / 2.0, (area_h - m.p(3.0)) as f32, m.f(2.0), if dark { rgba(240, 240, 245, 220) } else { rgba(20, 20, 30, 200) });
             }
             self.dock_slots.push(Rect::new(area.x + x, area.y + y, size, size));
-            x += size + gap;
         }
         self.dock_surface = s;
-        if sizes.iter().all(|&z| z == base) {
+        self.dock_glass = glass;
+        self.log_dock_names();
+        if sizes.iter().all(|&z| z == base) && !self.dock_edit_active() {
             let mut at: Vec<i32> = self.dock_slots.iter().map(|r| r.x + r.w / 2).collect();
             at.push(area.y + area_h - pad - base / 2);
             if at != self.dock_logged {
@@ -3794,7 +4419,7 @@ impl Desktop {
         let r = Rect::new(slot.x + slot.w / 2 - w / 2, slot.y.min(self.dock.y) - h - m.p(8.0), w, h);
         let t = theme::get();
         let mut s = Surface::new(w, h, 0);
-        s.rounded(s.bounds(), m.f(6.0), t.tooltip);
+        s.rounded(s.bounds(), m.f(6.0), solid(t.tooltip));
         s.rounded_border(s.bounds(), m.f(6.0), 1.0, t.menu_border);
         let (asc, desc) = font::metrics(Face::Regular, m.font);
         let clip = s.bounds();
@@ -3843,6 +4468,7 @@ impl Desktop {
                 item("Restart…", "", Cmd::Restart, true),
                 item("Shut Down…", "", Cmd::ShutDown, true),
                 sep(),
+                item("Lock Screen", "⌃⌘Q", Cmd::Lock, self.user.is_some()),
                 item(&format!("Log Out {user}…"), "⇧⌘Q", Cmd::LogOut, true),
             ],
         )];
@@ -3854,7 +4480,15 @@ impl Desktop {
         let quit = format!("Quit {app}");
         menus.push((
             app.to_string(),
-            vec![item(&format!("About {app}"), "", Cmd::About, true), sep(), item(&quit, "⌘Q", Cmd::Quit, kind.is_some())],
+            vec![
+                item(&format!("About {app}"), "", Cmd::About, true),
+                sep(),
+                item(&format!("Hide {app}"), "⌘H", Cmd::Hide, focused),
+                item("Hide Others", "⌥⌘H", Cmd::HideOthers, focused && self.windows.iter().any(|w| !w.hidden() && self.owner(w) != self.focused_owner())),
+                item("Show All", "", Cmd::ShowAll, self.windows.iter().any(|w| w.concealed)),
+                sep(),
+                item(&quit, "⌘Q", Cmd::Quit, kind.is_some()),
+            ],
         ));
         if let Some(mut own) = self.client_menus() {
             if own.first().is_some_and(|m| m.0 == app)
@@ -3870,7 +4504,16 @@ impl Desktop {
             }
             menus.extend(own);
         } else {
-        menus.push(("File".to_string(), vec![item("New Terminal Window", "⌘N", Cmd::NewTerminal, self.user.is_some()), item("New Files Window", "", Cmd::File(FileCmd::NewWindow), self.user.is_some()), sep(), item("Close Window", "⌘W", Cmd::Close, focused)]));
+            menus.push((
+                "File".to_string(),
+                vec![
+                    item("New Files Window", "⌘N", Cmd::File(FileCmd::NewWindow), self.user.is_some()),
+                    item("New Folder", "⇧⌘N", Cmd::File(FileCmd::DeskNewFolder), self.desk.is_some()),
+                    item("New Terminal Window", "", Cmd::NewTerminal, self.user.is_some()),
+                    sep(),
+                    item("Close Window", "⌘W", Cmd::Close, focused),
+                ],
+            ));
             let go = |c| Cmd::File(FileCmd::Go(c));
             let on = self.user.is_some();
             menus.push((
@@ -3888,7 +4531,18 @@ impl Desktop {
         }
         let tabbable = false;
         let mergeable = tabbable && self.windows.iter().filter(|w| Some(w.app.kind()) == kind && !w.minimized && self.focused().is_none_or(|f| self.group_index(f).is_none_or(|g| !self.tab_groups[g].contains(&w.id)) || w.id == f)).count() > 1;
-        let mut window = vec![item("Minimize", "⌘M", Cmd::Minimize, focused), item("Zoom", "", Cmd::Zoom, focused), sep()];
+        let tiled = self.focused().and_then(|f| self.index(f)).is_some_and(|i| self.windows[i].restore.is_some());
+        let mut window = vec![
+            item("Minimise", "⌘M", Cmd::Minimize, focused),
+            item("Zoom", "", Cmd::Zoom, focused),
+            item("Fill", "", Cmd::Tile(TILE_FILL), focused),
+            item("Centre", "", Cmd::Tile(TILE_CENTRE), focused),
+            sep(),
+            item("Move to Left Half", "", Cmd::Tile(TILE_LEFT), focused),
+            item("Move to Right Half", "", Cmd::Tile(TILE_RIGHT), focused),
+            item("Return to Previous Size", "", Cmd::Tile(TILE_BACK), tiled),
+            sep(),
+        ];
         window.extend(client_window.unwrap_or_else(|| {
             vec![
                 item("Show Previous Tab", "⌃⇧⇥", Cmd::PrevTab, grouped),
@@ -3916,7 +4570,8 @@ impl Desktop {
         let m = self.m;
         let (w, h) = (self.screen.w, m.menu_h);
         let mut s = Surface::new(w, h, 0);
-        s.copy_from(&self.walls.frosted, 0, 0, s.bounds());
+        let sb = s.bounds();
+        self.walls.soft.paint(&mut s, 0, 0, sb, art::FROSTED);
         let dark = theme::get().dark;
         s.blend_fill(s.bounds(), if dark { rgba(0, 0, 0, 70) } else { rgba(255, 255, 255, 34) });
         s.blend_fill(Rect::new(0, h - 1, w, 1), rgba(0, 0, 0, 40));
@@ -3984,9 +4639,10 @@ impl Desktop {
         }
         let bh = m.p(15.0);
         let bx = Rect::new(inp.x + m.p(6.0), (h - bh) / 2, lw, bh);
-        s.rounded_border(bx, m.f(3.5), m.f(1.2), ink);
+        s.rounded_border(bx, m.radius(3.5), m.stroke(1.0), ink);
         let (sa, sd) = font::metrics(Face::Bold, m.small);
-        font::draw(&mut s, (bx.x + m.p(4.0)) as f32, bx.y + (bx.h + sa - sd) / 2, Face::Bold, m.small, label, ink, clip);
+        let lt = font::measure(Face::Bold, m.small, label);
+        font::draw(&mut s, (bx.x + (bx.w - lt) / 2) as f32, bx.y + (bx.h + sa - sd) / 2, Face::Bold, m.small, label, ink, clip);
         let (bars, _) = self.wifi_level;
         art::wifi(&mut s, (wf.x + wf.w / 2) as f32, (h as f32) * 0.5 + m.f(6.0), m.f(13.0), bars, ink, with_alpha(ink, 90));
         if let Some(on) = self.bt_level {
@@ -3996,16 +4652,15 @@ impl Desktop {
         let waves = if sound.volume <= 0.0 { 0 } else { 1 + (sound.volume * 2.99) as u32 };
         art::speaker(&mut s, (vol.x + vol.w / 2) as f32, h as f32 / 2.0, m.f(17.0), waves, sound.muted, ink, with_alpha(ink, 90));
         self.sound_shown = (sound.volume, sound.muted);
-        let (cx, cy, r) = ((sp.x + sp.w / 2) as f32 - m.f(1.5), h as f32 / 2.0 - m.f(1.5), m.f(5.0));
-        s.rounded_border(Rect::new((cx - r) as i32, (cy - r) as i32, (2.0 * r) as i32, (2.0 * r) as i32), r, m.f(1.6), ink);
-        s.line(cx + r * 0.75, cy + r * 0.75, cx + r * 1.7, cy + r * 1.7, m.f(1.8), ink);
-        let (cx, cy) = ((cc.x + cc.w / 2) as f32, h as f32 / 2.0);
-        let (pw, ph) = (m.f(15.0), m.f(5.5));
-        for (dy, left) in [(-m.f(3.6), true), (m.f(3.6), false)] {
-            let pill = Rect::new((cx - pw / 2.0) as i32, (cy + dy - ph / 2.0) as i32, pw as i32, ph as i32);
-            s.rounded_border(pill, ph / 2.0, m.f(1.2), ink);
-            let kx = if left { pill.x as f32 + ph / 2.0 } else { pill.right() as f32 - ph / 2.0 };
-            s.circle(kx, pill.y as f32 + ph / 2.0, ph * 0.3, ink);
+        ui::search_glass(&mut s, (sp.x + sp.w / 2) as f32 - m.f(1.5), h as f32 / 2.0 - m.f(1.5), m.f(5.0), m.f(1.6), ink);
+        let (pw, ph, gap) = (m.p(15.0), m.p(5.5), m.p(1.7));
+        let px = cc.x + (cc.w - pw) / 2;
+        let top = (h - 2 * ph - gap) / 2;
+        for (y, left) in [(top, true), (top + ph + gap, false)] {
+            let pill = Rect::new(px, y, pw, ph);
+            s.rounded_border(pill, ph as f32 / 2.0, m.stroke(1.2), ink);
+            let kx = if left { pill.x as f32 + ph as f32 / 2.0 } else { pill.right() as f32 - ph as f32 / 2.0 };
+            s.circle(kx, pill.y as f32 + ph as f32 / 2.0, ph as f32 * 0.3, ink);
         }
         self.wifi_icon = Rect::new(wf.x, 0, wf.w, h);
         if self.status_rects[2] != Rect::new(cc.x, 0, cc.w, h) {
@@ -4050,7 +4705,22 @@ impl Desktop {
         self.menubar_dirty = true;
     }
 
+    fn dock_popup(&mut self, i: usize, items: Vec<Item>) {
+        self.open_popup(items, self.mx as i32, self.my as i32);
+        let (m, sw, top) = (self.m, self.screen.w, self.dock.y);
+        let Some(slot) = self.dock_slots.get(i).copied() else { return };
+        let gap = m.p(6.0);
+        if let Some(menu) = &mut self.menu {
+            let r = menu.rect;
+            let x = (slot.x + slot.w / 2 - r.w / 2).clamp(gap, (sw - r.w - gap).max(gap));
+            menu.rect = Rect::new(x, (slot.y.min(top) - r.h - gap).max(m.menu_h), r.w, r.h);
+        }
+        self.redraw_menu();
+    }
+
     fn open_popup(&mut self, items: Vec<Item>, x: i32, y: i32) {
+        self.dock_hover = None;
+        self.update_tooltip();
         let m = self.m;
         let row_h = m.p(22.0);
         let sep_h = m.p(11.0);
@@ -4135,7 +4805,7 @@ impl Desktop {
         let s = &mut menu.surface;
         s.px.fill(0);
         let b = s.bounds();
-        s.rounded(b, m.f(7.0), t.menu);
+        s.rounded(b, m.f(7.0), solid(t.menu));
         s.rounded_border(b, m.f(7.0), 1.0, t.menu_border);
         if t.dark {
             s.rounded_border(b.grow(-1), m.f(6.0), 1.0, rgba(255, 255, 255, 24));
@@ -4150,7 +4820,7 @@ impl Desktop {
             if it.cmd == Cmd::Volume {
                 let sound = crate::sound::settings();
                 let (ba, bd) = font::metrics(Face::Bold, m.font);
-                font::draw(s, (r.x + m.p(10.0)) as f32, r.y + m.p(4.0) + (m.p(18.0) + ba - bd) / 2, Face::Bold, m.font, &it.label, t.text, clip);
+                font::draw(s, (r.x + m.p(18.0)) as f32, r.y + m.p(4.0) + (m.p(18.0) + ba - bd) / 2, Face::Bold, m.font, &it.label, t.text, clip);
                 let track = Self::volume_track(&m, *r);
                 let cy = (track.y + track.h / 2) as f32;
                 art::speaker(s, (r.x + m.p(17.0)) as f32, cy, m.f(13.0), 0, false, t.dim, 0);
@@ -4170,6 +4840,10 @@ impl Desktop {
                 t.faint
             };
             let base = r.y + (r.h + asc - desc) / 2;
+            if menu.index == STATUS + 3 && it.cmd == Cmd::Nothing && it.label == "Output" {
+                font::draw(s, (r.x + m.p(18.0)) as f32, base, Face::Bold, m.font, &it.label, t.dim, clip);
+                continue;
+            }
             if it.check {
                 font::draw(s, (r.x + m.p(5.0)) as f32, base, Face::Regular, m.font, "✓", color, clip);
             }
@@ -4229,7 +4903,8 @@ impl Desktop {
                     v.push(it);
                 }
                 if outputs.is_empty() {
-                    v.push(item("No output devices", "", Cmd::Nothing, false));
+                    v.push(item("No sound output", "", Cmd::Nothing, false));
+                    v.push(item("Plug in USB speakers or a headset", "", Cmd::Nothing, false));
                 }
                 v.push(sep());
                 let mut mute = item("Mute", "", Cmd::Mute, true);
@@ -4300,7 +4975,7 @@ impl Desktop {
                 }
                 y = rows.iter().map(|r| r.bottom()).max().unwrap_or(0) + pad;
             }
-            let x = (anchor.right() - w).min(self.screen.w - w - m.p(4.0)).max(0);
+            let x = (self.screen.w - w - m.p(8.0)).max(0);
             let rect = Rect::new(x, m.menu_h + m.p(2.0), w, y);
             let blur = m.p(9.0);
             if let Some(old) = self.menu.take() {
@@ -4331,7 +5006,39 @@ impl Desktop {
     }
 
     fn pad_damage(&mut self) {
-        self.add_damage(Rect::new(0, 0, self.screen.w, self.screen.h));
+        let (r, fade) = match self.pad.as_mut().map(|lp| (lp.take_damage(), lp.take_fade())) {
+            Some((None, false)) => return,
+            Some((r, fade)) => (r, fade),
+            None => (Some(Rect::new(0, 0, self.screen.w, self.screen.h)), false),
+        };
+        if fade {
+            self.pad_fade();
+        }
+        if let Some(r) = r {
+            self.pad_area(r);
+        }
+    }
+
+    fn pad_fade(&mut self) {
+        if self.pad_plane().is_some() {
+            self.planes_dirty = true;
+        } else {
+            self.add_damage(Rect::new(0, 0, self.screen.w, self.screen.h));
+        }
+    }
+
+    fn pad_area(&mut self, r: Rect) {
+        let Some(split) = self.pad_plane().and_then(|lp| lp.split()) else {
+            self.add_damage(r);
+            return;
+        };
+        if split && self.floated(Layer::Pad) {
+            self.layer_damage(Layer::Pad, r);
+        } else if !split && self.floated(Layer::PadBack) {
+            self.layer_damage(Layer::PadBack, r);
+        } else {
+            self.planes_dirty = true;
+        }
     }
 
     fn toggle_launchpad(&mut self) {
@@ -4344,21 +5051,140 @@ impl Desktop {
         }
         self.close_menu();
         self.close_spotlight();
+        let asked = timer::now();
         let m = self.m;
         let home = self.user.map(|u| u.home);
-        self.pad = Some(launchpad::Launchpad::new(&m, self.screen.w, self.screen.h, &self.walls.frosted, home));
+        let (icon, _) = self.prepare_pad();
+        self.tick_shelf();
+        if !shelf::watched() {
+            shelf::recheck();
+        }
+        let back = self.pad_backdrop();
+        let stock = shelf::ready(icon, home);
+        let serial = stock.as_ref().map_or(0, |s| s.serial);
+        let (level, kept) = match self.pad_out.take() {
+            Some(lp) => (lp.level(), Some(lp)),
+            None => (0.0, self.pad_kept.take()),
+        };
+        let desk = self.back.take();
+        let mut lp = match kept {
+            Some(k) if k.fits(&m, serial, self.screen.w, self.screen.h) => k,
+            _ => launchpad::Launchpad::new(&m, back.clone(), stock.as_deref()),
+        };
+        lp.whole = self.gpu && self.screen.area() >= WHOLE_AREA;
+        lp.open(&m, back, level, desk.as_deref().filter(|_| !self.gpu && level <= 0.0 && !matches!(self.drag, Some(Drag::Move { .. }))));
+        self.back = desk;
+        if !lp.stocked() {
+            crate::println!("launchpad: waiting for the apps to be prepared");
+        }
+        self.pad = Some(lp);
         self.pad_damage();
         self.menubar_dirty = true;
         crate::println!("desktop: Launchpad opened");
-        self.refresh_pinned();
+        self.pad_asked = Some((asked, timer::now() - asked));
+    }
+
+    fn prepare_pad(&mut self) -> (i32, i32) {
+        let (icon, mini) = launchpad::sizes(&self.m);
+        if matches!(self.mode, Mode::Desktop) && self.kiosk.is_none() {
+            shelf::prepare(icon, mini, self.user.map(|u| u.home));
+        }
+        (icon, mini)
+    }
+
+    fn pad_backdrop(&mut self) -> alloc::sync::Arc<Surface> {
+        if let Some(b) = self.pad_back.as_ref().filter(|b| b.w == self.screen.w && b.h == self.screen.h) {
+            return b.clone();
+        }
+        let b = alloc::sync::Arc::new(launchpad::backdrop(&self.walls.soft, self.screen.w, self.screen.h));
+        self.pad_back = Some(b.clone());
+        if self.kiosk.is_none() {
+            shelf::recipe(self.m, b.clone());
+        }
+        b
+    }
+
+    fn tick_shelf(&mut self) {
+        let serial = shelf::serial();
+        if serial != self.pad_serial {
+            self.pad_serial = serial;
+            if matches!(self.mode, Mode::Desktop) && self.user.is_some() {
+                self.refresh_pinned();
+            }
+        }
+        let stale = |lp: &Option<launchpad::Launchpad>| lp.as_ref().is_some_and(|lp| lp.serial() != serial);
+        if serial != 0 && (stale(&self.pad_kept) || (self.pad_kept.is_none() && self.pad.is_none() && self.pad_out.is_none()))
+            && let Some(mut lp) = shelf::take_spare(serial)
+        {
+            if self.gpu {
+                lp.shed();
+            }
+            self.pad_kept = Some(lp);
+        }
+        if !stale(&self.pad) && !stale(&self.pad_kept) {
+            return;
+        }
+        let m = self.m;
+        let Some(stock) = shelf::ready(launchpad::sizes(&m).0, self.user.map(|u| u.home)) else { return };
+        if stale(&self.pad) && self.pad.as_mut().is_some_and(|lp| lp.restock(&m, &stock)) {
+            self.pad_damage();
+        }
+        if let Some(k) = self.pad_kept.as_mut().filter(|k| k.serial() != stock.serial) {
+            k.restock(&m, &stock);
+        }
+    }
+
+    fn tick_pad_out(&mut self, now: u64) {
+        let Some(lp) = &mut self.pad_out else { return };
+        lp.tick(now);
+        let full = Rect::new(0, 0, self.screen.w, self.screen.h);
+        if lp.gone() {
+            let m = self.m;
+            lp.reset(&m);
+            if self.gpu {
+                lp.shed();
+            }
+            self.pad_kept = self.pad_out.take();
+            self.pad_planes_off = false;
+            if self.pad_in_base {
+                self.add_damage(full);
+            } else {
+                self.planes_dirty = true;
+            }
+        } else if lp.whole {
+            let r = lp.take_damage();
+            lp.take_fade();
+            self.pad_fade();
+            if let Some(r) = r {
+                self.pad_area(r);
+            }
+        } else {
+            self.pad_area(full);
+        }
     }
 
     fn close_launchpad(&mut self) {
-        if self.pad.take().is_some() {
+        let asked = timer::now();
+        if let Some(mut lp) = self.pad.take() {
+            if self.pad_out.is_none() && !self.gpu {
+                let mut desk = reuse(&mut self.pad_desk, self.screen.w, self.screen.h, 0);
+                let bands = bands(&[self.screen], crate::pool::online());
+                {
+                    let me = Shared(self as *const Desktop);
+                    let out = Shared(&mut desk as *mut Surface as *const Surface);
+                    crate::pool::parallel(bands.len(), &|i| unsafe { (*me.get()).compose(&mut *(out.get() as *mut Surface), bands[i], &planes::OVERLAYS) });
+                }
+                lp.hide(Some(&mut desk));
+                self.pad_desk = desk;
+            } else {
+                lp.hide(None);
+            }
+            self.pad_out = Some(lp);
             self.clear_ghost();
             self.pad_damage();
             self.menubar_dirty = true;
             crate::println!("desktop: Launchpad closed");
+            self.pad_asked = Some((asked, timer::now() - asked));
         }
     }
 
@@ -4376,14 +5202,18 @@ impl Desktop {
             launchpad::Action::Close => self.close_launchpad(),
             launchpad::Action::Open(l) => {
                 self.close_launchpad();
-                match l {
-                    launchpad::Launch::Builtin(k) => self.open_app(k),
-                    launchpad::Launch::App { path, window: true } => self.open_path(&path),
-                    launchpad::Launch::App { path, window: false } => {
-                        crate::println!("desktop: opening {path} in a terminal");
-                        self.open_terminal(Some(&path));
-                    }
-                }
+                self.launch_from_pad(l);
+            }
+        }
+    }
+
+    fn launch_from_pad(&mut self, l: launchpad::Launch) {
+        match l {
+            launchpad::Launch::Builtin(k) => self.open_app(k),
+            launchpad::Launch::App { path, window: true } => self.open_path(&path),
+            launchpad::Launch::App { path, window: false } => {
+                crate::println!("desktop: opening {path} in a terminal");
+                self.open_terminal(Some(&path));
             }
         }
     }
@@ -4450,7 +5280,7 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32) {
     let s = &mut menu.surface;
     s.px.fill(0);
     let b = s.bounds();
-    let panel = if t.dark { rgba(38, 38, 40, 246) } else { rgba(232, 232, 235, 246) };
+    let panel = if t.dark { rgb(38, 38, 40) } else { rgb(232, 232, 235) };
     s.rounded(b, m.f(16.0), panel);
     s.rounded_border(b, m.f(16.0), 1.0, t.menu_border);
     if t.dark {
@@ -4502,6 +5332,22 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32) {
     }
 }
 
+pub(super) fn solid(c: u32) -> u32 {
+    let a = c >> 24;
+    if a == 0 {
+        return c;
+    }
+    let f = |shift: u32| ((((c >> shift) & 0xFF) * 255 + a / 2) / a).min(255) as u8;
+    rgb(f(16), f(8), f(0))
+}
+
+fn draw_tile_preview(s: &mut Surface, m: &M, t: Rect, clip: Rect) {
+    let rad = m.f(10.0);
+    s.rounded_in(t, rad, rgba(255, 255, 255, 60), clip);
+    s.rounded_border_in(t, rad, 1.0, rgba(0, 0, 0, 70), clip);
+    s.rounded_border_in(t.grow(-1), rad - 1.0, 1.0, rgba(255, 255, 255, 150), clip);
+}
+
 fn cursor_of(c: &art::Cursors, kind: CursorKind) -> &art::Cursor {
     match kind {
         CursorKind::Arrow => &c.arrow,
@@ -4509,6 +5355,7 @@ fn cursor_of(c: &art::Cursors, kind: CursorKind) -> &art::Cursor {
         CursorKind::Ns => &c.ns,
         CursorKind::Nwse => &c.nwse,
         CursorKind::Nesw => &c.nesw,
+        CursorKind::Cross => &c.arrow,
     }
 }
 
@@ -4526,7 +5373,7 @@ fn render_alert(a: &mut Alert, m: &M) {
     let s = &mut a.surface;
     s.px.fill(0);
     let b = s.bounds();
-    s.rounded(b, m.f(12.0), t.alert);
+    s.rounded(b, m.f(12.0), solid(t.alert));
     s.rounded_border(b, m.f(12.0), 1.0, t.menu_border);
     let clip = s.bounds();
     let pad = m.p(16.0);
@@ -4587,6 +5434,18 @@ fn login_layout(m: &M, screen: Rect, accounts: usize) -> LoginLayout {
     LoginLayout { date: h * 12 / 100, time: h * 12 / 100 + m.p(92.0), avatars, name, field, message: field.bottom() + m.p(22.0), power }
 }
 
+fn password_dots(field: &str) -> String {
+    field.chars().map(|_| '•').take(40).collect()
+}
+
+fn login_caret(m: &M, f: Rect, field: &str) -> Rect {
+    let (asc, desc) = font::metrics(Face::Regular, m.font);
+    let base = f.y + (f.h + asc - desc) / 2;
+    let typed = if field.is_empty() { 0 } else { font::measure(Face::Bold, m.font, &password_dots(field)) + m.p(2.0) };
+    let x = (f.x + m.p(12.0) + typed).min(f.right() - m.p(28.0));
+    Rect::new(x, base - asc - m.p(1.0), m.p(1.5).max(1), asc + desc.max(0) + m.p(2.0))
+}
+
 fn draw_login(s: &mut Surface, m: &M, l: &Login, clip: Rect, now: u64) {
     let screen = s.bounds();
     let lay = login_layout(m, screen, l.accounts.len());
@@ -4631,7 +5490,7 @@ fn draw_login(s: &mut Surface, m: &M, l: &Login, clip: Rect, now: u64) {
             let text = if l.wait_until != 0 { "Please wait" } else { "Enter Password" };
             draw_centered(s, f.x + f.w / 2, base, Face::Regular, m.font, text, rgba(255, 255, 255, 150), fclip);
         } else {
-            let dots: String = l.field.chars().map(|_| '•').take(40).collect();
+            let dots = password_dots(&l.field);
             font::draw(s, (f.x + m.p(12.0)) as f32, base, Face::Bold, m.font, &dots, WHITE, fclip);
             let ar = f.h as f32 / 2.0 - m.f(4.0);
             let (acx, acy) = ((f.right() - m.p(4.0)) as f32 - ar, (f.y + f.h / 2) as f32);
@@ -4640,6 +5499,9 @@ fn draw_login(s: &mut Surface, m: &M, l: &Login, clip: Rect, now: u64) {
             s.line_in(acx - k, acy, acx + k, acy, m.f(1.6), WHITE, clip);
             s.line_in(acx + k, acy, acx + k * 0.1, acy - k * 0.85, m.f(1.6), WHITE, clip);
             s.line_in(acx + k, acy, acx + k * 0.1, acy + k * 0.85, m.f(1.6), WHITE, clip);
+        }
+        if l.caret_on {
+            s.fill(login_caret(m, f, &l.field).intersect(&fclip), WHITE);
         }
         if let Some(msg) = &l.message {
             draw_centered(s, f.x + f.w / 2, lay.message, Face::Regular, m.small, msg, WHITE, clip);
@@ -4746,6 +5608,14 @@ pub fn chrome(s: &mut Surface, m: &M, title: &str, active: bool, hover: bool, pr
     }
 }
 
+pub(super) fn reuse(old: &mut Surface, w: i32, h: i32, color: u32) -> Surface {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut px = core::mem::take(&mut old.px);
+    px.clear();
+    px.resize((w * h) as usize, color);
+    Surface { w, h, px }
+}
+
 fn draw_window(w: &mut Window, m: &M, active: bool, tab_bar: Option<(Rect, usize)>) {
     let s = &mut w.surface;
     let hover = w.hover;
@@ -4753,6 +5623,10 @@ fn draw_window(w: &mut Window, m: &M, active: bool, tab_bar: Option<(Rect, usize
     let pal = theme::get();
     let bar = if active { pal.title } else { pal.title_off };
     match &mut w.app {
+        App::Client(c) if c.bare => {
+            c.draw(s, m);
+            return;
+        }
         App::Client(c) => {
             c.draw(s, m);
             let title = if c.titled() { c.title.clone() } else { String::new() };
@@ -4769,6 +5643,14 @@ fn draw_window(w: &mut Window, m: &M, active: bool, tab_bar: Option<(Rect, usize
     }
 }
 
+fn shadow(m: &M, active: bool) -> Shadow {
+    if active {
+        Shadow::new(m.radius, &[(m.p(20.0), 105, m.p(14.0)), (m.p(3.0), 80, m.p(1.0))])
+    } else {
+        Shadow::new(m.radius, &[(m.p(12.0), 62, m.p(7.0)), (m.p(2.0), 55, m.p(1.0))])
+    }
+}
+
 fn dock_icon_size(m: &M, p: &prefs::Prefs) -> i32 {
     (m.icon as f32 * (0.6 + 0.8 * p.dock_size)) as i32
 }
@@ -4777,16 +5659,33 @@ fn magnified_size(m: &M, p: &prefs::Prefs, base: i32) -> i32 {
     ((base as f32 * (1.2 + 0.9 * p.magnify_size)).min(m.f(140.0)) as i32).max(base)
 }
 
+fn slot_icon(s: &Slot, size: i32) -> Option<Surface> {
+    match s {
+        Slot::Kind(Kind::Launchpad) => Some(art::launchpad_icon(size)),
+        Slot::Kind(Kind::Disks) => Some(art::disks_icon(size)),
+        Slot::Kind(_) => Some(art::settings_icon(size)),
+        Slot::App { path, title } => Some(art::app_icon_for(size, path, title)),
+        Slot::Doc { name, folder: true, .. } => Some(desk_icon(files::EntryKind::Folder, name, size)),
+        Slot::Doc { name, .. } => Some(desk_icon(files::kind_of(name), name, size)),
+        Slot::Bin => None,
+    }
+}
+
 fn dock_icons(slots: &[Slot], size: i32) -> Vec<Surface> {
+    slots.iter().filter_map(|s| slot_icon(s, size)).chain([art::bin_icon(size, false), art::bin_icon(size, true)]).collect()
+}
+
+fn kept_icons(old: &[Slot], icons: Vec<Surface>, slots: &[Slot], size: i32) -> Vec<Surface> {
+    let drawn: Vec<&Slot> = old.iter().filter(|s| !matches!(s, Slot::Bin)).collect();
+    if icons.len() != drawn.len() + 2 {
+        return dock_icons(slots, size);
+    }
+    let mut icons: Vec<Option<Surface>> = icons.into_iter().map(Some).collect();
+    let bins: Vec<Surface> = icons.split_off(drawn.len()).into_iter().flatten().collect();
     slots
         .iter()
-        .filter_map(|s| match s {
-            Slot::Kind(Kind::Launchpad) => Some(art::launchpad_icon(size)),
-            Slot::Kind(_) => Some(art::settings_icon(size)),
-            Slot::App { path, title } => Some(art::app_icon_for(size, path, title)),
-            Slot::Bin => None,
-        })
-        .chain([art::bin_icon(size, false), art::bin_icon(size, true)])
+        .filter_map(|s| drawn.iter().position(|o| *o == s).and_then(|i| icons[i].take()).or_else(|| slot_icon(s, size)))
+        .chain(bins)
         .collect()
 }
 

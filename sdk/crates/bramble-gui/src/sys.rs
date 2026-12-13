@@ -1,28 +1,97 @@
 use core::ffi::CStr;
 
+// Linux syscall numbers; the arm64 table and the x86_64 table (the values
+// the kernel's linux_abi layer expects from Intel user space).
+#[cfg(target_arch = "aarch64")]
 pub const SYS_READ: u64 = 63;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_WRITE: u64 = 64;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_OPENAT: u64 = 56;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_CLOSE: u64 = 57;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_LSEEK: u64 = 62;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PREAD64: u64 = 67;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PWRITE64: u64 = 68;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETDENTS64: u64 = 61;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FSTAT: u64 = 80;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_NEWFSTATAT: u64 = 79;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FTRUNCATE: u64 = 46;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FSYNC: u64 = 82;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MKDIRAT: u64 = 34;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_UNLINKAT: u64 = 35;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_RENAMEAT: u64 = 38;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_NANOSLEEP: u64 = 101;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_CLOCK_GETTIME: u64 = 113;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PPOLL: u64 = 73;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_IOCTL: u64 = 29;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_EXIT: u64 = 93;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETCWD: u64 = 17;
-pub const SYS_BRAMBLE_RUN: u64 = 1024;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FACCESSAT: u64 = 48;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_READ: u64 = 0;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_WRITE: u64 = 1;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_OPENAT: u64 = 257;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CLOSE: u64 = 3;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_LSEEK: u64 = 8;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PREAD64: u64 = 17;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PWRITE64: u64 = 18;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS64: u64 = 217;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FSTAT: u64 = 5;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NEWFSTATAT: u64 = 262;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FTRUNCATE: u64 = 77;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FSYNC: u64 = 74;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MKDIRAT: u64 = 258;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_UNLINKAT: u64 = 263;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RENAMEAT: u64 = 264;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NANOSLEEP: u64 = 35;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PPOLL: u64 = 271;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_IOCTL: u64 = 16;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EXIT: u64 = 60;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETCWD: u64 = 79;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FACCESSAT: u64 = 269;
+// Private to Bramble, and deliberately the same number on both arches.
+pub const SYS_BRAMBLE_RUN: u64 = 1024;
 
 pub const AT_FDCWD: i64 = -100;
 pub const AT_REMOVEDIR: u64 = 0x200;
@@ -33,7 +102,10 @@ pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0o100;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
+#[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: u64 = 0o40000;
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECTORY: u64 = 0x10000;
 
 pub const SEEK_SET: i64 = 0;
 pub const SEEK_CUR: i64 = 1;
@@ -84,6 +156,10 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+/// One raw syscall, four arguments. On arm64 the number goes in x8, the
+/// arguments in x0-x3, result in x0; on x86_64 the number goes in rax, the
+/// arguments in rdi, rsi, rdx, r10, result in rax (rcx/r11 clobbered).
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let r: i64;
@@ -101,6 +177,28 @@ pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     r
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => r,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack)
+        )
+    };
+    r
+}
+
+/// One raw syscall, six arguments (same convention as `syscall`).
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn syscall6(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let r: i64;
@@ -114,6 +212,28 @@ pub fn syscall6(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) ->
             in("x4") a4,
             in("x5") a5,
             in("x8") n,
+            options(nostack)
+        )
+    };
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn syscall6(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => r,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            in("r9") a5,
+            out("rcx") _,
+            out("r11") _,
             options(nostack)
         )
     };

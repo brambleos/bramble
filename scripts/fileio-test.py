@@ -41,20 +41,20 @@ def image(path, fs, label):
     os.rename(stem + ".cdr", path)
 
 
-def sd_card(path):
+def sd_card(path, sectors=SECTORS):
     part = path + ".part"
     with open(part, "wb") as f:
-        f.truncate(SECTORS * 512)
-    subprocess.run(["newfs_msdos", "-F", "32", "-v", "BOOTFS", "-S", "512", "-s", str(SECTORS), part], check=True, capture_output=True)
+        f.truncate(sectors * 512)
+    subprocess.run(["newfs_msdos", "-F", "32", "-v", "BOOTFS", "-S", "512", "-s", str(sectors), part], check=True, capture_output=True)
     mbr = bytearray(512)
-    mbr[446:462] = bytes([0, 0, 0, 0, 0x0C, 0, 0, 0]) + struct.pack("<II", START, SECTORS)
+    mbr[446:462] = bytes([0, 0, 0, 0, 0x0C, 0, 0, 0]) + struct.pack("<II", START, sectors)
     mbr[510:512] = b"\x55\xaa"
     with open(path, "wb") as f:
         f.write(mbr)
         f.write(bytes((START - 1) * 512))
         with open(part, "rb") as p:
             f.write(p.read())
-        f.truncate(256 << 20)
+        f.truncate(max(256 << 20, 1 << ((START + sectors) * 512 - 1).bit_length()))
     os.remove(part)
 
 

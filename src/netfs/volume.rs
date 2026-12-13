@@ -5,22 +5,24 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use super::Shared;
 use super::backend::{Attr, Backend, join, under};
+use super::calls::{self, Key, Out};
+use super::engine::{Engine, Flip, Op, Reply};
 use super::link::Fail;
-use super::{Shared, TcpLink};
 use crate::fs::{FileSystem, Ino, Meta, Posix, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::vfs::Error;
-use crate::{net, println, timer};
+use crate::{net, println, smp, timer};
 
 const ROOT: Ino = 1;
-const ATTR_TTL_US: u64 = 3_000_000;
-const DIR_TTL_US: u64 = 3_000_000;
+const ATTR_TTL_US: u64 = 5_000_000;
+const DIR_TTL_US: u64 = 5_000_000;
 const USAGE_TTL_US: u64 = 30_000_000;
-const BLOCKS: usize = 4;
+const BLOCKS: usize = 8;
 const KEEPALIVE_US: u64 = 60_000_000;
-const RETRY_FIRST_US: u64 = 1_000_000;
-const RETRY_MAX_US: u64 = 15_000_000;
-const PENDING_US: u64 = 5_000_000;
+const UPKEEP_US: u64 = 2_000_000;
+const STUCK_US: u64 = 1_000_000;
+const READ_JOB: usize = 4 << 20;
 
 struct Block {
     ino: Ino,
@@ -29,13 +31,8 @@ struct Block {
     stamp: (u64, u64, u32),
 }
 
-enum Link {
-    Up,
-    Down { next: u64, gap: u64, pending: Option<(net::Tcp, u64)> },
-}
-
 pub struct Volume {
-    b: Box<dyn Backend>,
+    e: Engine,
     pub shared: Arc<Shared>,
     kind: &'static str,
     label: String,
@@ -46,11 +43,13 @@ pub struct Volume {
     dirs: BTreeMap<Ino, (Vec<(String, Ino)>, u64)>,
     blocks: VecDeque<Block>,
     usage: Option<((u64, u64), u64)>,
-    link: Link,
+    upkeep: Option<u64>,
     last_io: u64,
+    last_upkeep: u64,
     owner: (u32, u32),
     modes: (u32, u32),
     read_only: bool,
+    stuck: bool,
 }
 
 pub fn error(e: &Fail) -> Error {
@@ -90,10 +89,26 @@ pub fn error(e: &Fail) -> Error {
     }
 }
 
+
+fn filled(op: Op, body: &[u8]) -> Op {
+    match op {
+        Op::Write(path, offset, mut data) if !body.is_empty() => {
+            data.extend_from_slice(body);
+            Op::Write(path, offset, data)
+        }
+        op => op,
+    }
+}
+
+fn odd() -> Error {
+    Error::Io
+}
+
 impl Volume {
     pub fn new(b: Box<dyn Backend>, shared: Arc<Shared>, kind: &'static str, label: &str, owner: (u32, u32), modes: (u32, u32), read_only: bool) -> Self {
+        let now = timer::now();
         let mut v = Volume {
-            b,
+            e: Engine::new(b, &shared.url),
             shared,
             kind,
             label: label.to_string(),
@@ -104,11 +119,13 @@ impl Volume {
             dirs: BTreeMap::new(),
             blocks: VecDeque::new(),
             usage: None,
-            link: Link::Up,
-            last_io: timer::now(),
+            upkeep: None,
+            last_io: now,
+            last_upkeep: now,
             owner,
             modes,
             read_only,
+            stuck: false,
         };
         v.paths.insert(ROOT, String::new());
         v.inos.insert(String::new(), ROOT);
@@ -117,9 +134,10 @@ impl Volume {
     }
 
     fn note(&self) {
-        let up = matches!(self.link, Link::Up);
-        self.shared.online.store(up, Ordering::Release);
-        *self.shared.detail.lock() = self.b.describe();
+        self.shared.online.store(self.e.up(), Ordering::Release);
+        if let Some(d) = self.e.describe() {
+            *self.shared.detail.lock() = d;
+        }
     }
 
     fn path(&self, ino: Ino) -> Result<String, Error> {
@@ -167,104 +185,145 @@ impl Volume {
         }
     }
 
-    fn go_down(&mut self, why: &Fail) {
-        if matches!(self.link, Link::Up) {
-            println!("netfs: {}: server connection interrupted ({}); retrying", self.shared.url, why.text());
-            self.b.drop_link();
-            self.link = Link::Down { next: timer::now() + timer::us_to_ticks(RETRY_FIRST_US), gap: RETRY_FIRST_US, pending: None };
-            self.dirs.clear();
-            self.blocks.clear();
-            self.note();
-            crate::vfs::changed();
+    fn flipped(&mut self, flip: Flip) {
+        match flip {
+            Flip::Same => return,
+            Flip::Down => {
+                self.dirs.clear();
+                self.blocks.clear();
+            }
+            Flip::Back => {
+                self.attrs.clear();
+                self.dirs.clear();
+                self.blocks.clear();
+                self.usage = None;
+                self.last_io = timer::now();
+                if let Some(d) = self.e.describe() {
+                    println!("netfs: {}: reconnected ({d})", self.shared.url);
+                }
+            }
         }
-    }
-
-    fn came_back(&mut self) {
-        self.link = Link::Up;
-        self.attrs.clear();
-        self.dirs.clear();
-        self.blocks.clear();
-        self.usage = None;
-        self.last_io = timer::now();
-        println!("netfs: {}: reconnected ({})", self.shared.url, self.b.describe());
         self.note();
         crate::vfs::changed();
     }
 
-    fn redial(&mut self) -> bool {
-        let (ip, port) = self.b.endpoint();
-        let mut w = super::quiet_until(timer::deadline_us(super::CONNECT_US));
-        let ok = match super::dial(ip, port, false, &mut w) {
-            Ok(link) => self.b.reconnect(link, &mut w).is_ok(),
-            Err(_) => false,
-        };
-        if ok {
-            self.came_back();
+    fn pump(&mut self) {
+        let gone = calls::dropped(self.shared.block);
+        if !gone.is_empty() {
+            self.e.forget(&gone);
         }
-        ok
+        while let Some((id, answer, flip)) = self.e.step() {
+            if answer.is_ok() || flip != Flip::Same {
+                self.stuck = false;
+            }
+            self.flipped(flip);
+            if self.upkeep == Some(id) {
+                self.upkeep = None;
+            } else {
+                self.last_io = timer::now();
+                self.e.keep(id, answer);
+            }
+        }
     }
 
-    fn run<R>(&mut self, mut f: impl FnMut(&mut dyn Backend, super::link::Wait) -> Result<R, Fail>) -> Result<R, Error> {
-        if let Link::Down { next, .. } = &self.link
-            && (timer::now() < *next || !self.redial())
-        {
-            self.backoff();
+    fn net(&mut self, op: Op) -> Result<Reply, Error> {
+        self.send(op, &[])
+    }
+
+    fn send(&mut self, op: Op, body: &[u8]) -> Result<Reply, Error> {
+        self.pump();
+        if self.e.waiting_on_link() {
             return Err(Error::Io);
         }
-        let mut w = super::quiet;
-        let r = f(&mut *self.b, &mut w);
-        self.last_io = timer::now();
-        match r {
-            Ok(v) => Ok(v),
-            Err(e) if e.dropped() => {
-                self.b.drop_link();
-                println!("netfs: {}: {}; reconnecting", self.shared.url, e.text());
-                if self.redial() {
-                    let mut w = super::quiet;
-                    match f(&mut *self.b, &mut w) {
-                        Ok(v) => return Ok(v),
-                        Err(e) if !e.dropped() => return Err(error(&e)),
-                        Err(e) => self.go_down(&e),
-                    }
-                } else {
-                    self.go_down(&e);
-                }
-                Err(Error::Io)
+        let mount = self.shared.block;
+        let Some(who) = calls::caller() else { return self.net_now(filled(op, body)) };
+        if let Some(id) = calls::pending(who, mount, &op, body.len()) {
+            if let Some(a) = self.e.take(id) {
+                calls::got(who, id);
+                return a;
             }
-            Err(e) => Err(error(&e)),
+            if self.e.known(id) {
+                calls::block();
+                return Err(Error::Busy);
+            }
+            calls::got(who, id);
+        }
+        let id = self.e.submit(filled(op.clone(), body), false);
+        self.pump();
+        if let Some(a) = self.e.take(id) {
+            return a;
+        }
+        calls::wait_for(who, mount, op, body.len(), id);
+        calls::block();
+        Err(Error::Busy)
+    }
+
+    fn net_now(&mut self, op: Op) -> Result<Reply, Error> {
+        if smp::core_id() != 0 {
+            let (answer, flip) = self.e.direct(&op).ok_or(Error::Busy)?;
+            self.flipped(flip);
+            return answer;
+        }
+        if self.stuck && self.e.busy() {
+            return Err(Error::Io);
+        }
+        let id = self.e.submit(op, true);
+        let limit = timer::us_to_ticks(STUCK_US);
+        let (mut seen, mut since) = (net::events(), timer::now());
+        loop {
+            self.pump();
+            if let Some(a) = self.e.take(id) {
+                return a;
+            }
+            let now = timer::now();
+            let ev = net::events();
+            if ev != seen {
+                (seen, since) = (ev, now);
+            } else if now.saturating_sub(since) >= limit {
+                self.stuck = true;
+                self.e.forget(&[id]);
+                return Err(Error::Io);
+            }
+            super::quiet(self.e.wake().min(since + limit));
         }
     }
 
-    fn later(&mut self, now: u64) {
-        if let Link::Down { next, gap, .. } = &mut self.link {
-            *gap = (*gap * 2).min(RETRY_MAX_US);
-            *next = now + timer::us_to_ticks(*gap);
+    fn api(&mut self, key: Key, live: impl FnOnce(&mut Self) -> Result<Out, Error>) -> Result<Out, Error> {
+        let Some(who) = calls::caller() else { return live(self) };
+        if calls::blocked() {
+            return Err(Error::Busy);
         }
-    }
-
-    fn backoff(&mut self) {
-        if let Link::Down { next, gap, .. } = &mut self.link
-            && timer::now() >= *next
-        {
-            *gap = (*gap * 2).min(RETRY_MAX_US);
-            *next = timer::now() + timer::us_to_ticks(*gap);
+        let mount = self.shared.block;
+        if let Some(r) = calls::replay(who, mount, &key) {
+            return r;
         }
+        let r = live(self);
+        if !calls::blocked() {
+            calls::record(who, mount, key, &r);
+        }
+        r
     }
 
     fn attr(&mut self, ino: Ino) -> Result<Attr, Error> {
         if let Some((a, at)) = self.attrs.get(&ino)
-            && (Self::fresh(*at, ATTR_TTL_US) || !matches!(self.link, Link::Up))
+            && (Self::fresh(*at, ATTR_TTL_US) || !self.e.up())
         {
             return Ok(*a);
         }
         let path = self.path(ino)?;
-        let a = match self.run(|b, w| b.stat(&path, w)) {
-            Ok(a) => a,
+        let a = match self.net(Op::Stat(path.clone())) {
+            Ok(Reply::Attr(a)) => a,
+            Ok(_) => return Err(odd()),
             Err(Error::NotFound) if ino != ROOT => {
                 self.forget_tree(&path);
                 return Err(Error::NotFound);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                return match self.attrs.get(&ino) {
+                    Some((a, _)) if !self.e.up() => Ok(*a),
+                    _ => Err(e),
+                };
+            }
         };
         self.attrs.insert(ino, (a, timer::now()));
         Ok(a)
@@ -286,27 +345,242 @@ impl Volume {
         kind | (perm & 0o7777)
     }
 
-    fn read_block(&mut self, path: &str, start: u64, len: usize) -> Result<Vec<u8>, Error> {
-        let mut data = Vec::new();
-        while data.len() < len {
-            let off = start + data.len() as u64;
-            let want = len - data.len();
-            let chunk = self.run(|b, w| b.read(path, off, want, w))?;
-            if chunk.is_empty() {
-                break;
-            }
-            data.extend_from_slice(&chunk);
+    fn fetch(&mut self, path: &str, start: u64, len: usize) -> Result<Vec<u8>, Error> {
+        match self.net(Op::Read(path.to_string(), start, len))? {
+            Reply::Data(d) => Ok(d),
+            _ => Err(odd()),
         }
-        Ok(data)
+    }
+
+    fn done(&mut self, op: Op) -> Result<(), Error> {
+        self.net(op).map(|_| ())
+    }
+
+    fn meta_now(&mut self, ino: Ino) -> Result<Meta, Error> {
+        let a = self.attr(ino)?;
+        let ns = |s: u64| s.saturating_mul(1_000_000_000);
+        let posix = Posix {
+            mode: self.mode_of(&a),
+            uid: if a.mode.is_some() { a.uid } else { self.owner.0 },
+            gid: if a.mode.is_some() { a.gid } else { self.owner.1 },
+            nlink: a.nlink.max(1),
+            ino: if a.fileid != 0 { a.fileid } else { ino },
+            atime_ns: ns(a.atime),
+            mtime_ns: ns(a.mtime) + a.mtime_ns as u64,
+            ctime_ns: ns(a.ctime),
+            rdev: 0,
+        };
+        Ok(Meta { dir: a.dir, size: a.size, mtime: a.mtime, read_only: self.read_only || a.read_only, posix: Some(posix) })
+    }
+
+    fn list_now(&mut self, dir: Ino) -> Result<Vec<(String, Ino)>, Error> {
+        if let Some((l, at)) = self.dirs.get(&dir)
+            && Self::fresh(*at, DIR_TTL_US)
+        {
+            return Ok(l.clone());
+        }
+        let path = self.path(dir)?;
+        let entries = match self.net(Op::List(path.clone()))? {
+            Reply::List(l) => l,
+            _ => return Err(odd()),
+        };
+        let now = timer::now();
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, a) in entries {
+            let ino = self.ino_of(&join(&path, &name));
+            if let Some(a) = a {
+                self.attrs.insert(ino, (a, now));
+            }
+            out.push((name, ino));
+        }
+        self.dirs.insert(dir, (out.clone(), now));
+        Ok(out)
+    }
+
+    fn lookup_now(&mut self, dir: Ino, name: &str) -> Result<Ino, Error> {
+        if let Some((l, at)) = self.dirs.get(&dir)
+            && Self::fresh(*at, DIR_TTL_US)
+        {
+            return l.iter().find(|(n, _)| n == name).map(|(_, i)| *i).ok_or(Error::NotFound);
+        }
+        let path = join(&self.path(dir)?, name);
+        if let Some(&ino) = self.inos.get(&path)
+            && self.attrs.get(&ino).is_some_and(|(_, at)| Self::fresh(*at, ATTR_TTL_US))
+        {
+            return Ok(ino);
+        }
+        let a = match self.net(Op::Stat(path.clone()))? {
+            Reply::Attr(a) => a,
+            _ => return Err(odd()),
+        };
+        let ino = self.ino_of(&path);
+        self.set_attr(ino, a);
+        Ok(ino)
+    }
+
+    fn read_now(&mut self, ino: Ino, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        let a = self.attr(ino)?;
+        if a.dir {
+            return Err(Error::IsDirectory);
+        }
+        let path = self.path(ino)?;
+        let stamp = (a.size, a.mtime, a.mtime_ns);
+        self.blocks.retain(|b| b.ino != ino || b.stamp == stamp);
+        if offset >= a.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let io = self.e.io_size().max(4096);
+        if len >= io {
+            let want = len.min((a.size - offset) as usize).min(READ_JOB);
+            return self.fetch(&path, offset, want);
+        }
+        let start = offset - offset % io as u64;
+        let hit = self.blocks.iter().position(|b| b.ino == ino && b.start == start);
+        let i = match hit {
+            Some(i) => i,
+            None => {
+                let data = self.fetch(&path, start, io)?;
+                if self.blocks.len() >= BLOCKS {
+                    self.blocks.pop_front();
+                }
+                self.blocks.push_back(Block { ino, start, data, stamp });
+                self.blocks.len() - 1
+            }
+        };
+        let b = &self.blocks[i];
+        let from = (offset - start) as usize;
+        if from >= b.data.len() {
+            return Ok(Vec::new());
+        }
+        let n = len.min(b.data.len() - from);
+        Ok(b.data[from..from + n].to_vec())
+    }
+
+    fn write_now(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let path = self.path(ino)?;
+        self.drop_blocks(ino);
+        let done = match self.send(Op::Write(path, offset, Vec::new()), data)? {
+            Reply::Size(n) => n,
+            _ => return Err(odd()),
+        };
+        if done == 0 && !data.is_empty() {
+            return Err(Error::NoSpace);
+        }
+        if let Some((a, at)) = self.attrs.get_mut(&ino) {
+            a.size = a.size.max(offset + done as u64);
+            a.mtime = super::sys::unix_time();
+            *at = timer::now();
+        }
+        self.drop_blocks(ino);
+        Ok(done)
+    }
+
+    fn truncate_now(&mut self, ino: Ino, size: u64) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let path = self.path(ino)?;
+        self.drop_blocks(ino);
+        self.done(Op::Truncate(path, size))?;
+        if let Some((a, _)) = self.attrs.get_mut(&ino) {
+            a.size = size;
+        }
+        Ok(())
+    }
+
+    fn create_now(&mut self, dir: Ino, name: &str, mode: u32) -> Result<Ino, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let is_dir = match mode & S_IFMT {
+            S_IFDIR => true,
+            S_IFREG | 0 => false,
+            _ => return Err(Error::Unsupported),
+        };
+        let path = join(&self.path(dir)?, name);
+        let a = match self.net(Op::Create(path.clone(), is_dir, mode & 0o7777))? {
+            Reply::Made(a) => a,
+            _ => return Err(odd()),
+        };
+        self.dirs.remove(&dir);
+        self.forget_tree(&path);
+        let ino = self.ino_of(&path);
+        match a {
+            Some(a) => self.set_attr(ino, a),
+            None => {
+                self.attrs.remove(&ino);
+            }
+        }
+        Ok(ino)
+    }
+
+    fn remove_now(&mut self, dir: Ino, name: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let path = join(&self.path(dir)?, name);
+        let ino = self.lookup_now(dir, name)?;
+        let is_dir = self.attr(ino)?.dir;
+        self.done(Op::Remove(path.clone(), is_dir))?;
+        self.dirs.remove(&dir);
+        self.forget_tree(&path);
+        Ok(())
+    }
+
+    fn rename_now(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let from = join(&self.path(dir)?, name);
+        let to = join(&self.path(to_dir)?, to_name);
+        if from == to {
+            return Ok(());
+        }
+        self.done(Op::Rename(from.clone(), to.clone()))?;
+        self.moved(&from, &to);
+        self.dirs.remove(&dir);
+        self.dirs.remove(&to_dir);
+        Ok(())
+    }
+
+    fn changed_attr(&mut self, ino: Ino, op: impl FnOnce(String) -> Op) -> Result<(), Error> {
+        let path = self.path(ino)?;
+        self.done(op(path))?;
+        self.attrs.remove(&ino);
+        Ok(())
+    }
+
+    fn usage_now(&mut self) -> Result<(u64, u64), Error> {
+        if let Some((u, at)) = self.usage
+            && (Self::fresh(at, USAGE_TTL_US) || !self.e.up())
+        {
+            return Ok((u.0, u.0.saturating_sub(u.1)));
+        }
+        if !self.e.up() {
+            return Ok((0, 0));
+        }
+        let (total, free) = match self.net(Op::Usage)? {
+            Reply::Usage(t, f) => (t, f),
+            _ => return Err(odd()),
+        };
+        self.usage = Some(((total, free), timer::now()));
+        Ok((total, total.saturating_sub(free)))
+    }
+
+    fn chore(&mut self, op: Op) {
+        if self.upkeep.is_none() && self.e.idle() {
+            self.upkeep = Some(self.e.submit(op, false));
+            self.pump();
+        }
     }
 }
 
 impl Drop for Volume {
     fn drop(&mut self) {
-        if matches!(self.link, Link::Up) {
-            let mut w = super::quiet_until(timer::deadline_us(1_500_000));
-            self.b.close(&mut w);
-        }
+        self.e.shut();
         self.shared.online.store(false, Ordering::Release);
         super::forget(&self.shared);
         println!("netfs: {} disconnected", self.shared.url);
@@ -331,137 +605,47 @@ impl FileSystem for Volume {
     }
 
     fn meta(&mut self, ino: Ino) -> Result<Meta, Error> {
-        let a = self.attr(ino)?;
-        let ns = |s: u64| s.saturating_mul(1_000_000_000);
-        let posix = Posix {
-            mode: self.mode_of(&a),
-            uid: if a.mode.is_some() { a.uid } else { self.owner.0 },
-            gid: if a.mode.is_some() { a.gid } else { self.owner.1 },
-            nlink: a.nlink.max(1),
-            ino: if a.fileid != 0 { a.fileid } else { ino },
-            atime_ns: ns(a.atime),
-            mtime_ns: ns(a.mtime) + a.mtime_ns as u64,
-            ctime_ns: ns(a.ctime),
-            rdev: 0,
-        };
-        Ok(Meta { dir: a.dir, size: a.size, mtime: a.mtime, read_only: self.read_only || a.read_only, posix: Some(posix) })
+        match self.api(Key::Meta(ino), |v| v.meta_now(ino).map(Out::Meta))? {
+            Out::Meta(m) => Ok(m),
+            _ => Err(odd()),
+        }
     }
 
     fn list(&mut self, dir: Ino) -> Result<Vec<(String, Ino)>, Error> {
-        if let Some((l, at)) = self.dirs.get(&dir)
-            && Self::fresh(*at, DIR_TTL_US)
-        {
-            return Ok(l.clone());
+        match self.api(Key::List(dir), |v| v.list_now(dir).map(Out::List))? {
+            Out::List(l) => Ok(l),
+            _ => Err(odd()),
         }
-        let path = self.path(dir)?;
-        let entries = self.run(|b, w| b.list(&path, w))?;
-        let now = timer::now();
-        let mut out = Vec::with_capacity(entries.len());
-        for (name, a) in entries {
-            let ino = self.ino_of(&join(&path, &name));
-            if let Some(a) = a {
-                self.attrs.insert(ino, (a, now));
-            }
-            out.push((name, ino));
-        }
-        self.dirs.insert(dir, (out.clone(), now));
-        Ok(out)
     }
 
     fn lookup(&mut self, dir: Ino, name: &str) -> Result<Ino, Error> {
-        if let Some((l, at)) = self.dirs.get(&dir)
-            && Self::fresh(*at, DIR_TTL_US)
-        {
-            return l.iter().find(|(n, _)| n == name).map(|(_, i)| *i).ok_or(Error::NotFound);
+        match self.api(Key::Lookup(dir, name.to_string()), |v| v.lookup_now(dir, name).map(Out::Ino))? {
+            Out::Ino(i) => Ok(i),
+            _ => Err(odd()),
         }
-        let path = join(&self.path(dir)?, name);
-        if let Some(&ino) = self.inos.get(&path)
-            && self.attrs.get(&ino).is_some_and(|(_, at)| Self::fresh(*at, ATTR_TTL_US))
-        {
-            return Ok(ino);
-        }
-        let a = self.run(|b, w| b.stat(&path, w))?;
-        let ino = self.ino_of(&path);
-        self.set_attr(ino, a);
-        Ok(ino)
     }
 
     fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let a = self.attr(ino)?;
-        if a.dir {
-            return Err(Error::IsDirectory);
-        }
-        let path = self.path(ino)?;
-        let stamp = (a.size, a.mtime, a.mtime_ns);
-        self.blocks.retain(|b| b.ino != ino || b.stamp == stamp);
-        if offset >= a.size || buf.is_empty() {
-            return Ok(0);
-        }
-        let io = self.b.io_size().max(4096);
-        if buf.len() >= io {
-            let want = buf.len().min((a.size - offset) as usize);
-            let data = self.read_block(&path, offset, want)?;
-            buf[..data.len()].copy_from_slice(&data);
-            return Ok(data.len());
-        }
-        let start = offset - offset % io as u64;
-        let hit = self.blocks.iter().position(|b| b.ino == ino && b.start == start);
-        let i = match hit {
-            Some(i) => i,
-            None => {
-                let data = self.read_block(&path, start, io)?;
-                if self.blocks.len() >= BLOCKS {
-                    self.blocks.pop_front();
-                }
-                self.blocks.push_back(Block { ino, start, data, stamp });
-                self.blocks.len() - 1
+        let len = buf.len();
+        match self.api(Key::Read(ino, offset, len), |v| v.read_now(ino, offset, len).map(Out::Data))? {
+            Out::Data(d) => {
+                let n = d.len().min(len);
+                buf[..n].copy_from_slice(&d[..n]);
+                Ok(n)
             }
-        };
-        let b = &self.blocks[i];
-        let from = (offset - start) as usize;
-        if from >= b.data.len() {
-            return Ok(0);
+            _ => Err(odd()),
         }
-        let n = buf.len().min(b.data.len() - from);
-        buf[..n].copy_from_slice(&b.data[from..from + n]);
-        Ok(n)
     }
 
     fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize, Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
+        match self.api(Key::Write(ino, offset, data.len()), |v| v.write_now(ino, offset, data).map(Out::Size))? {
+            Out::Size(n) => Ok(n),
+            _ => Err(odd()),
         }
-        let path = self.path(ino)?;
-        self.drop_blocks(ino);
-        let mut done = 0;
-        while done < data.len() {
-            let off = offset + done as u64;
-            let n = self.run(|b, w| b.write(&path, off, &data[done..], w))?;
-            if n == 0 {
-                return Err(Error::NoSpace);
-            }
-            done += n;
-        }
-        if let Some((a, at)) = self.attrs.get_mut(&ino) {
-            a.size = a.size.max(offset + done as u64);
-            a.mtime = super::sys::unix_time();
-            *at = timer::now();
-        }
-        self.drop_blocks(ino);
-        Ok(done)
     }
 
     fn truncate(&mut self, ino: Ino, size: u64) -> Result<(), Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let path = self.path(ino)?;
-        self.drop_blocks(ino);
-        self.run(|b, w| b.truncate(&path, size, w))?;
-        if let Some((a, _)) = self.attrs.get_mut(&ino) {
-            a.size = size;
-        }
-        Ok(())
+        self.api(Key::Truncate(ino, size), |v| v.truncate_now(ino, size).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn create(&mut self, dir: Ino, name: &str, is_dir: bool) -> Result<Ino, Error> {
@@ -469,201 +653,106 @@ impl FileSystem for Volume {
     }
 
     fn create_node(&mut self, dir: Ino, name: &str, mode: u32, _uid: u32, _gid: u32) -> Result<Ino, Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
+        match self.api(Key::Create(dir, name.to_string(), mode), |v| v.create_now(dir, name, mode).map(Out::Ino))? {
+            Out::Ino(i) => Ok(i),
+            _ => Err(odd()),
         }
-        let is_dir = match mode & S_IFMT {
-            S_IFDIR => true,
-            S_IFREG | 0 => false,
-            _ => return Err(Error::Unsupported),
-        };
-        let dpath = self.path(dir)?;
-        let path = join(&dpath, name);
-        let a = self.run(|b, w| b.create(&path, is_dir, mode & 0o7777, w))?;
-        self.dirs.remove(&dir);
-        self.forget_tree(&path);
-        let ino = self.ino_of(&path);
-        match a {
-            Some(a) => self.set_attr(ino, a),
-            None => {
-                self.attrs.remove(&ino);
-            }
-        }
-        Ok(ino)
     }
 
     fn remove(&mut self, dir: Ino, name: &str) -> Result<(), Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let path = join(&self.path(dir)?, name);
-        let ino = self.lookup(dir, name)?;
-        let is_dir = self.attr(ino)?.dir;
-        self.b.forget(&path);
-        self.run(|b, w| b.remove(&path, is_dir, w))?;
-        self.dirs.remove(&dir);
-        self.forget_tree(&path);
-        Ok(())
+        self.api(Key::Remove(dir, name.to_string()), |v| v.remove_now(dir, name).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let from = join(&self.path(dir)?, name);
-        let to = join(&self.path(to_dir)?, to_name);
-        if from == to {
-            return Ok(());
-        }
-        self.run(|b, w| b.rename(&from, &to, w))?;
-        self.b.moved(&from, &to);
-        self.moved(&from, &to);
-        self.dirs.remove(&dir);
-        self.dirs.remove(&to_dir);
-        Ok(())
+        self.api(Key::Rename(dir, name.to_string(), to_dir, to_name.to_string()), |v| v.rename_now(dir, name, to_dir, to_name).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn set_mtime(&mut self, ino: Ino, secs: u64) -> Result<(), Error> {
-        let path = self.path(ino)?;
-        self.run(|b, w| b.set_mtime(&path, secs, w))?;
-        self.attrs.remove(&ino);
-        Ok(())
+        self.api(Key::SetMtime(ino, secs), |v| v.changed_attr(ino, |p| Op::SetMtime(p, secs)).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn set_mode(&mut self, ino: Ino, mode: u32) -> Result<(), Error> {
-        let path = self.path(ino)?;
-        self.run(|b, w| b.set_mode(&path, mode, w))?;
-        self.attrs.remove(&ino);
-        Ok(())
+        self.api(Key::SetMode(ino, mode), |v| v.changed_attr(ino, |p| Op::SetMode(p, mode)).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn set_owner(&mut self, ino: Ino, uid: u32, gid: u32) -> Result<(), Error> {
-        let path = self.path(ino)?;
-        self.run(|b, w| b.set_owner(&path, uid, gid, w))?;
-        self.attrs.remove(&ino);
-        Ok(())
+        self.api(Key::SetOwner(ino, uid, gid), |v| v.changed_attr(ino, |p| Op::SetOwner(p, uid, gid)).map(|_| Out::Unit)).map(|_| ())
     }
 
     fn symlink(&mut self, dir: Ino, name: &str, target: &str, _uid: u32, _gid: u32) -> Result<Ino, Error> {
-        let path = join(&self.path(dir)?, name);
-        self.run(|b, w| b.symlink(&path, target, w))?;
-        self.dirs.remove(&dir);
-        Ok(self.ino_of(&path))
+        let key = Key::Symlink(dir, name.to_string(), target.to_string());
+        let made = self.api(key, |v| {
+            let path = join(&v.path(dir)?, name);
+            v.done(Op::Symlink(path.clone(), target.to_string()))?;
+            v.dirs.remove(&dir);
+            Ok(Out::Ino(v.ino_of(&path)))
+        })?;
+        match made {
+            Out::Ino(i) => Ok(i),
+            _ => Err(odd()),
+        }
     }
 
     fn readlink(&mut self, ino: Ino) -> Result<String, Error> {
-        let path = self.path(ino)?;
-        self.run(|b, w| b.readlink(&path, w))
+        let got = self.api(Key::Readlink(ino), |v| {
+            let path = v.path(ino)?;
+            match v.net(Op::Readlink(path))? {
+                Reply::Text(t) => Ok(Out::Text(t)),
+                _ => Err(odd()),
+            }
+        })?;
+        match got {
+            Out::Text(t) => Ok(t),
+            _ => Err(odd()),
+        }
     }
 
     fn link(&mut self, ino: Ino, dir: Ino, name: &str) -> Result<(), Error> {
-        let path = self.path(ino)?;
-        let to = join(&self.path(dir)?, name);
-        self.run(|b, w| b.link(&path, &to, w))?;
-        self.dirs.remove(&dir);
-        Ok(())
+        self.api(Key::Link(ino, dir, name.to_string()), |v| {
+            let path = v.path(ino)?;
+            let to = join(&v.path(dir)?, name);
+            v.done(Op::Link(path, to))?;
+            v.dirs.remove(&dir);
+            Ok(Out::Unit)
+        })
+        .map(|_| ())
     }
 
     fn usage(&mut self) -> Result<(u64, u64), Error> {
-        if let Some((u, at)) = self.usage
-            && (Self::fresh(at, USAGE_TTL_US) || !matches!(self.link, Link::Up))
-        {
-            return Ok((u.0, u.0.saturating_sub(u.1)));
+        match self.api(Key::Usage, |v| v.usage_now().map(|(a, b)| Out::Usage(a, b)))? {
+            Out::Usage(a, b) => Ok((a, b)),
+            _ => Err(odd()),
         }
-        if !matches!(self.link, Link::Up) {
-            return Ok((0, 0));
-        }
-        let (total, free) = self.run(|b, w| b.usage(w))?;
-        self.usage = Some(((total, free), timer::now()));
-        Ok((total, total.saturating_sub(free)))
     }
 
     fn sync(&mut self) -> Result<(), Error> {
-        if !matches!(self.link, Link::Up) {
-            return Ok(());
+        if self.e.up() && self.e.find(&Op::Flush).is_none() {
+            self.e.submit(Op::Flush, false);
+            self.pump();
         }
-        let mut w = super::quiet;
-        match self.b.flush(&mut w) {
-            Err(e) if e.dropped() => {
-                self.go_down(&e);
-                Ok(())
-            }
-            r => r.map_err(|e| error(&e)),
-        }
+        Ok(())
     }
 
     fn background(&mut self, _budget_us: u64) -> bool {
+        self.pump();
         let now = timer::now();
-        if matches!(self.link, Link::Up) {
-            let mut w = super::quiet;
-            let mut r = self.b.idle(&mut w);
-            if r.is_ok() && now.saturating_sub(self.last_io) > timer::us_to_ticks(KEEPALIVE_US) {
-                self.last_io = now;
-                r = self.b.keepalive(&mut w);
-            }
-            if let Err(e) = r
-                && e.dropped()
-            {
-                self.go_down(&e);
-            }
+        if now.saturating_sub(self.last_upkeep) < timer::us_to_ticks(UPKEEP_US) {
             return false;
         }
-        let state = match &self.link {
-            Link::Down { pending: Some((tcp, started)), .. } => Some((tcp.state(), *started)),
-            _ => None,
-        };
-        match state {
-            Some((Ok(net::TcpState::Established), _)) => {
-                let tcp = match &mut self.link {
-                    Link::Down { pending, .. } => pending.take().map(|p| p.0),
-                    Link::Up => None,
-                };
-                let Some(tcp) = tcp else { return false };
-                let mut w = super::quiet_until(timer::deadline_us(super::CONNECT_US));
-                match self.b.reconnect(Box::new(TcpLink::new(tcp)), &mut w) {
-                    Ok(()) => self.came_back(),
-                    Err(_) => {
-                        self.b.drop_link();
-                        self.later(now);
-                    }
-                }
-                false
+        self.last_upkeep = now;
+        if self.e.up() {
+            let keep = now.saturating_sub(self.last_io) > timer::us_to_ticks(KEEPALIVE_US);
+            if keep {
+                self.last_io = now;
             }
-            Some((Ok(net::TcpState::SynSent), started)) if now.saturating_sub(started) < timer::us_to_ticks(PENDING_US) => true,
-            Some(_) => {
-                if let Link::Down { pending, .. } = &mut self.link {
-                    *pending = None;
-                }
-                self.later(now);
-                false
-            }
-            None => {
-                let due = matches!(self.link, Link::Down { next, .. } if now >= next);
-                if !due {
-                    return false;
-                }
-                let (ip, port) = self.b.endpoint();
-                match net::Tcp::start(ip, port) {
-                    Ok(t) => {
-                        if let Link::Down { pending, .. } = &mut self.link {
-                            *pending = Some((t, now));
-                        }
-                        true
-                    }
-                    Err(_) => {
-                        self.later(now);
-                        false
-                    }
-                }
-            }
+            self.chore(Op::Idle(keep));
+        } else if !self.e.waiting_on_link() {
+            self.chore(Op::Reconnect);
         }
+        false
     }
 
     fn health(&self) -> Option<String> {
-        match self.link {
-            Link::Up => None,
-            Link::Down { .. } => Some(String::from("Server connection interrupted; reconnecting")),
-        }
+        if self.e.up() { None } else { Some(String::from("Server connection interrupted; reconnecting")) }
     }
-
 }

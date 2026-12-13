@@ -1,7 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::{Lock, Mask, Raster, Rect, Surface, ceil, floor};
+use crate::{Lock, Mask, Raster, Rect, Surface, abs, ceil, floor};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Face {
@@ -35,6 +35,7 @@ struct Font {
     cmap: usize,
     cmap_format: u16,
     ascii: [u16; 256],
+    x_height: f32,
 }
 
 fn u16_at(d: &[u8], o: usize) -> u16 {
@@ -94,10 +95,12 @@ impl Font {
             cmap: cmap_off,
             cmap_format,
             ascii: [0; 256],
+            x_height: 0.0,
         };
         for c in 0..256u32 {
             font.ascii[c as usize] = font.lookup(c);
         }
+        font.x_height = font.range(font.ascii[b'x' as usize]).map_or(0.0, |(a, _)| i16_at(data, a + 8) as f32);
         Some(font)
     }
 
@@ -153,6 +156,16 @@ impl Font {
     fn glyph(&self, c: char) -> u16 {
         let c = c as u32;
         if c < 256 { self.ascii[c as usize] } else { self.lookup(c) }
+    }
+
+    fn y_scale(&self, size: f32) -> f32 {
+        let s = size / self.units;
+        let px = self.x_height * s;
+        if px < 4.0 {
+            return s;
+        }
+        let k = floor(px + 0.5) / px;
+        if abs(k - 1.0) > 0.05 { s } else { s * k }
     }
 
     fn advance(&self, g: u16) -> f32 {
@@ -312,37 +325,82 @@ pub struct Glyph {
     pub mask: Mask,
 }
 
-fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
-    let scale = size / font.units;
-    let advance = font.advance(g) * scale;
-    let mut contours = Vec::new();
-    font.outline(g, [scale, 0.0, 0.0, -scale, 0.0, 0.0], &mut contours, 0);
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for c in &contours {
-        for &(x, y, _) in c {
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
+const PHASES: f32 = 4.0;
+const TONE_STEPS: [u32; 3] = [64, 128, 204];
+
+fn tone(color: u32) -> usize {
+    let (r, g, b) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+    let y = (54 * r + 183 * g + 19 * b) >> 8;
+    TONE_STEPS.iter().filter(|&&t| y >= t).count()
+}
+
+fn darkening(size: f32) -> (f32, f32) {
+    let x = (0.2 + 0.012 * size).min(1.3);
+    (x, x * 0.5)
+}
+
+fn area(c: &[(f32, f32, bool)]) -> f32 {
+    let n = c.len();
+    (0..n).map(|i| c[i].0 * c[(i + 1) % n].1 - c[(i + 1) % n].0 * c[i].1).sum()
+}
+
+fn overlapping(contours: &[Vec<(f32, f32, bool)>]) -> bool {
+    if contours.len() < 2 {
+        return false;
+    }
+    let boxes: Vec<(f32, f32, f32, f32, bool)> = contours
+        .iter()
+        .map(|c| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y, _) in c {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            (x0, y0, x1, y1, area(c) >= 0.0)
+        })
+        .collect();
+    boxes.iter().enumerate().any(|(i, a)| boxes[i + 1..].iter().any(|b| a.4 == b.4 && a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3))
+}
+
+fn embolden(contours: &mut [Vec<(f32, f32, bool)>], sx: f32, sy: f32) {
+    let total: f32 = contours.iter().map(|c| area(c)).sum();
+    let sign = if total >= 0.0 { 0.5 } else { -0.5 };
+    let unit = |dx: f32, dy: f32| {
+        let l = crate::sqrt(dx * dx + dy * dy);
+        if l < 1e-4 { None } else { Some((dx / l, dy / l)) }
+    };
+    for c in contours.iter_mut() {
+        let n = c.len();
+        if n < 3 {
+            continue;
+        }
+        let pts: Vec<(f32, f32)> = c.iter().map(|p| (p.0, p.1)).collect();
+        for i in 0..n {
+            let cur = pts[i];
+            let prev = (1..n).map(|k| pts[(i + n - k) % n]).find(|p| unit(cur.0 - p.0, cur.1 - p.1).is_some());
+            let next = (1..n).map(|k| pts[(i + k) % n]).find(|p| unit(p.0 - cur.0, p.1 - cur.1).is_some());
+            let (Some(prev), Some(next)) = (prev, next) else { continue };
+            let (Some(a), Some(b)) = (unit(cur.0 - prev.0, cur.1 - prev.1), unit(next.0 - cur.0, next.1 - cur.1)) else { continue };
+            let (n1, n2) = ((a.1, -a.0), (b.1, -b.0));
+            let d = (1.0 + n1.0 * n2.0 + n1.1 * n2.1).max(0.5);
+            let (ox, oy) = ((n1.0 + n2.0) / d, (n1.1 + n2.1) / d);
+            c[i].0 += ox * sx * sign;
+            c[i].1 += oy * sy * sign;
         }
     }
-    if contours.is_empty() || x1 <= x0 || y1 <= y0 || x1 - x0 > 1024.0 || y1 - y0 > 1024.0 {
-        return Glyph { left: 0, top: 0, advance, mask: Mask::new(1, 1) };
-    }
-    let left = floor(x0) as i32 - 1;
-    let top = floor(y0) as i32 - 1;
-    let w = (ceil(x1) as i32 - left + 2) as usize;
-    let h = (ceil(y1) as i32 - top + 2) as usize;
-    let mut r = Raster::new(w, h);
-    let (ox, oy) = (left as f32, top as f32);
-    for c in &contours {
+}
+
+fn trace(r: &mut Raster, contours: &[Vec<(f32, f32, bool)>], ox: f32, oy: f32, k: f32) {
+    for c in contours {
         let n = c.len();
         if n < 2 {
             continue;
         }
         let pt = |i: usize| {
             let (x, y, on) = c[i % n];
-            ((x - ox, y - oy), on)
+            (((x - ox) * k, (y - oy) * k), on)
         };
         let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let start_idx = (0..n).find(|&i| c[i].2);
@@ -352,8 +410,8 @@ fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
         };
         let mut cur = start;
         let mut ctrl: Option<(f32, f32)> = None;
-        for k in 1..=n {
-            let (p, on) = pt(first + k);
+        for j in 1..=n {
+            let (p, on) = pt(first + j);
             if on {
                 match ctrl.take() {
                     Some(cp) => r.quad(cur, cp, p),
@@ -374,7 +432,57 @@ fn rasterize(font: &Font, g: u16, size: f32) -> Glyph {
             None => r.line(cur.0, cur.1, start.0, start.1),
         }
     }
-    Glyph { left, top, advance, mask: r.mask(0.3) }
+}
+
+const FINE: usize = 4;
+
+fn rasterize(font: &Font, g: u16, size: f32, phase: u32, tone: usize) -> Glyph {
+    let scale = size / font.units;
+    let advance = font.advance(g) * scale;
+    let mut contours = Vec::new();
+    font.outline(g, [scale, 0.0, 0.0, -font.y_scale(size), phase as f32 / PHASES, 0.0], &mut contours, 0);
+    let (sx, sy) = darkening(size);
+    embolden(&mut contours, sx, sy);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for c in &contours {
+        for &(x, y, _) in c {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if contours.is_empty() || x1 <= x0 || y1 <= y0 || x1 - x0 > 1024.0 || y1 - y0 > 1024.0 {
+        return Glyph { left: 0, top: 0, advance, mask: Mask::new(1, 1) };
+    }
+    let left = floor(x0) as i32 - 1;
+    let top = floor(y0) as i32 - 1;
+    let w = (ceil(x1) as i32 - left + 2) as usize;
+    let h = (ceil(y1) as i32 - top + 2) as usize;
+    let table = &crate::tone::TONES[tone.min(3)];
+    let (ox, oy) = (left as f32, top as f32);
+    if !overlapping(&contours) {
+        let mut r = Raster::new(w, h);
+        trace(&mut r, &contours, ox, oy, 1.0);
+        return Glyph { left, top, advance, mask: r.mask_with(table) };
+    }
+    let (fw, fh) = (w * FINE, h * FINE);
+    let mut r = Raster::new(fw, fh);
+    trace(&mut r, &contours, ox, oy, FINE as f32);
+    let cover = r.coverage();
+    let mut mask = Mask::new(w as i32, h as i32);
+    let k = 1.0 / (FINE * FINE) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0.0;
+            for fy in 0..FINE {
+                let row = (y * FINE + fy) * fw + x * FINE;
+                sum += cover[row..row + FINE].iter().sum::<f32>();
+            }
+            mask.a[y * w + x] = table[((sum * k).min(1.0) * 255.0 + 0.5) as usize];
+        }
+    }
+    Glyph { left, top, advance, mask }
 }
 
 struct Fonts {
@@ -389,7 +497,7 @@ pub fn install(sources: &[&'static [u8]]) {
     *SOURCES.lock() = sources.to_vec();
     *FONTS.lock() = None;
 }
-const CACHE_MAX: usize = 4096;
+const CACHE_MAX: usize = 8192;
 
 fn with_fonts<R>(f: impl FnOnce(&mut Fonts) -> R) -> R {
     let mut guard = FONTS.lock();
@@ -404,11 +512,11 @@ pub fn available() -> bool {
     with_fonts(|f| f.faces.iter().take(4).all(|x| x.is_some()))
 }
 
-fn key(face: Face, size: f32, g: u16) -> u64 {
-    (face as u64) << 48 | ((size * 4.0) as u64 & 0xFFFF) << 16 | g as u64
+fn key(face: Face, size: f32, g: u16, phase: u32, tone: usize) -> u64 {
+    (face as u64) << 48 | (tone as u64) << 44 | (phase as u64) << 40 | ((size * 4.0) as u64 & 0xFFFF) << 16 | g as u64
 }
 
-fn glyph_do<R>(fonts: &mut Fonts, face: Face, size: f32, c: char, f: impl FnOnce(&Glyph) -> R) -> Option<R> {
+fn resolve(fonts: &Fonts, face: Face, c: char) -> Option<(Face, u16)> {
     let mut face = face;
     if fonts.faces.get(face as usize).is_none_or(|x| x.is_none()) {
         face = face.fallback()?;
@@ -426,12 +534,23 @@ fn glyph_do<R>(fonts: &mut Fonts, face: Face, size: f32, c: char, f: impl FnOnce
     if g == 0 && c != ' ' {
         g = fonts.faces[face as usize].as_ref()?.glyph('?');
     }
-    let k = key(face, size, g);
+    Some((face, g))
+}
+
+fn advance_of(fonts: &Fonts, face: Face, size: f32, c: char) -> Option<f32> {
+    let (face, g) = resolve(fonts, face, c)?;
+    let font = fonts.faces[face as usize].as_ref()?;
+    Some(font.advance(g) * size / font.units)
+}
+
+fn glyph_at<R>(fonts: &mut Fonts, face: Face, size: f32, c: char, phase: u32, tone: usize, f: impl FnOnce(&Glyph) -> R) -> Option<R> {
+    let (face, g) = resolve(fonts, face, c)?;
+    let k = key(face, size, g, phase, tone);
     if !fonts.cache.contains_key(&k) {
         if fonts.cache.len() >= CACHE_MAX {
             fonts.cache.clear();
         }
-        let glyph = rasterize(fonts.faces[face as usize].as_ref()?, g, size);
+        let glyph = rasterize(fonts.faces[face as usize].as_ref()?, g, size, phase, tone);
         fonts.cache.insert(k, glyph);
     }
     fonts.cache.get(&k).map(f)
@@ -451,7 +570,7 @@ pub fn measure(face: Face, size: f32, text: &str) -> i32 {
     with_fonts(|f| {
         let mut x = 0.0;
         for c in text.chars() {
-            x += glyph_do(f, face, size, c, |g| g.advance).unwrap_or(0.0);
+            x += advance_of(f, face, size, c).unwrap_or(0.0);
         }
         ceil(x) as i32
     })
@@ -459,11 +578,14 @@ pub fn measure(face: Face, size: f32, text: &str) -> i32 {
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw(s: &mut Surface, x: f32, baseline: i32, face: Face, size: f32, text: &str, color: u32, clip: Rect) -> f32 {
+    let tone = tone(color);
     with_fonts(|f| {
         let mut pen = x;
         for c in text.chars() {
-            let px = floor(pen + 0.5) as i32;
-            pen += glyph_do(f, face, size, c, |g| {
+            let at = floor(pen * PHASES + 0.5);
+            let px = floor(at / PHASES) as i32;
+            let phase = (at - px as f32 * PHASES) as u32 % 4;
+            pen += glyph_at(f, face, size, c, phase, tone, |g| {
                 if g.mask.w > 1 {
                     s.mask(&g.mask, px + g.left, baseline + g.top, color, clip);
                 }

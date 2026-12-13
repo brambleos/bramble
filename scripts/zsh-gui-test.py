@@ -148,10 +148,11 @@ def main():
         g.pump(None, 1.5)
         g.type("root\n")
         g.expect("desktop: root logged in", "login failed")
-        tx, ty, tw, tfh = (int(v) for v in g.expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", "the Terminal app did not open"))
-        g.expect("terminal: tab 1 opened", "no Terminal tab")
         opened = g.mark
-        sh = int(g.expect_re(r"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)", "the Terminal did not lay out")[0])
+        tx, ty, tw, tfh = (int(v) for v in g.expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)\r?\n", "the Terminal app did not open"))
+        g.mark = opened
+        g.expect("terminal: tab 1 opened", "no Terminal tab")
+        sh = int(g.expect_re(r"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)\r?\n", "the Terminal did not lay out")[0])
         title_h = tfh - sh
         g.mark = opened
         g.expect(PROMPT, "the Terminal did not start zsh with the macOS prompt", 30)
@@ -213,15 +214,17 @@ def main():
         sx, sy, sw, sh2 = (int(v) for v in found)
         top = sy + sh2 - int(re.search(rb"settings: content \d+x(\d+)", g.out[g.out.rindex(b"System Settings opened") :]).group(1))
         panes = [int(v) for v in g.last(r"settings: panes at ([\d ]+)").split()]
-        g.click(sx + panes[0], top + panes[1 + 5])
+        order = g.last(r"settings: pane order ([^\r\n]+)").split("|")
+        g.click(sx + panes[0], top + panes[1 + order.index("Appearance")])
         g.expect("settings: appearance tiles at ", "the Appearance pane did not draw")
         tiles = [int(v) for v in g.last(r"settings: appearance tiles at ([\d ]+)").split()]
         g.click(sx + tiles[2], top + tiles[3], 1.0)
         g.key("meta_l-q", 1.0)
         g.click(tx + tw // 2, ty + title_h // 2, 1.0)
-        g.mark = len(g.out)
+        asked = g.mark = len(g.out)
         g.key("meta_l-n", 1.0)
         g.expect_re(r"desktop: Terminal opened window \d+ at ", "Cmd-N did not open a second Terminal window")
+        g.mark = asked
         g.expect(PROMPT, "the second Terminal window did not start zsh", 30)
         g.run("print -P \"shell %N in %~, history in ${HISTFILE/$HOME/~}\"", "shell -zsh in ~, history in ~/.zsh_history", "the second window is not a login zsh")
         g.mark = len(g.out)

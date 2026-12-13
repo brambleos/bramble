@@ -52,12 +52,19 @@ pub fn request(path: &str, w: i32, h: i32, fill: bool) -> Ask {
     ask(path, w, h, if fill { FILL } else { 0 })
 }
 
+std::thread_local!(static QUIET: core::cell::Cell<bool> = const { core::cell::Cell::new(false) });
+
+pub fn quiet() {
+    QUIET.with(|q| q.set(true));
+}
+
 fn wait(path: &str, w: i32, h: i32, flags: u64) -> Result<Surface, String> {
     let end = crate::timer::deadline_us(WAIT_US);
     loop {
         match ask(path, w, h, flags) {
             Ask::Ready(r) => return r.map(|p| p.surface),
             Ask::Waiting if crate::timer::now() >= end => return Err(why(-110)),
+            Ask::Waiting if QUIET.with(core::cell::Cell::get) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Ask::Waiting => sys::wait_until(crate::timer::deadline_us(20_000)),
         }
     }

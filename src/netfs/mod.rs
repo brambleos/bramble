@@ -1,7 +1,9 @@
 mod backend;
 mod browse;
+mod calls;
 pub mod crypto;
 pub mod dcerpc;
+mod engine;
 pub mod keychain;
 pub mod link;
 pub mod mdns;
@@ -19,6 +21,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+pub use calls::{abandon, attempt, enter, kernel_id, leave, patient, signature};
 pub use dcerpc::Share;
 pub use link::{Fail, Wait};
 pub use mdns::Server;
@@ -58,10 +61,7 @@ impl link::Link for TcpLink {
 
     fn recv(&mut self, max: usize, w: Wait) -> Result<Vec<u8>, Fail> {
         match self.tcp.read(max, IO_US, w) {
-            Ok(Some(d)) => {
-                sys::stir(&(timer::now() ^ (d.len() as u64) << 48).to_le_bytes());
-                Ok(d)
-            }
+            Ok(Some(d)) => Ok(d),
             Ok(None) => Err(Fail::Lost),
             Err(e) => Err(net_fail(e)),
         }
@@ -79,9 +79,15 @@ pub fn dial(ip: Ip, port: u16, reserved: bool, w: Wait) -> Result<Box<dyn link::
 
 pub fn quiet(until: u64) -> bool {
     let now = timer::now();
+    // The Pi DWC2/xhci-OF bus stack is not wired on the Wyse yet (the xHCI
+    // PCI front ends its own step); only the net poller runs here.
+    #[cfg(not(feature = "wyse"))]
     crate::usb::poll(now);
     net::poll(now);
     crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
+    #[cfg(feature = "wyse")]
+    let wake = net::next_wake(now).min(until);
+    #[cfg(not(feature = "wyse"))]
     let wake = net::next_wake(now).min(crate::usb::next_wake(now)).min(until);
     cpu::irq_disable();
     let start = timer::now();

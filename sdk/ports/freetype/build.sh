@@ -16,7 +16,7 @@ bramble_fetch "$work" "freetype-$version.tar.xz" "$sha256" \
     "https://downloads.sourceforge.net/project/freetype/freetype2/$version/freetype-$version.tar.xz"
 hostcc=$(command -v cc)
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start freetype "$version" "zlib,libpng"
 cd "$work/freetype-$version"
 CC_BUILD=$hostcc bramble_lib_configure --build="$(sh builds/unix/config.guess)" --with-pic --with-zlib=yes --with-png=yes \

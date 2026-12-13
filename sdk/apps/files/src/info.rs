@@ -80,7 +80,7 @@ impl Info {
 
     pub fn height(&self, m: &M) -> i32 {
         let rows = self.general().len() as f32;
-        m.title_h + m.p(16.0 + ICON + 18.0 + 24.0 + rows * ROW + 16.0 + 24.0 + ROW + 4.0 * ROW + 40.0)
+        m.p(16.0 + ICON + 18.0 + 24.0 + rows * ROW + 16.0 + 24.0 + ROW + 4.0 * ROW + 40.0)
     }
 
     pub fn width(m: &M) -> i32 {
@@ -283,7 +283,7 @@ impl Info {
         let pad = m.p(16.0);
         let clip = b;
         let size = m.p(ICON);
-        let top = m.title_h + pad;
+        let top = pad;
         if self.icon.is_none() {
             self.icon = Some(self.make_icon(size));
         }

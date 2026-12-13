@@ -43,3 +43,4 @@ if [ -d "$B/logs" ]; then
         >> "$B/logs/build.log"
 fi
 grep -c '^package' "$B/repo/index" | xargs echo "packages in the index:"
+grep -c '^package' "$B/repo/pool/index-large" | xargs echo "packages over 64 MiB in pool/index-large:"

@@ -1,0 +1,5 @@
+# The kernel itself is built for aarch64-unknown-none by the config at the root
+# of the tree. This crate checks the ACPI reader on the machine it is developed
+# on, so it wants the host triple; a --target on the command line still wins.
+[build]
+target = "aarch64-apple-darwin"

@@ -6,11 +6,15 @@ use super::wire::{be16, be32, seg_checksum};
 use super::{Error, Ip6};
 use crate::timer;
 
-const SLOTS: usize = 16;
+const SLOTS: usize = 1024;
 const MSS: usize = 1460;
 const MSS6: usize = 1440;
-const RECV_CAP: usize = 65535;
-const SEND_CAP: usize = 64 << 10;
+const RECV_CAP: usize = 256 << 10;
+const SEND_CAP: usize = 256 << 10;
+const WSCALE: u8 = 3;
+const OOO_MAX: usize = 256;
+const SACK_BLOCKS: usize = 4;
+const SACKED_MAX: usize = 64;
 const RTO_MIN_US: u64 = 200_000;
 const RTO_INIT_US: u64 = 1_000_000;
 const RTO_MAX_US: u64 = 30_000_000;
@@ -130,31 +134,87 @@ struct Tcb {
     rttvar: u64,
     adv: usize,
     deadline: u64,
+    ooo: VecDeque<(u32, Vec<u8>, bool)>,
+    recent: u32,
+    sack_ok: bool,
+    snd_shift: u8,
+    rcv_shift: u8,
+    recover: Option<u32>,
+    owed: bool,
+    counted: usize,
+    sacked: Vec<(u32, u32)>,
+    high_rxt: u32,
+    rcv_mss: usize,
 }
 
 impl Tcb {
     fn window(&self) -> usize {
-        RECV_CAP - self.recv.len()
+        (RECV_CAP - self.recv.len()).min(0xFFFF << self.rcv_shift)
+    }
+
+    fn options(&self, flags: u8, syn: bool) -> ([u8; 40], usize) {
+        let mut o = [0u8; 40];
+        let mut n = 0;
+        let mut put = |b: &[u8]| {
+            o[n..n + b.len()].copy_from_slice(b);
+            n += b.len();
+        };
+        if syn {
+            let mss = mss_cap(&self.remote);
+            put(&[2, 4, (mss >> 8) as u8, mss as u8]);
+            if self.rcv_shift > 0 {
+                put(&[1, 3, 3, self.rcv_shift]);
+            }
+            if self.state == State::SynSent || self.sack_ok {
+                put(&[1, 1, 4, 2]);
+            }
+        } else if flags & ACK != 0 && flags & RST == 0 && self.sack_ok && !self.ooo.is_empty() {
+            let blocks = self.sacks();
+            put(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
+            for (l, r) in blocks {
+                put(&l.to_be_bytes());
+                put(&r.to_be_bytes());
+            }
+        }
+        (o, n)
+    }
+
+    fn sacks(&self) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (seq, data, _) in &self.ooo {
+            let end = seq.wrapping_add(data.len() as u32);
+            match runs.last_mut() {
+                Some(last) if last.1 == *seq => last.1 = end,
+                _ if data.is_empty() => {}
+                _ => runs.push((*seq, end)),
+            }
+        }
+        if let Some(i) = runs.iter().position(|&(l, r)| le(l, self.recent) && lt(self.recent, r)) {
+            let first = runs.remove(i);
+            runs.insert(0, first);
+        }
+        runs.truncate(SACK_BLOCKS);
+        runs
     }
 
     fn seg(&mut self, seq: u32, flags: u8, data: &[u8], syn: bool) -> Segment {
-        let hdr = if syn { 24 } else { 20 };
+        let (opts, n) = self.options(flags, syn);
+        let hdr = 20 + n;
         let mut s = vec![0u8; hdr];
         s[0..2].copy_from_slice(&self.lport.to_be_bytes());
         s[2..4].copy_from_slice(&self.rport.to_be_bytes());
         s[4..8].copy_from_slice(&seq.to_be_bytes());
         if flags & ACK != 0 {
             s[8..12].copy_from_slice(&self.rcv_nxt.to_be_bytes());
+            self.owed = false;
         }
         s[12] = ((hdr / 4) << 4) as u8;
         s[13] = flags;
         let wnd = self.window();
-        self.adv = wnd;
-        s[14..16].copy_from_slice(&(wnd as u16).to_be_bytes());
-        if syn {
-            let mss = mss_cap(&self.remote);
-            s[20..24].copy_from_slice(&[2, 4, (mss >> 8) as u8, mss as u8]);
-        }
+        let field = if syn { wnd.min(0xFFFF) } else { wnd >> self.rcv_shift };
+        self.adv = if syn { field } else { field << self.rcv_shift };
+        s[14..16].copy_from_slice(&(field as u16).to_be_bytes());
+        s[20..hdr].copy_from_slice(&opts[..n]);
         s.extend_from_slice(data);
         let c = seg_checksum(&self.local, &self.remote, 6, &s);
         s[16..18].copy_from_slice(&c.to_be_bytes());
@@ -202,7 +262,7 @@ impl Tcb {
             let wnd = if probe && !sent { self.wnd.max(1) } else { self.wnd };
             let room = wnd.min(self.cwnd).saturating_sub(in_flight);
             let n = unsent.min(room).min(self.mss);
-            if n == 0 {
+            if n == 0 || (n < self.mss && n < unsent && in_flight > 0) {
                 break;
             }
             let data: Vec<u8> = self.send.range(in_flight..in_flight + n).copied().collect();
@@ -250,6 +310,59 @@ impl Tcb {
         self.rto = (self.srtt + (4 * self.rttvar).max(us(10_000))).clamp(us(RTO_MIN_US), us(RTO_MAX_US));
     }
 
+    fn resend(&mut self, seq: u32, out: &mut Vec<Segment>) {
+        let off = seq.wrapping_sub(self.una) as usize;
+        let end = self.in_flight().min(self.send.len());
+        if off >= end {
+            return;
+        }
+        let mut n = (end - off).min(self.mss);
+        if let Some(&(l, _)) = self.sacked.iter().find(|&&(l, _)| lt(seq, l)) {
+            n = n.min(l.wrapping_sub(seq) as usize);
+        }
+        let data: Vec<u8> = self.send.range(off..off + n).copied().collect();
+        let s = self.seg(seq, ACK | PSH, &data, false);
+        out.push(s);
+        self.high_rxt = seq.wrapping_add(n as u32);
+        self.retrans += 1;
+        self.rtt = None;
+    }
+
+    fn hole(&self) -> Option<u32> {
+        let mut at = if lt(self.una, self.high_rxt) { self.high_rxt } else { self.una };
+        for &(l, r) in &self.sacked {
+            if lt(at, l) {
+                return Some(at);
+            }
+            if lt(at, r) {
+                at = r;
+            }
+        }
+        None
+    }
+
+    fn note_sacks(&mut self, blocks: &[(u32, u32)]) {
+        for &(l, r) in blocks {
+            if !lt(l, r) || !lt(self.una, r) || lt(self.max, r) {
+                continue;
+            }
+            let (mut nl, mut nr) = (if lt(l, self.una) { self.una } else { l }, r);
+            self.sacked.retain(|&(a, b)| {
+                if le(a, nr) && le(nl, b) {
+                    nl = if lt(a, nl) { a } else { nl };
+                    nr = if lt(nr, b) { b } else { nr };
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.sacked.len() < SACKED_MAX {
+                let at = self.sacked.iter().position(|&(a, _)| lt(nl, a)).unwrap_or(self.sacked.len());
+                self.sacked.insert(at, (nl, nr));
+            }
+        }
+    }
+
     fn on_ack(&mut self, ack: u32, window: usize, quiet: bool, now: u64, out: &mut Vec<Segment>) -> bool {
         let sent = self.nxt.wrapping_add(self.fin_sent as u32);
         let max = if lt(self.max, sent) { sent } else { self.max };
@@ -277,22 +390,46 @@ impl Tcb {
             }
             self.tries = 0;
             self.dups = 0;
-            self.cwnd = if self.cwnd < self.ssthresh { self.cwnd + data.min(self.mss) } else { self.cwnd + (self.mss * self.mss / self.cwnd).max(1) }.min(CWND_MAX);
             self.wnd = window;
+            self.sacked.retain(|&(_, r)| lt(ack, r));
+            match self.recover {
+                Some(r) if lt(ack, r) => {
+                    let hole = if self.sack_ok { self.hole() } else { None };
+                    if let Some(at) = hole.or((!lt(self.una, self.high_rxt)).then_some(self.una)) {
+                        self.resend(at, out);
+                    }
+                    self.cwnd = self.cwnd.saturating_sub(data).max(self.mss) + if data >= self.mss { self.mss } else { 0 };
+                }
+                Some(_) => {
+                    self.recover = None;
+                    self.cwnd = self.ssthresh.max(self.mss);
+                }
+                None if self.cwnd < self.ssthresh => self.cwnd = (self.cwnd + data.min(2 * self.mss)).min(CWND_MAX),
+                None => {
+                    self.counted += data;
+                    if self.counted >= self.cwnd {
+                        self.counted -= self.cwnd;
+                        self.cwnd = (self.cwnd + self.mss).min(CWND_MAX);
+                    }
+                }
+            }
             let outstanding = self.in_flight() > 0 || (self.fin_sent && !self.fin_acked);
             self.timer = if outstanding { Some(now + self.rto) } else { None };
         } else if ack == self.una {
             if quiet && self.in_flight() > 0 && window == self.wnd {
-                self.dups += 1;
-                if self.dups == 3 {
-                    self.retrans += 1;
+                self.dups = self.dups.saturating_add(1);
+                if self.dups == 3 && self.recover.is_none() {
                     let half = (self.in_flight() / 2).max(2 * self.mss);
                     self.ssthresh = half;
-                    self.cwnd = half;
-                    let n = self.in_flight().min(self.mss);
-                    let data: Vec<u8> = self.send.range(..n).copied().collect();
-                    let s = self.seg(self.una, ACK | PSH, &data, false);
-                    out.push(s);
+                    self.cwnd = half + 3 * self.mss;
+                    self.recover = Some(self.nxt);
+                    self.high_rxt = self.una;
+                    self.resend(self.una, out);
+                } else if self.dups > 3 && self.recover.is_some() {
+                    match self.hole().filter(|_| self.sack_ok) {
+                        Some(at) => self.resend(at, out),
+                        None => self.cwnd = (self.cwnd + self.mss).min(CWND_MAX),
+                    }
                 }
             }
             self.wnd = window;
@@ -303,8 +440,89 @@ impl Tcb {
         true
     }
 
+    fn queue(&mut self, seq: u32, data: &[u8], fin: bool) {
+        let room = self.window();
+        let off = seq.wrapping_sub(self.rcv_nxt) as usize;
+        if off >= room {
+            return;
+        }
+        let n = data.len().min(room - off);
+        let fin = fin && n == data.len();
+        let (mut start, end) = (off, off + n);
+        let mut i = 0;
+        while i < self.ooo.len() && start < end {
+            let (s, ref d, _) = self.ooo[i];
+            let so = s.wrapping_sub(self.rcv_nxt) as usize;
+            let eo = so + d.len();
+            if eo <= start {
+                i += 1;
+                continue;
+            }
+            if so >= end {
+                break;
+            }
+            if so > start && self.ooo.len() < OOO_MAX {
+                let piece = data[start - off..so - off].to_vec();
+                self.ooo.insert(i, (self.rcv_nxt.wrapping_add(start as u32), piece, false));
+                i += 1;
+            }
+            start = start.max(eo);
+            i += 1;
+        }
+        if (start < end || fin) && self.ooo.len() < OOO_MAX {
+            let at = self.ooo.iter().position(|(s, _, _)| s.wrapping_sub(self.rcv_nxt) as usize > start).unwrap_or(self.ooo.len());
+            let piece = data[start.min(end) - off..n].to_vec();
+            self.ooo.insert(at, (self.rcv_nxt.wrapping_add(start.min(end) as u32), piece, fin));
+        }
+        self.recent = seq;
+    }
+
+    fn take(&mut self, data: &[u8]) -> usize {
+        let take = data.len().min(self.window());
+        self.recv.extend(&data[..take]);
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
+        take
+    }
+
+    fn finish(&mut self, now: u64) {
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.peer_fin = true;
+        self.ooo.clear();
+        match self.state {
+            State::Established => self.state = State::CloseWait,
+            State::FinWait1 if self.fin_acked => {
+                self.state = State::TimeWait;
+                self.deadline = now + us(LINGER_US);
+            }
+            State::FinWait1 => self.state = State::Closing,
+            State::FinWait2 => {
+                self.state = State::TimeWait;
+                self.deadline = now + us(LINGER_US);
+            }
+            _ => {}
+        }
+    }
+
+    fn drain(&mut self, now: u64) {
+        while let Some(&(seq, _, _)) = self.ooo.front() {
+            if self.peer_fin || lt(self.rcv_nxt, seq) {
+                break;
+            }
+            let Some((seq, data, fin)) = self.ooo.pop_front() else { break };
+            let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
+            if skip > data.len() {
+                continue;
+            }
+            let take = self.take(&data[skip..]);
+            if fin && skip + take == data.len() {
+                self.finish(now);
+            }
+        }
+    }
+
     fn segment(&mut self, h: &Header, payload: &[u8], now: u64, out: &mut Vec<Segment>) {
         let Header { seq, ack, flags, window, options } = *h;
+        let window = if flags & SYN != 0 { window } else { window << self.snd_shift };
         if self.state == State::Closed {
             return;
         }
@@ -351,8 +569,14 @@ impl Tcb {
                 return;
             }
             if flags & SYN != 0 && flags & ACK != 0 {
+                let o = Opts::parse(options);
                 self.rcv_nxt = seq.wrapping_add(1);
-                self.mss = mss_option(options).map_or(536, |m| m.clamp(64, mss_cap(&self.remote)));
+                self.mss = o.mss.map_or(536, |m| m.clamp(64, mss_cap(&self.remote)));
+                self.sack_ok = o.sack_ok;
+                match o.shift {
+                    Some(s) => self.snd_shift = s,
+                    None => self.rcv_shift = 0,
+                }
                 self.una = ack;
                 self.nxt = ack;
                 self.max = ack;
@@ -370,14 +594,19 @@ impl Tcb {
         let len = payload.len() as u32 + (flags & SYN != 0) as u32 + (flags & FIN != 0) as u32;
         let in_order = seq == self.rcv_nxt;
         let overlaps = lt(seq, self.rcv_nxt) && lt(self.rcv_nxt, seq.wrapping_add(len));
-        if !in_order && !overlaps {
+        let ahead = !in_order && !overlaps && lt(self.rcv_nxt, seq) && (seq.wrapping_sub(self.rcv_nxt) as usize) < self.window();
+        if !in_order && !overlaps && !ahead {
             if flags & RST == 0 {
                 out.push(self.ack());
             }
             return;
         }
         if flags & RST != 0 {
-            self.fail(Error::Reset);
+            if ahead {
+                out.push(self.ack());
+            } else {
+                self.fail(Error::Reset);
+            }
             return;
         }
         if flags & SYN != 0 {
@@ -388,6 +617,10 @@ impl Tcb {
             return;
         }
         let quiet = payload.is_empty() && flags & FIN == 0;
+        if self.sack_ok && !options.is_empty() {
+            let o = Opts::parse(options);
+            self.note_sacks(&o.sacks[..o.blocks]);
+        }
         if !self.on_ack(ack, window, quiet, now, out) {
             return;
         }
@@ -409,30 +642,32 @@ impl Tcb {
                 _ => {}
             }
         }
+        let receiving = matches!(self.state, State::Established | State::FinWait1 | State::FinWait2);
+        if ahead {
+            if len > 0 {
+                if receiving && !self.peer_fin {
+                    self.queue(seq, payload, flags & FIN != 0);
+                }
+                out.push(self.ack());
+            }
+            if self.state != State::TimeWait {
+                self.output(now, out, false, false);
+            }
+            return;
+        }
         let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
         let data = payload.get(skip.min(payload.len())..).unwrap_or(&[]);
-        let receiving = matches!(self.state, State::Established | State::FinWait1 | State::FinWait2);
-        let take = if receiving { data.len().min(self.window()) } else { 0 };
-        self.recv.extend(&data[..take]);
-        self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
+        let take = if receiving { self.take(data) } else { 0 };
         let mut need_ack = !data.is_empty();
+        self.rcv_mss = self.rcv_mss.max(take.min(self.mss));
+        let mut quick = take < self.rcv_mss || take < data.len() || !self.ooo.is_empty();
         if flags & FIN != 0 && take == data.len() && !self.peer_fin {
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            self.peer_fin = true;
+            self.finish(now);
             need_ack = true;
-            match self.state {
-                State::Established => self.state = State::CloseWait,
-                State::FinWait1 if self.fin_acked => {
-                    self.state = State::TimeWait;
-                    self.deadline = now + us(LINGER_US);
-                }
-                State::FinWait1 => self.state = State::Closing,
-                State::FinWait2 => {
-                    self.state = State::TimeWait;
-                    self.deadline = now + us(LINGER_US);
-                }
-                _ => {}
-            }
+            quick = true;
+        }
+        if take > 0 {
+            self.drain(now);
         }
         if self.state == State::TimeWait {
             if need_ack {
@@ -440,7 +675,11 @@ impl Tcb {
             }
             return;
         }
-        self.output(now, out, need_ack, false);
+        let defer = need_ack && !quick && !self.owed;
+        if defer {
+            self.owed = true;
+        }
+        self.output(now, out, need_ack && !defer, false);
     }
 
     fn on_timer(&mut self, now: u64, out: &mut Vec<Segment>) {
@@ -476,6 +715,10 @@ impl Tcb {
         self.ssthresh = (self.in_flight() / 2).max(2 * self.mss);
         self.cwnd = self.mss;
         self.rtt = None;
+        self.recover = None;
+        self.dups = 0;
+        self.sacked.clear();
+        self.high_rxt = self.una;
         self.nxt = self.una;
         if self.fin_sent && !self.fin_acked {
             self.fin_sent = false;
@@ -487,28 +730,52 @@ impl Tcb {
     }
 }
 
-fn mss_option(mut o: &[u8]) -> Option<usize> {
-    while let Some(&kind) = o.first() {
-        match kind {
-            0 => return None,
-            1 => o = &o[1..],
-            _ => {
-                let len = *o.get(1)? as usize;
-                if len < 2 || len > o.len() {
-                    return None;
+#[derive(Default)]
+struct Opts {
+    mss: Option<usize>,
+    shift: Option<u8>,
+    sack_ok: bool,
+    sacks: [(u32, u32); SACK_BLOCKS],
+    blocks: usize,
+}
+
+impl Opts {
+    fn parse(mut o: &[u8]) -> Self {
+        let mut r = Opts::default();
+        while let Some(&kind) = o.first() {
+            match kind {
+                0 => break,
+                1 => o = &o[1..],
+                _ => {
+                    let Some(&len) = o.get(1) else { break };
+                    let len = len as usize;
+                    if len < 2 || len > o.len() {
+                        break;
+                    }
+                    match (kind, len) {
+                        (2, 4) => r.mss = Some(be16(o, 2) as usize),
+                        (3, 3) => r.shift = Some(o[2].min(14)),
+                        (4, 2) => r.sack_ok = true,
+                        (5, _) => {
+                            for b in o[2..len].as_chunks::<8>().0.iter().take(SACK_BLOCKS) {
+                                r.sacks[r.blocks] = (be32(b, 0), be32(b, 4));
+                                r.blocks += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    o = &o[len..];
                 }
-                if kind == 2 && len == 4 {
-                    return Some(be16(o, 2) as usize);
-                }
-                o = &o[len..];
             }
         }
+        r
     }
-    None
 }
 
 struct Listener {
     port: u16,
+    id: u32,
+    addr: Option<Ip6>,
     queue: VecDeque<Handle>,
     backlog: usize,
     v4: bool,
@@ -517,7 +784,7 @@ struct Listener {
 
 impl Listener {
     fn takes(&self, port: u16, dst: &Ip6) -> bool {
-        self.port == port && if super::ipv6::v4(dst).is_some() { self.v4 } else { self.v6 }
+        self.port == port && self.addr.is_none_or(|a| a == *dst) && if super::ipv6::v4(dst).is_some() { self.v4 } else { self.v6 }
     }
 }
 
@@ -526,11 +793,12 @@ pub struct Table {
     generation: u32,
     listeners: Vec<Listener>,
     pub out: Vec<Segment>,
+    owed: bool,
 }
 
 impl Table {
     pub const fn new() -> Self {
-        Self { slots: Vec::new(), generation: 0, listeners: Vec::new(), out: Vec::new() }
+        Self { slots: Vec::new(), generation: 0, listeners: Vec::new(), out: Vec::new(), owed: false }
     }
 
     fn free_slot(&mut self) -> Option<usize> {
@@ -540,7 +808,13 @@ impl Table {
                 self.slots.push(None);
                 Some(self.slots.len() - 1)
             }
-            None => None,
+            None => self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().filter(|t| t.released && t.state == State::TimeWait).map(|t| (i, t.deadline)))
+                .min_by_key(|&(_, d)| d)
+                .map(|(i, _)| i),
         }
     }
 
@@ -552,7 +826,7 @@ impl Table {
         self.listeners.iter().any(|l| l.port == port)
     }
 
-    pub fn listen(&mut self, port: u16, backlog: usize, rnd: u32, (v4, v6): (bool, bool)) -> Result<u16, Error> {
+    pub fn listen(&mut self, (addr, port): (Option<Ip6>, u16), backlog: usize, rnd: u32, (v4, v6): (bool, bool)) -> Result<u16, Error> {
         let port = if port == 0 {
             let mut p = 49152 + (rnd % 16384) as u16;
             while self.port_used(p) {
@@ -564,7 +838,8 @@ impl Table {
         } else {
             port
         };
-        self.listeners.push(Listener { port, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS), v4, v6 });
+        self.generation = self.generation.wrapping_add(1);
+        self.listeners.push(Listener { port, id: self.generation, addr, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS), v4, v6 });
         Ok(port)
     }
 
@@ -589,6 +864,14 @@ impl Table {
         self.listeners.iter().any(|l| l.port == port && l.v6 == v6 && !l.queue.is_empty())
     }
 
+    pub fn listener_id(&self, port: u16, v6: bool) -> Option<u32> {
+        self.listeners.iter().find(|l| l.port == port && l.v6 == v6).map(|l| l.id)
+    }
+
+    pub fn waiting(&self, id: u32) -> Option<bool> {
+        self.listeners.iter().find(|l| l.id == id).map(|l| !l.queue.is_empty())
+    }
+
     fn passive(&mut self, (src, sport): (Ip6, u16), (dst, dport): (Ip6, u16), h: &Header, now: u64, rnd: u32) {
         let Some(l) = self.listeners.iter().find(|l| l.takes(dport, &dst)) else { return };
         let half = self.slots.iter().flatten().filter(|t| t.listener == dport && t.state == State::SynReceived && l.takes(dport, &t.local)).count();
@@ -598,6 +881,7 @@ impl Table {
         let Some(idx) = self.free_slot() else { return };
         self.generation = self.generation.wrapping_add(1);
         let iss = rnd.rotate_left(7) ^ (now as u32);
+        let o = Opts::parse(h.options);
         let mut t = Tcb {
             generation: self.generation,
             listener: dport,
@@ -614,7 +898,7 @@ impl Table {
             max: iss.wrapping_add(1),
             wnd: h.window,
             rcv_nxt: h.seq.wrapping_add(1),
-            mss: mss_option(h.options).map_or(536, |m| m.clamp(64, mss_cap(&src))),
+            mss: o.mss.map_or(536, |m| m.clamp(64, mss_cap(&src))),
             send: VecDeque::new(),
             recv: VecDeque::new(),
             fin_queued: false,
@@ -631,8 +915,19 @@ impl Table {
             rtt: Some((iss.wrapping_add(1), now)),
             srtt: 0,
             rttvar: 0,
-            adv: RECV_CAP,
+            adv: 0,
             deadline: 0,
+            ooo: VecDeque::new(),
+            recent: 0,
+            sack_ok: o.sack_ok,
+            snd_shift: o.shift.unwrap_or(0),
+            rcv_shift: if o.shift.is_some() { WSCALE } else { 0 },
+            recover: None,
+            owed: false,
+            counted: 0,
+            sacked: Vec::new(),
+            high_rxt: iss,
+            rcv_mss: 0,
         };
         let s = t.seg(iss, SYN | ACK, &[], true);
         self.out.push(s);
@@ -704,8 +999,19 @@ impl Table {
             rtt: Some((iss.wrapping_add(1), now)),
             srtt: 0,
             rttvar: 0,
-            adv: RECV_CAP,
+            adv: 0,
             deadline: 0,
+            ooo: VecDeque::new(),
+            recent: 0,
+            sack_ok: false,
+            snd_shift: 0,
+            rcv_shift: WSCALE,
+            recover: None,
+            owed: false,
+            counted: 0,
+            sacked: Vec::new(),
+            high_rxt: iss,
+            rcv_mss: 0,
         };
         let s = t.seg(iss, SYN, &[], true);
         self.out.push(s);
@@ -800,7 +1106,7 @@ impl Table {
     pub fn release(&mut self, h: Handle, now: u64) {
         let Some(t) = self.get_mut(h) else { return };
         t.released = true;
-        let graceful = t.peer_fin && t.recv.is_empty() && t.error.is_none();
+        let graceful = t.recv.is_empty() && t.error.is_none() && !matches!(t.state, State::SynSent | State::SynReceived);
         if t.state == State::Closed || t.state == State::TimeWait {
             self.slots[h.idx] = None;
         } else if graceful {
@@ -839,6 +1145,7 @@ impl Table {
                 let t = self.slots[i].as_mut().unwrap();
                 let was = t.state;
                 t.segment(&header, &seg[off..], now, &mut out);
+                self.owed |= t.owed;
                 if was == State::SynReceived && t.state != State::SynReceived && t.state != State::Closed {
                     let h = Handle { idx: i, generation: t.generation };
                     if let Some(l) = self.listeners.iter_mut().find(|l| l.takes(t.listener, &t.local)) {
@@ -890,6 +1197,46 @@ impl Table {
         self.get(h).map_or(0, |t| t.recv.len())
     }
 
+    pub fn peek(&self, h: Handle, max: usize) -> Result<Recv, Error> {
+        let t = self.get(h).ok_or(Error::Closed)?;
+        if !t.recv.is_empty() {
+            return Ok(Recv::Data(t.recv.iter().take(max).copied().collect()));
+        }
+        if let Some(e) = t.error {
+            return Err(e);
+        }
+        Ok(if t.peer_fin || t.state == State::Closed { Recv::Eof } else { Recv::Empty })
+    }
+
+    pub fn recv_with(&mut self, h: Handle, max: usize, copy: impl FnOnce(&[u8], &[u8]) -> bool) -> Option<usize> {
+        let mut out = core::mem::take(&mut self.out);
+        let got = (|| {
+            let t = self.get_mut(h)?;
+            let n = t.recv.len().min(max);
+            let (a, b) = t.recv.as_slices();
+            let first = n.min(a.len());
+            if n == 0 || !copy(&a[..first], &b[..n - first]) {
+                return None;
+            }
+            t.recv.drain(..n);
+            if t.window().saturating_sub(t.adv) >= t.mss && !t.peer_fin && t.state != State::Closed {
+                let s = t.ack();
+                out.push(s);
+            }
+            Some(n)
+        })();
+        self.out = out;
+        got
+    }
+
+    pub fn poll(&self, h: Handle) -> Option<(bool, bool, bool)> {
+        let t = self.get(h)?;
+        let failed = t.error.is_some();
+        let readable = !t.recv.is_empty() || t.peer_fin || failed || t.state == State::Closed;
+        let writable = failed || (matches!(t.state, State::Established | State::CloseWait) && t.send.len() < SEND_CAP);
+        Some((readable, writable && (failed || t.state != State::SynSent), failed || t.state == State::Closed))
+    }
+
     pub fn readable(&self, h: Handle) -> bool {
         self.get(h).is_none_or(|t| !t.recv.is_empty() || t.peer_fin || t.error.is_some() || t.state == State::Closed)
     }
@@ -915,8 +1262,23 @@ impl Table {
                 *slot = None;
             }
         }
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
         self.out = out;
         fired
+    }
+
+    pub fn send_owed(&mut self) {
+        if !core::mem::take(&mut self.owed) {
+            return;
+        }
+        for t in self.slots.iter_mut().flatten() {
+            if t.owed {
+                let s = t.ack();
+                self.out.push(s);
+            }
+        }
     }
 
     pub fn next_wake(&self) -> Option<u64> {

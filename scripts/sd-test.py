@@ -15,6 +15,7 @@ TIMEOUT = 300
 BLOCK = 512
 MIB = 1 << 20
 GIB = 1 << 30
+MHZ = 50
 NAMES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot"}
 
 
@@ -209,10 +210,15 @@ class Guest:
             self.proc.kill()
 
 
+def controller_args(board):
+    return ["-device", "sdhci-pci,sd-spec-version=3"] if board == "virt" else []
+
+
 def card_args(board, path):
     if board == "pi3":
         return ["-drive", f"if=sd,format=raw,file={path}"]
-    return ["-drive", f"if=none,id=card,format=raw,file={path}", "-device", "sd-card,drive=card,bus=/generic-sdhci/sd-bus"]
+    bus = "" if board == "virt" else ",bus=/generic-sdhci/sd-bus"
+    return controller_args(board) + ["-drive", f"if=none,id=card,format=raw,file={path}", "-device", f"sd-card,drive=card{bus}"]
 
 
 def usb_args(board):
@@ -220,11 +226,11 @@ def usb_args(board):
 
 
 def attach_line(kind, size):
-    return f'mmc0: SD card {kind} "QEMU!", {size_text(size)}, 4-bit 50 MHz'
+    return f'mmc0: SD card {kind} "QEMU!", {size_text(size)}, 4-bit {MHZ} MHz'
 
 
 def no_card(board, qemu, root):
-    g = Guest(qemu + usb_args(board), root)
+    g = Guest(qemu + controller_args(board) + usb_args(board), root)
     try:
         g.expect("mmc0: no SD card", "a boot without an SD card did not say so", 30)
         if board != "pi3":
@@ -358,8 +364,10 @@ def removal(board, qemu, root):
 
 
 def main():
+    global MHZ
     board, qemu = sys.argv[1], sys.argv[2:]
-    if board not in ("pi3", "pi4"):
+    MHZ = 26 if board == "virt" else 50
+    if board not in ("pi3", "pi4", "virt"):
         print(f"no SD card test for {board}")
         return 1
     root = tempfile.mkdtemp(prefix="bramble-sd-")
@@ -375,7 +383,7 @@ def main():
     print()
     for r in rates:
         print(f"  {r}")
-    controller = "SDHOST" if board == "pi3" else "EMMC2"
+    controller = {"pi3": "SDHOST", "pi4": "EMMC2", "virt": "sdhci-pci"}[board]
     print(
         f"PASS: SD card on {board} ({controller}): no card, SDSC 1 and 2 GiB, SDHC 4 GiB, SDXC 64 GiB; "
         "single, multi-block, unaligned and last-block reads and writes checked in the images, "

@@ -1,0 +1,24 @@
+--- a/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp	2026-12-10 07:21:15
++++ b/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp	2026-12-10 07:21:15
+@@ -26,10 +26,21 @@
+ #include "config.h"
+ #include "WebPreferences.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ namespace WebKit {
+ 
+ void WebPreferences::platformInitializeStore()
+ {
++    const char* disable = getenv("WEBKIT_DISABLE_COMPOSITING_MODE");
++    if (disable && *disable && strcmp(disable, "0")) {
++        setAcceleratedCompositingEnabled(false);
++        setForceCompositingMode(false);
++        setThreadedScrollingEnabled(false);
++        setHardwareAccelerationEnabled(false);
++        return;
++    }
+     setAcceleratedCompositingEnabled(true);
+     setForceCompositingMode(true);
+     setThreadedScrollingEnabled(true);

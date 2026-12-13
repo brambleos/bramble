@@ -14,7 +14,7 @@ rm -rf "$work/harfbuzz-$version"
 bramble_fetch "$work" "harfbuzz-$version.tar.xz" "$sha256" \
     "https://github.com/harfbuzz/harfbuzz/releases/download/$version/harfbuzz-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start harfbuzz "$version" freetype
 cd "$work/harfbuzz-$version"
 bramble_lib_cmake -DHB_HAVE_FREETYPE=ON -DHB_HAVE_GLIB=OFF -DHB_HAVE_GOBJECT=OFF -DHB_HAVE_ICU=OFF \

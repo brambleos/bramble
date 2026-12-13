@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -258,8 +259,42 @@ static void both_families(void) {
     close(again);
 }
 
+static void bound_here(const char *outside) {
+    int port = 20000 + (getpid() + 7) % 20000;
+    int l = listen_on("127.0.0.1", port);
+    struct sockaddr_in got;
+    socklen_t gl = sizeof got;
+    check(l >= 0 && getsockname(l, (struct sockaddr *)&got, &gl) == 0 && got.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ntohs(got.sin_port) == port, "getsockname gives a listener its bound address 127.0.0.1");
+    if (l >= 0) {
+        check(reaches("0.0.0.0", port, l), "TCP to 0.0.0.0 reaches a local listener");
+        if (outside) check(!reaches(outside, port, l), "a listener on 127.0.0.1 is not reached through the network address");
+    }
+    close(l);
+    struct sockaddr_storage a;
+    socklen_t al;
+    set_addr(&a, &al, "192.0.2.1", 0);
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    check(bind(t, (struct sockaddr *)&a, al) < 0 && errno == EADDRNOTAVAIL, "binding TCP to an address that is not ours is EADDRNOTAVAIL");
+    close(t);
+    set_addr(&a, &al, "127.0.0.1", 0);
+    int u = socket(AF_INET, SOCK_DGRAM, 0), s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ua;
+    socklen_t ul = sizeof ua;
+    char buf[8];
+    int ok = u >= 0 && s >= 0 && bind(u, (struct sockaddr *)&a, al) == 0 && getsockname(u, (struct sockaddr *)&ua, &ul) == 0 && ua.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+    struct sockaddr_in z = ua;
+    z.sin_addr.s_addr = htonl(INADDR_ANY);
+    ok = ok && sendto(s, "ping", 4, 0, (struct sockaddr *)&z, sizeof z) == 4;
+    struct pollfd p = {u, POLLIN, 0};
+    ok = ok && poll(&p, 1, 2000) == 1 && recv(u, buf, sizeof buf, 0) == 4;
+    check(ok, "UDP bound to 127.0.0.1 reports it and takes datagrams sent to 0.0.0.0");
+    close(u);
+    close(s);
+}
+
 static void loopback(int argc, char **argv) {
     both_families();
+    bound_here(argc > 2 ? argv[2] : NULL);
     tcp_round("127.0.0.1", AF_INET);
     tcp_round("127.0.0.2", AF_INET);
     tcp_round("::1", AF_INET6);
@@ -360,6 +395,50 @@ static void signals(void) {
     close(fd);
 }
 
+static int exec_errno(const char *path) {
+    pid_t c = fork();
+    if (c == 0) {
+        execl(path, path, (char *)NULL);
+        _exit(errno & 0xff);
+    }
+    int status;
+    waitpid(c, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 255;
+}
+
+static int as_member(const gid_t *groups, int n, const char *path) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgroups(n, groups) != 0 || setgid(5000) != 0 || setuid(5000) != 0) _exit(2);
+        struct stat st;
+        if (stat(path, &st) != 0) _exit(errno == EACCES ? 3 : 4);
+        int fd = open(path, O_RDONLY);
+        _exit(fd >= 0 ? 0 : errno == EACCES ? 5 : 6);
+    }
+    int status;
+    waitpid(c, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 255;
+}
+
+static void group_members(void) {
+    check(getuid() == 0, "run as root");
+    unlink("/tmp/kggrp/f");
+    rmdir("/tmp/kggrp");
+    int fd = -1;
+    check(mkdir("/tmp/kggrp", 0755) == 0 && (fd = open("/tmp/kggrp/f", O_CREAT | O_WRONLY, 0600)) >= 0 && close(fd) == 0, "a folder and a file");
+    check(chown("/tmp/kggrp/f", 0, 4321) == 0 && chmod("/tmp/kggrp/f", 0040) == 0 && chown("/tmp/kggrp", 0, 4321) == 0 && chmod("/tmp/kggrp", 0050) == 0, "only group 4321 may search the folder and read the file");
+    gid_t member[2] = {7, 4321};
+    int r = as_member(member, 2, "/tmp/kggrp/f");
+    if (r) printf("member: %d\n", r);
+    check(r == 0, "a supplementary group searches the folder and reads the file");
+    r = as_member(member, 0, "/tmp/kggrp/f");
+    if (r != 3) printf("outsider: %d\n", r);
+    check(r == 3, "without the group the folder cannot be searched");
+    gid_t other[1] = {4322};
+    check(as_member(other, 1, "/tmp/kggrp/f") == 3, "another supplementary group does not help");
+    check(chmod("/tmp/kggrp", 0755) == 0 && unlink("/tmp/kggrp/f") == 0 && rmdir("/tmp/kggrp") == 0, "clean up");
+}
+
 static void directories(void) {
     struct stat st;
     char base[512], now[512], want[600], buf[64];
@@ -395,6 +474,33 @@ static void directories(void) {
         int s = open("kgcwd/shut", O_RDONLY | O_DIRECTORY);
         check(s >= 0 && fchdir(s) < 0 && errno == EACCES, "fchdir needs search permission");
         close(s);
+        check(mkdir("kgcwd/ro", 0555) == 0 && open("kgcwd/ro/file", O_CREAT | O_WRONLY, 0644) < 0 && errno == EACCES && rmdir("kgcwd/ro") == 0, "a file cannot be made in a folder without write permission");
+        check(mkdir("kgcwd/hid", 0755) == 0 && close(open("kgcwd/hid/f", O_CREAT | O_WRONLY, 0644)) == 0 && chmod("kgcwd/hid", 0600) == 0, "a folder without search permission for its owner");
+        snprintf(want, sizeof want, "%s/kgcwd/hid/f", base);
+        int r1 = stat("kgcwd/hid/f", &st), e1 = errno;
+        int r2 = stat(want, &st), e2 = errno;
+        int r3 = open(want, O_RDONLY), e3 = errno;
+        int r4 = access(want, F_OK), e4 = errno;
+        check(r1 < 0 && e1 == EACCES && r2 < 0 && e2 == EACCES && r3 < 0 && e3 == EACCES && r4 < 0 && e4 == EACCES, "stat, open and access need search permission on every folder passed through");
+        int r5 = stat("/root/kg-none", &st), e5 = errno;
+        int r6 = open("/root/kg-none", O_RDONLY), e6 = errno;
+        check(r5 < 0 && e5 == EACCES && r6 < 0 && e6 == EACCES, "nothing under /root can be looked up");
+        check(chmod("kgcwd/hid", 0755) == 0 && unlink("kgcwd/hid/f") == 0 && rmdir("kgcwd/hid") == 0, "search permission given back");
+        check(mkdir("kgcwd/wo", 0755) == 0 && chmod("kgcwd/wo", 0200) == 0, "a folder with write but not search permission");
+        int m1 = mkdir("kgcwd/wo/d", 0755), f1 = errno;
+        int m2 = symlink("x", "kgcwd/wo/l"), f2 = errno;
+        int m3 = open("kgcwd/wo/f", O_CREAT | O_WRONLY, 0644), f3 = errno;
+        check(m1 < 0 && f1 == EACCES && m2 < 0 && f2 == EACCES && m3 < 0 && f3 == EACCES, "nothing can be made in a folder without search permission");
+        check(chmod("kgcwd/wo", 0755) == 0 && rmdir("kgcwd/wo") == 0, "the write-only folder removed");
+        check(mkdir("kgcwd/xs", 0755) == 0, "a folder for programs");
+        int sf = open("kgcwd/xs/run", O_CREAT | O_WRONLY, 0755);
+        check(sf >= 0 && write(sf, "#!/bin/sh\nexit 0\n", 17) == 17 && close(sf) == 0, "a script");
+        int nf = open("kgcwd/xs/plain", O_CREAT | O_WRONLY, 0644);
+        check(nf >= 0 && write(nf, "#!/bin/sh\nexit 0\n", 17) == 17 && close(nf) == 0, "a script without execute permission");
+        check(exec_errno("kgcwd/xs/plain") == EACCES, "exec needs execute permission on the file");
+        check(chmod("kgcwd/xs", 0600) == 0 && exec_errno("kgcwd/xs/run") == EACCES, "exec needs search permission on every folder");
+        check(exec_errno("/root/kg-none") == EACCES, "exec of anything under /root is EACCES");
+        check(chmod("kgcwd/xs", 0755) == 0 && unlink("kgcwd/xs/run") == 0 && unlink("kgcwd/xs/plain") == 0 && rmdir("kgcwd/xs") == 0, "the programs folder removed");
     }
     check(rmdir("kgcwd/shut") == 0 && rmdir("kgcwd/a/b") == 0 && rmdir("kgcwd/a") == 0 && rmdir("kgcwd") == 0, "clean up");
 }
@@ -625,6 +731,137 @@ static void execs(void) {
     check(out[0] == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, "and ends quietly when its input closes");
 }
 
+static int run_argv(char *const argv[], const char *input, char *out, size_t cap) {
+    int o[2], in[2];
+    pipe(o);
+    pipe(in);
+    pid_t c = fork();
+    if (c == 0) {
+        close(o[0]);
+        close(in[1]);
+        int nul = open("/dev/null", O_WRONLY);
+        dup2(in[0], 0);
+        dup2(o[1], 1);
+        dup2(nul, 2);
+        close(in[0]);
+        close(o[1]);
+        if (nul > 2) close(nul);
+        execv(argv[0], argv);
+        _exit(100 + (errno & 0x1f));
+    }
+    close(o[1]);
+    close(in[0]);
+    if (input) write_all(in[1], input, strlen(input));
+    close(in[1]);
+    read_all(o[0], out, cap);
+    close(o[0]);
+    int status;
+    waitpid(c, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static void same(const char *got, int status, const char *want, int want_status, const char *what) {
+    int ok = strcmp(got, want) == 0 && status == want_status;
+    if (!ok) printf("%s: got [%s] status %d\n", what, got, status);
+    check(ok, what);
+}
+
+static void put_script(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    check(fd >= 0 && write_all(fd, text, strlen(text)) == 0, path);
+    if (fd >= 0) close(fd);
+    chmod(path, 0755);
+}
+
+static void scripts(void) {
+    char out[1024];
+    check(access("/usr/bin/zsh", F_OK) != 0, "zsh is not installed, so the built-in shell runs these");
+    mkdir("/tmp/kgsh", 0755);
+    put_script("/tmp/kgsh/args.sh", "#!/bin/sh\necho \"zero=$0 count=$#\"\nprintf '[%s]' \"$@\"\necho\nshift\necho \"after=$1 ${2}\"\nexit 5\n");
+    put_script("/tmp/kgsh/stop.sh", "#!/bin/sh -e\necho \"one $1\"\nfalse\necho never\n");
+    put_script("/tmp/kgsh/env.sh", "#!/usr/bin/env sh\necho \"env $0 $1\"\n");
+    put_script("/tmp/kgsh/lib.sh", "echo \"lib $1 $#\"\n");
+    put_script("/tmp/kgsh/posix.sh",
+               "#!/bin/sh\n"
+               "set -e\n"
+               "trap 'echo bye $?' EXIT\n"
+               "cd /tmp\n"
+               "here=$(pwd)\n"
+               "echo \"sub $here `echo tick`\"\n"
+               "words=$(printf 'a\\nb\\n')\n"
+               "echo \"lines $words\"\n"
+               "v=1\n"
+               "echo ${unset_var:-fallback} ${v:+set} ${#here}\n"
+               "f=/x/y/name.tar.gz\n"
+               "echo ${f##*/} ${f%.gz} ${f%%.*} ${f#/x/}\n"
+               "r=$(ckgaps.app report 0 2>/dev/null)\n"
+               "echo \"app ${r#*cwd=}\"\n"
+               "cat <<EOF\n"
+               "doc $1 $(echo inner)\n"
+               "EOF\n"
+               "cat <<'EOF'\n"
+               "raw $1\n"
+               "EOF\n"
+               "eval 'echo evaled $1'\n"
+               "command -v echo\n"
+               "! false\n"
+               "command -v kg-nothing || echo none\n"
+               "echo cont \\\n  inued\n"
+               "exit 3\n");
+
+    char *direct[] = {"/tmp/kgsh/args.sh", "two words", "beta", "gamma", NULL};
+    int st = run_argv(direct, NULL, out, sizeof out);
+    same(out, st, "zero=/tmp/kgsh/args.sh count=3\n[two words][beta][gamma]\nafter=beta gamma\n", 5, "exec of a #!/bin/sh script runs it with $0, $1 and on");
+
+    char *named[] = {"/bin/sh", "/tmp/kgsh/args.sh", "a", "b", NULL};
+    st = run_argv(named, NULL, out, sizeof out);
+    same(out, st, "zero=/tmp/kgsh/args.sh count=2\n[a][b]\nafter=b \n", 5, "/bin/sh script args runs the script");
+
+    char *piped[] = {"/bin/sh", "-s", "a", "b", NULL};
+    st = run_argv(piped, "echo \"s $1 $2 $#\"\nexit 4\n", out, sizeof out);
+    same(out, st, "s a b 2\n", 4, "sh -s runs the script on its input with the arguments");
+
+    char *from_input[] = {"/bin/sh", NULL};
+    st = run_argv(from_input, "echo quiet\n", out, sizeof out);
+    same(out, st, "quiet\n", 0, "sh with a script on its input prints no prompt");
+
+    char *stop[] = {"/tmp/kgsh/stop.sh", "x", NULL};
+    st = run_argv(stop, NULL, out, sizeof out);
+    same(out, st, "one x\n", 1, "#!/bin/sh -e stops at the first failing command");
+
+    char *dash_c[] = {"/bin/sh", "-c", "echo \"$0 $1\"; set -e; false; echo no", "name", "one", NULL};
+    st = run_argv(dash_c, NULL, out, sizeof out);
+    same(out, st, "name one\n", 1, "sh -c CMD NAME ARG sets $0 and $1, and set -e stops");
+
+    char *dash_c2[] = {"/bin/sh", "-c", "set -e; false || echo or-ok; false && echo no; echo still", NULL};
+    st = run_argv(dash_c2, NULL, out, sizeof out);
+    same(out, st, "or-ok\nstill\n", 0, "set -e leaves failures inside && and || alone");
+
+    char *source[] = {"/bin/sh", "-c", "set -- p q r; echo $#; . /tmp/kgsh/lib.sh s; echo $1; shift 2; echo $1", NULL};
+    st = run_argv(source, NULL, out, sizeof out);
+    same(out, st, "3\nlib s 1\np\nr\n", 0, "set --, . FILE ARG and shift");
+
+    char *env_sh[] = {"/tmp/kgsh/env.sh", "e1", NULL};
+    st = run_argv(env_sh, NULL, out, sizeof out);
+    same(out, st, "env /tmp/kgsh/env.sh e1\n", 0, "#!/usr/bin/env sh runs the script too");
+
+    char *posix[] = {"/tmp/kgsh/posix.sh", "A", NULL};
+    st = run_argv(posix, NULL, out, sizeof out);
+    same(out, st, "sub /tmp tick\nlines a\nb\nfallback set 4\nname.tar.gz /x/y/name.tar /x/y/name y/name.tar.gz\napp /tmp\ndoc A inner\nraw $1\nevaled A\necho\nnone\ncont inued\nbye 3\n", 3,
+         "$( ) and backticks, ${ } forms, here-documents, eval, command -v, ! and trap EXIT");
+
+    char *fed[] = {"/bin/sh", "-s", "a", NULL};
+    st = run_argv(fed, "trap 'echo end' EXIT\ncat <<EOF\nfed $1\nEOF\necho after \\\n  $1\n", out, sizeof out);
+    same(out, st, "fed a\nafter a\nend\n", 0, "a here-document and trap EXIT in a script read from input");
+
+    unlink("/tmp/kgsh/posix.sh");
+    unlink("/tmp/kgsh/args.sh");
+    unlink("/tmp/kgsh/stop.sh");
+    unlink("/tmp/kgsh/env.sh");
+    unlink("/tmp/kgsh/lib.sh");
+    rmdir("/tmp/kgsh");
+}
+
 static size_t got;
 static char seen[16384];
 
@@ -718,14 +955,18 @@ int main(int argc, char **argv) {
         directories();
     } else if (strcmp(mode, "home") == 0) {
         home_parents();
+    } else if (strcmp(mode, "groups") == 0) {
+        group_members();
     } else if (strcmp(mode, "timers") == 0) {
         timers(argc > 2 ? atoi(argv[2]) : 41, argc > 3 ? atoi(argv[3]) : 6);
     } else if (strcmp(mode, "exec") == 0) {
         execs();
+    } else if (strcmp(mode, "script") == 0) {
+        scripts();
     } else if (strcmp(mode, "line") == 0) {
         long_line(argc > 2 ? atoi(argv[2]) : 3000);
     } else {
-        printf("usage: ckgaps loop [address...] | signalfd | cwd | home | timers [seconds] [threads] | exec | line [length] | fill PATH MIB\n");
+        printf("usage: ckgaps loop [address...] | signalfd | cwd | home | groups | timers [seconds] [threads] | exec | script | line [length] | fill PATH MIB\n");
         return 2;
     }
     if (failures) {

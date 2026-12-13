@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::clock;
 use crate::sync::SpinLock;
+use crate::vfs::names;
 
 pub const ROOT: usize = 0;
 const QUOTA_MIN: usize = 64 << 20;
@@ -239,6 +240,9 @@ impl Fs {
         }
         let node = Node { name: name.to_string(), parent, kind, mode, uid, gid, mtime: clock::now(), links: 1, opens: 0, orphan: false };
         let id = self.insert(node)?;
+        names::forget_dir(id);
+        names::forget_name(parent, name);
+        names::forget_attrs(parent);
         if let Some(Node { kind: Kind::Dir(c), mtime, .. }) = self.node_mut(parent)
             && c.try_reserve(1).is_ok()
         {
@@ -274,6 +278,7 @@ impl Fs {
         if let Some(n) = self.node_mut(to) {
             n.links += 1;
         }
+        names::forget_attrs(to);
         Ok(made)
     }
 
@@ -320,6 +325,7 @@ impl Fs {
 
     pub fn set_static(&mut self, id: usize, data: &'static [u8]) -> Result<(), Error> {
         let id = self.real(id);
+        names::forget_attrs(id);
         let node = self.node_mut(id).ok_or(Error::NotFound)?;
         let old = match &node.kind {
             Kind::File(d) => d.len(),
@@ -333,6 +339,7 @@ impl Fs {
 
     pub fn write(&mut self, id: usize, data: &[u8], append: bool) -> Result<(), Error> {
         let id = self.real(id);
+        names::forget_attrs(id);
         if let Some(Node { kind: Kind::Static(d), .. }) = self.node(id) {
             let mut owned = Vec::new();
             if append {
@@ -375,8 +382,86 @@ impl Fs {
         Ok(())
     }
 
+    pub fn write_at(&mut self, id: usize, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let id = self.real(id);
+        names::forget_attrs(id);
+        let at = usize::try_from(offset).map_err(|_| Error::NoSpace)?;
+        let end = at.checked_add(data.len()).ok_or(Error::NoSpace)?;
+        if let Some(Node { kind: Kind::Static(d), .. }) = self.node(id) {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(d.len().max(end)).map_err(|_| Error::NoSpace)?;
+            owned.extend_from_slice(d);
+            if self.bytes + owned.len() > quota() {
+                return Err(Error::NoSpace);
+            }
+            self.bytes += owned.len();
+            if let Some(n) = self.node_mut(id) {
+                n.kind = Kind::File(owned);
+            }
+        }
+        let old = match &self.node(id).ok_or(Error::NotFound)?.kind {
+            Kind::Null => return Ok(()),
+            Kind::Dir(_) => return Err(Error::IsDirectory),
+            Kind::Link(_) | Kind::Fifo | Kind::Socket | Kind::Hard(_) => return Err(Error::InvalidName),
+            Kind::File(d) => d.len(),
+            Kind::Static(_) => return Err(Error::Unsupported),
+        };
+        let total = self.bytes - old + old.max(end);
+        if total > quota() {
+            return Err(Error::NoSpace);
+        }
+        let Some(Node { kind: Kind::File(d), mtime, .. }) = self.node_mut(id) else { return Err(Error::IsDirectory) };
+        if end > d.len() {
+            d.try_reserve(end - d.len()).map_err(|_| Error::NoSpace)?;
+            d.resize(end, 0);
+        }
+        d[at..end].copy_from_slice(data);
+        *mtime = clock::now();
+        self.bytes = total;
+        Ok(())
+    }
+
+    pub fn set_len(&mut self, id: usize, len: u64) -> Result<(), Error> {
+        let id = self.real(id);
+        names::forget_attrs(id);
+        let len = usize::try_from(len).map_err(|_| Error::NoSpace)?;
+        if let Some(Node { kind: Kind::Static(d), .. }) = self.node(id) {
+            let keep = d.len().min(len);
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
+            owned.extend_from_slice(&d[..keep]);
+            if self.bytes + owned.len() > quota() {
+                return Err(Error::NoSpace);
+            }
+            self.bytes += owned.len();
+            if let Some(n) = self.node_mut(id) {
+                n.kind = Kind::File(owned);
+            }
+        }
+        let old = match &self.node(id).ok_or(Error::NotFound)?.kind {
+            Kind::Null => return Ok(()),
+            Kind::Dir(_) => return Err(Error::IsDirectory),
+            Kind::Link(_) | Kind::Fifo | Kind::Socket | Kind::Hard(_) => return Err(Error::InvalidName),
+            Kind::File(d) => d.len(),
+            Kind::Static(_) => return Err(Error::Unsupported),
+        };
+        let total = self.bytes - old + len;
+        if len > old && total > quota() {
+            return Err(Error::NoSpace);
+        }
+        let Some(Node { kind: Kind::File(d), mtime, .. }) = self.node_mut(id) else { return Err(Error::IsDirectory) };
+        if len > d.len() {
+            d.try_reserve(len - d.len()).map_err(|_| Error::NoSpace)?;
+        }
+        d.resize(len, 0);
+        *mtime = clock::now();
+        self.bytes = total;
+        Ok(())
+    }
+
     pub fn touch(&mut self, id: usize) {
         let id = self.real(id);
+        names::forget_attrs(id);
         if let Some(n) = self.node_mut(id) {
             n.mtime = clock::now();
         }
@@ -386,6 +471,7 @@ impl Fs {
     /// restoring timestamps needs. `touch` is the same thing with the clock read for you.
     pub fn set_mtime(&mut self, id: usize, when: u64) {
         let id = self.real(id);
+        names::forget_attrs(id);
         if let Some(n) = self.node_mut(id) {
             n.mtime = when;
         }
@@ -393,12 +479,14 @@ impl Fs {
 
     pub fn set_mode(&mut self, id: usize, mode: u16) -> Result<(), Error> {
         let id = self.real(id);
+        names::forget_attrs(id);
         self.node_mut(id).ok_or(Error::NotFound)?.mode = mode & 0o7777;
         Ok(())
     }
 
     pub fn set_owner(&mut self, id: usize, uid: u32, gid: u32) {
         let id = self.real(id);
+        names::forget_attrs(id);
         if let Some(n) = self.node_mut(id) {
             n.uid = uid;
             n.gid = gid;
@@ -433,12 +521,15 @@ impl Fs {
             return Err(Error::NotEmpty);
         }
         let parent = node.parent;
+        names::forget_name(parent, &node.name);
+        names::forget_attrs(parent);
         if let Some(Node { kind: Kind::Dir(c), mtime, .. }) = self.node_mut(parent) {
             c.retain(|&x| x != id);
             *mtime = clock::now();
         }
         let mut stack = alloc::vec![id];
         while let Some(at) = stack.pop() {
+            names::forget_dir(at);
             if self.keep(at, &mut stack) || self.promote(at) {
                 continue;
             }
@@ -478,6 +569,7 @@ impl Fs {
     }
 
     fn unname(&mut self, to: usize) {
+        names::forget_attrs(to);
         if let Some(n) = self.node_mut(to) {
             n.links = if n.orphan { n.links.saturating_sub(1) } else { n.links.saturating_sub(1).max(1) };
         }
@@ -489,6 +581,7 @@ impl Fs {
         if !gone {
             return;
         }
+        names::forget_dir(at);
         let Some(node) = self.nodes.get_mut(at).and_then(Option::take) else { return };
         self.free.push(at);
         self.count -= 1;
@@ -533,6 +626,7 @@ impl Fs {
                 n.kind = Kind::Hard(heir);
             }
         }
+        names::forget_dir(heir);
         if let Some(n) = self.node_mut(heir) {
             n.kind = old.kind;
             n.mode = old.mode;
@@ -570,6 +664,13 @@ impl Fs {
             self.remove(existing, false)?;
         }
         let old_parent = self.node(id).ok_or(Error::NotFound)?.parent;
+        if let Some(old) = self.node(id) {
+            names::forget_name(old_parent, &old.name);
+        }
+        names::forget_name(parent, name);
+        names::forget_attrs(old_parent);
+        names::forget_attrs(parent);
+        names::forget_attrs(id);
         if let Some(Node { kind: Kind::Dir(c), mtime, .. }) = self.node_mut(old_parent) {
             c.retain(|&x| x != id);
             *mtime = clock::now();
@@ -599,7 +700,7 @@ static ZPROFILE: &str = include_str!("../assets/etc/zprofile");
 
 pub fn init(hostname: &str, board: &str, commands: &[&str]) {
     let (used, size) = crate::heap::usage();
-    QUOTA.store((size.saturating_sub(used) / 4).max(QUOTA_MIN), Ordering::Relaxed);
+    QUOTA.store((size.saturating_sub(used) / 2).max(QUOTA_MIN), Ordering::Relaxed);
     let mut fs = Fs::new();
     for dir in ["/bin", "/dev", "/etc", "/home", "/root", "/tmp"] {
         let _ = fs.mkdir_all(dir, 0, 0);
@@ -659,6 +760,7 @@ fn write_accounts(fs: &mut Fs) {
     for a in &list {
         passwd.push_str(&alloc::format!("{}:x:{}:{}:{}:{}:{}\n", a.name, a.uid, a.gid, a.name, a.home, crate::accounts::shell(a.uid)));
     }
+    passwd.push_str(&crate::sysusers::passwd(&list));
     if let Ok(etc) = fs.resolve(ROOT, "/etc") {
         let id = match fs.lookup(etc, "passwd") {
             Ok(id) => Ok(id),
@@ -675,6 +777,7 @@ fn write_accounts(fs: &mut Fs) {
                 group.push_str(&alloc::format!("{}:x:{}:{}\n", name, a.gid, members.join(",")));
             }
         }
+        group.push_str(&crate::sysusers::group(&list));
         for (name, text, mode) in [("group", group, 0o644), ("shadow", crate::accounts::shadow_text(), 0o600)] {
             let id = match fs.lookup(etc, name) {
                 Ok(id) => Ok(id),

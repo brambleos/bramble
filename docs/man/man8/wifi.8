@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 11, 2026
 .Dt WIFI 8
 .Os
 .Sh NAME
@@ -18,6 +18,9 @@
 .Nm
 .Cm forget
 .Ar ssid
+.Nm
+.Cm tune
+.Op Cm dma Ar on|off | Cm guess Ar on|off | Cm reset
 .Sh DESCRIPTION
 .Nm
 controls the Raspberry Pi's built-in Wi-Fi.
@@ -40,9 +43,25 @@ Leave the network.
 List the remembered networks.
 .It Cm forget Ar ssid
 Stop remembering a network.
+.It Cm tune Op Ar setting
+Print the bus clock, whether data crosses the bus by DMA or programmed I/O,
+and how the length of each frame read from the chip is chosen.
+.Cm dma off
+switches to programmed I/O until
+.Cm dma on
+(Pi 5 only).
+.Cm guess on
+reads a frame the chip has not announced with the length of the one before, so
+more frames take a single bus transfer; it turns itself off if a frame goes
+missing after a read past the end of one.
+.Cm reset
+zeroes the traffic counters that
+.Cm status
+prints.
+These settings are for measuring; they last until the next restart.
 .El
 .Pp
-Only root may connect, disconnect or forget.
+Only root may connect, disconnect, forget or tune.
 .Pp
 Networks that were joined are remembered, with a key made from the password
 rather than the password itself, and Bramble joins the strongest one in range

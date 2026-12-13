@@ -7,7 +7,16 @@ const KERNEL: u64 = 0x8_0000;
 
 #[unsafe(no_mangle)]
 extern "C" fn main() -> i32 {
-    let v: u64;
-    unsafe { core::arch::asm!("ldr {v}, [{a}]", a = in(reg) KERNEL, v = out(reg) v) };
-    v as i32
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        unsafe { core::arch::asm!("ldr {v}, [{a}]", a = in(reg) KERNEL, v = out(reg) v) };
+        v as i32
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let v: u64;
+        unsafe { core::arch::asm!("mov {v}, [{a}]", a = in(reg) KERNEL, v = out(reg) v) };
+        v as i32
+    }
 }

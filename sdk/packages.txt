@@ -49,4 +49,19 @@ netcat OpenBSD netcat (nc): connect to, listen on and scan TCP and UDP ports
 drill DNS lookup tool from ldns, with DNSSEC chasing and tracing
 iperf3 Measure network throughput between two machines (iperf3 -s on one, iperf3 -c on the other)
 curl Transfer data with URLs: http, https (OpenSSL, Mozilla CA certificates), ftp and more
+openssh OpenSSH client tools: ssh, scp, sftp, ssh-agent, ssh-add, ssh-keygen, ssh-keyscan, ssh-copy-id, and sftp-server for the built-in Dropbear server
+rsync Fast incremental file copy, locally or over ssh
+autossh Keep ssh sessions and tunnels up, restarting ssh when it stops (needs openssh)
+sshpass Give ssh a password from a file, a variable or the command line, for scripts
 git Git version control: git, the helpers clone and push run, hook templates and man pages
+webkit-libs Library for apps: GLib, libsoup, OpenSSL, HarfBuzz, FreeType, fontconfig, Mesa EGL and the rest WPE WebKit needs
+icu Library for apps: ICU 79 Unicode and locale data
+wpewebkit Library for apps: WPE WebKit 2.54, the web engine, with its web and network processes
+cog-libs Library for apps: Cog's core library, which the Browser app needs
+cog Web browser app (Cog on WPE WebKit); install the browser package, which brings what it needs
+web-fonts Fonts for web pages: DejaVu, Liberation (metric-compatible with Arial, Times New Roman and Courier New), Noto Sans, Serif and Mono, Noto Color Emoji
+browser Web browser: installs Cog and WPE WebKit with everything they need
+nginx Web server with HTTPS, HTTP/2, gzip, reverse proxy and stream proxy, run by launchd as com.bramble.nginx
+node Node.js 26 JavaScript runtime with npm and npx (V8 with its JIT)
+vlc-bin VLC media player 3.0.24 as one program, /usr/bin/vlc, with its plugins built in; the vlc app brings it
+vlc VLC media player app: plays video in a window with sound, opens the same files as Player

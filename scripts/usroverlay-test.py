@@ -112,7 +112,7 @@ def main():
     url = f"http://10.0.2.2:{httpd.server_address[1]}/"
     sd = os.path.join(work, "sd.img")
     pt.CARD = 2 << 30
-    pt.make_card(sd, [("bramble-firmware.cpio", cpio), ("config.txt", config), ("bramble-devtools.cpio", devtools)])
+    pt.make_card(sd, [("bramble-firmware.cpio", cpio), ("config.txt", config), ("bramble-devtools.cpio", devtools), (pt.PACKS, os.path.join(pre, pt.PACKS))])
     qemu = qemu + ["-drive", f"if=sd,format=raw,file={sd}", "-netdev", "user,id=n0", "-device", "usb-net,netdev=n0,mac=52:54:00:12:34:56"]
     results = []
     crc = f"{zlib.crc32(CRC_TEXT):08x}"
@@ -185,7 +185,7 @@ def main():
         results.append(f"pkg list ticked all {len(wanted)}; /usr/bin lists {len(bin_lower | bin_upper)} names once each ({len(bin_lower)} from the tools, {len(bin_upper)} from packages and the image, {len(bin_lower & bin_upper)} in both) and /usr/include {len(inc_lower | inc_upper)}")
 
     def smoke(g, r):
-        if not re.search(rb"pkg: put \d+ files of \d+ packages back in /usr", g.out):
+        if not re.search(rb"pkg: put \d+ files of \d+ packages back in /usr|pkg: \d+ packages are read in place from the card", g.out):
             g.fail("a later start did not put the package files back in /usr")
         r.ok("python3 -c 'import sys, zlib; print(\"py\", sys.version.split()[0], zlib.crc32(b\"bramble\"))'", ["py 3.15.3 ", str(zlib.crc32(b"bramble"))], seconds=60)
         r.ok("erl -noshell -eval 'io:format(\"erl ~s~n\", [erlang:system_info(otp_release)]), halt().'", ["erl 28"], seconds=60)

@@ -1,0 +1,16 @@
+[package]
+name = "bramble-uefi-stub"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bramble-uefi-stub"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true

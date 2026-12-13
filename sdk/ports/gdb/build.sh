@@ -8,6 +8,7 @@ curses_version=6.6
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -24,7 +25,7 @@ pack_gdb() {
     rm -rf "$data"
     mkdir -p "$data/syscalls"
     cp "$src/COPYING" "$src/COPYING.LIB" "$data/"
-    cp "$src/gdb/syscalls/gdb-syscalls.dtd" "$src/gdb/syscalls/aarch64-linux.xml" "$data/syscalls/"
+    cp "$src/gdb/syscalls/gdb-syscalls.dtd" "$src/gdb/syscalls/$PORT_GDB_SYSCALLS-linux.xml" "$data/syscalls/"
     mkdir -p "$work/usr/share/man/man1"
     cp "$src/gdb/doc/gdb.1" "$work/usr/share/man/man1/gdb.1"
     "$pack" "$obj/gdb/gdb" "$out/gdb.app" --name gdb --version "$version" --permissions home,drives,shell --launchpad no --stack 8M
@@ -45,15 +46,15 @@ done < "$dir/sources"
 build=$(sh "$src/config.guess")
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 
 cd "$work/gmp-$gmp_version"
-./configure --host=aarch64-linux-musl --build="$build" --prefix="$deps" --disable-shared --enable-static --disable-assembly \
+./configure --host=$PORT_HOST --build="$build" --prefix="$deps" --disable-shared --enable-static --disable-assembly \
     CC_FOR_BUILD=/usr/bin/cc >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j8 >make.log 2>&1 && make install >>make.log 2>&1 || { tail -40 make.log; exit 1; }
 
 cd "$work/mpfr-$mpfr_version"
-./configure --host=aarch64-linux-musl --build="$build" --prefix="$deps" --disable-shared --enable-static --with-gmp="$deps" \
+./configure --host=$PORT_HOST --build="$build" --prefix="$deps" --disable-shared --enable-static --with-gmp="$deps" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j8 >make.log 2>&1 && make install >>make.log 2>&1 || { tail -40 make.log; exit 1; }
 
@@ -68,16 +69,16 @@ grep -q '^  if (false && !pex_run_in_environment (child, flags,$' "$src/gdb/char
 
 mkdir -p "$obj"
 cd "$obj"
-"$src/configure" --host=aarch64-linux-musl --target=aarch64-linux-musl --build="$build" --prefix=/usr \
+"$src/configure" --host=$PORT_HOST --target=$PORT_HOST --build="$build" --prefix=/usr \
     --disable-nls --disable-werror --disable-sim --disable-gdbserver --disable-inprocess-agent --disable-tui \
     --disable-ld --disable-gas --disable-binutils --disable-gold --disable-gprofng --disable-libctf --disable-source-highlight \
     --without-python --without-guile --without-expat --without-lzma --without-zstd --without-debuginfod --without-babeltrace \
     --without-intel-pt --without-xxhash --without-libunwind-ia64 --with-system-zlib=no \
     --with-gmp="$deps" --with-mpfr="$deps" --with-curses \
     CC_FOR_BUILD=/usr/bin/cc CXX_FOR_BUILD=/usr/bin/c++ \
-    CFLAGS="-g -O2 -D__STDC_ISO_10646__=201206L -I$curses/include" CXXFLAGS="-g -O2 -D__STDC_ISO_10646__=201206L -I$curses/include" LDFLAGS="-static -Wl,--strip-all -L$curses/lib" \
+    CFLAGS="-g -O2 -D__STDC_ISO_10646__=201206L -I$curses/include" CXXFLAGS="-g -O2 -D__STDC_ISO_10646__=201206L -I$curses/include" LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all -L$curses/lib")" \
     >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make -j12 all-gdb >make.log 2>&1 || { grep -n "error" make.log | head -20; tail -40 make.log; exit 1; }
-file gdb/gdb | grep -q "ARM aarch64" || { echo "!! gdb is not an aarch64 binary" >&2; exit 1; }
+file gdb/gdb | grep -q "$PORT_FILE_ARCH" || { echo "!! gdb is not an $PORT_ARCH binary" >&2; exit 1; }
 pack_gdb
 echo "$stamp" > "$work/gdb.built"

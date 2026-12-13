@@ -28,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bramble_gui::ui::{self, Fonts, LIGHT, Rect, rounded};
+use bramble_gui::sys::syscall;
+use bramble_gui::ui::{self, Fonts, Rect, rounded};
 use bramble_gui::window::{self, CMD, Event, Key, Window};
 use bramble_gui::{Screen, rgb};
 
@@ -40,7 +41,9 @@ const GREEN: u32 = rgb(48, 164, 80);
 const RED: u32 = rgb(226, 62, 52);
 const PANEL: u32 = rgb(26, 28, 32);
 const PANEL_TEXT: u32 = rgb(222, 224, 228);
-const HOVER: u32 = rgb(230, 232, 238);
+const DESK_OPEN: u64 = 1038;
+const PACKAGES: &str = "/System/Applications/packages.app";
+const POLL: Duration = Duration::from_secs(1);
 
 /// The extensions Files offers this app for; they must match the manifest's `opens`.
 const OPEN: [&str; 12] = ["zip", "tar", "gz", "tgz", "tz", "cpio", "7z", "iso", "rar", "cab", "lha", "warc"];
@@ -102,20 +105,29 @@ fn tool(name: &str) -> Option<PathBuf> {
     ["/Packages", "/Applications"].iter().map(|dir| Path::new(dir).join(format!("{name}.app"))).find(|p| p.is_file())
 }
 
-fn zip_tool() -> Result<(&'static str, PathBuf), String> {
-    tool("bsdunzip")
-        .map(|p| ("bsdunzip", p))
-        .or_else(|| tool("unzip").map(|p| ("unzip", p)))
-        .ok_or_else(|| {
-            if tool("zip").is_some() {
-                String::from("zip only makes archives; opening one needs bsdunzip — in Terminal run: pkg install bsdunzip")
-            } else {
-                String::from("no ZIP extractor is installed — in Terminal run: pkg install bsdunzip")
-            }
-        })
+struct Failure {
+    text: String,
+    need: Option<&'static str>,
 }
 
-fn tar_tool(path: &Path) -> Result<(&'static str, PathBuf), String> {
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, need: None }
+    }
+}
+
+fn zip_tool() -> Result<(&'static str, PathBuf), Failure> {
+    tool("bsdunzip").map(|p| ("bsdunzip", p)).or_else(|| tool("unzip").map(|p| ("unzip", p))).ok_or_else(|| Failure {
+        text: String::from(if tool("zip").is_some() {
+            "zip only makes archives; opening one needs bsdunzip — in Terminal run: pkg install bsdunzip"
+        } else {
+            "no ZIP extractor is installed — in Terminal run: pkg install bsdunzip"
+        }),
+        need: Some("bsdunzip"),
+    })
+}
+
+fn tar_tool(path: &Path) -> Result<(&'static str, PathBuf), Failure> {
     if let Some(p) = tool("bsdtar") {
         return Ok(("bsdtar", p));
     }
@@ -124,7 +136,7 @@ fn tar_tool(path: &Path) -> Result<(&'static str, PathBuf), String> {
     if ext(path) == "tar" && let Some(p) = tool("tar") {
         return Ok(("tar", p));
     }
-    Err(String::from("bsdtar is not installed — in Terminal run: pkg install bsdtar (it reads tar, tar.gz, cpio, 7-Zip, ISO, RAR and the rest)"))
+    Err(Failure { text: String::from("bsdtar is not installed — in Terminal run: pkg install bsdtar (it reads tar, tar.gz, cpio, 7-Zip, ISO, RAR and the rest)"), need: Some("bsdtar") })
 }
 
 /// The name a ZIP or tar lands in: the file's name without its archive suffix.
@@ -159,11 +171,11 @@ struct Plan {
     what: String,
 }
 
-fn plan_for(path: &Path, dest: Option<&Path>) -> Result<Plan, String> {
+fn plan_for(path: &Path, dest: Option<&Path>) -> Result<Plan, Failure> {
     let kind = kind_of(path).ok_or_else(|| format!("{} is not an archive this utility knows ({} )", path.display(), OPEN.join(", ")))?;
     let file = abs(path);
     if !file.is_file() {
-        return Err(format!("{} does not exist", path.display()));
+        return Err(format!("{} does not exist", path.display()).into());
     }
     let shown = file.to_string_lossy().into_owned();
     match kind {
@@ -204,7 +216,7 @@ fn plan_for(path: &Path, dest: Option<&Path>) -> Result<Plan, String> {
 /// Read a little of a .gz through gzip and look for the tar magic at offset 257.
 fn sniff_tarball(gzip: &Path, file: &Path) -> Result<bool, String> {
     let mut child = Command::new(gzip)
-        .args(["-d", "-c", &file.to_string_lossy().into_owned()])
+        .args(["-d", "-c", &file.to_string_lossy()])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -242,10 +254,10 @@ fn start(plan: &Plan, tx: &Sender<Msg>) -> Result<Arc<Mutex<Option<Child>>>, Str
             }
         })?;
     }
-    if let Some(out) = &plan.out {
-        if out.exists() {
-            return Err(format!("{} already exists — move it away or delete it first, then try again", out.display()));
-        }
+    if let Some(out) = &plan.out
+        && out.exists()
+    {
+        return Err(format!("{} already exists — move it away or delete it first, then try again", out.display()));
     }
     let cwd = plan.work.clone().or_else(|| plan.out.as_ref().and_then(|o| o.parent().map(Path::to_path_buf)));
     // The extractors write relative to their working directory, so run them from the
@@ -368,7 +380,7 @@ fn extract_headless(args: &[String]) -> std::process::ExitCode {
     let plan = match plan_for(path, dest) {
         Ok(plan) => plan,
         Err(e) => {
-            println!("archive: {e}");
+            println!("archive: {}", e.text);
             return std::process::ExitCode::from(1);
         }
     };
@@ -428,6 +440,7 @@ struct Job {
     bytes: u64,
     started: Instant,
     log: Vec<String>,
+    need: Option<&'static str>,
 }
 
 impl Job {
@@ -448,6 +461,7 @@ impl Job {
             bytes: 0,
             started: Instant::now(),
             log: vec![error],
+            need: None,
         }
     }
 
@@ -467,13 +481,29 @@ impl Job {
             bytes: 0,
             started: Instant::now(),
             log: Vec::new(),
+            need: None,
         }
     }
 }
 
+fn label(path: &Path) -> String {
+    if ext(path) == "zip" {
+        return String::from("ZIP");
+    }
+    let name = file_name(path);
+    let suffix = name.strip_prefix(stem(path).as_str()).unwrap_or("").trim_start_matches('.');
+    if suffix.is_empty() { ext(path) } else { suffix.to_string() }
+}
+
 fn new_job(path: &Path) -> Job {
     match plan_for(path, None) {
-        Err(e) => Job::failed(path, kind_name(path), e),
+        Err(Failure { need: Some(need), .. }) => {
+            println!("archive: {} needs {need}", path.display());
+            let mut job = Job { need: Some(need), ..Job::failed(path, kind_name(path), format!("Archive Utility needs {need} to open {} files", label(path))) };
+            job.log = vec![format!("Waiting for {need}: open Packages and click Install.")];
+            job
+        }
+        Err(e) => Job::failed(path, kind_name(path), e.text),
         Ok(plan) => {
             let (tx, rx) = mpsc::channel();
             match start(&plan, &tx) {
@@ -489,6 +519,28 @@ fn cancel(job: &mut Job) {
     let mut guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(child) = guard.as_mut() {
         let _ = child.kill();
+    }
+}
+
+fn open_packages(job: &mut Job) {
+    let Some(need) = job.need else { return };
+    let url = format!("open:--show={need}\t{PACKAGES}");
+    if syscall(DESK_OPEN, url.as_ptr() as u64, url.len() as u64, 0, 0) == 0 {
+        println!("archive: asked Packages to show {need}");
+    } else {
+        push_log(&mut job.log, String::from("Packages could not be opened from here. Open it from Launchpad."));
+    }
+}
+
+fn arrived(app: &mut App) {
+    let Some(job) = app.job.as_ref().filter(|j| j.state == State::Failed) else { return };
+    let Some(need) = job.need else { return };
+    let ready = if need == "bsdunzip" { zip_tool().is_ok() } else { tar_tool(&job.path).is_ok() };
+    if ready {
+        println!("archive: {need} is installed now; opening {}", job.path.display());
+        let path = job.path.clone();
+        app.log_scroll = 0;
+        app.job = Some(new_job(&path));
     }
 }
 
@@ -528,7 +580,7 @@ fn home_archives() -> Vec<Entry> {
                 path: p,
             })
             .collect();
-        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        rows.sort_by_key(|a| a.name.to_lowercase());
         items.extend(rows);
     }
     items
@@ -542,6 +594,7 @@ struct App {
     log_scroll: i32,
     hover: Option<(i32, i32)>,
     last_code: i32,
+    polled: Instant,
 }
 
 impl App {
@@ -616,6 +669,15 @@ fn button_rect(win: &Window, app: &App) -> Option<Rect> {
     Some(Rect::new(win.screen.w - w - win.px(16.0), win.screen.h - h - win.px(14.0), w, h))
 }
 
+fn packages_rect(win: &Window, app: &App) -> Option<Rect> {
+    if !app.job.as_ref().is_some_and(|j| j.state == State::Failed && j.need.is_some()) {
+        return None;
+    }
+    let btn = button_rect(win, app)?;
+    let w = win.px(120.0);
+    Some(Rect::new(btn.x - w - win.px(8.0), btn.y, w, btn.h))
+}
+
 fn handle(app: &mut App, win: &mut Window, e: Event) -> bool {
     match e {
         Event::Close => return false,
@@ -637,26 +699,33 @@ fn handle(app: &mut App, win: &mut Window, e: Event) -> bool {
                         return false;
                     }
                 }
-                Key::Enter | Key::Char(' ') => {
-                    if app.job.as_ref().is_some_and(|j| j.state != State::Running) {
-                        return false;
+                Key::Enter if app.job.as_ref().is_some_and(|j| j.state == State::Failed && j.need.is_some()) => {
+                    if let Some(job) = app.job.as_mut() {
+                        open_packages(job);
                     }
                 }
+                Key::Enter | Key::Char(' ') if app.job.as_ref().is_some_and(|j| j.state != State::Running) => return false,
                 _ => {}
             }
         }
         Event::Down { x, y, .. } => {
-            if let Some(btn) = button_rect(win, app) {
-                if btn.contains(x, y) {
-                    if app.job.as_ref().is_some_and(|j| j.state == State::Running) {
-                        if let Some(job) = app.job.as_mut() {
-                            cancel(job);
-                        }
-                    } else if app.job.is_some() {
-                        return false;
-                    }
-                    return true;
+            if packages_rect(win, app).is_some_and(|r| r.contains(x, y)) {
+                if let Some(job) = app.job.as_mut() {
+                    open_packages(job);
                 }
+                return true;
+            }
+            if let Some(btn) = button_rect(win, app)
+                && btn.contains(x, y)
+            {
+                if app.job.as_ref().is_some_and(|j| j.state == State::Running) {
+                    if let Some(job) = app.job.as_mut() {
+                        cancel(job);
+                    }
+                } else if app.job.is_some() {
+                    return false;
+                }
+                return true;
             }
             if app.job.is_none() && app.queue.is_empty() {
                 let top = win.px(76.0);
@@ -697,8 +766,8 @@ fn job_log_max(app: &App, win: &Window) -> i32 {
 /// The little parcel-with-a-zipper mark, drawn rather than embedded.
 fn draw_mark(s: &mut Screen, x: i32, y: i32, size: i32) {
     let u = size as f32 / 40.0;
-    rounded(s, Rect::new(x, y, size, size), 9.0 * u, rgb(252, 252, 254));
-    s.border(x, y, size, size, rgb(212, 212, 220));
+    rounded(s, Rect::new(x, y, size, size), 9.0 * u, rgb(212, 212, 220));
+    rounded(s, Rect::new(x + 1, y + 1, size - 2, size - 2), 9.0 * u - 1.0, rgb(252, 252, 254));
     let seam = (1.5 * u).max(1.0) as i32;
     s.fill(x + size / 8, y + size * 38 / 100, size - size / 4, seam, rgb(222, 222, 228));
     let tw = (size / 6).max(3);
@@ -727,14 +796,16 @@ fn status_of(job: &Job, t: &ui::Theme) -> (String, u32, String) {
             GREEN,
             format!("{} — {}", job.what, human(fs::metadata(&job.path).map(|m| m.len()).unwrap_or(0))),
         ),
+        State::Failed if job.need.is_some() => (job.error.clone(), t.text, String::from("Install it with Packages and the archive opens here straight away.")),
         State::Failed => (format!("Could not open \u{201C}{name}\u{201D}"), RED, job.error.clone()),
         State::Cancelled => (format!("Cancelled \u{201C}{name}\u{201D}"), t.dim, String::new()),
     }
 }
 
 fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
-    let t = LIGHT;
+    let t = ui::theme();
     let btn = button_rect(win, app);
+    let packages = packages_rect(win, app);
     let (sw, sh) = (win.screen.w, win.screen.h);
     let u = win.scale;
     let px = |p: f32| (p * u + 0.5) as i32;
@@ -752,7 +823,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
     s.fill(0, px(64.0), sw, 1, t.line);
 
     if let Some(job) = &app.job {
-        let (status, color, detail) = status_of(job, &t);
+        let (status, color, detail) = status_of(job, t);
         let status = ui::wrap(&fonts.bold, 12.0, &status, sw - px(32.0)).into_iter().next().unwrap_or_default();
         s.text(&mut fonts.bold, px(16.0), px(86.0), 12.0, &status, color);
         let detail = ui::wrap(&fonts.regular, 10.5, &detail, sw - px(32.0)).into_iter().next().unwrap_or_default();
@@ -760,7 +831,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
 
         // The bar: a shimmer while the extractor works, full when it is done.
         let bar = Rect::new(px(16.0), px(112.0), sw - px(32.0), px(6.0));
-        rounded(s, bar, bar.h as f32 / 2.0, rgb(222, 222, 226));
+        rounded(s, bar, bar.h as f32 / 2.0, t.line);
         if job.state == State::Running {
             let span = bar.w + px(60.0);
             let head = ((job.started.elapsed().as_millis() * span as u128 / 1600) as i32) % span - px(60.0);
@@ -788,8 +859,11 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
 
         if let Some(btn) = btn {
             let label = if job.state == State::Running { "Cancel" } else { "Close" };
-            ui::button(s, fonts, btn, label, 11.5, t.button, t.text, 6.0);
-            s.border(btn.x, btn.y, btn.w, btn.h, t.line);
+            rounded(s, btn, 6.0, t.line);
+            ui::button(s, fonts, btn.inset(1), label, 11.5, t.button, t.text, 5.0);
+        }
+        if let Some(r) = packages {
+            ui::button(s, fonts, r, "Open Packages", 11.5, t.accent, t.accent_text, 6.0);
         }
         return;
     }
@@ -807,7 +881,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
             }
             let rect = Rect::new(px(12.0), y, sw - px(24.0), row - px(6.0));
             if app.hover.is_some_and(|(hx, hy)| rect.contains(hx, hy)) {
-                rounded(s, rect, 6.0, HOVER);
+                rounded(s, rect, 6.0, t.button_hi);
             }
             s.text(&mut fonts.regular, rect.x + px(10.0), y + px(19.0), 12.0, &entry.name, t.text);
             let detail = format!("{} — {} — {}", entry.what, entry.where_, human(entry.size));
@@ -817,7 +891,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
         return;
     }
 
-    let hint = format!(
+    let hint = String::from(
         "No archives in your home folders yet.\n\nOpen one from Files — double-click a .zip, .tar, .gz \u{2026} and it opens here — or from Terminal:\n\n    archive.app FILE"
     );
     let mut y = px(96.0);
@@ -834,7 +908,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, app: &App) {
 }
 
 fn gui(start: Option<PathBuf>) -> std::process::ExitCode {
-    let mut app = App { queue: VecDeque::new(), job: None, browse: Vec::new(), browse_scroll: 0, log_scroll: 0, hover: None, last_code: 0 };
+    let mut app = App { queue: VecDeque::new(), job: None, browse: Vec::new(), browse_scroll: 0, log_scroll: 0, hover: None, last_code: 0, polled: Instant::now() };
     let fallback = start.clone();
     match start {
         Some(path) => app.queue.push_back(path),
@@ -858,17 +932,28 @@ fn gui(start: Option<PathBuf>) -> std::process::ExitCode {
         eprintln!("archive: cannot load the system fonts");
         return std::process::ExitCode::from(1);
     };
+    ui::sync_appearance();
+    draw(&mut win, &mut fonts, &app);
+    win.present();
     while win.open {
         let busy = app.job.as_ref().is_some_and(|j| j.state == State::Running);
-        let event = win.next(if busy { 40 } else { -1 });
-        if let Some(e) = event {
-            if !handle(&mut app, &mut win, e) {
-                break;
-            }
+        let event = win.next(if busy { 40 } else { 1000 });
+        let mut dirty = busy || event.is_some();
+        if let Some(e) = event
+            && !handle(&mut app, &mut win, e)
+        {
+            break;
+        }
+        if app.polled.elapsed() >= POLL {
+            app.polled = Instant::now();
+            dirty |= ui::sync_appearance();
+            arrived(&mut app);
         }
         drain(&mut app);
-        draw(&mut win, &mut fonts, &app);
-        win.present();
+        if dirty && !win.more() {
+            draw(&mut win, &mut fonts, &app);
+            win.present();
+        }
     }
     if let Some(job) = app.job.as_mut().filter(|j| j.state == State::Running) {
         cancel(job);

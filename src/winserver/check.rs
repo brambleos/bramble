@@ -6,6 +6,8 @@ pub const PATH: &str = "/System/Library/CoreServices/windowserver.app";
 pub const ENTRY: usize = 32;
 pub const OPAQUE: u32 = 1;
 pub const FRESH: u32 = 2;
+pub const FADE: u32 = 4;
+pub const FADE_LEVEL: u32 = 0xFF00;
 pub const SIDE_MAX: u32 = 8192;
 pub const REACH: i32 = 16384;
 pub const FAIL_DELAY_US: u64 = 2_000_000;
@@ -45,6 +47,7 @@ pub struct Placed {
     pub h: i32,
     pub opaque: bool,
     pub fresh: bool,
+    pub alpha: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,9 +91,10 @@ impl Buffer {
 
 pub fn place(owned: &[Buffer], e: &Entry) -> Result<Placed, Refusal> {
     let b = owned.iter().find(|b| b.id == e.buffer).ok_or(Refusal::NotOwned)?;
-    if e.flags & !(OPAQUE | FRESH) != 0 {
+    if e.flags & !(OPAQUE | FRESH | FADE | FADE_LEVEL) != 0 || (e.flags & FADE != 0 && e.flags & OPAQUE == 0) || (e.flags & FADE == 0 && e.flags & FADE_LEVEL != 0) {
         return Err(Refusal::Flags);
     }
+    let alpha = if e.flags & FADE != 0 { ((e.flags & FADE_LEVEL) >> 8) as u8 } else { 255 };
     if e.w <= 0 || e.h <= 0 {
         return Err(Refusal::Empty);
     }
@@ -102,7 +106,7 @@ pub fn place(owned: &[Buffer], e: &Entry) -> Result<Placed, Refusal> {
     }
     let start = e.sy as usize * b.stride + e.sx as usize * 4;
     let len = (e.h as usize - 1) * b.stride + e.w as usize * 4;
-    Ok(Placed { buffer: b.id, addr: b.base + start, len, stride: b.stride, x: e.x, y: e.y, w: e.w, h: e.h, opaque: e.flags & OPAQUE != 0, fresh: e.flags & FRESH != 0 })
+    Ok(Placed { buffer: b.id, addr: b.base + start, len, stride: b.stride, x: e.x, y: e.y, w: e.w, h: e.h, opaque: e.flags & OPAQUE != 0, fresh: e.flags & FRESH != 0, alpha })
 }
 
 pub fn plan(owned: &[Buffer], raw: &[u8], count: usize, most: usize) -> Result<Vec<Placed>, Refusal> {

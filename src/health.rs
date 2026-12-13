@@ -9,6 +9,8 @@ use crate::{console, initrd, println, timer, vfs};
 const SESSION_FILE: &str = "session.txt";
 const CHECK_EVERY_US: u64 = 5_000_000;
 const LOG_EVERY_US: u64 = 30_000_000;
+const EARLY_LOG_EVERY_US: u64 = 3_000_000;
+const EARLY_US: u64 = 120_000_000;
 const UNDER_VOLTAGE: u32 = 1;
 const THROTTLED: u32 = 1 << 2;
 
@@ -19,6 +21,8 @@ static SOON: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicU32 = AtomicU32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static NOTICE: SpinLock<Option<(String, String)>> = SpinLock::new(None);
+#[cfg(not(feature = "pi5"))]
+static TEMP: AtomicU32 = AtomicU32::new(0);
 
 fn fact(slot: &AtomicU64) -> Option<u32> {
     let v = slot.load(Ordering::Relaxed);
@@ -83,6 +87,17 @@ pub fn take_notice() -> Option<(String, String)> {
     NOTICE.lock().take()
 }
 
+#[cfg(feature = "pi5")]
+pub fn temperature() -> Option<u32> {
+    crate::fan::status().and_then(|(t, _)| t)
+}
+
+#[cfg(not(feature = "pi5"))]
+pub fn temperature() -> Option<u32> {
+    let t = TEMP.load(Ordering::Relaxed);
+    (t > 0).then_some(t)
+}
+
 pub fn poll(now: u64) {
     if now >= NEXT_CHECK.load(Ordering::Relaxed) {
         NEXT_CHECK.store(now + timer::us_to_ticks(CHECK_EVERY_US), Ordering::Relaxed);
@@ -92,7 +107,8 @@ pub fn poll(now: u64) {
     let due = SOON.load(Ordering::Relaxed) || now >= NEXT_LOG.load(Ordering::Relaxed);
     if due && STARTED.load(Ordering::Relaxed) {
         SOON.store(false, Ordering::Relaxed);
-        NEXT_LOG.store(now + timer::us_to_ticks(LOG_EVERY_US), Ordering::Relaxed);
+        let every = if timer::ticks_to_us(now) < EARLY_US { EARLY_LOG_EVERY_US } else { LOG_EVERY_US };
+        NEXT_LOG.store(now + timer::us_to_ticks(every), Ordering::Relaxed);
         let total = console::log_total();
         if LOGGED.swap(total, Ordering::Relaxed) != total {
             crate::save_log();
@@ -100,9 +116,21 @@ pub fn poll(now: u64) {
     }
 }
 
+#[cfg(feature = "pi5")]
+fn supply_flags() -> Option<u32> {
+    crate::mailbox::throttled()
+}
+
+#[cfg(not(any(feature = "virt", feature = "pi5")))]
+fn supply_flags() -> Option<u32> {
+    let (bits, temp) = crate::mailbox::throttled_and_temperature();
+    TEMP.store(temp.unwrap_or(0), Ordering::Relaxed);
+    bits
+}
+
 #[cfg(not(feature = "virt"))]
 fn check_supply() {
-    let Some(bits) = crate::mailbox::throttled() else { return };
+    let Some(bits) = supply_flags() else { return };
     let now = bits & (UNDER_VOLTAGE | THROTTLED);
     let old = SEEN.swap(now, Ordering::Relaxed);
     if now & !old & UNDER_VOLTAGE != 0 {

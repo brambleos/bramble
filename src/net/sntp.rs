@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 
 use super::wire::be32;
-use super::{Error, Ip, Udp, Wait, dns, dns_servers, interfaces, parse_ip, random, show, step};
+use super::{Error, Ip, Udp, Wait, dns, dns_servers, parse_ip, random, show, step};
 use crate::sync::SpinLock;
 use crate::{clock, println, timer};
 
@@ -81,7 +81,7 @@ fn apply(unix: u64, server: &str) -> i64 {
 }
 
 fn online() -> bool {
-    interfaces().iter().any(|f| f.addr.is_some())
+    super::has_address()
 }
 
 pub fn set_auto(on: bool) {
@@ -101,10 +101,15 @@ pub fn tick(now: u64) {
     if !s.auto {
         return;
     }
+    if let Phase::Idle(at) = s.phase
+        && (now < at || !online())
+    {
+        return;
+    }
     let server = if s.server.is_empty() { DEFAULT_SERVER.to_string() } else { s.server.clone() };
     let phase = core::mem::replace(&mut s.phase, Phase::Idle(u64::MAX));
     s.phase = match phase {
-        Phase::Idle(at) if now >= at && online() => start(&server, now),
+        Phase::Idle(_) => start(&server, now),
         Phase::Resolve { sock, dns: server_ip, id, until, tries } => {
             let mut found = None;
             while let Some((src, port, data)) = sock.recv() {
@@ -156,7 +161,6 @@ pub fn tick(now: u64) {
                 None => failed(&mut s, &server, now),
             }
         }
-        idle => idle,
     };
 }
 

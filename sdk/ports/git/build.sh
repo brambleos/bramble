@@ -8,6 +8,7 @@ zlib_version=1.4
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -40,16 +41,16 @@ bramble_fetch "$work" "git-$version.tar.xz" "$sha256" \
     "https://www.kernel.org/pub/software/scm/git/git-$version.tar.xz"
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 "$CC" -O2 -c "$dir/../compat/shcwd.c" -o "$work/compat-shcwd.o"
 cd "$src"
 make -j8 git prefix=/usr gitexecdir=/usr/libexec/git-core CC="$CC" AR="$AR" \
-    uname_S=Linux uname_M=aarch64 uname_O=GNU/Linux uname_R=6.1 uname_P=unknown uname_V=1 \
+    uname_S=Linux uname_M=$PORT_CPU uname_O=GNU/Linux uname_R=6.1 uname_P=unknown uname_V=1 \
     NO_RUST=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 NO_GETTEXT=1 NO_CURL=1 NO_EXPAT=1 NO_OPENSSL=1 NO_ICONV=1 \
     NO_MMAP=1 NO_UNIX_SOCKETS=1 NO_REGEX=NeedsStartEnd HAVE_SYNC_FILE_RANGE= NO_INSTALL_HARDLINKS=1 \
     DEFAULT_PAGER=cat DEFAULT_EDITOR=vim SHELL_PATH=/bin/sh ZLIB_PATH="$libz" \
-    CFLAGS="-O2" LDFLAGS="-static -Wl,--strip-all $work/compat-shcwd.o" >make.log 2>&1 || { tail -40 make.log; exit 1; }
-file git | grep -q "ARM aarch64" || { echo "!! git is not an aarch64 binary" >&2; exit 1; }
+    CFLAGS="$(bramble_cflags -O2)" LDFLAGS="$(bramble_program_ldflags "-Wl,--strip-all $work/compat-shcwd.o")" >make.log 2>&1 || { tail -40 make.log; exit 1; }
+file git | grep -q "$PORT_FILE_ARCH" || { echo "!! git is not an $PORT_ARCH binary" >&2; exit 1; }
 make -C templates SHELL_PATH=/bin/sh >>make.log 2>&1 || { tail -20 make.log; exit 1; }
 mkdir -p "$templates"
 cp -R templates/blt/. "$templates/"

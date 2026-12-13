@@ -15,7 +15,7 @@ rm -rf "$work/libogg-$version"
 bramble_fetch "$work" "libogg-$version.tar.xz" "$sha256" \
     "https://downloads.xiph.org/releases/ogg/libogg-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libogg "$version"
 cd "$work/libogg-$version"
 bramble_lib_configure --with-pic

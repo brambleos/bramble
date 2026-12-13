@@ -19,15 +19,16 @@ pub struct Client {
     pub hover: Option<(i32, i32)>,
     pub damage: Option<Rect>,
     pub shared: super::surface::Surfaces,
+    pub bare: bool,
 }
 
 impl Client {
     pub fn new(proc: u32, app: &str, title: &str) -> Self {
-        Client { proc, app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default() }
+        Client { proc, app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default(), bare: false }
     }
 
     pub fn full(&self) -> bool {
-        self.style & FULL != 0
+        self.style & FULL != 0 || self.bare
     }
 
     pub fn top(&self, m: &M) -> i32 {
@@ -343,6 +344,8 @@ impl Desktop {
                 for id in ids {
                     self.remove_window(id);
                 }
+                self.kiosk_ended(p.id, w(1) as i32);
+                self.wayland_ended(&p.path, w(1) as i32);
             }
             procs::M_OPEN => self.client_opened(&m.words, &t(0), &t(1)),
             procs::M_CLOSE => {
@@ -437,8 +440,14 @@ impl Desktop {
         let (fw, fh) = (v[5] as i32, v[6] as i32);
         let hinted = v[7] != 0;
         let m = self.m;
+        let open = self.windows.iter().any(|w| matches!(&w.app, App::Client(c) if c.app == app));
+        let kept = self.last_frames.iter().find(|(a, _)| a == app).map(|(_, f)| *f).filter(|_| !open);
         let frame = if hinted && v[10] as i32 > 0 && v[11] as i32 > 0 {
             Rect::new(v[8] as i32, v[9] as i32, v[10] as i32, v[11] as i32)
+        } else if let Some(f) = kept {
+            let area = self.visible_area();
+            let (w, h) = (fw.min(area.w - self.m.p(20.0)).max(1), fh.min(area.h - self.m.p(20.0)).max(1));
+            Rect::new(f.x.clamp(area.x - w / 2, area.right() - w / 2), f.y.clamp(area.y, (area.bottom() - h).max(area.y)), w, h)
         } else {
             self.place(fw, fh)
         };
@@ -510,6 +519,9 @@ impl Desktop {
     }
 
     fn open_url(&mut self, url: &str) -> bool {
+        if self.kiosk_quiet(url) {
+            return false;
+        }
         if let Some(title) = url.strip_prefix("app:") {
             self.open_installed(title);
             return true;
@@ -617,7 +629,7 @@ impl Desktop {
                 return true;
             }
         }
-        if matches!(c, b'w' | b'q' | b'm' | b'Q' | b'\t' | b'`' | b',' | b' ') {
+        if matches!(c, b'w' | b'q' | b'm' | b'h' | b'Q' | b'\t' | b'`' | b',' | b' ') {
             return false;
         }
         if matches!(c, input::KEY_NEXT_TAB | input::KEY_PREV_TAB) {

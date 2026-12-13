@@ -1052,6 +1052,7 @@ fn main() {
     win.accept_drops();
     win.set_style(SEAMLESS);
     ui::sync_appearance();
+    let (mut pending, mut full) = (false, false);
     while win.open {
         win.set_menus(&menus(&paint));
         let Some(e) = win.next(-1).map(Event::shortcut) else { continue };
@@ -1109,19 +1110,25 @@ fn main() {
             Event::Key { key: k, mods } => key(&mut paint, &win, k, mods),
             _ => false,
         };
-        if !redraw {
+        if redraw {
+            pending = true;
+            full |= !(pointer && toolbar(&paint) == before);
+        }
+        if !pending || win.more() {
             continue;
         }
+        pending = false;
         let want = paint.title();
         if want != title {
             win.set_title(&want);
             title = want;
         }
         draw(&mut win, &mut fonts, &paint);
-        if pointer && toolbar(&paint) == before {
-            win.present_rect(0, bar, win.screen.w, win.screen.h - bar);
-        } else {
+        if full {
             win.present();
+        } else {
+            win.present_rect(0, bar, win.screen.w, win.screen.h - bar);
         }
+        full = false;
     }
 }

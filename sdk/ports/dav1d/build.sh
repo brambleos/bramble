@@ -17,9 +17,14 @@ rm -rf "$work/dav1d-$version"
 bramble_fetch "$work" "dav1d-$version.tar.xz" "$sha256" \
     "https://download.videolan.org/pub/videolan/dav1d/$version/dav1d-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start dav1d "$version"
 cd "$work/dav1d-$version"
-bramble_lib_meson -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false -Denable_asm=true
+# The Arm assembly is built with the compiler; the x86_64 assembly is NASM source, and meson stops
+# with an error when nasm is not on PATH. Asking for asm only where an assembler exists keeps the
+# build working on a machine without one, at the cost of the hand-written SIMD there.
+asm=true
+[ "$PORT_ARCH" = aarch64 ] || [ -n "$(command -v nasm 2>/dev/null)" ] || asm=false
+bramble_lib_meson -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false -Denable_asm=$asm
 bramble_lib_abi
 bramble_lib_finish COPYING

@@ -8,6 +8,7 @@ use super::users::wipe;
 use crate::accounts::{self, Account};
 use crate::app::{PERM_DRIVES, PERM_SEALED};
 use crate::prefs;
+#[cfg(not(feature = "wyse"))]
 use crate::winserver::assoc;
 use crate::netfs::{self, Error, Kind, Options, Owner, Proto, Url, Wait, keychain};
 use crate::sync::SpinLock;
@@ -77,15 +78,23 @@ fn volume(path: &str) -> Option<vfs::Id> {
 }
 
 fn apps(path: &str, home: &str) -> String {
-    let all = assoc::apps(Some(home));
-    let e = assoc::ext(path);
-    let def = assoc::default_for(&all, &e).map(|a| a.path.clone());
-    let mut out = String::new();
-    let handlers: Vec<&assoc::AppEntry> = assoc::handlers(&all, &e);
-    for a in handlers.iter().copied().chain(all.iter().filter(|a| a.window && !handlers.iter().any(|h| h.path == a.path))) {
-        out.push_str(&format!("{}\t{}\t{}\n", clean(&a.path), clean(&a.title), flag(def.as_deref() == Some(a.path.as_str()))));
+    // The app associations live with the window server, which this
+    // machine does not have yet; there is nothing to list.
+    #[cfg(feature = "wyse")]
+    { let _ = (path, home); return String::new(); }
+    #[cfg(not(feature = "wyse"))]
+    {
+        let all = assoc::apps(Some(home));
+        let e = assoc::ext(path);
+        let def = assoc::default_for(&all, &e).map(|a| a.path.clone());
+        let mut out = String::new();
+        let handlers: Vec<&assoc::AppEntry> = assoc::handlers(&all, &e);
+        let picked = assoc::chosen(&e).and_then(|p| all.iter().find(|a| a.window && a.path == p && !handlers.iter().any(|h| h.path == a.path)));
+        for a in handlers.iter().copied().chain(picked) {
+            out.push_str(&format!("{}\t{}\t{}\n", clean(&a.path), clean(&a.title), flag(def.as_deref() == Some(a.path.as_str()))));
+        }
+        out
     }
-    out
 }
 
 fn eject(path: &str, uid: u32) -> String {
@@ -327,6 +336,8 @@ pub fn handle(req: &str, user: &Account, table: &Table) -> Option<String> {
             None => String::from("err\tthe disk is gone"),
         },
         "apps" => apps(arg, user.home),
+        // Without the window server there are no associations to remember.
+        #[cfg(not(feature = "wyse"))]
         "always" => {
             let (e, app) = arg.split_once('\t')?;
             assoc::remember(e, app);

@@ -15,7 +15,7 @@ rm -rf "$work/taglib-$version"
 bramble_fetch "$work" "taglib-$version.tar.gz" "$sha256" \
     "https://github.com/taglib/taglib/releases/download/v$version/taglib-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start taglib "$version" zlib
 [ -f "$root/usr/include/zlib.h" ] || { echo "!! taglib links zlib; build the zlib package first" >&2; exit 1; }
 cd "$work/taglib-$version"

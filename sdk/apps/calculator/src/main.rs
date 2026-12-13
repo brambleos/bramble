@@ -33,6 +33,10 @@ fn format(v: f64) -> String {
 }
 
 impl Calc {
+    fn has_entry(&self) -> bool {
+        !self.fresh && !self.shown.is_empty() && self.shown != "0"
+    }
+
     fn value(&self) -> f64 {
         self.shown.parse().unwrap_or(0.0)
     }
@@ -55,6 +59,10 @@ impl Calc {
             self.shown = String::from("0");
         }
         match k {
+            "C" if self.has_entry() => {
+                self.shown = String::from("0");
+                self.fresh = true;
+            }
             "C" => *self = Calc { shown: String::from("0"), ..Calc::default() },
             "±" => self.shown = format(-self.value()),
             "%" => self.shown = format(self.value() / 100.0),
@@ -147,7 +155,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, calc: &Calc) {
     screen.text(&mut fonts.regular, l.display.x + l.display.w - tw, l.display.y + l.display.h - (10.0 * s) as i32, size, shown, rgb(250, 250, 250));
     let _ = ascent;
     for &(r, c, rect) in &l.cells {
-        let label = KEYS[r][c];
+        let label = if (r, c) == (0, 0) && !calc.has_entry() { "AC" } else { KEYS[r][c] };
         let op = c == 3;
         let fn_row = r == 0 && c < 3;
         let active = op && calc.op.is_some_and(|o| o.to_string() == label) && calc.fresh && label != "=";

@@ -15,10 +15,10 @@ rm -rf "$work/fribidi-$version"
 bramble_fetch "$work" "fribidi-$version.tar.xz" "$sha256" \
     "https://github.com/fribidi/fribidi/releases/download/v$version/fribidi-$version.tar.xz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start fribidi "$version"
 cd "$work/fribidi-$version"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static --with-pic --disable-docs >configure.log 2>&1 \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static --with-pic --disable-docs >configure.log 2>&1 \
     || { tail -40 configure.log; exit 1; }
 make -j4 -C lib >make.log 2>&1 || { tail -40 make.log; exit 1; }
 { make -C lib install DESTDIR="$stage" && make install-pkgconfigDATA DESTDIR="$stage"; } >>make.log 2>&1 || { tail -20 make.log; exit 1; }

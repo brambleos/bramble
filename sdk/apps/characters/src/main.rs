@@ -1626,6 +1626,7 @@ fn main() {
     win.set_menus(&menus(&app));
     println!("characters: opened in window {} with {} fonts and {} characters", win.id, app.fonts.len(), app.chars.len());
     draw(&mut win, &mut app);
+    let mut dirty = false;
     while win.open {
         let Some(e) = win.next(if app.copied.is_some() { 200 } else { 1000 }) else {
             if app.tick() {
@@ -1683,8 +1684,10 @@ fn main() {
             _ => false,
         };
         win.set_menus(&menus(&app));
-        if redraw {
+        dirty |= redraw;
+        if dirty && !win.more() {
             draw(&mut win, &mut app);
+            dirty = false;
         }
     }
     app.save_prefs();

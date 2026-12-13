@@ -446,25 +446,42 @@ there is no device. A program links with `pkg-config --static --libs sdl2`, whic
 
 ## VLC
 
-`make vlc VLC_DEPS=DIR` builds VLC 3.0.24 as one static program in a package of files,
-`build/vlc/pkg/vlc.pkg`. `DIR` holds the media library packages from the repository (ffmpeg,
+`make vlc VLC_DEPS=DIR` builds VLC 3.0.24 as one static program, `/usr/bin/vlc`, in a package of
+files, `build/vlc/pkg/vlc-bin.pkg`, and the app that opens it from the desktop,
+`build/vlc/pkg/vlc.app`. `DIR` holds the media library packages from the repository (ffmpeg,
 dav1d, libass, libmatroska, taglib and the rest; the `.app` files from `pool/` will do), which
-`scripts/pkgroot.py` unpacks with the libraries above into a tree to build against. VLC is built
-with its plugins static and every plugin is linked in: each plugin is partly linked on its own with
-only its entry point left global, the entry points are renamed after the plugin so the ones that
-share a name (`flac`, `mp4`, `dummy` and others) stay apart, and a table of them takes the place of
-the plugin folder. Qt, X11, Wayland, ALSA, PulseAudio, D-Bus, Lua, TLS and the network discovery
-modules are off. `sdk/ports/vlc/main.c` stands in for `vlc.c`, which waits for signals with
-`sigwait`.
+`scripts/pkgroot.py` unpacks with the libraries above (Mesa and SDL left out, so VLC's GL modules
+stay off) into a tree to build against. VLC is built with its plugins static and every plugin is
+linked in: each plugin is partly linked on its own with only its entry point left global, the
+entry points are renamed after the plugin so the ones that share a name (`flac`, `mp4`, `dummy`
+and others) stay apart, and a table of them takes the place of the plugin folder. Qt, X11, ALSA,
+PulseAudio, D-Bus, Lua, TLS and the network discovery modules are off. Video goes to the Wayland
+bridge through `wl_shm`, and sound to `/dev/dsp` through OSS. `sdk/ports/vlc/bramble.patch` moves
+VLC's `xdg-shell` window from the old unstable protocol to the stable `xdg_wm_base`, gives it the
+keyboard (through libxkbcommon) and the mouse so VLC's hotkeys work in the window (space pauses,
+the arrow keys jump 10 seconds and change the volume, `f` goes full screen, `q` or Ctrl+Q quits),
+makes closing the window quit VLC, and adds the OSS 4 definitions musl's `sys/soundcard.h` lacks.
+`sdk/ports/vlc/main.c` stands in for `vlc.c`, which waits for signals with `sigwait`; it starts the
+hotkeys interface as `vlc.c` does.
 
-`make test-vlc BOARD=virt VLC_DEPS=DIR` installs it under QEMU from a throwaway repository, lists
-its modules, decodes FLAC and Opus to WAV files with `--aout afile`, and decodes H.264 in Matroska
-and AV1 in MP4 to PNG frames with the scene filter, checking the colours. There is no audio or
-video output on Bramble yet, so VLC can convert and inspect but not play to the screen or a
-speaker. Without a `fonts.conf`, fontconfig complains when the text renderer starts. The package
-is 30 MB, so installed with its kept copy it takes about 60 of the 64 MB in-memory store when
-there is no card. VLC is GPL-2.0-or-later and links FFmpeg (LGPL) and the libraries above; the
-package carries all their licences. It is not published.
+The `vlc` app (`sdk/ports/vlc/launcher`, titled VLC in the Launchpad) opens the same files as
+Player and starts `vlc` on the file it is given. Started from the Launchpad with no file it shows
+Player's open panel, titled "Open a file with VLC". It needs `vlc-bin`, so `pkg install vlc` brings
+both. Player stays the default for those files: when the user has not chosen, the desktop and
+Files prefer an app in `/System/Applications` or `/Applications` to one in `/Packages`; VLC is in
+Files' Open With list.
+
+`make test-vlc BOARD=virt VLC_DEPS=DIR` installs both under QEMU from a throwaway repository, lists
+the modules, decodes FLAC and Opus to WAV files with `--aout afile`, plays FLAC to `/dev/dsp`,
+decodes H.264 in Matroska and AV1 in MP4 to PNG frames with the scene filter, checking the colours,
+and removes them again. `make test-vlc-display BOARD=pi3 GPU=sim VLC_DEPS=DIR` opens VLC from the
+Launchpad, plays a clip from the open panel in a window through the Wayland bridge, and checks
+space, Right, `f` and `q` from screenshots in `build/vlc-shots`. In full screen the picture sits
+at the top left of the window with white beside it: VLC 3's `wl_shm` output moves it with buffer
+offsets, which the bridge does not use. Without a `fonts.conf`,
+fontconfig complains when the text renderer starts. `vlc-bin` is 30 MB. VLC is GPL-2.0-or-later
+and links FFmpeg (LGPL) and the libraries above; `vlc-bin` carries all their licences in
+`/usr/share/licenses/vlc-bin`. Neither is on card images.
 
 ## Network tools
 
@@ -495,6 +512,37 @@ signed local mirror and checks traceroute (ICMP and UDP) through two simulated r
 gateway, nc over loopback, to and from the Mac and against a refused and an open UDP port, drill
 against a test DNS server and 10.0.2.3, iperf3 over loopback, curl over HTTP and HTTPS, and git.
 
+## OpenSSH
+
+`make opensshpkg` builds these packages of files in `build/repo-ports` from `sdk/ports/openssh`,
+each from a tarball checked against a pinned SHA-256.
+
+| package | script | version | licence | installs |
+|---|---|---|---|---|
+| `openssh` | `build.sh` | OpenSSH portable 10.6p2 | BSD-style, `LICENCE`; OpenSSL Apache-2.0; zlib | `ssh`, `scp`, `sftp`, `ssh-agent`, `ssh-add`, `ssh-keygen`, `ssh-keyscan`, `ssh-copy-id`, `/usr/libexec/sftp-server`, `/usr/etc/ssh/ssh_config` |
+| `rsync` | `rsync.sh` | 3.5.2 | GPL-3.0-or-later | `rsync` |
+| `autossh` | `autossh.sh` | 1.4g (package 1.4.7) | BSD-style | `autossh` |
+| `sshpass` | `sshpass.sh` | 1.10 | GPL-2.0-or-later | `sshpass` |
+
+The OpenSSH programs are dynamic, on the base system's `/lib/ld-musl-aarch64.so.1`, and share
+`/usr/lib/openssh/libcrypto.so.3`: the static OpenSSL 3.5.10 from `make libs` linked into one
+library that exports only the 171 functions they call. The package is 8.1 MiB, where programs
+each with OpenSSL linked in come to 28 MB. The library is private to OpenSSH, so it does not
+clash with webkit-libs' `/usr/lib/libcrypto.so.3`. RSA, ECDSA and Ed25519 keys work; FIDO security
+keys (libfido2 and hidraw), PKCS#11, ldns and libedit are left out, and so are `sshd` and
+`ssh-keysign`, as Dropbear is the server. Keys, `known_hosts` and the agent's socket are in `~/.ssh`.
+`bramble.patch` makes `ssh-copy-id` run in zsh's sh emulation, whose `getopts` moves `OPTIND` later
+than other shells, and keeps the commands it runs on the far side from reading the key meant for
+`cat`. Dropbear runs `/usr/libexec/sftp-server` for the sftp subsystem (`SFTPSERVER_PATH` in
+`dropbear/localoptions.h`), so `scp` and `sftp` from a Mac work once openssh is installed; without it
+Dropbear starts as before and sftp ends with an error. rsync is static, without OpenSSL, xxhash,
+zstd and lz4, with its own popt and zlib. rsync and sshpass are GPL, so their tarballs stay in
+`build/ports/dist`. mosh is left out: it needs protobuf and abseil. `make test-openssh BOARD=virt`
+installs the four from a signed local mirror, then checks Dropbear with no sftp-server, key
+generation and fingerprints, `ssh` to the board's own Dropbear with `known_hosts`, the agent,
+`ssh-keyscan`, the Mac's `scp` (SFTP and `-O`) and `sftp` both ways, rsync over ssh, `ssh-copy-id`
+on the board and the Mac's `ssh-copy-id -s`, autossh restarting ssh, and sshpass.
+
 ## System calls these ports needed
 
 The kernel answers `clock_getres` and the coarse, raw, boot-time and CPU-time clocks; `mremap`
@@ -515,6 +563,25 @@ while PartitionAlloc and V8 reserve many gigabytes up front; files cannot be map
 memory (`memfd_create`, `MAP_SHARED`) does not exist; `/proc/self/exe` cannot be read; and a
 process may hold 64 descriptors and 64 threads. Upstream Chromium has no musl target either, so
 the build would take Alpine's musl patches and a Linux x86-64 build machine.
+
+## Node.js
+
+`make node` builds Node.js 26.15.0 with npm in the pinned Alpine container, with Bramble's own gcc
+(like `make llvm`; it needs Docker and `make devtools`), as one static PIE with small ICU, and packs
+it as `build/node/pkg/node.pkg`.
+
+| package | version | licence | installs |
+|---|---|---|---|
+| `node` | 26.15.0 | MIT (bundled parts listed in its `LICENSE`); npm Artistic-2.0 | `/usr/bin/node`, `/usr/bin/npm`, `/usr/bin/npx`, `/usr/lib/node_modules/npm` |
+
+`/usr/bin/node` is packed as a `.app` with the `home`, `drives`, `network`, `shell` and `jit`
+permissions and also carries Bramble's JIT note (`jitnote.S`), so V8 may map write+execute memory
+and runs with its JIT; see `docs/webkit-kernel.md`. `npm` and `npx` are two-line `#!/usr/bin/node`
+scripts that load npm from `/usr/lib/node_modules/npm`. The Linux headers the build includes are
+small stand-ins in `include/`, written for this port. `make test-node BOARD=virt` (or `BOARD=pi3`)
+runs `user/linux/nodetest/run.js` under QEMU, npm scripts and a registry install included. The
+package is 99 MiB, more than the 64 MiB of memory storage a cardless Bramble has, so it needs a
+card.
 
 ## Servers
 
@@ -570,3 +637,13 @@ What does not work yet:
   wait 41 seconds in `epoll_wait`, `futex`, `timerfd`, `ppoll`, `nanosleep` or a condition variable
   wake on time.
 
+
+## Debian (glibc)
+
+`sdk/debian` is not a port: its lists name Debian 13 binary packages that `scripts/debroot.py` unpacks
+unchanged into `/usr/compat/debian`, for the `debian-base` and `debian-gtk` packages (see
+[docs/glibc.md](../../docs/glibc.md)). glibc is LGPL-2.1-or-later, bash, coreutils, git and most of the
+rest GPL-2 or GPL-3, GTK 3 LGPL-2.1-or-later; each Debian package's `copyright` file travels in
+`usr/share/doc/PACKAGE/`. Every binary and source package with its version is listed in
+`usr/share/doc/bramble-compat/` in the tree and in each package, and `make debian-sources` fetches
+the matching Debian source packages into `build/debian/sources` for `pool/src`.

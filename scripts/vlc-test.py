@@ -73,6 +73,18 @@ def unpng(data):
     return width, height, lambda x, y: tuple(rows[y][x * bpp:x * bpp + 3])
 
 
+def publish(work, root, key, vlc_dir, version):
+    sdk = os.path.join(HERE, "..", "sdk")
+    summary = dict(l.rstrip("\n").split(" ", 1) for l in open(os.path.join(sdk, "packages.txt")) if " " in l)
+    recipes = os.path.join(work, "recipes")
+    with open(recipes, "w") as f:
+        f.write(f"vlc-bin {version} {os.path.join(vlc_dir, 'vlc-bin.pkg')} {summary['vlc-bin']}\n")
+        f.write(f"vlc {version} {os.path.join(vlc_dir, 'vlc.app')} {summary['vlc']}\n")
+    done = subprocess.run([sys.executable, "-I", os.path.join(HERE, "pkgrepo.py"), "build", recipes, root, key, "100", "--info", os.path.join(sdk, "package-info.txt")], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit(f"FAIL: pkgrepo build: {done.stdout}{done.stderr}")
+
+
 def main():
     pack, vlc_dir, cpio, qemu = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3], sys.argv[4:]
     if not shutil.which("ffmpeg"):
@@ -87,7 +99,7 @@ def main():
     key = os.path.join(work, "test.key")
     subprocess.run([sys.executable, "-I", os.path.join(HERE, "pkgrepo.py"), "keygen", key], check=True, capture_output=True)
     public = lt.repo.public_key(lt.repo.read_key(key)).hex()
-    lt.publish(work, root, key, [("vlc", version, os.path.join(vlc_dir, "vlc.pkg"))], 100)
+    publish(work, root, key, vlc_dir, version)
     media = make_media(work)
     httpd = lt.net.serve(root)
     url = f"http://10.0.2.2:{httpd.server_address[1]}/"
@@ -99,18 +111,19 @@ def main():
     try:
         g.login()
         r.ok(f"pkg repo {url} {public}", ["Repository set."])
-        r.ok("pkg update", ["1 packages (serial 100)"])
+        r.ok("pkg update", ["2 packages (serial 100)"])
         start = time.time()
-        r.ok("pkg install vlc", [f"Installed vlc {version}."], seconds=900)
-        results.append(f"pkg installed vlc {version} ({os.path.getsize(os.path.join(vlc_dir, 'vlc.pkg')) >> 20} MB) in {time.time() - start:.0f} s")
+        r.ok("pkg install vlc", [f"Installed vlc-bin {version}.", f"Installed vlc {version}."], seconds=900)
+        results.append(f"pkg install vlc brought vlc-bin {version} ({os.path.getsize(os.path.join(vlc_dir, 'vlc-bin.pkg')) >> 20} MB) and the vlc app in {time.time() - start:.0f} s")
+        r.ok("test -x /usr/bin/vlc && test -f /Packages/vlc.app && test -f /usr/share/licenses/vlc-bin/COPYING && test -f /usr/share/licenses/vlc-bin/ffmpeg/COPYING.LGPLv2.1 && echo files-ok", ["files-ok"])
         r.ok("vlc --version", [f"VLC version {version}", "Compiled by bramble on bramble-sdk"], seconds=300)
         mods = r.ok("vlc --no-color --list > /root/modules.txt; wc -l < /root/modules.txt; cat /root/modules.txt", seconds=300)
         listed = set(re.findall(r"^\s+(\w+)\s", re.sub(r"\x1b\[[0-9;]*m", "", mods), re.M))
-        missing = [m for m in ["avcodec", "mkv", "mp4", "flac", "opus", "dav1d", "png", "afile", "scene", "vdummy"] if m not in listed]
+        missing = [m for m in ["avcodec", "mkv", "mp4", "flac", "opus", "dav1d", "png", "afile", "scene", "vdummy", "oss", "wl_shm", "xdg_shell", "hotkeys"] if m not in listed]
         if missing:
             g.fail(f"vlc --list does not show {missing}")
         count = re.search(r"^\s*(\d+)\s*$", mods, re.M)
-        results.append(f"vlc lists {count.group(1) if count else '?'} lines of modules from its built-in plugin table, the codecs and outputs the test needs among them")
+        results.append(f"vlc lists {count.group(1) if count else '?'} lines of modules from its built-in plugin table, among them the codecs the test needs, OSS, wl_shm, xdg_shell and hotkeys")
         for name, data in media.items():
             r.put(f"/root/{name}", data)
         for name in [n for n in media if n.startswith("tone.")]:
@@ -121,6 +134,14 @@ def main():
                 results.append(f"vlc decoded {name} to a {size.group(1)}-byte WAV")
             else:
                 gaps.append(f"{name}: status {got}: " + " / ".join(l.strip() for l in text.strip().splitlines()[-4:]))
+        if "tone.flac" in media:
+            got, text = r.step(f"vlc {quiet} --no-video --aout oss -vv /root/tone.flac vlc://quit > /root/oss.log 2>&1; echo vlc-st-$?; grep -i -e 'using OSS device' -e 'audio output error' -e 'no suitable audio output' /root/oss.log | head -5", 600)
+            lines = [l.strip() for l in text.splitlines() if "grep" not in l]
+            said = "\n".join(lines)
+            if got == 0 and "vlc-st-0" in said and "using OSS device: /dev/dsp" in said and not re.search(r"audio output error|no suitable audio output", said, re.I):
+                results.append("vlc played tone.flac through its OSS output on /dev/dsp")
+            else:
+                gaps.append("OSS: " + " / ".join(lines[-4:]))
         for name in [n for n in media if n.startswith("halves.")]:
             shots = f"/root/shots-{name.split('.')[1]}"
             got, text = r.step(f"mkdir -p {shots} && vlc {quiet} --no-audio --vout vdummy --video-filter scene --scene-format png --scene-ratio 1 --scene-replace --scene-prefix shot --scene-path {shots} /root/{name} vlc://quit; ls {shots}", 600)
@@ -144,8 +165,8 @@ def main():
         unknown = sorted(set(re.findall(r"unknown system call \d+", g.out.decode(errors="replace"))))
         if unknown:
             gaps.append("kernel said: " + ", ".join(unknown))
-        r.ok("pkg remove vlc", ["Removed vlc."], seconds=300)
-        r.ok("test ! -e /usr/bin/vlc")
+        r.ok("pkg remove vlc vlc-bin", ["Removed vlc.", "Removed vlc-bin."], seconds=300)
+        r.ok("test ! -e /usr/bin/vlc && test ! -e /Packages/vlc.app && echo gone", ["gone"])
         g.finish()
     finally:
         g.close()

@@ -14,7 +14,7 @@ rm -rf "$work/ninja-$version"
 bramble_fetch "$work" "ninja-$version.tar.gz" "$sha256" \
     "https://github.com/ninja-build/ninja/archive/refs/tags/v$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start ninja "$version"
 cd "$work/ninja-$version"
 bramble_lib_cmake -DBUILD_TESTING=OFF -DNINJA_BUILD_BINARY=ON -DCMAKE_EXE_LINKER_FLAGS=-static

@@ -7,4 +7,7 @@ edition = "2024"
 bramble-gui = { path = "../../crates/bramble-gui" }
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

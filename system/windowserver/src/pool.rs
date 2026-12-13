@@ -26,8 +26,9 @@ struct Pool {
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
-pub fn start() {
+pub fn start(apps: usize) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MOST);
+    let cores = if apps > 0 { cores.min(apps) } else { cores };
     let pool = POOL.get_or_init(|| Pool { job: Mutex::new(Job { serial: 0, work: None, n: 0, busy: 0 }), start: Condvar::new(), finish: Condvar::new(), next: AtomicUsize::new(0), done: AtomicUsize::new(0), workers: AtomicUsize::new(0) });
     let mut started = 0;
     for _ in 1..cores {

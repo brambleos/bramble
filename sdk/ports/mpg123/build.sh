@@ -18,20 +18,20 @@ bramble_fetch "$work" "mpg123-$version.tar.bz2" "$sha256" \
     "https://downloads.sourceforge.net/project/mpg123/mpg123/$version/mpg123-$version.tar.bz2"
 cp -R "$work/mpg123-$version" "$work/mpg123-$version-oss"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start mpg123 "$version"
 cd "$work/mpg123-$version"
-bramble_lib_configure --with-pic --disable-components --enable-libmpg123 --with-cpu=aarch64 --disable-modules
+bramble_lib_configure --with-pic --disable-components --enable-libmpg123 --with-cpu=$PORT_CPU_MPG123 --disable-modules
 bramble_lib_abi
 cd "$work/mpg123-$version-oss"
-./configure --host=aarch64-linux-musl --prefix=/usr --disable-shared --enable-static --with-cpu=aarch64 \
+./configure --host=$PORT_HOST --prefix=/usr --disable-shared --enable-static --with-cpu=$PORT_CPU_MPG123 \
     --disable-modules --with-audio=oss --with-default-audio=oss --disable-network LDFLAGS="-static" >configure.log 2>&1 \
     || { tail -40 configure.log; exit 1; }
 grep -q 'Detected audio support .. oss' configure.log || { echo "!! mpg123 found no sys/soundcard.h, so it has no OSS output" >&2; exit 1; }
 make -j4 src/mpg123 >make.log 2>&1 || { tail -40 make.log; exit 1; }
-strip_tool=$(ls "$("$HOME/.cargo/bin/rustc" --print sysroot)"/lib/rustlib/*/bin/llvm-strip | head -1)
+strip_tool=$(bramble_strip)
 "$strip_tool" --strip-all src/mpg123
-file src/mpg123 | grep -q "ARM aarch64" || { echo "!! mpg123 is not an aarch64 program" >&2; exit 1; }
+file src/mpg123 | grep -q "$PORT_FILE_ARCH" || { echo "!! mpg123 is not an $PORT_ARCH program" >&2; exit 1; }
 "$pack" src/mpg123 "$out/mpg123.app" --name mpg123 --version "$version" --permissions home,drives --launchpad no --stack 1M
 cd "$work/mpg123-$version"
 bramble_lib_finish COPYING

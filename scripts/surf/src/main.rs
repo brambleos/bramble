@@ -49,6 +49,7 @@ fn closed(win: &mut Window) -> bool {
     !win.open
 }
 
+#[derive(Clone, Copy)]
 struct Raw {
     id: u32,
     base: u64,
@@ -75,6 +76,15 @@ impl Raw {
     fn swap(&self, i: u64) -> i64 {
         syscall6(WIN_SWAP, self.id as u64, i, self.w as u64, self.h as u64, 0, 0)
     }
+}
+
+fn swap_or_exit(raw: &Raw, back: u64) -> u64 {
+    let next = raw.swap(back);
+    if next < 0 {
+        println!("surftest: swap failed ({next})");
+        std::process::exit(4);
+    }
+    next as u64
 }
 
 fn spin(us: u64) {
@@ -119,6 +129,15 @@ fn tear(seconds: u64, single: bool) {
             redraws
         })
     };
+    let swaps = single.then(|| {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                swap_or_exit(&raw, 0);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    });
     let start = Instant::now();
     let (mut back, mut frames) = (0u64, 0usize);
     while start.elapsed() < Duration::from_secs(seconds) && !closed(&mut win) {
@@ -126,18 +145,16 @@ fn tear(seconds: u64, single: bool) {
         buf.fill(RED);
         spin(20_000);
         buf.fill(FRAMES[frames % 2]);
-        let next = raw.swap(back);
-        if next < 0 {
-            println!("surftest: swap failed ({next})");
-            std::process::exit(4);
-        }
         if !single {
-            back = next as u64;
+            back = swap_or_exit(&raw, back);
         }
         frames += 1;
     }
     stop.store(true, Ordering::Relaxed);
     let redraws = titles.join().unwrap_or(0);
+    if let Some(s) = swaps {
+        let _ = s.join();
+    }
     println!("surftest: tear {frames} frames, {redraws} redraws, {}", if single { "one buffer" } else { "two buffers" });
 }
 

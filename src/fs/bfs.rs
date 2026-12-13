@@ -6,7 +6,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::fat::io;
-use super::{Error, FileSystem, Ino, Meta, Posix, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use super::{Error, FileSystem, Ino, Map, Meta, Posix, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{block, clock, timer};
 
 pub const BS: usize = 4096;
@@ -14,11 +16,13 @@ const BSU: u64 = BS as u64;
 const MAGIC: &[u8; 8] = b"BRAMBLFS";
 const NODE_MAGIC: u32 = 0x444E_5442;
 const VERSION: u32 = 1;
+const PLACED: u32 = 2;
 const REGION: u64 = BSU * 8;
 const MAX_REGIONS: usize = (BS - 4 - 128) / 4;
 pub const ROOT_INO: u64 = 1;
 const CHUNK: u64 = 32;
 const COMMIT_US: u64 = 2_000_000;
+const SETTLE_US: u64 = 1_000_000;
 const CACHE_NODES: usize = 4096;
 const CACHE_DATA: usize = 256;
 const DIRTY_NODES: usize = 3072;
@@ -78,7 +82,7 @@ struct Inode {
     parent: u64,
 }
 
-#[cfg(any(not(target_os = "none"), not(all(target_arch = "aarch64", target_feature = "crc"))))]
+#[cfg(any(not(target_os = "none"), not(any(all(target_arch = "aarch64", target_feature = "crc"), all(target_arch = "x86_64", target_feature = "sse4.2")))))]
 static CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
     let mut i = 0;
@@ -109,7 +113,27 @@ pub fn crc32c(data: &[u8]) -> u32 {
     !c
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+pub fn crc32c(data: &[u8]) -> u32 {
+    // SSE4.2 crc32 computes CRC32C, the Castagnoli polynomial BrambleFS uses,
+    // eight bytes per instruction, the same recurrence as the ARM __crc32cd, so
+    // hardware and table agree bit for bit. It needs SSE enabled in the build,
+    // which -C target-cpu=goldmont-plus does for any target that allows SSE: the
+    // bare-metal x86_64 kernel target forbids it, so there the table below stands
+    // and this path serves the user programs and the host tests.
+    use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut c = !0u32;
+    let (words, rest) = data.as_chunks::<8>();
+    for w in words {
+        c = unsafe { _mm_crc32_u64(c as u64, u64::from_le_bytes(*w)) as u32 };
+    }
+    for &b in rest {
+        c = unsafe { _mm_crc32_u8(c, b) };
+    }
+    !c
+}
+
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "crc"), all(target_arch = "x86_64", target_feature = "sse4.2"))))]
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in data {
@@ -226,6 +250,19 @@ fn encode_dirents(list: &[(String, u64, u8)]) -> Vec<u8> {
         v.extend_from_slice(name.as_bytes());
     }
     v
+}
+
+fn dirent_find(v: &[u8], name: &str) -> Option<(u64, u8)> {
+    let mut i = 0;
+    while i + 10 <= v.len() {
+        let n = v[i + 9] as usize;
+        let raw = v.get(i + 10..i + 10 + n)?;
+        if String::from_utf8_lossy(raw) == name {
+            return Some((le64(v, i), v[i + 8]));
+        }
+        i += 10 + n;
+    }
+    None
 }
 
 fn dirent_types(v: &[u8]) -> Vec<(String, u64, u8)> {
@@ -409,12 +446,185 @@ impl Dev {
     fn flush(&self) -> Result<(), Error> {
         self.h.flush().map_err(io)
     }
+
+    fn spans(&self, mut b: u64, mut blocks: u64) -> Result<Vec<(u64, u64)>, Error> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        while blocks > 0 {
+            let (lba, left) = self.piece(b)?;
+            let n = blocks.min(left);
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == lba => last.1 += n * self.spb,
+                _ => out.push((lba, n * self.spb)),
+            }
+            b += n;
+            blocks -= n;
+        }
+        Ok(out)
+    }
+
+    #[cfg(target_os = "none")]
+    fn queues(&self) -> bool {
+        self.h.queues()
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn queues(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "none")]
+    fn room(&self) -> usize {
+        self.h.room()
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn room(&self) -> usize {
+        0
+    }
+
+    #[cfg(target_os = "none")]
+    fn depth(&self) -> usize {
+        self.h.depth()
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn depth(&self) -> usize {
+        0
+    }
+
+    #[cfg(target_os = "none")]
+    fn queue(&self, b: u64, buf: &[u8]) -> Option<u64> {
+        if !self.h.queues() {
+            return None;
+        }
+        let runs = self.spans(b, (buf.len() / BS) as u64).ok()?;
+        let mut q = block::Buffer::new(buf.len())?;
+        q.bytes_mut()[..buf.len()].copy_from_slice(buf);
+        self.h.write_async(&runs, q).ok()
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn queue(&self, _b: u64, _buf: &[u8]) -> Option<u64> {
+        None
+    }
+}
+
+type Piece = (u64, u64, u64, u64, Option<Vec<u8>>);
+
+static PARTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+fn part(i: usize, since: u64) -> u64 {
+    let now = timer::now();
+    PARTS[i].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    now
+}
+
+pub fn commit_parts() -> [u64; 14] {
+    core::array::from_fn(|i| if i < 7 { timer::ticks_to_us(PARTS[i].load(Ordering::Relaxed)) } else { PARTS[i].load(Ordering::Relaxed) })
+}
+
+static QUEUED_WRITES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_WRITES: AtomicU64 = AtomicU64::new(0);
+static COMMIT_DIRECT: AtomicU64 = AtomicU64::new(0);
+static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn data_writes() -> [u64; 4] {
+    [QUEUED_WRITES.load(Ordering::Relaxed), DIRECT_WRITES.load(Ordering::Relaxed), COMMIT_DIRECT.load(Ordering::Relaxed), COMMIT_WAITS.load(Ordering::Relaxed)]
+}
+
+#[cfg(target_os = "none")]
+fn landed(req: u64) -> Option<bool> {
+    block::finished(req).map(|f| !matches!(f, block::Finished::Failed))
+}
+
+#[cfg(target_os = "none")]
+fn due(req: u64) -> u64 {
+    block::eta(req)
+}
+
+#[cfg(target_os = "none")]
+fn soon() -> u64 {
+    timer::now() + timer::us_to_ticks(1_000)
+}
+
+#[cfg(target_os = "none")]
+fn say(text: &str) {
+    crate::println!("bfs: {text}");
+}
+
+#[cfg(not(target_os = "none"))]
+fn say(_text: &str) {}
+
+#[cfg(target_os = "none")]
+fn poll_queue() {
+    block::poll();
+}
+
+#[cfg(not(target_os = "none"))]
+fn landed(_req: u64) -> Option<bool> {
+    Some(true)
+}
+
+#[cfg(not(target_os = "none"))]
+fn due(_req: u64) -> u64 {
+    0
+}
+
+#[cfg(not(target_os = "none"))]
+fn soon() -> u64 {
+    0
+}
+
+#[cfg(not(target_os = "none"))]
+fn poll_queue() {}
+
+#[cfg(target_os = "none")]
+fn abandon(req: u64) {
+    block::abandon(req);
+}
+
+#[cfg(not(target_os = "none"))]
+fn abandon(_req: u64) {}
+
+#[cfg(target_os = "none")]
+fn woke() {
+    block::nudge();
+}
+
+#[cfg(not(target_os = "none"))]
+fn woke() {}
+
+impl Drop for Bfs {
+    fn drop(&mut self) {
+        for r in self.queued.drain(..) {
+            abandon(r);
+        }
+        if let Some(f) = self.flight.take() {
+            for r in f.reqs.iter().chain(f.sb_req.iter()) {
+                abandon(*r);
+            }
+        }
+    }
+}
+
+struct Flight {
+    seq: u64,
+    reqs: Vec<u64>,
+    waiting: Vec<(u64, Vec<u8>)>,
+    sb: Option<Vec<u8>>,
+    sb_req: Option<u64>,
+    copy: u64,
+    snapshot: Vec<u64>,
+    nodes: Vec<u64>,
+    changed: BTreeSet<u64>,
 }
 
 pub struct Bfs {
     dev: Dev,
     total: u64,
     nregions: u64,
+    first: u64,
+    bitmaps: u64,
     seq: u64,
     root: u64,
     level: u8,
@@ -432,6 +642,7 @@ pub struct Bfs {
     last_commit: u64,
     cursor: u64,
     failed: Option<String>,
+    queued: Vec<u64>,
     last_check: Option<String>,
     read_only: bool,
     label: String,
@@ -439,6 +650,8 @@ pub struct Bfs {
     used_count: u64,
     busy: u64,
     kept: BTreeSet<u64>,
+    changed: BTreeSet<u64>,
+    flight: Option<Flight>,
     pub commits: u64,
     pub notes: Vec<String>,
 }
@@ -478,7 +691,7 @@ pub fn format(dev: &Dev, label: &str) -> Result<(), Error> {
         dev.write(bitmap_start(0, nregions) + r, &blk)?;
     }
     dev.write(0, &vec![0u8; BS])?;
-    let sb = superblock(1, total, root_block, 0, nregions, ROOT_INO + 1, clock::now(), label, &crcs);
+    let sb = superblock(1, total, root_block, 0, nregions, ROOT_INO + 1, clock::now(), label, &crcs, (2, first_data(nregions)));
     dev.write(1, &sb)?;
     dev.flush()
 }
@@ -498,10 +711,16 @@ fn region_bytes(bits: &[u64], r: u64, total: u64) -> Vec<u8> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn superblock(seq: u64, total: u64, root: u64, level: u8, nregions: u64, next_ino: u64, created: u64, label: &str, crcs: &[u32]) -> Vec<u8> {
+fn superblock(seq: u64, total: u64, root: u64, level: u8, nregions: u64, next_ino: u64, created: u64, label: &str, crcs: &[u32], place: (u64, u64)) -> Vec<u8> {
     let mut b = vec![0u8; BS];
     b[0..8].copy_from_slice(MAGIC);
-    put32(&mut b, 8, VERSION);
+    if place == (2, first_data(nregions)) {
+        put32(&mut b, 8, VERSION);
+    } else {
+        put32(&mut b, 8, PLACED);
+        put64(&mut b, 56, place.0);
+        put64(&mut b, 72, place.1);
+    }
     put64(&mut b, 16, seq);
     put64(&mut b, 24, total);
     put64(&mut b, 32, root);
@@ -526,6 +745,8 @@ struct Super {
     root: u64,
     level: u8,
     nregions: u64,
+    first: u64,
+    bitmaps: u64,
     next_ino: u64,
     created: u64,
     label: String,
@@ -533,13 +754,15 @@ struct Super {
 }
 
 fn parse_super(b: &[u8]) -> Option<Super> {
-    if &b[0..8] != MAGIC || le32(b, 8) != VERSION || le32(b, BS - 4) != crc32c(&b[..BS - 4]) {
+    let version = le32(b, 8);
+    if &b[0..8] != MAGIC || (version != VERSION && version != PLACED) || le32(b, BS - 4) != crc32c(&b[..BS - 4]) {
         return None;
     }
     let nregions = le32(b, 44) as u64;
     if nregions as usize > MAX_REGIONS {
         return None;
     }
+    let (bitmaps, first) = if version == VERSION { (2, first_data(nregions)) } else { (le64(b, 56), le64(b, 72)) };
     let label_raw = &b[88..120];
     let end = label_raw.iter().position(|&c| c == 0).unwrap_or(32);
     Some(Super {
@@ -548,11 +771,18 @@ fn parse_super(b: &[u8]) -> Option<Super> {
         root: le64(b, 32),
         level: le32(b, 40) as u8,
         nregions,
+        first,
+        bitmaps,
         next_ino: le64(b, 48),
         created: le64(b, 64),
         label: String::from_utf8_lossy(&label_raw[..end]).into_owned(),
         crcs: (0..nregions as usize).map(|i| le32(b, 128 + i * 4)).collect(),
     })
+}
+
+fn placed(s: &Super) -> bool {
+    let end = s.bitmaps.saturating_add(2 * s.nregions);
+    s.first >= 2 && s.first <= s.total && s.bitmaps >= 2 && end <= s.total && (end <= s.first || s.bitmaps >= s.first)
 }
 
 pub fn mount(dev: Dev, read_only: bool) -> Result<Box<dyn FileSystem>, Error> {
@@ -582,7 +812,7 @@ impl Bfs {
     }
 
     fn from_super(dev: Dev, s: Super, read_only: bool) -> Result<Bfs, Error> {
-        if s.total > dev.blocks || s.nregions != s.total.div_ceil(REGION) || s.root >= s.total {
+        if s.total > dev.blocks || s.nregions != s.total.div_ceil(REGION) || s.root >= s.total || !placed(&s) {
             return Err(Error::Io);
         }
         let words = s.total.div_ceil(64) as usize;
@@ -590,7 +820,7 @@ impl Bfs {
         let copy = s.seq % 2;
         let mut blk = vec![0u8; BS];
         for r in 0..s.nregions {
-            dev.read(bitmap_start(copy, s.nregions) + r, &mut blk)?;
+            dev.read(s.bitmaps + copy * s.nregions + r, &mut blk)?;
             if crc32c(&blk) != s.crcs[r as usize] {
                 return Err(Error::Io);
             }
@@ -614,6 +844,8 @@ impl Bfs {
             dev,
             total: s.total,
             nregions: s.nregions,
+            first: s.first,
+            bitmaps: s.bitmaps,
             seq: s.seq,
             root: s.root,
             level: s.level,
@@ -629,8 +861,9 @@ impl Bfs {
             dirty: false,
             dirty_nodes: 0,
             last_commit: timer::now(),
-            cursor: first_data(s.nregions),
+            cursor: s.first,
             failed: None,
+            queued: Vec::new(),
             last_check: None,
             read_only,
             label: s.label,
@@ -638,6 +871,8 @@ impl Bfs {
             used_count: 0,
             busy: 0,
             kept: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            flight: None,
             commits: 0,
             notes: Vec::new(),
         };
@@ -660,6 +895,10 @@ impl Bfs {
         (self.committed[w] | self.working[w]) & m != 0
     }
 
+    fn reserved(&self, b: u64) -> bool {
+        b < self.first || b >= self.total || (b >= self.bitmaps && b < self.bitmaps + 2 * self.nregions)
+    }
+
     fn is_committed(&self, b: u64) -> bool {
         self.committed[(b / 64) as usize] & (1 << (b % 64)) != 0
     }
@@ -668,8 +907,52 @@ impl Bfs {
         self.total.saturating_sub(self.used_count)
     }
 
+    pub fn blocks(&self) -> u64 {
+        self.total
+    }
+
+    pub fn grow(&mut self, blocks: u64) -> Result<u64, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if self.failed.is_some() {
+            return Err(Error::Io);
+        }
+        let total = blocks.min(self.dev.blocks).min(MAX_REGIONS as u64 * REGION);
+        let nregions = total.div_ceil(REGION);
+        let moved = nregions != self.nregions;
+        if total <= self.total || (moved && total - self.total < 2 * nregions + RESERVE) {
+            return Ok(self.total);
+        }
+        self.commit()?;
+        let words = total.div_ceil(64) as usize;
+        self.working.resize(words, 0);
+        self.committed.resize(words, 0);
+        let old = (self.bitmaps, self.nregions, self.total);
+        self.total = total;
+        self.nregions = nregions;
+        if moved {
+            self.bitmaps = old.2;
+            for b in self.bitmaps..self.bitmaps + 2 * nregions {
+                self.mark(b, true);
+            }
+            if old.0 >= self.first {
+                for b in old.0..old.0 + 2 * old.1 {
+                    self.mark(b, false);
+                }
+            }
+        }
+        self.region_crc = [vec![0; nregions as usize], vec![0; nregions as usize]];
+        self.dirty_regions = (0..nregions).collect();
+        self.prev_regions = (0..nregions).collect();
+        self.dirty = true;
+        self.commit()?;
+        Ok(self.total)
+    }
+
     fn note(&mut self, text: String) {
         if self.notes.len() < 16 {
+            say(&text);
             self.notes.push(text);
         }
     }
@@ -707,7 +990,7 @@ impl Bfs {
         if !meta && self.allocatable() <= RESERVE + want {
             return Err(Error::NoSpace);
         }
-        let start = first_data(self.nregions);
+        let start = self.first;
         let span = self.total - start;
         let mut at = self.cursor.clamp(start, self.total - 1);
         let mut scanned = 0u64;
@@ -758,7 +1041,7 @@ impl Bfs {
     }
 
     fn release(&mut self, b: u64) {
-        if b >= first_data(self.nregions) && b < self.total {
+        if !self.reserved(b) {
             self.mark(b, false);
             self.data.remove(&b);
             if let Some(c) = self.cache.remove(&b)
@@ -769,7 +1052,50 @@ impl Bfs {
         }
     }
 
+    fn write_data(&mut self, b: u64, buf: &[u8]) -> Result<(), Error> {
+        if let Some(req) = self.dev.queue(b, buf) {
+            self.queued.push(req);
+            QUEUED_WRITES.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        DIRECT_WRITES.fetch_add(1, Ordering::Relaxed);
+        self.dev.write(b, buf)
+    }
+
+    fn landed_writes(&mut self) -> bool {
+        if self.queued.is_empty() {
+            return false;
+        }
+        poll_queue();
+        let mut failed = false;
+        self.queued.retain(|&r| match landed(r) {
+            Some(ok) => {
+                failed |= !ok;
+                false
+            }
+            None => true,
+        });
+        if failed {
+            self.fail("writing file data failed");
+        }
+        !self.queued.is_empty()
+    }
+
+    fn settle(&mut self) -> Result<(), Error> {
+        if self.queued.is_empty() {
+            return Ok(());
+        }
+        self.dev.flush()?;
+        let start = timer::now();
+        while self.landed_writes() && timer::ticks_to_us(timer::now().saturating_sub(start)) < SETTLE_US {}
+        if self.failed.is_some() || !self.queued.is_empty() {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
     fn begin(&mut self) -> Result<(), Error> {
+        self.landed_writes();
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -784,10 +1110,12 @@ impl Bfs {
     }
 
     fn checkpoint(&mut self) -> Result<(), Error> {
-        if self.dirty_nodes > self.dirty_limit() || (self.allocatable() < 2 * OP_ROOM + RESERVE && self.busy > self.used_count) {
-            self.commit()?;
+        let tight = self.allocatable() < 2 * OP_ROOM + RESERVE && self.busy > self.used_count;
+        if !tight && (self.dirty_nodes <= self.dirty_limit() || (self.dirty_nodes <= 2 * self.dirty_limit() && self.landed_writes())) {
+            return Ok(());
         }
-        Ok(())
+        PARTS[12].fetch_add(1, Ordering::Relaxed);
+        self.commit()
     }
 
     fn load(&mut self, b: u64) -> Result<(), Error> {
@@ -796,7 +1124,7 @@ impl Bfs {
             c.used = self.tick;
             return Ok(());
         }
-        if b < first_data(self.nregions) || b >= self.total {
+        if self.reserved(b) {
             return Err(Error::Io);
         }
         let mut buf = vec![0u8; BS];
@@ -817,7 +1145,8 @@ impl Bfs {
         if self.cache.len() <= CACHE_NODES {
             return;
         }
-        let mut clean: Vec<(u64, u64)> = self.cache.iter().filter(|(_, c)| !c.dirty).map(|(b, c)| (c.used, *b)).collect();
+        let flying: &[u64] = self.flight.as_ref().map_or(&[], |f| &f.nodes);
+        let mut clean: Vec<(u64, u64)> = self.cache.iter().filter(|(b, c)| !c.dirty && flying.binary_search(b).is_err()).map(|(b, c)| (c.used, *b)).collect();
         clean.sort_unstable();
         let drop = (self.cache.len() - CACHE_NODES / 2).min(clean.len());
         for (_, b) in clean.into_iter().take(drop) {
@@ -858,13 +1187,17 @@ impl Bfs {
     }
 
     fn get(&mut self, k: Key) -> Result<Option<Vec<u8>>, Error> {
+        self.peek(k, <[u8]>::to_vec)
+    }
+
+    fn peek<R>(&mut self, k: Key, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, Error> {
         let mut b = self.root;
         for _ in 0..64 {
             self.load(b)?;
             let c = self.cache.get(&b).ok_or(Error::Io)?;
             match &c.node {
                 Node::Leaf(items) => {
-                    return Ok(items.binary_search_by(|(x, _)| x.cmp(&k)).ok().map(|i| items[i].1.clone()));
+                    return Ok(items.binary_search_by(|(x, _)| x.cmp(&k)).ok().map(|i| f(&items[i].1)));
                 }
                 Node::Inner(items) => b = items[Self::child_index(items, &k)].1,
             }
@@ -919,6 +1252,7 @@ impl Bfs {
         if v.len() > MAX_VALUE {
             return Err(Error::TooBig);
         }
+        self.changed.insert(k.obj);
         let r = self.insert_tree(k, v);
         if r.is_err() {
             self.fail("a tree update failed");
@@ -1018,6 +1352,7 @@ impl Bfs {
         if self.get(k)?.is_none() {
             return Ok(false);
         }
+        self.changed.insert(k.obj);
         let r = self.remove_tree(k);
         if r.is_err() {
             self.fail("a tree update failed");
@@ -1094,6 +1429,7 @@ impl Bfs {
     }
 
     pub fn commit(&mut self) -> Result<(), Error> {
+        self.land_now()?;
         if !self.dirty || self.read_only {
             return Ok(());
         }
@@ -1108,10 +1444,49 @@ impl Bfs {
         r
     }
 
-    fn commit_inner(&mut self) -> Result<(), Error> {
+    fn land_now(&mut self) -> Result<(), Error> {
+        let start = timer::now();
+        while self.flight.is_some() {
+            if !self.advance() && timer::ticks_to_us(timer::now().saturating_sub(start)) >= SETTLE_US
+                && let Some(f) = self.flight.take()
+            {
+                self.lost(f);
+            }
+        }
+        if self.failed.is_some() { Err(Error::Io) } else { Ok(()) }
+    }
+
+    fn send(&mut self, b: u64, buf: &[u8], reqs: &mut Vec<u64>, waiting: &mut Vec<(u64, Vec<u8>)>) -> Result<(), Error> {
+        if waiting.is_empty()
+            && let Some(r) = self.dev.queue(b, buf)
+        {
+            reqs.push(r);
+            return Ok(());
+        }
+        if self.dev.queues() {
+            COMMIT_WAITS.fetch_add(1, Ordering::Relaxed);
+            waiting.push((b, buf.to_vec()));
+            return Ok(());
+        }
+        COMMIT_DIRECT.fetch_add(1, Ordering::Relaxed);
+        self.dev.write(b, buf)
+    }
+
+    fn launch(&mut self) -> Result<(), Error> {
+        let r = self.launch_inner();
+        if let Err(e) = &r {
+            self.fail("a commit could not be sent");
+            self.note(format!("commit {} failed: {}", self.seq + 1, e.text()));
+        }
+        r
+    }
+
+    fn launch_inner(&mut self) -> Result<(), Error> {
         let seq = self.seq + 1;
         let mut dirty: Vec<u64> = self.cache.iter().filter(|(_, c)| c.dirty).map(|(b, _)| *b).collect();
         dirty.sort_unstable();
+        let mut reqs = Vec::new();
+        let mut waiting = Vec::new();
         let mut i = 0;
         while i < dirty.len() {
             let mut j = i + 1;
@@ -1123,7 +1498,10 @@ impl Bfs {
                 let c = self.cache.get(&b).ok_or(Error::Io)?;
                 buf.extend_from_slice(&encode_node(&c.node, c.level, seq, b));
             }
-            self.dev.write(dirty[i], &buf)?;
+            if let Err(e) = self.send(dirty[i], &buf, &mut reqs, &mut waiting) {
+                reqs.into_iter().for_each(abandon);
+                return Err(e);
+            }
             i = j;
         }
         let copy = seq % 2;
@@ -1131,13 +1509,166 @@ impl Bfs {
         for &r in &regions {
             let blk = region_bytes(&self.working, r, self.total);
             self.region_crc[copy as usize][r as usize] = crc32c(&blk);
-            self.dev.write(bitmap_start(copy, self.nregions) + r, &blk)?;
+            if let Err(e) = self.send(self.bitmaps + copy * self.nregions + r, &blk, &mut reqs, &mut waiting) {
+                reqs.into_iter().for_each(abandon);
+                return Err(e);
+            }
         }
-        self.dev.flush()?;
         let crcs = self.region_crc[copy as usize].clone();
-        let sb = superblock(seq, self.total, self.root, self.level, self.nregions, self.next_ino, self.created, &self.label, &crcs);
-        self.dev.write(copy, &sb)?;
+        let sb = superblock(seq, self.total, self.root, self.level, self.nregions, self.next_ino, self.created, &self.label, &crcs, (self.bitmaps, self.first));
+        let snapshot = self.working.clone();
+        for (c, w) in self.committed.iter_mut().zip(&self.working) {
+            *c |= *w;
+        }
+        self.prev_regions = core::mem::take(&mut self.dirty_regions);
+        for b in &dirty {
+            if let Some(c) = self.cache.get_mut(b) {
+                c.dirty = false;
+            }
+        }
+        PARTS[7].fetch_add(dirty.len() as u64, Ordering::Relaxed);
+        PARTS[9].fetch_add(regions.len() as u64, Ordering::Relaxed);
+        self.dirty_nodes = 0;
+        self.dirty = false;
+        let changed = core::mem::take(&mut self.changed);
+        self.flight = Some(Flight { seq, reqs, waiting, sb: Some(sb), sb_req: None, copy, snapshot, nodes: dirty, changed });
+        Ok(())
+    }
+
+    fn advance(&mut self) -> bool {
+        let Some(mut f) = self.flight.take() else { return false };
+        poll_queue();
+        let mut sent = 0;
+        for (b, buf) in &f.waiting {
+            match self.dev.queue(*b, buf) {
+                Some(r) => {
+                    f.reqs.push(r);
+                    sent += 1;
+                }
+                None => break,
+            }
+        }
+        f.waiting.drain(..sent);
+        let mut bad = false;
+        f.reqs.retain(|&r| match landed(r) {
+            Some(ok) => {
+                bad |= !ok;
+                false
+            }
+            None => true,
+        });
+        if bad {
+            return self.lost(f);
+        }
+        if !f.reqs.is_empty() || !f.waiting.is_empty() {
+            self.flight = Some(f);
+            return false;
+        }
+        if let Some(sb) = f.sb.take() {
+            match self.dev.queue(f.copy, &sb) {
+                Some(r) => {
+                    f.sb_req = Some(r);
+                    self.flight = Some(f);
+                    return false;
+                }
+                None if self.dev.queues() => {
+                    COMMIT_WAITS.fetch_add(1, Ordering::Relaxed);
+                    f.sb = Some(sb);
+                    self.flight = Some(f);
+                    return false;
+                }
+                None => {
+                    COMMIT_DIRECT.fetch_add(1, Ordering::Relaxed);
+                    if self.dev.write(f.copy, &sb).is_err() {
+                        return self.lost(f);
+                    }
+                }
+            }
+        }
+        if let Some(r) = f.sb_req {
+            match landed(r) {
+                None => {
+                    self.flight = Some(f);
+                    return false;
+                }
+                Some(false) => {
+                    f.sb_req = None;
+                    return self.lost(f);
+                }
+                Some(true) => f.sb_req = None,
+            }
+        }
+        self.seq = f.seq;
+        let mut freed = 0u64;
+        for ((c, s), w) in self.committed.iter_mut().zip(&f.snapshot).zip(&self.working) {
+            freed += (*c & !*s & !*w).count_ones() as u64;
+            *c = *s;
+        }
+        self.busy = self.busy.saturating_sub(freed);
+        self.last_commit = timer::now();
+        self.commits += 1;
+        PARTS[10].fetch_add(1, Ordering::Relaxed);
+        PARTS[13].fetch_add(1, Ordering::Relaxed);
+        self.trim_cache();
+        woke();
+        true
+    }
+
+    fn lost(&mut self, f: Flight) -> bool {
+        for r in f.reqs.iter().chain(f.sb_req.iter()) {
+            abandon(*r);
+        }
+        self.fail("a commit failed");
+        self.note(format!("commit {} failed while the card wrote it", f.seq));
+        woke();
+        true
+    }
+
+    fn commit_inner(&mut self) -> Result<(), Error> {
+        let t = timer::now();
+        self.settle()?;
+        part(0, t);
+        let seq = self.seq + 1;
+        let mut dirty: Vec<u64> = self.cache.iter().filter(|(_, c)| c.dirty).map(|(b, _)| *b).collect();
+        dirty.sort_unstable();
+        let mut i = 0;
+        while i < dirty.len() {
+            let mut j = i + 1;
+            while j < dirty.len() && dirty[j] == dirty[j - 1] + 1 && j - i < MAX_RUN {
+                j += 1;
+            }
+            let e = timer::now();
+            let mut buf = Vec::with_capacity((j - i) * BS);
+            for &b in &dirty[i..j] {
+                let c = self.cache.get(&b).ok_or(Error::Io)?;
+                buf.extend_from_slice(&encode_node(&c.node, c.level, seq, b));
+            }
+            let w = part(1, e);
+            self.dev.write(dirty[i], &buf)?;
+            part(2, w);
+            PARTS[8].fetch_add(1, Ordering::Relaxed);
+            i = j;
+        }
+        let t = timer::now();
+        let copy = seq % 2;
+        let regions: BTreeSet<u64> = self.dirty_regions.union(&self.prev_regions).copied().collect();
+        for &r in &regions {
+            let blk = region_bytes(&self.working, r, self.total);
+            self.region_crc[copy as usize][r as usize] = crc32c(&blk);
+            self.dev.write(self.bitmaps + copy * self.nregions + r, &blk)?;
+            PARTS[9].fetch_add(1, Ordering::Relaxed);
+        }
+        let t = part(3, t);
         self.dev.flush()?;
+        let t = part(4, t);
+        let crcs = self.region_crc[copy as usize].clone();
+        let sb = superblock(seq, self.total, self.root, self.level, self.nregions, self.next_ino, self.created, &self.label, &crcs, (self.bitmaps, self.first));
+        self.dev.write(copy, &sb)?;
+        let t = part(5, t);
+        self.dev.flush()?;
+        part(6, t);
+        PARTS[7].fetch_add(dirty.len() as u64, Ordering::Relaxed);
+        PARTS[10].fetch_add(1, Ordering::Relaxed);
         self.seq = seq;
         self.committed.copy_from_slice(&self.working);
         self.busy = self.used_count;
@@ -1149,6 +1680,7 @@ impl Bfs {
         }
         self.dirty_nodes = 0;
         self.dirty = false;
+        self.changed.clear();
         self.last_commit = timer::now();
         self.commits += 1;
         self.trim_cache();
@@ -1156,8 +1688,7 @@ impl Bfs {
     }
 
     fn inode(&mut self, ino: u64) -> Result<Inode, Error> {
-        let v = self.get(key(ino, K_INODE, 0))?.ok_or(Error::NotFound)?;
-        Inode::decode(&v)
+        self.peek(key(ino, K_INODE, 0), Inode::decode)?.ok_or(Error::NotFound)?
     }
 
     fn set_inode(&mut self, ino: u64, n: &Inode) -> Result<(), Error> {
@@ -1173,8 +1704,7 @@ impl Bfs {
     }
 
     fn find(&mut self, dir: u64, name: &str) -> Result<Option<(u64, u8)>, Error> {
-        let Some(v) = self.get(key(dir, K_DIRENT, name_hash(name)))? else { return Ok(None) };
-        Ok(dirent_types(&v).into_iter().find(|(n, _, _)| n == name).map(|(_, i, t)| (i, t)))
+        Ok(self.peek(key(dir, K_DIRENT, name_hash(name)), |v| dirent_find(v, name))?.flatten())
     }
 
     fn add_entry(&mut self, dir: u64, name: &str, ino: u64, t: u8) -> Result<(), Error> {
@@ -1314,8 +1844,12 @@ impl Bfs {
         let mut b = vec![0u8; BS];
         self.dev.read(phys, &mut b)?;
         if crc.is_some_and(|c| crc32c(&b) != c) {
-            self.note(format!("data block {phys} failed its checksum"));
-            return Err(Error::Io);
+            self.dev.read(phys, &mut b)?;
+            if crc.is_some_and(|c| crc32c(&b) != c) {
+                self.note(format!("data block {phys} failed its checksum twice"));
+                return Err(Error::Io);
+            }
+            self.note(format!("data block {phys} failed its checksum once and matched when read again"));
         }
         self.cache_data(phys, b.clone());
         Ok(b)
@@ -1371,15 +1905,11 @@ impl Bfs {
                 if run > 1 {
                     let mut tmp = vec![0u8; run * BS];
                     self.dev.read(phys, &mut tmp)?;
-                    for r in 0..run {
-                        if sums && crc32c(&tmp[r * BS..(r + 1) * BS]) != entries[idx + r].1 {
-                            self.note(format!("data block {} failed its checksum", phys + r as u64));
-                            return Err(Error::Io);
-                        }
+                    if !sums || (0..run).all(|r| crc32c(&tmp[r * BS..(r + 1) * BS]) == entries[idx + r].1) {
+                        buf[done..done + run * BS].copy_from_slice(&tmp);
+                        done += run * BS;
+                        continue;
                     }
-                    buf[done..done + run * BS].copy_from_slice(&tmp);
-                    done += run * BS;
-                    continue;
                 }
             }
             let blk = self.read_block(phys, sums.then_some(crc))?;
@@ -1432,7 +1962,6 @@ impl Bfs {
         e.resize(CHUNK as usize, (0, 0));
         let first = (pos / BSU) % CHUNK;
         let last = ((pos + data.len() as u64 - 1) / BSU) % CHUNK;
-        let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut need_new = 0u64;
         for i in first..=last {
             let (old, _) = e[i as usize];
@@ -1453,18 +1982,17 @@ impl Bfs {
             }
         }
         let mut fresh = fresh.into_iter();
+        let mut plan: Vec<Piece> = Vec::with_capacity((last - first + 1) as usize);
         for i in first..=last {
-            let fb = c * CHUNK + i;
-            let bstart = fb * BSU;
+            let bstart = (c * CHUNK + i) * BSU;
             let from = pos.max(bstart);
             let to = (pos + data.len() as u64).min(bstart + BSU);
             let (old, crc) = e[i as usize];
-            let whole = from == bstart && to == bstart + BSU;
-            let mut content = if whole || old == 0 {
-                vec![0u8; BS]
+            let base = if to - from == BSU || old == 0 {
+                None
             } else {
                 match self.read_block(old, sums.then_some(crc)) {
-                    Ok(b) => b,
+                    Ok(b) => Some(b),
                     Err(err) => {
                         for b in fresh {
                             self.mark(b, false);
@@ -1473,8 +2001,6 @@ impl Bfs {
                     }
                 }
             };
-            let src = &data[(from - pos) as usize..(to - pos) as usize];
-            content[(from - bstart) as usize..(to - bstart) as usize].copy_from_slice(src);
             let target = if old != 0 && !self.is_committed(old) {
                 old
             } else {
@@ -1484,35 +2010,41 @@ impl Bfs {
                 }
                 nb
             };
-            e[i as usize] = (target, crc32c(&content));
-            blocks.push((target, content));
+            plan.push((target, i, from, to, base));
         }
-        blocks.sort_by_key(|x| x.0);
-        let mut i = 0;
-        while i < blocks.len() {
-            let mut j = i + 1;
-            while j < blocks.len() && blocks[j].0 == blocks[j - 1].0 + 1 {
-                j += 1;
+        plan.sort_by_key(|p| p.0);
+        let mut at = 0;
+        while at < plan.len() {
+            let mut end = at + 1;
+            while end < plan.len() && plan[end].0 == plan[end - 1].0 + 1 {
+                end += 1;
             }
-            let r = if j - i == 1 {
-                self.dev.write(blocks[i].0, &blocks[i].1)
-            } else {
-                let mut buf = Vec::with_capacity((j - i) * BS);
-                for b in &blocks[i..j] {
-                    buf.extend_from_slice(&b.1);
+            let mut buf = Vec::with_capacity((end - at) * BS);
+            for (target, i, from, to, base) in &mut plan[at..end] {
+                let start = buf.len();
+                let src = &data[(*from - pos) as usize..(*to - pos) as usize];
+                if *to - *from == BSU {
+                    buf.extend_from_slice(src);
+                } else {
+                    match base.take() {
+                        Some(b) => buf.extend_from_slice(&b[..BS]),
+                        None => buf.resize(start + BS, 0),
+                    }
+                    let off = start + (*from - (c * CHUNK + *i) * BSU) as usize;
+                    buf[off..off + src.len()].copy_from_slice(src);
                 }
-                self.dev.write(blocks[i].0, &buf)
-            };
-            if let Err(e) = r {
+                e[*i as usize] = (*target, crc32c(&buf[start..start + BS]));
+            }
+            if let Err(err) = self.write_data(plan[at].0, &buf) {
                 self.fail("writing file data failed");
-                return Err(e);
+                return Err(err);
             }
-            i = j;
-        }
-        for (phys, content) in blocks {
-            if self.data.contains_key(&phys) {
-                self.cache_data(phys, content);
+            for (n, p) in plan[at..end].iter().enumerate() {
+                if self.data.contains_key(&p.0) {
+                    self.cache_data(p.0, buf[n * BS..(n + 1) * BS].to_vec());
+                }
             }
+            at = end;
         }
         self.insert(k, encode_chunk(&e))
     }
@@ -1659,8 +2191,8 @@ impl Bfs {
 
     pub fn check(&mut self) -> Result<String, String> {
         let mut seen = vec![0u64; self.working.len()];
-        let fd = first_data(self.nregions);
-        for b in 0..fd {
+        let fd = self.first;
+        for b in (0..fd).chain(self.bitmaps.max(fd)..(self.bitmaps + 2 * self.nregions).max(fd)) {
             seen[(b / 64) as usize] |= 1 << (b % 64);
         }
         let mut nodes = 0u64;
@@ -1861,8 +2393,11 @@ impl FileSystem for Bfs {
     }
 
     fn lookup(&mut self, dir: Ino, name: &str) -> Result<Ino, Error> {
+        if let Some((ino, _)) = self.find(dir, name)? {
+            return Ok(ino);
+        }
         self.dir_inode(dir)?;
-        self.find(dir, name)?.map(|x| x.0).ok_or(Error::NotFound)
+        Err(Error::NotFound)
     }
 
     fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
@@ -2010,10 +2545,109 @@ impl FileSystem for Bfs {
     }
 
     fn background(&mut self, _budget_us: u64) -> bool {
-        if self.dirty && self.failed.is_none() && !self.read_only && timer::ticks_to_us(timer::now().saturating_sub(self.last_commit)) >= COMMIT_US {
-            let _ = self.commit();
+        self.advance();
+        let waiting = self.landed_writes();
+        let age = timer::ticks_to_us(timer::now().saturating_sub(self.last_commit));
+        if self.flight.is_none() && self.dirty && self.failed.is_none() && !self.read_only && age >= COMMIT_US && !waiting {
+            PARTS[11].fetch_add(1, Ordering::Relaxed);
+            let _ = if self.dev.queues() { self.launch() } else { self.commit() };
         }
         false
+    }
+
+    fn queued(&mut self) -> Option<u64> {
+        self.advance();
+        let data = self.landed_writes().then(|| self.queued.iter().map(|&r| due(r)).max().unwrap_or(0));
+        let flight = self.flight.as_ref().map(|f| {
+            let later = (!f.waiting.is_empty()).then(soon);
+            f.reqs.iter().chain(f.sb_req.iter()).map(|&r| due(r)).max().max(later).unwrap_or_else(timer::now)
+        });
+        data.max(flight)
+    }
+
+    fn settled(&mut self, ino: Ino) -> Result<bool, Error> {
+        if self.failed.is_some() {
+            return Err(Error::Io);
+        }
+        Ok(self.read_only || (!self.changed.contains(&ino) && !self.flight.as_ref().is_some_and(|f| f.changed.contains(&ino))))
+    }
+
+    fn room(&mut self) -> Option<usize> {
+        (self.dev.queues() && !self.read_only).then(|| self.dev.room().saturating_sub(self.dev.depth() / 4))
+    }
+
+    fn ticket(&mut self, ino: Ino) -> Option<u64> {
+        let later = self.flight.is_some() && (self.changed.contains(&ino) || self.flight.as_ref().is_some_and(|f| !f.changed.contains(&ino)));
+        Some(self.seq + 1 + later as u64)
+    }
+
+    fn durable(&mut self) -> Result<u64, Error> {
+        if self.failed.is_some() {
+            return Err(Error::Io);
+        }
+        let idle = self.flight.is_none() && !self.dirty && self.queued.is_empty();
+        Ok(if idle { u64::MAX } else { self.seq })
+    }
+
+    fn start_sync(&mut self) -> Result<super::Started, Error> {
+        if self.failed.is_some() {
+            return Err(Error::Io);
+        }
+        self.advance();
+        if self.flight.is_some() || self.landed_writes() {
+            return Ok(super::Started::Later);
+        }
+        if !self.dirty || self.read_only {
+            return Ok(super::Started::Done);
+        }
+        if !self.dev.queues() {
+            return self.commit().map(|_| super::Started::Done);
+        }
+        self.launch().map(|_| super::Started::Flying)
+    }
+
+    fn block_map(&mut self, ino: Ino, offset: u64, len: usize) -> Option<Map> {
+        let n = self.inode(ino).ok()?;
+        if n.is_dir() || n.mode & NOSUM != 0 || offset >= n.size || !offset.is_multiple_of(BSU) || len == 0 {
+            return None;
+        }
+        let len = (len as u64).min(n.size - offset);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut chunk = (u64::MAX, Vec::new());
+        for fb in offset / BSU..=(offset + len - 1) / BSU {
+            if chunk.0 != fb / CHUNK {
+                chunk = (fb / CHUNK, self.get(key(ino, K_DATA, fb / CHUNK)).ok()?.map(|v| chunk_entries(&v)).unwrap_or_default());
+            }
+            let (phys, _) = chunk.1.get((fb % CHUNK) as usize).copied().unwrap_or((0, 0));
+            if phys == 0 {
+                return None;
+            }
+            let (lba, _) = self.dev.piece(phys).ok()?;
+            match runs.last_mut() {
+                Some(last) if last.0 + last.1 == lba => last.1 += self.dev.spb,
+                _ => runs.push((lba, self.dev.spb)),
+            }
+        }
+        Some(Map { dev: self.dev.h.clone(), runs, skip: 0, len: len as usize })
+    }
+
+    fn verify(&mut self, ino: Ino, offset: u64, data: &[u8]) -> bool {
+        if !offset.is_multiple_of(BSU) || !data.len().is_multiple_of(BS) {
+            return false;
+        }
+        let mut chunk = (u64::MAX, Vec::new());
+        for (k, block) in data.chunks(BS).enumerate() {
+            let fb = offset / BSU + k as u64;
+            if chunk.0 != fb / CHUNK {
+                let Ok(v) = self.get(key(ino, K_DATA, fb / CHUNK)) else { return false };
+                chunk = (fb / CHUNK, v.map(|v| chunk_entries(&v)).unwrap_or_default());
+            }
+            match chunk.1.get((fb % CHUNK) as usize) {
+                Some(&(phys, crc)) if phys != 0 && crc32c(block) == crc => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn health(&self) -> Option<String> {

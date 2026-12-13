@@ -135,6 +135,8 @@ pub struct Client {
     pub dead: bool,
     pub next_id: u32,
     pub offered: Option<Vec<u8>>,
+    pub low: bool,
+    pub low_due: bool,
 }
 
 impl Client {
@@ -152,6 +154,8 @@ impl Client {
             dead: false,
             next_id: 0xff00_0000,
             offered: None,
+            low: false,
+            low_due: false,
         }
     }
 

@@ -21,6 +21,7 @@ const SYS_MUNMAP: u64 = 215;
 const ENOSYS: i64 = -38;
 const BUFFERS: usize = 2;
 const PAGE: usize = 4096;
+pub const BATCH_MAX: u32 = 64;
 
 pub const SEAMLESS: u32 = 2;
 pub const NO_TITLE: u32 = 4;
@@ -207,6 +208,8 @@ pub struct Window {
     shm: core::cell::RefCell<Option<Shm>>,
     shared: core::cell::Cell<bool>,
     failed: core::cell::Cell<Option<(i32, i32)>>,
+    held: Option<Event>,
+    batched: u32,
 }
 
 fn decode(raw: &[u8; 32]) -> Option<Event> {
@@ -264,6 +267,8 @@ impl Window {
             shm: core::cell::RefCell::new(None),
             shared: core::cell::Cell::new(true),
             failed: core::cell::Cell::new(None),
+            held: None,
+            batched: 0,
         })
     }
 
@@ -272,14 +277,35 @@ impl Window {
     }
 
     pub fn next(&mut self, timeout_ms: i64) -> Option<Event> {
-        let mut raw = [0u8; 32];
-        let r = syscall(WIN_EVENT, raw.as_mut_ptr() as u64, timeout_ms as u64, 0, 0);
-        if r <= 0 {
-            return None;
-        }
-        let e = decode(&raw)?;
+        let e = match self.held.take() {
+            Some(e) => e,
+            None => {
+                let mut raw = [0u8; 32];
+                let r = syscall(WIN_EVENT, raw.as_mut_ptr() as u64, timeout_ms as u64, 0, 0);
+                if r <= 0 {
+                    return None;
+                }
+                decode(&raw)?
+            }
+        };
         self.apply(&e);
         Some(e)
+    }
+
+    pub fn more(&mut self) -> bool {
+        while self.held.is_none() {
+            let mut raw = [0u8; 32];
+            if syscall(WIN_EVENT, raw.as_mut_ptr() as u64, 0, 0, 0) <= 0 {
+                break;
+            }
+            self.held = decode(&raw);
+        }
+        if self.held.is_some() && self.batched < BATCH_MAX {
+            self.batched += 1;
+            return true;
+        }
+        self.batched = 0;
+        false
     }
 
     pub fn apply(&mut self, e: &Event) {
@@ -287,7 +313,7 @@ impl Window {
             Event::Resize { w, h, scale } => {
                 self.scale = scale;
                 if self.screen.w != w || self.screen.h != h {
-                    self.screen = Screen::new(w, h, 0xFFFF_FFFF);
+                    self.screen.resize(w, h, 0xFFFF_FFFF);
                 }
             }
             Event::Close => self.open = false,

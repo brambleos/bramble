@@ -139,7 +139,7 @@ const SOLARIZED: [u32; 16] = [
 ];
 
 pub const SCHEMES: [Scheme; 8] = [
-    Scheme { name: "Light", bg: rgb(255, 255, 255), fg: rgb(28, 28, 30), cursor: rgb(122, 122, 128), selection: rgb(179, 215, 255), palette: &LIGHT },
+    Scheme { name: "Basic", bg: rgb(255, 255, 255), fg: rgb(28, 28, 30), cursor: rgb(122, 122, 128), selection: rgb(179, 215, 255), palette: &LIGHT },
     Scheme { name: "Dark", bg: rgb(30, 30, 32), fg: rgb(225, 225, 228), cursor: rgb(200, 200, 205), selection: rgb(70, 90, 130), palette: &DARK },
     Scheme { name: "Midnight", bg: rgb(14, 18, 36), fg: rgb(205, 214, 240), cursor: rgb(110, 170, 255), selection: rgb(50, 70, 120), palette: &DARK },
     Scheme { name: "Ocean", bg: rgb(20, 60, 115), fg: rgb(235, 240, 250), cursor: rgb(255, 255, 255), selection: rgb(60, 110, 170), palette: &DARK },

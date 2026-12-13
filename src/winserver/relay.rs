@@ -39,6 +39,8 @@ const PROT_READ: u64 = 1;
 const MAP_SHARED: u64 = 1;
 const PAGE: u64 = 4096;
 const URLS: [&str; 3] = ["app:", "open:", "settings:"];
+const SIGKILL: u32 = 9;
+const SIGTERM: u32 = 15;
 
 struct Surf {
     id: u32,
@@ -71,6 +73,15 @@ struct Win {
     closing: Option<u64>,
 }
 
+struct Program {
+    id: u32,
+    pid: u32,
+    uid: u32,
+    name: String,
+    display: String,
+    path: String,
+}
+
 #[derive(Default)]
 struct Seen {
     proc: u32,
@@ -98,6 +109,7 @@ pub struct Host {
     next_window: u32,
     next_surface: u32,
     menus: Vec<u32>,
+    programs: Vec<Program>,
 }
 
 impl Default for Host {
@@ -122,6 +134,7 @@ impl Default for Host {
             next_window: 1,
             next_surface: 1,
             menus: Vec::new(),
+            programs: Vec::new(),
         }
     }
 }
@@ -209,6 +222,7 @@ impl Host {
             self.queue.clear();
             self.queued = 0;
             self.delivered = self.pushed;
+            crate::shell::surface::set_taken(self.delivered);
             self.replay();
             return;
         }
@@ -223,11 +237,13 @@ impl Host {
         self.queued = 0;
         self.delivered = self.pushed;
         self.listening = true;
+        crate::shell::surface::set_taken(self.delivered);
         self.replay();
     }
 
     pub fn disconnect(&mut self) {
         self.listening = false;
+        crate::shell::surface::set_taken(u64::MAX);
         self.queue.clear();
         self.queued = 0;
         for p in &mut self.procs {
@@ -237,7 +253,8 @@ impl Host {
 
     fn replay(&mut self) {
         self.push(Msg::new(M_RESET));
-        let procs: Vec<Msg> = self.procs.iter().filter(|p| p.exited.is_none()).map(proc_msg).collect();
+        let mut procs: Vec<Msg> = self.procs.iter().filter(|p| p.exited.is_none()).map(proc_msg).collect();
+        procs.extend(self.programs.iter().map(program_msg));
         for m in procs {
             self.push(m);
         }
@@ -294,6 +311,7 @@ impl Host {
             self.delivered += 1;
             out.extend_from_slice(&rec);
         }
+        crate::shell::surface::set_taken(self.delivered);
         if out.is_empty() && !self.queue.is_empty() {
             return ERANGE;
         }
@@ -343,6 +361,9 @@ impl Host {
 
     fn start(&mut self, path: &str, args: &[String], user: Account, given: u32) -> i64 {
         let Some(info) = self.info else { return EINVAL };
+        if given == 0 && crate::kiosk::wayland(path) {
+            return self.start_program(info, path, args, user);
+        }
         let id = self.next_proc;
         self.next_proc += 1;
         let spawned = if given != 0 { Proc::spawn_as(id, given, path, args, user, info) } else { Proc::spawn(id, path, args, user, info) };
@@ -367,6 +388,43 @@ impl Host {
                 self.push(Msg::new(M_FAILED).text(path).text(&e));
                 EINVAL
             }
+        }
+    }
+
+    fn start_program(&mut self, info: Info, path: &str, args: &[String], user: Account) -> i64 {
+        match crate::shell::program(info, user, path, args) {
+            Ok(pid) => {
+                let id = self.next_proc;
+                self.next_proc += 1;
+                let name = String::from(path.rsplit('/').next().unwrap_or(path));
+                let display = crate::kiosk::app_title(path).unwrap_or_else(|| name.clone());
+                let p = Program { id, pid, uid: user.uid, name, display, path: String::from(path) };
+                println!("desktop: started {} as process {id} (pid {pid}), a program outside the window layer", p.name);
+                self.push(program_msg(&p));
+                self.programs.push(p);
+                id as i64
+            }
+            Err(e) => {
+                println!("desktop: {e}");
+                self.push(Msg::new(M_FAILED).text(path).text(&e));
+                EINVAL
+            }
+        }
+    }
+
+    fn reap_programs(&mut self) {
+        let mut i = 0;
+        while i < self.programs.len() {
+            let Some(status) = crate::shell::program_ended(self.programs[i].pid) else {
+                if self.user.is_none() {
+                    crate::process::post(self.programs[i].pid, SIGKILL, 0, 0);
+                }
+                i += 1;
+                continue;
+            };
+            let p = self.programs.remove(i);
+            println!("desktop: {} (process {}) ended with status {status}", p.name, p.id);
+            self.push(Msg::new(M_EXIT).u(p.id).i(status));
         }
     }
 
@@ -404,6 +462,10 @@ impl Host {
     }
 
     pub fn quit(&mut self, proc: u32, force: bool) -> i64 {
+        if let Some(p) = self.programs.iter().find(|p| p.id == proc) {
+            crate::process::post(p.pid, if force { SIGKILL } else { SIGTERM }, 0, 0);
+            return 0;
+        }
         let Some(p) = self.procs.iter_mut().find(|p| p.id == proc && p.exited.is_none()) else { return ESRCH };
         if force {
             p.kill(137);
@@ -470,6 +532,13 @@ impl Host {
         for p in &mut self.procs {
             p.kill(137);
         }
+        for p in &self.programs {
+            crate::process::post(p.pid, SIGKILL, 0, 0);
+        }
+    }
+
+    pub fn away(&self) -> bool {
+        self.procs.iter().any(|p| p.away())
     }
 
     pub fn next_wake(&self) -> Option<u64> {
@@ -498,6 +567,7 @@ impl Host {
             let id = p.id;
             self.quit(id, s.force);
         }
+        self.reap_programs();
         if self.procs.is_empty() {
             return;
         }
@@ -593,7 +663,8 @@ impl Host {
             }
             waiting.retain(|&i| !list[i].post());
             running |= !waiting.is_empty();
-            if !running || timer::now() >= until {
+            let mine = list.iter().fold(0, |mask, p| mask | p.cores());
+            if !running || timer::now() >= until || crate::smp::finished_outside(mine) {
                 return;
             }
             crate::smp::rest(until);
@@ -616,6 +687,7 @@ impl Host {
         }
         let bytes = (w as u64 * h as u64 * 4).next_multiple_of(PAGE);
         let object = Object::new(bytes);
+        object.pin(true);
         let shared = Shared { object: object.clone(), w, h, stride: w, bytes };
         win.surfaces.push(Surf { id: next, shared: Shared { object, w, h, stride: w, bytes } });
         win.present = Some(next);
@@ -626,6 +698,10 @@ impl Host {
 
 fn proc_msg(p: &Proc) -> Msg {
     Msg::new(M_PROC).u(p.id).u(p.pid).u(p.user.uid).text(&p.name).text(&p.display).text(&p.path)
+}
+
+fn program_msg(p: &Program) -> Msg {
+    Msg::new(M_PROC).u(p.id).u(p.pid).u(p.uid).text(&p.name).text(&p.display).text(&p.path)
 }
 
 fn open_msg(w: &Win) -> Msg {
@@ -699,6 +775,7 @@ impl Windows for Host {
             win.prune();
         }
         self.push(Msg::new(M_SWAP).u(window).u(id).u(0).u(w).u(h).u(x).u(y).u(dw).u(dh));
+        crate::shell::speed::presented(dw as u64 * dh as u64 * 4);
         crate::winserver::stats::present(start, timer::now(), false);
         true
     }
@@ -757,6 +834,7 @@ impl Windows for Host {
             self.push(m);
         }
         self.push(Msg::new(M_SWAP).u(window).u(surface).u(index).u(w).u(h).u(x).u(y).u(dw).u(dh));
+        crate::shell::speed::swapped(dw as u64 * dh as u64);
         crate::winserver::stats::present(start, timer::now(), true);
         Some(next)
     }

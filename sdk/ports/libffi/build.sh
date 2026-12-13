@@ -14,7 +14,7 @@ rm -rf "$work/libffi-$version"
 bramble_fetch "$work" "libffi-$version.tar.gz" "$sha256" \
     "https://github.com/libffi/libffi/releases/download/v$version/libffi-$version.tar.gz"
 cd "$work"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 bramble_lib_start libffi "$version"
 cd "$work/libffi-$version"
 bramble_lib_configure --with-pic --disable-docs --disable-multi-os-directory --disable-exec-static-tramp

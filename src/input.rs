@@ -17,6 +17,11 @@ pub const KEY_NEXT_TAB: u8 = 0x84;
 pub const KEY_PREV_TAB: u8 = 0x85;
 pub const KEY_SHIFT_DELETE: u8 = 0x86;
 pub const KEY_ALT_DELETE: u8 = 0x87;
+pub const KEY_HIDE_OTHERS: u8 = 0x88;
+pub const KEY_LOCK: u8 = 0x89;
+pub const KEY_PREV_APP: u8 = 0x8A;
+pub const KEY_SHOT_SCREEN: u8 = 0x8B;
+const SHOT_CLIP: u8 = 3;
 
 const MOD_CTRL: u8 = 0x01 | 0x10;
 const MOD_SHIFT: u8 = 0x02 | 0x20;
@@ -27,9 +32,18 @@ const EVENTS: usize = 64;
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
+static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn arrived(now: u64) {
+    LAST.store(now.max(1), Ordering::Relaxed);
     let _ = PENDING.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub fn last_activity() -> Option<u64> {
+    match LAST.load(Ordering::Relaxed) {
+        0 => None,
+        t => Some(t),
+    }
 }
 
 pub fn take_pending() -> Option<u64> {
@@ -135,6 +149,10 @@ fn shortcut(usage: u8, mods: u8) -> Option<u8> {
         b']' if gui && shift => b'}',
         0x7F if gui && shift => KEY_SHIFT_DELETE,
         0x7F if gui && mods & MOD_ALT != 0 => KEY_ALT_DELETE,
+        b'h' if gui && mods & MOD_ALT != 0 => KEY_HIDE_OTHERS,
+        b'q' if gui && mods & MOD_CTRL != 0 => KEY_LOCK,
+        b'\t' if gui && shift => KEY_PREV_APP,
+        b'3'..=b'5' if gui && shift => KEY_SHOT_SCREEN + (c - b'3') + if mods & MOD_CTRL != 0 { SHOT_CLIP } else { 0 },
         _ if gui && shift && c.is_ascii_lowercase() => c.to_ascii_uppercase(),
         _ => c,
     })
@@ -314,6 +332,12 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
     if pressed {
         arrived(now);
     }
+    // The Pi's boot splash takes the keyboard while it is on screen. The Wyse
+    // build has no splash, so every keystroke goes to the queue.
+    #[cfg(not(feature = "wyse"))]
+    if pressed && crate::splash::wants_key(usage, mods) {
+        return;
+    }
     let mut s = STATE.lock();
     if !pressed {
         if s.repeat.is_some_and(|(u, _)| u == usage) {
@@ -349,16 +373,25 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
     }
 }
 
+/// A media key. The Wyse build has no mixer yet (its own Stage 2 step brings
+/// the HDA driver), so the sound keys are reported and dropped; the power key
+/// is the one that needs nothing above this file.
 pub fn media(usage: u8) {
     match usage {
+        #[cfg(not(feature = "wyse"))]
         KEY_MUTE => {
             let muted = !crate::sound::settings().muted;
             crate::sound::set_muted(muted);
             crate::println!("input: mute key, sound {}", if muted { "muted" } else { "on" });
         }
+        #[cfg(not(feature = "wyse"))]
         KEY_VOLUME_UP | KEY_VOLUME_DOWN => {
             let v = crate::sound::nudge(usage == KEY_VOLUME_UP);
             crate::println!("input: volume key, volume {}%", (v * 100.0 + 0.5) as u32);
+        }
+        #[cfg(feature = "wyse")]
+        KEY_MUTE | KEY_VOLUME_UP | KEY_VOLUME_DOWN => {
+            crate::println!("input: media key {usage:#02x}, no sound driver yet");
         }
         KEY_POWER => {
             POWER_KEY.store(true, Ordering::Release);
@@ -414,6 +447,10 @@ pub fn read_byte_marked() -> Option<(u64, u8)> {
 }
 
 pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
+    // The desktop branch needs the window server's cursor, which the Wyse
+    // build does not have; DESKTOP is never set there, and taking the branch
+    // out of the build keeps the dead path out of the image.
+    #[cfg(not(feature = "wyse"))]
     if DESKTOP.load(Ordering::Relaxed) {
         arrived(timer::now());
         let (x, y) = crate::cursor::moved(dx, dy);

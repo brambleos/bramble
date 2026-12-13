@@ -4,6 +4,8 @@ version=2026.94
 sha256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 url=https://matt.ucc.asn.au/dropbear/releases/dropbear-$version.tar.bz2
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../fetch.sh"
+. "$here/../lib.sh"
 work=$1
 tool=$2
 pack=$3
@@ -24,8 +26,9 @@ rm -rf "$src"
 tar -xjf "$tarball" -C "$work"
 cp "$here/localoptions.h" "$src/"
 cd "$src"
-eval "$("$tool" env)"
-./configure --host=aarch64-linux-musl --disable-zlib --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline >configure.log 2>&1 || { tail -20 configure.log; exit 1; }
+patch -s -p1 < "$here/empty-password.patch"
+eval "$(bramble_tool)"
+./configure --host=$PORT_HOST --disable-zlib --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline >configure.log 2>&1 || { tail -20 configure.log; exit 1; }
 make -j8 PROGRAMS="dropbear dbclient dropbearkey" CC="$CC" AR="$AR" RANLIB="$RANLIB" >make.log 2>&1 || { tail -20 make.log; exit 1; }
 "$pack" dropbear "$out/dropbear.app" --name dropbear --version "$version" --permissions network,home,accounts,shell --launchpad no --stack 1M
 "$pack" dbclient "$out/dbclient.app" --name dbclient --version "$version" --permissions network,home --launchpad no --stack 1M

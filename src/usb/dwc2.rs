@@ -92,6 +92,7 @@ const MIN_POLL_US: u64 = 4_000;
 const MICROFRAME_US: u64 = 125;
 const NONPERIODIC_COMPLETE_TRIES: u32 = 16;
 const SPLIT_TIMEOUT_US: u64 = 1_000;
+const SPLIT_STEP_US: u64 = 60;
 const PIPE_ERRORS: u8 = 4;
 const MAX_PACKETS: usize = 1023;
 const MAX_SEGMENT: usize = 64 << 10;
@@ -135,6 +136,8 @@ struct Pipe {
     started: Option<u64>,
     check_at: u64,
     xfer: Option<Xfer>,
+    stage: u8,
+    tries: u8,
 }
 
 struct Iso {
@@ -266,17 +269,6 @@ impl Dwc2 {
 
     fn frame(&self) -> u32 {
         self.read(HFNUM) & 0xFFFF
-    }
-
-    fn wait_microframe(&self, target: u32) -> bool {
-        let deadline = timer::deadline_us(2 * 1000);
-        while self.frame() & 7 != target {
-            if timer::now() > deadline {
-                return false;
-            }
-            core::hint::spin_loop();
-        }
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,42 +408,40 @@ impl Dwc2 {
         }
     }
 
-    fn split_poll(&self, ch: usize, t: &Target, pid: u32) -> Result<usize, Error> {
-        let size = t.mps as usize;
-        self.start(ch, t, pid, 0, size, 1, false, self.frame() & 1 != 0);
-        let status = self.wait_halt(ch, SPLIT_TIMEOUT_US).ok_or(Error::Timeout)?;
-        let sent = self.frame() & 7;
-        if status & INT_STALL != 0 {
-            return Err(Error::Stall);
+    fn int_split_send(&mut self, ch: usize, p: &mut Pipe, stage: u8, now: u64) {
+        let t = Target { kind: TYPE_BULK, ..p.target };
+        self.start(ch, &t, p.pid, 0, t.mps as usize, 1, stage == 2, false);
+        p.stage = stage;
+        p.started = Some(now);
+        p.check_at = now + timer::us_to_ticks(SPLIT_STEP_US);
+        self.pipes[ch] = Some(*p);
+    }
+
+    fn int_split_step(&mut self, ch: usize, mut p: Pipe, status: u32, buf: &mut [u8], now: u64) -> Poll {
+        let stage = core::mem::replace(&mut p.stage, 0);
+        let result = if status & INT_STALL != 0 {
+            Err(Error::Stall)
+        } else if status & INT_NAK != 0 {
+            Err(Error::Nak)
+        } else if stage == 1 {
+            if status & INT_ACK != 0 && status & (INT_ERRORS | INT_NYET) == 0 {
+                self.int_split_send(ch, &mut p, 2, now);
+                return Poll::Pending;
+            }
+            Err(Error::Transfer(status as u8))
+        } else if status & INT_COMPLETE != 0 {
+            Ok(self.received(ch, p.target.mps as usize))
+        } else if status & INT_NYET != 0 && (p.tries as u32) < NONPERIODIC_COMPLETE_TRIES {
+            p.tries += 1;
+            self.int_split_send(ch, &mut p, 2, now);
+            return Poll::Pending;
+        } else {
+            Err(Error::Transfer(status as u8))
+        };
+        if result.is_ok() {
+            p.pid = if p.pid == PID_DATA0 { PID_DATA1 } else { PID_DATA0 };
         }
-        if status & INT_NAK != 0 {
-            return Err(Error::Nak);
-        }
-        if status & (INT_ERRORS | INT_NYET) != 0 || sent == 6 {
-            return Err(Error::Transfer(status as u8));
-        }
-        let mut frame = (sent + 2) & 7;
-        for _ in 0..if sent == 5 { 2 } else { 3 } {
-            if !self.wait_microframe(frame) {
-                return Err(Error::Timeout);
-            }
-            self.start(ch, t, pid, 0, size, 1, true, self.frame() & 1 != 0);
-            let status = self.wait_halt(ch, SPLIT_TIMEOUT_US).ok_or(Error::Timeout)?;
-            if status & INT_COMPLETE != 0 {
-                return Ok(self.received(ch, size));
-            }
-            if status & INT_STALL != 0 {
-                return Err(Error::Stall);
-            }
-            if status & INT_NAK != 0 {
-                return Err(Error::Nak);
-            }
-            if status & INT_NYET == 0 {
-                return Err(Error::Transfer(status as u8));
-            }
-            frame = (frame + 1) & 7;
-        }
-        Err(Error::Transfer(INT_NYET as u8))
+        self.finish(ch, p, result, buf, now)
     }
 
     fn abort(&self, ch: usize) {
@@ -526,7 +516,7 @@ impl Host for Dwc2 {
         if changes != 0 {
             self.write(HPRT, (hprt & !PRT_W1C) | changes);
         }
-        RootPort { connected: hprt & PRT_CONNECTED != 0, changed: hprt & PRT_CONNECT_CHANGED != 0 }
+        RootPort { connected: hprt & PRT_CONNECTED != 0, changed: hprt & PRT_CONNECT_CHANGED != 0, ..RootPort::default() }
     }
 
     fn reset_root_port(&mut self, _port: u8) -> Result<Speed, Error> {
@@ -637,6 +627,8 @@ impl Host for Dwc2 {
                 started: None,
                 check_at: 0,
                 xfer: None,
+                stage: 0,
+                tries: 0,
             });
             pipes[i] = ch as u8;
         }
@@ -664,9 +656,13 @@ impl Host for Dwc2 {
                 }
                 self.abort(ch);
                 p.started = None;
+                p.stage = 0;
                 return self.finish(ch, p, Err(Error::Timeout), buf, now);
             }
             p.started = None;
+            if t.split.is_some() {
+                return self.int_split_step(ch, p, status, buf, now);
+            }
             let result = check(status).map(|_| {
                 p.pid = self.read(self.channel(ch, HCTSIZ)) >> 29 & 3;
                 self.received(ch, t.mps as usize)
@@ -684,17 +680,11 @@ impl Host for Dwc2 {
             self.pipes[ch] = Some(p);
             return Poll::Pending;
         }
-        if self.frame() & 7 == 6 {
-            p.next_due = now + timer::us_to_ticks(MICROFRAME_US);
-            self.pipes[ch] = Some(p);
-            return Poll::Pending;
-        }
-        let result = self.split_poll(ch, &t, p.pid);
-        if result.is_ok() {
-            p.pid = if p.pid == PID_DATA0 { PID_DATA1 } else { PID_DATA0 };
-        }
-        self.finish(ch, p, result, buf, now)
+        p.tries = 0;
+        self.int_split_send(ch, &mut p, 1, now);
+        Poll::Pending
     }
+
 
     fn bulk_start(&mut self, pipe: u8, addr: usize, len: usize) -> Result<(), Error> {
         let ch = pipe as usize;

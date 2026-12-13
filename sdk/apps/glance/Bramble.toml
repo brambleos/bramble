@@ -1,0 +1,7 @@
+name = "glance"
+title = "Glance"
+version = "1.0.0"
+permissions = ["window", "network", "home"]
+icon = "icon.png"
+instances = "one"
+removable = false

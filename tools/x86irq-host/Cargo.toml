@@ -1,0 +1,27 @@
+[package]
+name = "x86irq-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# The interrupt backend is compiled under the board feature it belongs to, so
+# the host checks build the same shape the Wyse kernel does.
+[features]
+default = ["wyse"]
+# The board features the shared `Source` enum is cut with. Only `wyse` is
+# ever on here; the rest exist so the cfgs the module carries are known ones.
+wyse = []
+pi3 = []
+pi4 = []
+pi5 = []
+virt = []
+qemu = []
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
+[workspace]

@@ -7,6 +7,7 @@ sha256=1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -30,7 +31,7 @@ rm -rf "$src"
 bramble_fetch "$work" "sqlite-autoconf-$tag.tar.gz" "$sha256" "https://sqlite.org/2026/sqlite-autoconf-$tag.tar.gz"
 mkdir -p "$work/env"
 cd "$work/env"
-eval "$("$tool" env)"
+eval "$(bramble_tool)"
 cd "$src"
 "$CC" -O2 -I. -D_GNU_SOURCE -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_MATH_FUNCTIONS \
     -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_DBSTAT_VTAB \
@@ -38,7 +39,7 @@ cd "$src"
     -static -Wl,--strip-all \
     -o sqlite3 shell.c sqlite3.c -lm >build.log 2>&1 \
     || { tail -30 build.log; exit 1; }
-file sqlite3 | grep -q "ARM aarch64" || { echo "!! sqlite3 is not an aarch64 binary" >&2; exit 1; }
+file sqlite3 | grep -q "$PORT_FILE_ARCH" || { echo "!! sqlite3 is not an $PORT_ARCH binary" >&2; exit 1; }
 bramble_man "$work" "$src/sqlite3.1"
 pack_sqlite
 echo "$stamp" > "$work/sqlite.built"

@@ -147,6 +147,7 @@ impl Tty {
 
     fn put(&self, text: &[u8]) {
         if self.echo() {
+            let _session = console::session_output();
             console::print(format_args!("{}", core::str::from_utf8(text).unwrap_or("")));
         }
     }

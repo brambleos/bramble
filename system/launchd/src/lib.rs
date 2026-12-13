@@ -1,6 +1,7 @@
 pub mod bplist;
 pub mod client;
 pub mod clock;
+pub mod kmsg;
 pub mod plist;
 pub mod sys;
 

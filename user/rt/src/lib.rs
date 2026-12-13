@@ -22,47 +22,178 @@ pub const MAP_NORESERVE: u64 = 0x4000;
 pub const CLOCK_REALTIME: u64 = 0;
 pub const CLOCK_MONOTONIC: u64 = 1;
 
+// arm64 Linux syscall numbers.
+#[cfg(target_arch = "aarch64")]
 pub const SYS_WRITE: u64 = 64;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_EXIT: u64 = 93;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_EXIT_GROUP: u64 = 94;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_NANOSLEEP: u64 = 101;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_CLOCK_GETTIME: u64 = 113;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SET_ROBUST_LIST: u64 = 99;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SCHED_GETAFFINITY: u64 = 123;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SCHED_YIELD: u64 = 124;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SIGALTSTACK: u64 = 132;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_RT_SIGACTION: u64 = 134;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_UNAME: u64 = 160;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_UMASK: u64 = 166;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PRCTL: u64 = 167;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETPID: u64 = 172;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETPPID: u64 = 173;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETUID: u64 = 174;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETEUID: u64 = 175;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETGID: u64 = 176;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETEGID: u64 = 177;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETTID: u64 = 178;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_SYSINFO: u64 = 179;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_DUP: u64 = 23;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_DUP3: u64 = 24;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FCNTL: u64 = 25;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_IOCTL: u64 = 29;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_CLOSE: u64 = 57;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_READ: u64 = 63;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_READV: u64 = 65;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_WRITEV: u64 = 66;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PPOLL: u64 = 73;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_FUTEX: u64 = 98;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_BRK: u64 = 214;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MUNMAP: u64 = 215;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MREMAP: u64 = 216;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MMAP: u64 = 222;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MPROTECT: u64 = 226;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_MADVISE: u64 = 233;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_PRLIMIT64: u64 = 261;
+#[cfg(target_arch = "aarch64")]
 pub const SYS_GETRANDOM: u64 = 278;
+
+// x86_64 Linux syscall numbers (the values the kernel's linux_abi layer
+// expects from Intel user space).
+#[cfg(target_arch = "x86_64")]
+pub const SYS_WRITE: u64 = 1;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EXIT: u64 = 60;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_EXIT_GROUP: u64 = 231;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NANOSLEEP: u64 = 35;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SET_ROBUST_LIST: u64 = 273;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SCHED_GETAFFINITY: u64 = 204;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SCHED_YIELD: u64 = 24;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SIGALTSTACK: u64 = 131;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RT_SIGACTION: u64 = 13;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RT_SIGPROCMASK: u64 = 14;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_UNAME: u64 = 63;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_UMASK: u64 = 95;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PRCTL: u64 = 157;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETPID: u64 = 39;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETPPID: u64 = 110;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETUID: u64 = 102;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETEUID: u64 = 107;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETGID: u64 = 104;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETEGID: u64 = 108;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETTID: u64 = 186;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SYSINFO: u64 = 99;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_DUP: u64 = 32;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_DUP3: u64 = 292;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FCNTL: u64 = 72;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_IOCTL: u64 = 16;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CLOSE: u64 = 3;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_READ: u64 = 0;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_READV: u64 = 19;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_WRITEV: u64 = 20;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PPOLL: u64 = 271;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FUTEX: u64 = 202;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_BRK: u64 = 12;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MUNMAP: u64 = 11;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MREMAP: u64 = 25;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MMAP: u64 = 9;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MPROTECT: u64 = 10;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MADVISE: u64 = 28;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PRLIMIT64: u64 = 302;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETRANDOM: u64 = 318;
+// x86_64 arch_prctl, the per-thread FS-base register that the arm64 tpidr
+// wrappers map onto (the kernel's ArchPrctl helper answers it).
+#[cfg(target_arch = "x86_64")]
+pub const SYS_ARCH_PRCTL: u64 = 158;
 
 pub const AT_NULL: u64 = 0;
 pub const AT_PHDR: u64 = 3;
@@ -84,10 +215,25 @@ pub const AT_RANDOM: u64 = 25;
 pub const AT_HWCAP2: u64 = 26;
 pub const AT_EXECFN: u64 = 31;
 
+/// One raw syscall, six arguments. On arm64 the number goes in x8, the
+/// arguments in x0 through x5, and the result comes back in x0; on x86_64
+/// the number goes in rax, the arguments in rdi, rsi, rdx, r10, r8, r9, and
+/// the result comes back in rax, with rcx and r11 clobbered by the
+/// instruction.
+#[cfg(target_arch = "aarch64")]
 pub fn syscall6(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let r: i64;
     unsafe {
         core::arch::asm!("svc #0", inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4, in("x5") a5, in("x8") n, options(nostack))
+    };
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn syscall6(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a0, in("rsi") a1, in("rdx") a2, in("r10") a3, in("r8") a4, in("r9") a5, out("rcx") _, out("r11") _, options(nostack))
     };
     r
 }
@@ -164,6 +310,9 @@ unsafe fn cstr(p: u64) -> Option<&'static str> {
     core::str::from_utf8(unsafe { core::slice::from_raw_parts(p as *const u8, n) }).ok()
 }
 
+/// Read the thread pointer register: tpidr_el0 on arm64, the per-thread FS
+/// base (`rdfsbase`, CR4.FSGSBASE set by the kernel on every core) on x86_64.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn get_tpidr() -> u64 {
     let v: u64;
@@ -171,9 +320,28 @@ pub fn get_tpidr() -> u64 {
     v
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn get_tpidr() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("rdfsbase {v}", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Write the thread pointer register. The kernel's new thread start clears it
+/// to zero.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn set_tpidr(v: u64) {
     unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// x86_64: `wrfsbase`; the kernel saves and restores the FS base on every
+/// context switch.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn set_tpidr(v: u64) {
+    unsafe { core::arch::asm!("wrfsbase {v}", v = in(reg) v, options(nomem, nostack, preserves_flags)) };
 }
 
 pub fn gettid() -> i64 {
@@ -293,6 +461,11 @@ pub fn getrandom(buf: &mut [u8], flags: u64) -> i64 {
     syscall(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, flags)
 }
 
+// The C entry point. The kernel's execve places argc, argv, envp and the
+// auxiliary vector in the first registers (x0-x3 on arm64, rdi rsi rdx rcx
+// on x86_64) and on the initial stack, which we adopt directly and record in
+// INIT_SP for the stack()/argc()/env()/auxv() readers below.
+#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".section .text._start, \"ax\"",
     ".global _start",
@@ -305,6 +478,17 @@ core::arch::global_asm!(
     "    str x10, [x9]",
     "    bl main",
     "    bl rt_exit",
+);
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .text._start, \"ax\"",
+    ".global _start",
+    "_start:",
+    "    xor ebp, ebp",
+    "    mov [rip + INIT_SP], rsp",
+    "    call main",
+    "    call rt_exit",
 );
 
 #[unsafe(no_mangle)]
@@ -327,10 +511,20 @@ impl Timespec {
     }
 }
 
+/// One raw syscall, three arguments.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let r: i64;
     unsafe { core::arch::asm!("svc #0", inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x8") n, options(nostack)) };
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    let r: i64;
+    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") _, out("r11") _, options(nostack)) };
     r
 }
 

@@ -1,0 +1,26 @@
+# Standalone workspace on purpose. The desktop drawing code is compiled for the
+# window server app (`system/windowserver`, opt-level 3, no LTO, default codegen
+# units), not for the kernel, so the bench must not inherit the root workspace's
+# `lto = "thin"`. Run it from this directory.
+[workspace]
+
+[package]
+name = "drawbench-host"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "drawbench"
+path = "src/bin.rs"
+
+[dependencies]
+bramble-draw = { path = "../../sdk/crates/bramble-draw" }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "unwind"

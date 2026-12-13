@@ -137,9 +137,11 @@ def card(work, qemu):
     with open(os.path.join(stage, "preinstall", "installed"), "w") as f:
         f.write(f"nano\t9.3\t{hashlib.sha512(data).hexdigest()}\n")
     cpio = os.path.join(work, "card.cpio")
-    subprocess.run([sys.executable, "-I", os.path.join(HERE, "mkcpio.py"), cpio, f"apps={os.path.join(work, 'apps')}", f"usr=@{usr}", f"preinstall={os.path.join(stage, 'preinstall')}"], check=True)
+    subprocess.run([sys.executable, "-I", os.path.join(HERE, "mkcpio.py"), cpio, f"apps={os.path.join(work, 'apps')}", f"usr=@{usr}"], check=True)
+    packs = os.path.join(work, "bramble-packages.cpio")
+    subprocess.run([sys.executable, "-I", os.path.join(HERE, "mkcpio.py"), packs, f"preinstall={os.path.join(stage, 'preinstall')}"], check=True)
     sd = os.path.join(work, "card.img")
-    pt.make_card(sd, [("config.txt", os.path.join(HERE, "..", "boot", "config.txt"))])
+    pt.make_card(sd, [("config.txt", os.path.join(HERE, "..", "boot", "config.txt")), ("bramble-packages.cpio", packs)])
     httpd, url, key = make_repo(work)
     qemu = qemu + ["-device", f"loader,file={cpio},addr=0x20000000,force-raw=on", "-drive", f"if=sd,format=raw,file={sd}", "-netdev", "user,id=n0", "-device", "usb-net,netdev=n0"]
     try:

@@ -3,6 +3,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::cmp::Ordering;
 use core::fmt::Write as _;
 
@@ -11,12 +12,16 @@ use super::pattern::{self, Regex};
 use super::{Action, Poll, Tick, Utf8, Want};
 use crate::accounts::{self, Account};
 use crate::vfs::{self, Error, Kind, Node, ROOT, Vfs};
-use crate::{clock, console, dma, heap, mmu, print, println, sha512, timer, usb};
+#[cfg(not(feature = "wyse"))]
+use crate::{clock, console, heap, print, println, sha512, timer, usb};
+#[cfg(feature = "wyse")]
+use crate::{clock, console, heap, print, println, sha512, timer};
 
 pub(super) const OUT_MAX: usize = 8 << 20;
 const CHUNK: usize = 512;
 const TERMINAL_MAX: usize = 1 << 20;
 const POLL_LINES: usize = 4096;
+const COPY_STEP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]
 pub struct Info {
@@ -139,14 +144,23 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("[", "EXPRESSION ]", "same as test", bracket),
     (":", "", "do nothing, successfully", true_),
     ("adduser", "NAME", "add a user (root only)", super::users::adduser),
+    #[cfg(not(feature = "wyse"))]
     ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
+    #[cfg(feature = "wyse")]
+    ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", afplay),
+    #[cfg(not(feature = "wyse"))]
     ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
+    #[cfg(feature = "wyse")]
+    ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", aplay),
     ("arch", "", "print the machine hardware name", super::more::arch),
     ("base64", "[-d] [-w COLS] [FILE]", "encode or decode base64", base64),
     ("basename", "NAME [SUFFIX]", "strip the directory and suffix from a name", basename),
     #[cfg(feature = "qemu")]
     ("blk", "sum NAME LBA COUNT [PASSES] | fill NAME LBA COUNT SEED", "test block device reads and writes", super::lsblk::blk),
+    #[cfg(not(feature = "wyse"))]
     ("bluetooth", "status | on | off | scan | devices | connect ADDRESS | disconnect ADDRESS | forget ADDRESS", "show, find, pair and connect Bluetooth keyboards and mice", super::bluetooth::bluetooth),
+    #[cfg(feature = "wyse")]
+    ("bluetooth", "status | on | off | scan | devices | connect ADDRESS | disconnect ADDRESS | forget ADDRESS", "show, find, pair and connect Bluetooth keyboards and mice", bluetooth),
     ("cal", "[MONTH YEAR]", "print a calendar of a month", super::extra::cal),
     ("cat", "[-n] [FILE]...", "print files; with no file, type text and end with Ctrl-D", cat),
     ("cd", "[DIR]", "change the working directory", cd),
@@ -157,6 +171,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("cmp", "FILE1 FILE2", "compare two files byte by byte", super::more::cmp),
     ("column", "[-t] [-s SEPS] [FILE]...", "columnate a list", super::extra::column),
     ("comm", "[-1] [-2] [-3] FILE1 FILE2", "compare two sorted files line by line", super::more::comm),
+    ("command", "[-v] NAME [ARG]...", "run a command, or with -v print where it is", super::script::command),
     ("cp", "[-r] SOURCE... DEST", "copy files and directories", cp),
     ("curl", "[-fLsS] [-o FILE] URL", "fetch a web page (http only) to the output or a file", net::curl),
     ("cut", "-d DELIM -f LIST | -c LIST [-s] [FILE]...", "print selected fields or characters", cut),
@@ -170,6 +185,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("env", "[NAME=VALUE]... [COMMAND]", "print the environment or run a command with changes", env),
     ("exit", "", "log out", exit),
     ("expand", "[-t N] [FILE]...", "convert tabs to spaces", super::more::expand),
+    ("eval", "[ARG]...", "run the arguments as a shell command", super::script::eval),
     ("export", "[NAME[=VALUE]]...", "set environment variables", export),
     ("expr", "EXPRESSION", "compute integer expressions", super::extra::expr),
     ("factor", "NUMBER...", "print the prime factors of each number", super::more::factor),
@@ -187,7 +203,13 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("history", "[-c] [N]", "list earlier commands", history),
     ("host", "[-t A|AAAA] NAME", "look up the IPv4 and IPv6 addresses of a host name", net::host),
     ("hostname", "[NAME]", "print the host name, or set it as root", hostname),
+    #[cfg(not(feature = "wyse"))]
     ("desktop", "stats [reset]", "show the desktop's frame times, input delay and memory", desktop),
+    #[cfg(feature = "wyse")]
+    ("desktop", "stats [reset]", "show the desktop's frame times, input delay and memory", desktop),
+    #[cfg(not(feature = "wyse"))]
+    ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
+    #[cfg(feature = "wyse")]
     ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
     ("htop", "[-C] [-d TENTHS] [-u USER]", "interactive process viewer", super::top::htop),
     ("id", "[-u] [-g] [-n]", "print the user and group ids", id),
@@ -195,10 +217,21 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("ip", "[-4|-6] addr|link|route [show] [dev DEVICE]", "show addresses, links and routes", net::ip),
     ("join", "[-t C] FILE1 FILE2", "join lines of two sorted files on a common field", super::extra::join),
     ("keychain", "[list | forget smb://SERVER [USER]]", "list or forget the network passwords you saved", super::netfs::keychain),
+    #[cfg(not(feature = "wyse"))]
+    ("ctl", "hat [status | on | off | test | touch [N] | detect | calibrate | speed MHZ | orientation 0-3 | colour rgb|bgr | invert on|off] | hdmi [regs | status]", "show or change the 3.5-inch screen on the GPIO pins (changes are root only); on a Pi 5, show the HDMI audio registers", super::hatctl::ctl),
+    #[cfg(feature = "wyse")]
+    ("ctl", "hat [status | on | off | test | touch [N] | detect | calibrate | speed MHZ | orientation 0-3 | colour rgb|bgr | invert on|off] | hdmi [regs | status]", "show or change the 3.5-inch screen on the GPIO pins (changes are root only); on a Pi 5, show the HDMI audio registers", ctl),
+    #[cfg(not(feature = "wyse"))]
+    ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", super::kioskctl::kioskctl),
+    #[cfg(feature = "wyse")]
+    ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", kioskctl),
     ("logout", "", "log out", exit),
     ("ln", "[-s] [-f] [-n] [-v] TARGET [LINK] | TARGET... DIR", "make links between files", super::extra::ln),
     ("ls", "[-aAdFhlrRStr1] [PATH]...", "list files", ls),
     ("lsblk", "[-b]", "list block devices such as USB sticks", super::lsblk::lsblk),
+    #[cfg(not(feature = "wyse"))]
+    ("lsusb", "", "list USB devices", lsusb),
+    #[cfg(feature = "wyse")]
     ("lsusb", "", "list USB devices", lsusb),
     ("md5sum", "[FILE]...", "print MD5 checksums", super::more::md5sum),
     ("mkdir", "[-p] DIR...", "make directories", mkdir),
@@ -219,7 +252,10 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("ping6", "[-c COUNT] [-s SIZE] HOST", "send ICMPv6 echo requests to a host", net::ping6),
     ("poweroff", "", "shut down", poweroff),
     ("printenv", "[NAME]...", "print environment variables", printenv),
+    #[cfg(not(feature = "wyse"))]
     ("play", "[-q] FILE.wav...", "play WAV sound files", super::sound::play),
+    #[cfg(feature = "wyse")]
+    ("play", "[-q] FILE.wav...", "play WAV sound files", play),
     ("pkg", "update | list | installed | search TEXT | info NAME | install NAME... | remove NAME... | upgrade | verify | repo [URL [KEY]]", "install apps from the signed package repository", super::pkg::pkg),
     ("printf", "FORMAT [ARG]...", "print formatted text", printf),
     ("ps", "[-e|-A] [-f] [aux]", "list processes", super::top::ps),
@@ -231,16 +267,25 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("rm", "[-rf] FILE...", "remove files or directories", rm),
     ("rmdir", "DIR...", "remove empty directories", rmdir),
     ("seq", "[-s SEP] [-w] [FIRST [STEP]] LAST", "print a sequence of numbers", seq),
+    ("set", "[-e|+e] [-o errexit] [--] [ARG]...", "stop a script at a failing command, or set $1, $2 and on", super::script::set),
     ("sha256sum", "[FILE]...", "print SHA-256 checksums", super::more::sha256sum),
     ("sha512sum", "[FILE]...", "print SHA-512 checksums", sha512sum),
     ("showmount", "-e SERVER[:PORT]", "list the exports of an NFS server", super::netfs::showmount),
+    ("shift", "[N]", "drop the first N script arguments", super::script::shift),
     ("shuf", "[-n N] [-e] [-i LO-HI] [FILE]", "shuffle lines of input", super::extra::shuf),
     ("sleep", "NUMBER[smhd]...", "wait for a time", sleep),
+    #[cfg(not(feature = "wyse"))]
     ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", super::softwareupdate::softwareupdate),
+    #[cfg(feature = "wyse")]
+    ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", softwareupdate),
     ("smbutil", "view [-N] [-g] //[USER@]SERVER[:PORT] | statshares -a | lookup NAME", "list the shares of an SMB server, or the shares in use", super::netfs::smbutil),
-    ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right]]", "show or change the sound output, volume and alert sound", super::sound::command),
+    #[cfg(not(feature = "wyse"))]
+    ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right] | test hdmi [44100|48000]]", "show or change the sound output, volume and alert sound", super::sound::command),
+    #[cfg(feature = "wyse")]
+    ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right] | test hdmi [44100|48000]]", "show or change the sound output, volume and alert sound", sound),
     ("socketfilterfw", "--getglobalstate | --setglobalstate on|off | --getblockall | --setblockall on|off | --getstealthmode | --setstealthmode on|off | --listapps | --add|--remove|--blockapp|--unblockapp|--getappblocked SERVICE", "show or change the firewall settings, as in System Settings", super::pfctl::socketfilterfw),
     ("sort", "[-bfnru] [-k FIELD] [-t SEP] [FILE]...", "sort lines", sort),
+    ("source", "FILE [ARG]...", "run the commands in FILE in this shell (also .)", super::script::source),
     ("stat", "FILE...", "show file details", stat),
     ("sudo", "[-u USER] [-k] [-v] [-l] COMMAND [ARG]...", "run a command as root (or another user) with your own password", super::users::sudo),
     ("swapctl", "[-l] [-s] [default [auto|off|SIZE]]", "list swap areas, or show or set the card's swap file", super::swapcmd::swapctl),
@@ -257,6 +302,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("touch", "[-c] FILE...", "create files or update their times", touch),
     ("tr", "[-d] [-s] SET1 [SET2]", "translate, squeeze or delete characters", tr),
     ("tree", "[-a] [-d] [-L N] [DIR]", "list directory contents in a tree", super::extra::tree),
+    ("trap", "[ACTION] [EXIT|SIGNAL]...", "run ACTION when the script ends; signal traps are accepted and ignored", super::script::trap),
     ("true", "", "do nothing, successfully", true_),
     ("tty", "", "print the terminal name", tty),
     ("type", "NAME...", "tell what a command is", type_),
@@ -275,12 +321,15 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("wget", "[-q] [-O FILE] URL", "download a file over http", net::wget),
     ("which", "NAME...", "show where a command is", which),
     ("whoami", "", "print the user name", whoami),
+    #[cfg(not(feature = "wyse"))]
     ("wifi", "status | scan | connect SSID [PASSWORD] | disconnect | known | forget SSID", "show, scan for, join and forget Wi-Fi networks", super::wifi::wifi),
+    #[cfg(feature = "wyse")]
+    ("wifi", "status | scan | connect SSID [PASSWORD] | disconnect | known | forget SSID", "show, scan for, join and forget Wi-Fi networks", wifi),
     ("xxd", "[-l N] [-s N] [FILE]...", "make a hex dump of a file", super::more::xxd),
     ("yes", "[TEXT]", "print TEXT, or y, until stopped", yes),
 ];
 
-const BUILTINS: &[&str] = &["cd", "exit", "export", "help", "history", "logout", "type", "unset"];
+const BUILTINS: &[&str] = &["cd", "command", "eval", "exit", "export", "help", "history", "logout", "set", "shift", "source", "trap", "type", "unset"];
 
 pub fn names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|c| c.0)
@@ -331,14 +380,14 @@ fn restore(ctx: &mut Ctx, saved: Vec<(String, Option<String>)>) {
     }
 }
 
-pub(super) fn app_path(args: &[String]) -> Option<String> {
+pub(super) fn app_path(cwd: &str, args: &[String]) -> Option<String> {
     let n = args.iter().take_while(|a| assignment(a).is_some()).count();
     let word = args.get(n)?;
     let name = word.strip_prefix("/bin/").unwrap_or(word);
     if COMMANDS.iter().any(|c| c.0 == name) {
         return None;
     }
-    super::app::find(word)
+    super::app::find(word).filter(|p| !super::script::for_sh(cwd, p))
 }
 
 pub(super) fn with_assignments<R>(ctx: &mut Ctx, args: &[String], f: impl FnOnce(&mut Ctx, &[String]) -> R) -> R {
@@ -392,17 +441,24 @@ pub(super) fn open_redirect(ctx: &Ctx, path: &str, write: bool, append: bool) ->
             }
             Err(e) => return Err(e),
         };
-        Ok(Desc::file(File { id, offset: 0, append, writable: write }))
+        Ok(Desc::file(File::new(id, append, write)))
     })
     .unwrap_or(Err(Error::NotFound))
 }
 
 pub(super) fn dispatch(ctx: &mut Ctx, args: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
     let name = args[0].strip_prefix("/bin/").unwrap_or(&args[0]);
+    let name = if name == "." { "source" } else { name };
     let rest = &args[1..];
     let Some(&(_, usage, what, f)) = COMMANDS.iter().find(|c| c.0 == name) else {
         if let Some(path) = super::app::find(&args[0]) {
+            if super::script::for_sh(ctx.cwd, &path) {
+                return super::script::run_file(ctx, &path, args, input, out);
+            }
             return super::app::run(ctx, &path, args, input, out);
+        }
+        if name == "sh" {
+            return super::script::sh(ctx, args, input, out);
         }
         println!("sh: {}: command not found", args[0]);
         return 127;
@@ -590,31 +646,39 @@ pub(super) fn may_add(fs: &Vfs, dir: usize, uid: u32, gid: u32) -> Result<(), Er
 }
 
 pub fn read_file(ctx: &Ctx, path: &str) -> Result<Vec<u8>, Error> {
-    read_with(ctx, path, &[4])
+    read_with(ctx, path, &[4], false).map(crate::app::Program::into_vec)
 }
 
-pub fn read_program(ctx: &Ctx, path: &str) -> Result<Vec<u8>, Error> {
-    read_with(ctx, path, &[4, 1])
+pub fn read_program(ctx: &Ctx, path: &str) -> Result<crate::app::Program, Error> {
+    read_with(ctx, path, &[4, 1], true)
 }
 
-fn read_with(ctx: &Ctx, path: &str, needs: &[u16]) -> Result<Vec<u8>, Error> {
+fn read_with(ctx: &Ctx, path: &str, needs: &[u16], program: bool) -> Result<crate::app::Program, Error> {
     let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", ctx.cwd.trim_end_matches('/'), path) };
     if let Some(r) = super::files::proc_read(&full) {
-        return r;
+        return r.map(crate::app::Program::whole);
     }
     let (uid, gid) = ctx.ids();
-    vfs::with(|fs| {
-        let id = locate(fs, ctx.cwd, path)?;
-        let n = node(fs, id)?;
-        if n.is_dir() {
-            return Err(Error::IsDirectory);
-        }
-        if needs.iter().any(|&bit| !n.allows(uid, gid, bit)) {
-            return Err(Error::Permission);
-        }
-        fs.read(id)
+    crate::netfs::patient(|| {
+        vfs::with(|fs| {
+            let id = if program && !path.is_empty() { fs.resolve_as((uid, gid, &[]), None, here(fs, ctx.cwd), path, true) } else { locate(fs, ctx.cwd, path) }?;
+            let n = node(fs, id)?;
+            if n.is_dir() {
+                return Err(Error::IsDirectory);
+            }
+            if needs.iter().any(|&bit| !n.allows(uid, gid, bit)) {
+                return Err(Error::Permission);
+            }
+            if program
+                && vfs::local(id)
+                && let Some(p) = crate::app::Program::sparse(n.len, id, &mut |at, buf| fs.read_at(id, at, buf).is_ok_and(|got| got == buf.len()))
+            {
+                return Ok(p);
+            }
+            fs.read(id).map(crate::app::Program::whole)
+        })
+        .unwrap_or(Err(Error::NotFound))
     })
-    .unwrap_or(Err(Error::NotFound))
 }
 
 pub fn write_file(ctx: &Ctx, path: &str, data: &[u8], append: bool) -> Result<(), Error> {
@@ -2405,19 +2469,26 @@ fn ls(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let mut files: Vec<Entry> = Vec::new();
     let mut dirs: Vec<(String, usize)> = Vec::new();
     let cwd = ctx.cwd.clone();
-    vfs::with(|fs| {
-        for op in &ops {
-            let found = if long || o.has('d') || o.has('F') { locate_link(fs, &cwd, op) } else { locate(fs, &cwd, op) };
-            match found {
-                Ok(id) if fs.node(id).is_some_and(|n| n.is_dir()) && !o.has('d') => dirs.push((op.clone(), id)),
-                Ok(id) => files.extend(entry(fs, id, op)),
-                Err(e) => {
-                    println!("ls: cannot access '{op}': {}", e.text());
-                    status = 2;
+    let mut missing = Vec::new();
+    crate::netfs::patient(|| {
+        vfs::with(|fs| {
+            files.clear();
+            dirs.clear();
+            missing.clear();
+            for op in &ops {
+                let found = if long || o.has('d') || o.has('F') { locate_link(fs, &cwd, op) } else { locate(fs, &cwd, op) };
+                match found {
+                    Ok(id) if fs.node(id).is_some_and(|n| n.is_dir()) && !o.has('d') => dirs.push((op.clone(), id)),
+                    Ok(id) => files.extend(entry(fs, id, op)),
+                    Err(e) => missing.push((op.clone(), e)),
                 }
             }
-        }
+        })
     });
+    for (op, e) in missing {
+        println!("ls: cannot access '{op}': {}", e.text());
+        status = 2;
+    }
     let sorter = |list: &mut Vec<Entry>| {
         if o.has('t') {
             list.sort_by(|x, y| y.mtime.cmp(&x.mtime).then_with(|| x.name.cmp(&y.name)));
@@ -2496,7 +2567,7 @@ fn ls(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         if ctx.poll() {
             break;
         }
-        let listing = vfs::with(|fs| {
+        let listing = crate::netfs::patient(|| vfs::with(|fs| {
             let n = node(fs, id)?;
             if !n.allows(uid, gid, 4) {
                 return Err(Error::Permission);
@@ -2520,7 +2591,7 @@ fn ls(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
                 .collect();
             Ok((list, subdirs))
         })
-        .unwrap_or(Err(Error::NotFound));
+        .unwrap_or(Err(Error::NotFound)));
         if headers {
             let _ = writeln!(text, "{}{path}:", if first { "" } else { "\n" });
         }
@@ -2569,6 +2640,7 @@ fn mkdir(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
                 for part in op.split('/').filter(|p| !p.is_empty()) {
                     at = match fs.lookup(at, part) {
                         Ok(id) if fs.node(id).is_some_and(|n| n.is_dir()) => id,
+                        Ok(id) if fs.is_link(id) && fs.resolve(at, part).is_ok_and(|t| fs.node(t).is_some_and(|n| n.is_dir())) => fs.resolve(at, part)?,
                         Ok(_) => return Err(Error::Exists),
                         Err(Error::NotFound) => {
                             may_add(fs, at, uid, gid)?;
@@ -2679,7 +2751,30 @@ fn rm(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     status
 }
 
-fn copy_tree(fs: &mut Vfs, src: usize, parent: usize, name: &str, uid: u32, gid: u32) -> Result<(), Error> {
+fn remote(fs: &Vfs, id: usize) -> bool {
+    fs.volume_of(id).is_some() && !vfs::cacheable(id)
+}
+
+fn copy_bytes(ctx: &mut Ctx, src: usize, dst: usize) -> Result<(), Error> {
+    let local = vfs::with(|fs| fs.volume_of(dst).is_none()).ok_or(Error::Busy)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(COPY_STEP).map_err(|_| Error::NoSpace)?;
+    buf.resize(COPY_STEP, 0);
+    crate::netfs::patient(|| vfs::with(|fs| fs.truncate(dst, 0)).unwrap_or(Err(Error::Busy)))?;
+    let mut off = 0u64;
+    while !ctx.poll() {
+        let n = crate::netfs::patient(|| vfs::with(|fs| fs.read_at(src, off, &mut buf)).unwrap_or(Err(Error::Busy)))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        crate::netfs::patient(|| vfs::with(|fs| if local { fs.write(dst, chunk, true) } else { fs.write_at(dst, off, chunk) }).unwrap_or(Err(Error::Busy)))?;
+        off += n as u64;
+    }
+    crate::netfs::patient(|| vfs::with(|fs| fs.flush(dst)).unwrap_or(Err(Error::Busy)))
+}
+
+fn copy_tree(fs: &mut Vfs, src: usize, parent: usize, name: &str, uid: u32, gid: u32, later: Option<&RefCell<Vec<(usize, usize)>>>) -> Result<(), Error> {
     let mut stack = vec![(src, parent, name.to_string())];
     while let Some((s, p, n)) = stack.pop() {
         let node = node(fs, s)?;
@@ -2734,7 +2829,10 @@ fn copy_tree(fs: &mut Vfs, src: usize, parent: usize, name: &str, uid: u32, gid:
                 }
             };
             if target != s {
-                fs.copy_data(s, target)?;
+                match later {
+                    Some(l) if remote(fs, s) || remote(fs, target) => l.borrow_mut().push((s, target)),
+                    _ => fs.copy_data(s, target)?,
+                }
             }
         }
     }
@@ -2752,7 +2850,8 @@ fn last_name(path: &str) -> &str {
 fn cp(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     let Some(o) = opts("cp", a, "rRafpvi", "") else { return 1 };
     let recursive = o.has('r') || o.has('R') || o.has('a');
-    move_or_copy(ctx, "cp", &o.ops, !recursive, |fs, src, parent, name, uid, gid, op, dest| {
+    let later = RefCell::new(Vec::new());
+    let mut status = move_or_copy(ctx, "cp", &o.ops, !recursive, |fs, src, parent, name, uid, gid, op, dest| {
         let n = node(fs, src)?;
         if n.is_dir() && !recursive {
             println!("cp: -r not specified; omitting directory '{op}'");
@@ -2762,8 +2861,16 @@ fn cp(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
             println!("cp: cannot copy a directory, '{op}', into itself, '{dest}'");
             return Err(None);
         }
-        Ok(copy_tree(fs, src, parent, name, uid, gid)?)
-    })
+        Ok(copy_tree(fs, src, parent, name, uid, gid, Some(&later))?)
+    });
+    for (src, dst) in later.into_inner() {
+        if let Err(e) = copy_bytes(ctx, src, dst) {
+            let shown = vfs::with(|fs| fs.path(dst)).unwrap_or_default();
+            println!("cp: cannot copy to '{shown}': {}", e.text());
+            status = 1;
+        }
+    }
+    status
 }
 
 fn mv(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
@@ -2785,7 +2892,7 @@ fn mv(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
         }
         match fs.rename(src, parent, name) {
             Err(Error::CrossDevice) => {
-                copy_tree(fs, src, parent, name, uid, gid)?;
+                copy_tree(fs, src, parent, name, uid, gid, None)?;
                 Ok(fs.remove(src, true)?)
             }
             r => Ok(r?),
@@ -3107,6 +3214,10 @@ fn df(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     for v in volumes {
         rows.push((v.device.clone(), v.total, v.total.saturating_sub(v.free), v.path.clone()));
     }
+    let (layers, _, bytes) = vfs::layers();
+    if layers > 0 {
+        rows.insert(1, (String::from("packages"), bytes, bytes, String::from("/usr")));
+    }
     let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(5).max(10);
     let mut text = if o.has('h') {
         format!("{:<width$} {:>6} {:>6} {:>6} Use% Mounted on\n", "Filesystem", "Size", "Used", "Avail")
@@ -3405,8 +3516,8 @@ fn uname(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         ('n', host.as_str()),
         ('r', env!("CARGO_PKG_VERSION")),
         ('v', "#1"),
-        ('m', "aarch64"),
-        ('p', "aarch64"),
+        ('m', if cfg!(feature = "wyse") { "x86_64" } else { "aarch64" }),
+        ('p', if cfg!(feature = "wyse") { "x86_64" } else { "aarch64" }),
         ('i', ctx.info.board),
         ('o', "Bramble"),
     ];
@@ -3484,10 +3595,9 @@ fn groups(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
 
 pub(super) fn memory(ctx: &Ctx) -> (u64, u64, u64, u64) {
     let total = ctx.info.ram_bytes;
-    let (heap_used, _) = heap::usage();
-    let (_, pool) = dma::usage();
-    let files = vfs::with(|fs| fs.usage().0).unwrap_or(0) as u64;
-    let used = (mmu::kernel_size() + pool as u64 + heap_used as u64).saturating_sub(files).min(total);
+    let (heap_used, heap_size) = heap::usage();
+    let files = vfs::with(|fs| fs.usage().0).unwrap_or(0) as u64 + crate::task::cache_bytes();
+    let used = (total.saturating_sub(heap_size as u64) + heap_used as u64).saturating_sub(files).min(total);
     let free = total.saturating_sub(used + files);
     (total, used, free, files)
 }
@@ -3495,6 +3605,7 @@ pub(super) fn memory(ctx: &Ctx) -> (u64, u64, u64, u64) {
 fn free(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let Some(o) = opts("free", a, "bkmgh", "") else { return 1 };
     let (total, used, free, files) = memory(ctx);
+    let cache = crate::task::cache_bytes().min(files);
     let unit = o.last_of("bkmgh").unwrap_or('k');
     let show = |v: u64| match unit {
         'b' => v.to_string(),
@@ -3513,9 +3624,9 @@ fn free(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
         show(total),
         show(used),
         show(free),
+        show(files - cache),
         show(files),
-        show(files),
-        show(free)
+        show(free + cache)
     );
     let (swap_total, swap_free) = crate::swap::totals();
     let _ = writeln!(text, "{:<7}{:>12}{:>12}{:>12}", "Swap:", show(swap_total), show(swap_total - swap_free), show(swap_free));
@@ -3615,13 +3726,82 @@ fn poweroff(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
 }
 
 fn lsusb(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    let mut text = String::new();
-    usb::list(&mut text);
-    ctx.emit(out, text.as_bytes());
-    0
+    // The Wyse has no USB hub in this build yet; the answer is the one
+    // in unavail, so the real body below compiles only where the hub is.
+    #[cfg(feature = "wyse")]
+    return unavail_cmd(ctx, "lsusb", out);
+    #[cfg(not(feature = "wyse"))]
+    {
+        let mut text = String::new();
+        usb::list(&mut text);
+        ctx.emit(out, text.as_bytes());
+        0
+    }
+}
+
+// The body of a command whose subsystem has not landed on this machine
+// yet: it says so and does nothing else. The wrappers below exist only
+// in the wyse build, where the module the command lives in is gated out.
+#[cfg(feature = "wyse")]
+fn unavail_cmd(ctx: &mut Ctx, name: &str, out: &mut Out) -> i32 {
+    ctx.emit(out, format!("{name}: {}", super::unavail::NOT_YET).as_bytes());
+    1
+}
+
+#[cfg(feature = "wyse")]
+fn afplay(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "afplay", out)
+}
+
+#[cfg(feature = "wyse")]
+fn aplay(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "aplay", out)
+}
+
+#[cfg(feature = "wyse")]
+fn play(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "play", out)
+}
+
+#[cfg(feature = "wyse")]
+fn sound(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "sound", out)
+}
+
+#[cfg(feature = "wyse")]
+fn bluetooth(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "bluetooth", out)
+}
+
+#[cfg(feature = "wyse")]
+fn wifi(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "wifi", out)
+}
+
+#[cfg(feature = "wyse")]
+fn ctl(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "ctl", out)
+}
+
+#[cfg(feature = "wyse")]
+fn kioskctl(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "kioskctl", out)
+}
+
+#[cfg(feature = "wyse")]
+fn softwareupdate(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    unavail_cmd(_ctx, "softwareupdate", out)
 }
 
 fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    // No window server on this machine yet, so there are no frames to
+    // time; the answer is the one in unavail.
+    #[cfg(feature = "wyse")]
+    {
+        let _ = args;
+        return unavail_cmd(ctx, "desktop", out);
+    }
+    #[cfg(not(feature = "wyse"))]
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["stats"] => {
             let text = crate::winserver::stats::report(ctx.info.ram_bytes);
@@ -3641,6 +3821,14 @@ fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i
 }
 
 fn gpu(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    // No display engine on this machine yet.
+    #[cfg(feature = "wyse")]
+    {
+        let _ = args;
+        return unavail_cmd(ctx, "gpu", out);
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
     let mut text = String::new();
     let ok = match args.first().map(String::as_str) {
         None | Some("status") => crate::gpu::status(&mut text),
@@ -3678,6 +3866,7 @@ fn gpu(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     };
     ctx.emit(out, text.as_bytes());
     if ok { 0 } else { 1 }
+    }
 }
 
 fn tty(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
@@ -3712,7 +3901,7 @@ pub fn complete_path(cwd: &str, home: &str, word: &str) -> Vec<String> {
 }
 
 fn dmesg(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    let log = console::log_text();
+    let log = console::kernel_text();
     ctx.emit(out, &log);
     0
 }

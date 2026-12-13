@@ -10,7 +10,7 @@ pub enum Wallpaper {
 }
 
 use crate::brand;
-use crate::{self as gfx, Face, Mask, PI, Rect, Surface, cos, fill_polygon, font, rgb, rgba, sin};
+use crate::{self as gfx, Face, Mask, PI, Rect, Surface, ceil, cos, fill_polygon, floor, font, rgb, rgba, sin};
 
 const BAYER: [u32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
@@ -152,34 +152,136 @@ fn box_line(img: &mut [[f32; 3]], start: usize, stride: usize, n: usize, r: usiz
 
 fn upscale(img: &[[f32; 3]], sw: usize, sh: usize, w: i32, h: i32, tint: Option<(u32, f32)>) -> Surface {
     let mut s = Surface::new(w, h, 0);
+    let r = s.bounds();
+    upscale_into(img, sw, sh, w, h, tint, &mut s, 0, 0, r);
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upscale_into(img: &[[f32; 3]], sw: usize, sh: usize, w: i32, h: i32, tint: Option<(u32, f32)>, dst: &mut Surface, ox: i32, oy: i32, r: Rect) {
+    let r = r.intersect(&dst.bounds()).intersect(&Rect::new(ox, oy, w, h));
+    if r.is_empty() {
+        return;
+    }
     let fx = (sw - 1) as f32 / (w - 1).max(1) as f32;
     let fy = (sh - 1) as f32 / (h - 1).max(1) as f32;
     let tint = tint.map(|(c, a)| (hex(c), a));
+    let (x0, x1) = (r.x - ox, r.x + r.w - ox);
+    let lo = ((x0 as f32 * fx) as usize).min(sw - 1);
+    let hi = (((x1 - 1) as f32 * fx) as usize + 2).min(sw);
     let mut row = vec![[0.0f32; 3]; sw];
-    for y in 0..h {
+    for dy in r.y..r.y + r.h {
+        let y = dy - oy;
         let syf = y as f32 * fy;
         let sy = (syf as usize).min(sh - 1);
         let sy2 = (sy + 1).min(sh - 1);
         let ty = syf - sy as f32;
-        for (x, r) in row.iter_mut().enumerate() {
+        for (x, v) in row.iter_mut().enumerate().take(hi).skip(lo) {
             let (a, b) = (img[sy * sw + x], img[sy2 * sw + x]);
-            *r = mixf(a, b, ty);
+            *v = mixf(a, b, ty);
             if let Some((c, t)) = tint {
-                *r = mixf(*r, c, t);
+                *v = mixf(*v, c, t);
             }
         }
-        let line = &mut s.px[(y * w) as usize..((y + 1) * w) as usize];
-        for (x, p) in line.iter_mut().enumerate() {
+        let start = (dy * dst.w + r.x) as usize;
+        let line = &mut dst.px[start..start + r.w as usize];
+        for (i, p) in line.iter_mut().enumerate() {
+            let x = x0 + i as i32;
             let sxf = x as f32 * fx;
             let sx = (sxf as usize).min(sw - 1);
             let sx2 = (sx + 1).min(sw - 1);
             let c = mixf(row[sx], row[sx2], sxf - sx as f32);
-            let d = BAYER[(y as usize & 3) * 4 + (x & 3)] as f32 / 16.0;
+            let d = BAYER[(y as usize & 3) * 4 + (x as usize & 3)] as f32 / 16.0;
             let q = |v: f32| (v + d).clamp(0.0, 255.0) as u32;
             *p = 0xFF00_0000 | q(c[0]) << 16 | q(c[1]) << 8 | q(c[2]);
         }
     }
-    s
+}
+
+pub const FROSTED: Option<(u32, f32)> = Some((0xF2F2F7, 0.0));
+pub const DIMMED: Option<(u32, f32)> = Some((0x05060F, 0.28));
+
+pub struct Soft {
+    img: Vec<[f32; 3]>,
+    sw: usize,
+    sh: usize,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Soft {
+    pub fn paint(&self, dst: &mut Surface, ox: i32, oy: i32, r: Rect, tint: Option<(u32, f32)>) {
+        upscale_into(&self.img, self.sw, self.sh, self.w, self.h, tint, dst, ox, oy, r);
+    }
+
+    pub fn surface(&self, tint: Option<(u32, f32)>) -> Surface {
+        upscale(&self.img, self.sw, self.sh, self.w, self.h, tint)
+    }
+}
+
+pub struct Backdrop {
+    pub sharp: Surface,
+    pub soft: Soft,
+    pub light_top: bool,
+}
+
+pub fn backdrop(w: i32, h: i32, choice: &Wallpaper) -> Backdrop {
+    let (sw, sh) = ((w / 4).max(2) as usize, (h / 4).max(2) as usize);
+    let img = small_image(choice, sw, sh);
+    let sharp = upscale(&img, sw, sh, w, h, None);
+    soften(sharp, img, sw, sh)
+}
+
+pub fn backdrop_from(sharp: Surface) -> Backdrop {
+    let (sw, sh) = ((sharp.w / 4).max(2) as usize, (sharp.h / 4).max(2) as usize);
+    let img = shrink(&sharp, sw, sh);
+    soften(sharp, img, sw, sh)
+}
+
+fn small_image(choice: &Wallpaper, sw: usize, sh: usize) -> Vec<[f32; 3]> {
+    match choice {
+        Wallpaper::Color(i) => vec![hex(COLORS[(*i).min(COLORS.len() - 1)].1); sw * sh],
+        Wallpaper::Theme(i) => small_wallpaper(&THEMES[(*i).min(THEMES.len() - 1)], sw, sh),
+        Wallpaper::Image(_) => small_wallpaper(&THEMES[0], sw, sh),
+    }
+}
+
+fn shrink(sharp: &Surface, sw: usize, sh: usize) -> Vec<[f32; 3]> {
+    let (w, h) = (sharp.w, sharp.h);
+    let mut img = vec![[0.0f32; 3]; sw * sh];
+    for (y, row) in img.chunks_mut(sw).enumerate() {
+        for (x, out) in row.iter_mut().enumerate() {
+            let mut acc = [0.0f32; 3];
+            let mut n = 0.0;
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    let (px, py) = ((x * 4 + dx) as i32, (y * 4 + dy) as i32);
+                    if px < w && py < h {
+                        let c = sharp.px[(py * w + px) as usize];
+                        acc[0] += ((c >> 16) & 0xFF) as f32;
+                        acc[1] += ((c >> 8) & 0xFF) as f32;
+                        acc[2] += (c & 0xFF) as f32;
+                        n += 1.0;
+                    }
+                }
+            }
+            let n: f32 = if n > 0.0 { n } else { 1.0 };
+            *out = [acc[0] / n, acc[1] / n, acc[2] / n];
+        }
+    }
+    img
+}
+
+fn soften(sharp: Surface, mut img: Vec<[f32; 3]>, sw: usize, sh: usize) -> Backdrop {
+    let (w, h) = (sharp.w, sharp.h);
+    blur_small(&mut img, sw, sh, 5);
+    let band = (sh / 30).max(1);
+    let mut lum = 0.0f32;
+    for p in &img[..band * sw] {
+        lum += 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+    }
+    let light_top = lum / (band * sw) as f32 > 168.0;
+    Backdrop { sharp, soft: Soft { img, sw, sh, w, h }, light_top }
 }
 
 pub struct Wallpapers {
@@ -627,7 +729,7 @@ pub fn folder_icon(size: i32) -> Surface {
     s.rounded(back, r, rgb(84, 160, 228));
     let front = Rect::new((f * 0.07) as i32, (f * 0.32) as i32, (f * 0.86) as i32, (f * 0.53) as i32);
     s.rounded_gradient(front, r, rgb(134, 200, 248), rgb(100, 174, 238));
-    s.fill(Rect::new(front.x + (r as i32), front.y, front.w - 2 * r as i32, (f * 0.012).max(1.0) as i32), rgba(255, 255, 255, 120));
+    s.blend_fill(Rect::new(front.x + (r as i32), front.y, front.w - 2 * r as i32, (f * 0.012).max(1.0) as i32), rgba(255, 255, 255, 120));
     s
 }
 
@@ -742,7 +844,7 @@ pub fn server_icon(size: i32) -> Surface {
     s.rounded_border(frame, f * 0.06, 1.0, rgba(0, 0, 0, 50));
     let glass = Rect::new(frame.x + (f * 0.04) as i32, frame.y + (f * 0.04) as i32, frame.w - (f * 0.08) as i32, frame.h - (f * 0.1) as i32);
     s.rounded_gradient(glass, f * 0.025, rgb(86, 156, 238), rgb(36, 92, 186));
-    s.fill(Rect::new(glass.x, glass.y, glass.w, (glass.h / 2).max(1)), rgba(255, 255, 255, 26));
+    s.blend_fill(Rect::new(glass.x, glass.y, glass.w, (glass.h / 2).max(1)), rgba(255, 255, 255, 26));
     s
 }
 
@@ -980,33 +1082,105 @@ pub fn speaker(s: &mut Surface, cx: f32, cy: f32, size: f32, waves: u32, muted: 
     }
 }
 
-pub fn scale(src: &Surface, w: i32, h: i32) -> Surface {
-    let mut out = Surface::new(w, h, 0);
-    if src.w <= 0 || src.h <= 0 {
-        return out;
-    }
-    let fx = src.w as f32 / w.max(1) as f32;
-    let fy = src.h as f32 / h.max(1) as f32;
-    for y in 0..h {
-        let y0 = (y as f32 * fy) as i32;
-        let y1 = (((y + 1) as f32 * fy) as i32).max(y0 + 1).min(src.h);
-        for x in 0..w {
-            let x0 = (x as f32 * fx) as i32;
-            let x1 = (((x + 1) as f32 * fx) as i32).max(x0 + 1).min(src.w);
-            let mut acc = [0u32; 4];
-            let mut n = 0u32;
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let p = src.px[(sy * src.w + sx) as usize];
-                    acc[0] += p >> 24;
-                    acc[1] += (p >> 16) & 0xFF;
-                    acc[2] += (p >> 8) & 0xFF;
-                    acc[3] += p & 0xFF;
-                    n += 1;
-                }
+const ONE: u32 = 1 << 14;
+
+struct Taps {
+    first: Vec<u32>,
+    count: Vec<u32>,
+    weights: Vec<u32>,
+    at: Vec<u32>,
+}
+
+fn taps(from: i32, to: i32) -> Taps {
+    let (n, m) = (from.max(1), to.max(1));
+    let ratio = n as f32 / m as f32;
+    let mut t = Taps { first: Vec::with_capacity(m as usize), count: Vec::with_capacity(m as usize), weights: Vec::new(), at: Vec::with_capacity(m as usize) };
+    let mut raw: Vec<f32> = Vec::new();
+    for i in 0..m {
+        raw.clear();
+        let first;
+        if ratio > 1.0 {
+            let (lo, hi) = (i as f32 * ratio, (i + 1) as f32 * ratio);
+            first = (floor(lo) as i32).clamp(0, n - 1);
+            let last = ((ceil(hi) as i32) - 1).clamp(first, n - 1);
+            for j in first..=last {
+                raw.push(((j + 1) as f32).min(hi) - (j as f32).max(lo));
             }
-            let n = n.max(1);
-            out.px[(y * w + x) as usize] = (acc[0] / n) << 24 | (acc[1] / n) << 16 | (acc[2] / n) << 8 | (acc[3] / n);
+        } else {
+            let c = ((i as f32 + 0.5) * ratio - 0.5).clamp(0.0, (n - 1) as f32);
+            first = (floor(c) as i32).min(n - 1);
+            let f = c - first as f32;
+            raw.push(1.0 - f);
+            if first + 1 < n && f > 0.0 {
+                raw.push(f);
+            }
+        }
+        let total: f32 = raw.iter().sum::<f32>().max(1e-6);
+        t.first.push(first as u32);
+        t.count.push(raw.len() as u32);
+        t.at.push(t.weights.len() as u32);
+        let mut left = ONE;
+        for (k, &v) in raw.iter().enumerate() {
+            let wv = if k + 1 == raw.len() { left } else { ((v / total * ONE as f32 + 0.5) as u32).min(left) };
+            left -= wv;
+            t.weights.push(wv);
+        }
+    }
+    t
+}
+
+#[inline(always)]
+fn pack(acc: [u32; 4]) -> u32 {
+    let c = |v: u32| ((v + ONE / 2) >> 14).min(255);
+    let a = c(acc[0]);
+    a << 24 | c(acc[1]).min(a) << 16 | c(acc[2]).min(a) << 8 | c(acc[3]).min(a)
+}
+
+#[inline(always)]
+fn add(acc: &mut [u32; 4], p: u32, w: u32) {
+    acc[0] += (p >> 24) * w;
+    acc[1] += ((p >> 16) & 0xFF) * w;
+    acc[2] += ((p >> 8) & 0xFF) * w;
+    acc[3] += (p & 0xFF) * w;
+}
+
+pub fn scale(src: &Surface, w: i32, h: i32) -> Surface {
+    let (w, h) = (w.max(1), h.max(1));
+    if src.w <= 0 || src.h <= 0 {
+        return Surface::new(w, h, 0);
+    }
+    if src.w == w && src.h == h {
+        return Surface { w, h, px: src.px.clone() };
+    }
+    let tx = taps(src.w, w);
+    let ty = taps(src.h, h);
+    let mut mid = Surface::new(w, src.h, 0);
+    for y in 0..src.h as usize {
+        let row = &src.px[y * src.w as usize..(y + 1) * src.w as usize];
+        let out = &mut mid.px[y * w as usize..(y + 1) * w as usize];
+        for (x, o) in out.iter_mut().enumerate() {
+            let (f, n, at) = (tx.first[x] as usize, tx.count[x] as usize, tx.at[x] as usize);
+            let mut acc = [0u32; 4];
+            for k in 0..n {
+                add(&mut acc, row[f + k], tx.weights[at + k]);
+            }
+            *o = pack(acc);
+        }
+    }
+    let mut out = Surface::new(w, h, 0);
+    let mut acc = vec![[0u32; 4]; w as usize];
+    for y in 0..h as usize {
+        let (f, n, at) = (ty.first[y] as usize, ty.count[y] as usize, ty.at[y] as usize);
+        acc.fill([0; 4]);
+        for k in 0..n {
+            let wk = ty.weights[at + k];
+            let row = &mid.px[(f + k) * w as usize..(f + k + 1) * w as usize];
+            for (a, &p) in acc.iter_mut().zip(row) {
+                add(a, p, wk);
+            }
+        }
+        for (o, a) in out.px[y * w as usize..(y + 1) * w as usize].iter_mut().zip(&acc) {
+            *o = pack(*a);
         }
     }
     out

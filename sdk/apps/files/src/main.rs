@@ -1,9 +1,11 @@
 mod connect;
+mod copier;
 mod decoder;
 mod disks;
 mod files;
 mod info;
 mod picture;
+mod progress;
 mod slideshow;
 mod tabs;
 mod thumbs;
@@ -146,6 +148,7 @@ const DESK_OPEN: u64 = 1038;
 const BUSY_MS: i64 = 30;
 const IDLE_MS: i64 = 1000;
 const PREFS_US: u64 = 2_000_000;
+const PROGRESS_US: u64 = 250_000;
 
 const M_BACK: u32 = 0x11_0000;
 const M_FORWARD: u32 = 0x11_0001;
@@ -254,6 +257,7 @@ enum Pane {
     Viewer(Box<viewer::Viewer>),
     Disks(Box<disks::Disks>),
     Show(Option<Box<slideshow::Show>>, Vec<String>, usize),
+    Progress(Box<progress::Progress>),
 }
 
 struct Win {
@@ -271,6 +275,8 @@ struct App {
     clip: Vec<String>,
     prefs_at: u64,
     focus: Option<u32>,
+    dismissed: Vec<u64>,
+    progress_at: u64,
 }
 
 fn metrics(w: &Window) -> M {
@@ -664,6 +670,10 @@ impl App {
     }
 
     fn close(&mut self, i: usize) {
+        if matches!(self.wins[i].pane, Pane::Progress(_)) {
+            self.dismissed = copier::live().iter().map(|o| o.id).collect();
+            println!("files: copy window closed");
+        }
         self.wins[i].win.close();
         if let Pane::Show(..) = self.wins[i].pane {
             println!("files: slideshow ended");
@@ -793,6 +803,7 @@ impl App {
                 }
             }
             Pane::Show(None, ..) => k == WKey::Esc,
+            Pane::Progress(_) => mods & CMD != 0 && k == WKey::Char('w'),
         };
         if close {
             self.close(i);
@@ -1097,6 +1108,12 @@ impl App {
                 let a = d.click(x, y);
                 self.disks_action(i, a);
             }
+            Pane::Progress(p) => {
+                if let Some(id) = p.click(x, y) {
+                    println!("files: stop pressed for operation {id}");
+                    copier::stop(id);
+                }
+            }
             Pane::Show(Some(sh), ..) => match sh.click(&m, x, y, now) {
                 slideshow::Action::Close => self.close(i),
                 slideshow::Action::Redraw => self.wins[i].dirty = true,
@@ -1179,8 +1196,67 @@ impl App {
                 Pane::Info(x) => x.tick(now, true),
                 Pane::Show(Some(sh), ..) => sh.tick(&m, now),
                 Pane::Show(None, ..) => false,
+                Pane::Progress(_) => false,
             };
             w.dirty |= changed;
+        }
+        self.copies(now);
+    }
+
+    fn copies(&mut self, now: u64) {
+        for (op, end) in copier::take_ended() {
+            let owner = self.wins.iter_mut().find_map(|w| match &mut w.pane {
+                Pane::Browse(b) => b.tabs.iter().position(|f| f.owns(op.id)).map(|k| (w, k)),
+                _ => None,
+            });
+            if let Some((w, k)) = owner {
+                if let Pane::Browse(b) = &mut w.pane {
+                    b.tabs[k].finished(&op, end);
+                }
+                w.dirty = true;
+            } else {
+                match end {
+                    copier::End::Failed(p, e) => println!("files: {} stopped at {p}: {}", op.verb.to_lowercase(), files::why(e)),
+                    _ => println!("files: {} done", op.verb.to_lowercase()),
+                }
+            }
+        }
+        let live = copier::live();
+        let at = self.wins.iter().position(|w| matches!(w.pane, Pane::Progress(_)));
+        self.dismissed.retain(|id| live.iter().any(|o| o.id == *id));
+        let shown: Vec<_> = live.iter().filter(|o| !self.dismissed.contains(&o.id)).cloned().collect();
+        if shown.is_empty() {
+            if let Some(i) = at {
+                self.close(i);
+                self.dismissed.clear();
+            }
+            return;
+        }
+        let need = shown.len();
+        let i = match at {
+            Some(i) if matches!(&self.wins[i].pane, Pane::Progress(p) if p.cap >= need) => i,
+            _ if at.is_none() && !progress::wanted(&shown, now) => return,
+            _ => {
+                if let Some(i) = at {
+                    self.wins[i].win.close();
+                    self.wins.remove(i);
+                }
+                let focus = self.focus;
+                if self.add("Copy", progress::WIDTH as i32, progress::height(need), Pane::Progress(Box::new(progress::Progress::new(need)))).is_none() {
+                    return;
+                }
+                self.focus = focus.or(self.focus);
+                self.progress_at = 0;
+                self.wins.len() - 1
+            }
+        };
+        let Pane::Progress(p) = &mut self.wins[i].pane else { return };
+        let changed = p.update(&shown, now);
+        if changed && now >= self.progress_at {
+            self.progress_at = now + timer::us_to_ticks(PROGRESS_US);
+            self.wins[i].dirty = true;
+        } else if changed && p.len() != shown.len() {
+            self.wins[i].dirty = true;
         }
     }
 
@@ -1197,6 +1273,9 @@ impl App {
                 _ => due,
             };
             due = due.min(d);
+        }
+        if copier::busy() {
+            due = due.min(now + PROGRESS_US);
         }
         if decoder::busy() || decoder::finished() {
             due = due.min(now + BUSY_MS as u64 * 1000);
@@ -1325,6 +1404,10 @@ impl App {
                     s.copy_from(&sh.surface, 0, 0, b);
                 }
                 Pane::Show(None, ..) => s.fill(s.bounds(), rgb(0, 0, 0)),
+                Pane::Progress(p) => {
+                    let th = w.win.title_h();
+                    p.draw(&mut s, &m, w.win.id, th);
+                }
             }
             w.win.screen.px = s.px;
             w.win.present();
@@ -1454,7 +1537,7 @@ fn main() {
     let uid = syscall(174, 0, 0, 0, 0).max(0) as u32;
     let gid = syscall(176, 0, 0, 0, 0).max(0) as u32;
     let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/"));
-    let mut app = App { wins: Vec::new(), home: home.clone(), uid, gid, clip: Vec::new(), prefs_at: timer::now() + PREFS_US, focus: None };
+    let mut app = App { wins: Vec::new(), home: home.clone(), uid, gid, clip: Vec::new(), prefs_at: timer::now() + PREFS_US, focus: None, dismissed: Vec::new(), progress_at: 0 };
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         app.request(&home);
@@ -1470,9 +1553,15 @@ fn main() {
         app.menus();
         app.draw();
         let fds: Vec<i32> = app.wins.iter().flat_map(|w| if let Pane::Browse(b) = &w.pane { b.tabs.iter().filter_map(|f| f.notify_fd()).collect() } else { Vec::new() }).collect();
-        match window::wait(app.timeout(), &fds) {
-            Wake::Event(id, e) => app.event(id, e),
-            Wake::Ready | Wake::Idle => {}
+        if let Wake::Event(id, e) = window::wait(app.timeout(), &fds) {
+            app.event(id, e);
+            for _ in 0..window::BATCH_MAX {
+                let Wake::Event(id, e) = window::wait(0, &[]) else { break };
+                app.event(id, e);
+                if app.wins.is_empty() {
+                    break;
+                }
+            }
         }
         app.tick();
     }

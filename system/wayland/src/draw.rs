@@ -85,6 +85,7 @@ pub fn blit(dst: &mut [u32], dw: i32, dh: i32, to: Rect, clip: Rect, src: &Src, 
     }
     let [sx, sy, sw, sh] = src.area;
     let exact = sw == to.w as f64 && sh == to.h as f64 && sx.fract() == 0.0 && sy.fract() == 0.0;
+    let cols: Vec<i32> = if exact { Vec::new() } else { (r.x..r.x + r.w).map(|x| (sx + (x - to.x) as f64 * sw / to.w as f64) as i32).collect() };
     for y in r.y..r.y + r.h {
         let fy = if exact { sy as i32 + (y - to.y) } else { (sy + (y - to.y) as f64 * sh / to.h as f64) as i32 };
         if fy < 0 || fy >= src.h {
@@ -110,8 +111,7 @@ pub fn blit(dst: &mut [u32], dw: i32, dh: i32, to: Rect, clip: Rect, src: &Src, 
             }
             continue;
         }
-        for x in r.x..r.x + r.w {
-            let fx = (sx + (x - to.x) as f64 * sw / to.w as f64) as i32;
+        for (x, &fx) in (r.x..r.x + r.w).zip(&cols) {
             if fx < 0 || fx >= src.w {
                 continue;
             }
