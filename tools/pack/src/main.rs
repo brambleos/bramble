@@ -399,6 +399,18 @@ fn elf_machine(data: &[u8]) -> Option<u16> {
     (machine == elf::EM_AARCH64 || machine == elf::EM_X86_64).then_some(machine)
 }
 
+/// The machine of a file in the app format: the arch key of its manifest, and aarch64 without one.
+fn app_machine(data: &[u8]) -> Option<u16> {
+    if data.len() < HEADER || data[..8] != MAGIC[..] {
+        return None;
+    }
+    let number = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let at = number(44);
+    let text = String::from_utf8_lossy(data.get(at..at.checked_add(number(48))?)?);
+    let x86 = text.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "arch" && v.trim() == "x86_64"));
+    Some(if x86 { elf::EM_X86_64 } else { elf::EM_AARCH64 })
+}
+
 fn pack_files(o: &Options) -> Result<String, String> {
     if !good_name(&o.name) {
         return Err(format!("{} is not a package name (lowercase letters, digits and '-')", o.name));
@@ -414,12 +426,11 @@ fn pack_files(o: &Options) -> Result<String, String> {
     if files.is_empty() || files.len() > FILES_MAX {
         return Err(format!("{} files; a package holds 1 to {FILES_MAX}", files.len()));
     }
-    // A files package can hold programs: every ELF it holds must be for the
-    // machine the package is packed for. The kernel reads a package without
-    // the arch key as aarch64, so an x86_64 program in such a package would
-    // never run; refuse the mix instead of shipping it.
+    // A files package can hold programs, as ELF files or in the app format:
+    // each must be for the machine the package is packed for, or the kernel
+    // would refuse to start it.
     for (path, _, data) in &files {
-        if let Some(m) = elf_machine(data) {
+        if let Some(m) = elf_machine(data).or_else(|| app_machine(data)) {
             if m != o.arch {
                 return Err(format!("{path} is a {} program, but this package is packed for {}; repack it with --arch {}", elf::machine_name(m), elf::machine_name(o.arch), elf::machine_name(m)));
             }
@@ -655,6 +666,23 @@ mod tests {
         };
         let text = String::from_utf8_lossy(&data[m_at..m_at + m_len]);
         assert!(has_line(&text, "arch = x86_64"), "the x86_64 app does not name its machine: {text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_files_package_refuses_an_app_of_the_other_machine() {
+        let dir = std::env::temp_dir().join(format!("pack-files-app-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        let (out, tool) = (dir.with_extension("pkg"), dir.join("usr/bin/tool"));
+        for (arch, machine, other) in [("aarch64", super::elf::EM_AARCH64, "x86_64"), ("x86_64", super::elf::EM_X86_64, "aarch64")] {
+            let elf = elf_file(&std::env::temp_dir(), machine);
+            let args: Vec<String> = [elf.to_str().unwrap(), tool.to_str().unwrap(), "--name", "tool", "--version", "1.0", "--arch", arch].into_iter().map(String::from).collect();
+            pack(&options(&args).unwrap()).unwrap();
+            pack_files(&files_options(&dir, &out, &["--arch", arch]).unwrap()).unwrap();
+            let e = pack_files(&files_options(&dir, &out, &["--arch", other]).unwrap()).unwrap_err();
+            assert!(e.contains("usr/bin/tool") && e.contains(arch) && e.contains(other), "got: {e}");
+        }
+        std::fs::remove_file(&out).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

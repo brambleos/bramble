@@ -103,6 +103,12 @@ impl Rev {
         }
     }
 
+    /// The 8168G and everything after it keeps the receiver shut behind a gate
+    /// that a driver has to open (OpenBSD RL_FLAG_RXDV_GATED).
+    pub const fn rx_gated(self) -> bool {
+        matches!(self, Rev::R8168G | Rev::R8168EP | Rev::R8168GU | Rev::R8168H | Rev::R8168FP | Rev::R8411B)
+    }
+
     /// 8168E puts its jumbo enable in CFG4 bit 0 instead of bit 1 (OpenBSD
     /// re_set_jumbo). The other revisions use the common bit; the value is only
     /// written when jumbo is actually wanted.
@@ -252,6 +258,9 @@ pub struct InitList {
 
 const INIT_SLOTS: usize = 24;
 
+/// What a multicast filter that lets everything through looks like.
+const MAR_ALL: u32 = 0xFFFF_FFFF;
+
 const NONE: Write = Write { off: 0, width: 0, value: 0, rmw: false, why: "" };
 
 /// Build the init write list for one revision and one MAC address. The ring
@@ -259,9 +268,8 @@ const NONE: Write = Write { off: 0, width: 0, value: 0, rmw: false, why: "" };
 /// 256-byte aligned, 64-bit).
 ///
 /// The order follows OpenBSD re_init: the C+ mode key is set before any other
-/// C+ write; the 9346 config-write bracket unlocks the station-address writes
-/// ("we need to enter Config register write enable mode to modify the ID
-/// registers"); the ring addresses load high-dword-first; the engines are
+/// C+ write; the station address can only be written while the 9346 register
+/// is in its config-write mode; the ring addresses load high-dword-first; the engines are
 /// switched on after the Tx/Rx configuration; the driver-load flag goes in
 /// last, read-modify-write so the LED bits survive.
 pub fn init_list(rev: Rev, mac: [u8; 6], tnpds: u64, rdsar: u64) -> InitList {
@@ -300,6 +308,10 @@ pub fn init_list(rev: Rev, mac: [u8; 6], tnpds: u64, rdsar: u64) -> InitList {
     w[n] = Write { off: r::MTPS, width: 1, value: u32::from(r::MTPS_1522), rmw: false, why: "max Tx 1536" };
     n += 1;
     w[n] = Write { off: r::RCR, width: 4, value: rcr, rmw: false, why: "Rx filter" };
+    n += 1;
+    w[n] = Write { off: r::MAR0, width: 4, value: MAR_ALL, rmw: false, why: "all multicast lo" };
+    n += 1;
+    w[n] = Write { off: r::MAR4, width: 4, value: MAR_ALL, rmw: false, why: "all multicast hi" };
     n += 1;
     w[n] = Write { off: r::CMD, width: 1, value: u32::from(r::CMD_RUN), rmw: false, why: "engines on" };
     n += 1;

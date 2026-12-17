@@ -5,7 +5,12 @@ const STACK_T: u64 = 24;
 const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 2;
 const SS_AUTODISARM: u32 = 1 << 31;
+// The smallest signal stack a program may name, as its C library gives it. The
+// arm64 signal frame carries 4 KiB of room for registers to come.
+#[cfg(target_arch = "aarch64")]
 const MINSIGSTKSZ: u64 = 5120;
+#[cfg(target_arch = "x86_64")]
+const MINSIGSTKSZ: u64 = 2048;
 const SA_ONSTACK: u64 = 0x0800_0000;
 
 #[derive(Clone, Copy, Default)]

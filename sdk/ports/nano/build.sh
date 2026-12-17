@@ -18,6 +18,7 @@ src=$work/nano-$nano_version
 stamp=$(cat "$0" "$dir/../ncurses/build.sh" | shasum -a 256 | cut -c1-64)
 if [ "$(cat "$work/nano.built" 2>/dev/null)" = "$stamp" ] && [ -x "$src/src/nano" ] && [ -f "$work/usr/share/man/man1/nano.1" ]; then
     "$pack" "$src/src/nano" "$out/nano.app" --name nano --version "$nano_version" --permissions home,drives --launchpad no --stack 1M
+    echo "$nano_version" > "$out/nano.version"
     exit 0
 fi
 rm -f "$work/nano.built"
@@ -36,4 +37,5 @@ cd "$src"
 make -j8 CC="$CC" AR="$AR" RANLIB="$RANLIB" >make.log 2>&1 || { tail -20 make.log; exit 1; }
 bramble_man "$work" "$src/doc/nano.1" "$src/doc/nanorc.5"
 "$pack" src/nano "$out/nano.app" --name nano --version "$nano_version" --permissions home,drives --launchpad no --stack 1M
+echo "$nano_version" > "$out/nano.version"
 echo "$stamp" > "$work/nano.built"

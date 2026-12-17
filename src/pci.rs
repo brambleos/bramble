@@ -2025,6 +2025,7 @@ fn scale(size: u64) -> (u64, &'static str) {
 #[allow(unused_imports)] // the Stage 2 drivers, agents 13 to 19, name these
 pub use crate::pci_cfg::{
     alloc_msi, bus_info, BusInfo, claim, count, disable_msi, enable_msi, enable_msi_any, enable_msix, enable_msix_any,
-    find, find_class, find_id, find_where, has_dmar, init, intx_gsi, is_claimed, mask_intx, msi_supported,
-    msix_entries, msix_window, remapping, release, route_intx, summary_line, table, unclaimed, with_config,
+    find, find_class, find_id, find_where, has_dmar, init, intx_gsi, is_claimed, map_window, mask_intx,
+    msi_supported, msix_entries, msix_window, remapping, release, route_intx, summary_line, table, unclaimed,
+    with_config,
 };

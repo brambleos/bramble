@@ -82,6 +82,7 @@ pub fn functions(devices: &pci::Pci) -> impl Iterator<Item = &Function> {
 /// the second says read the line the driver already printed. The count is taken
 /// from the table after attaching, so a function the driver claimed and then
 /// released on a failed bring-up is still counted - it was on the bus.
+#[cfg(target_os = "none")]
 pub fn present() -> usize {
     functions(pci::table()).count()
 }
@@ -97,6 +98,7 @@ pub fn present() -> usize {
 /// board answers the first question the board run exists to ask - is the socketed
 /// chip the one the schematic says it is - without anyone having to go and list
 /// the bus by hand.
+#[cfg(target_os = "none")]
 pub fn other_ethernet() -> Vec<(u16, u16)> {
     let mut seen: Vec<(u16, u16)> = Vec::new();
     for f in pci::table().iter().filter(|f| f.class == CLASS_NETWORK && f.subclass == SUBCLASS_ETHERNET) {
@@ -236,6 +238,10 @@ impl Dma for PoolDma {
         unsafe { core::ptr::copy_nonoverlapping(in_.as_ptr(), virt as *mut u8, in_.len()) };
     }
 
+    fn write32(&mut self, virt: usize, v: u32) {
+        unsafe { core::ptr::write_volatile(virt as *mut u32, v) }
+    }
+
     fn fence(&mut self) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
@@ -276,13 +282,23 @@ use crate::sync::SpinLock;
 
 /// What the handler reaches: the driver, its register window and its DMA pool,
 /// behind a lock the interrupt takes only to acknowledge the chip. A controller
-/// still busy in `poll` is not waited for; the pending bit in the driver's own
-/// `Irq` state stays set and the next pass takes the frames.
+/// still busy in `poll` is not waited for: the interrupt leaves a note that it
+/// was not acknowledged, and the next `poll` does that.
 #[cfg(target_os = "none")]
 struct Owner {
     nic: Nic,
     regs: Window,
     dma: PoolDma,
+}
+
+#[cfg(target_os = "none")]
+impl Owner {
+    /// Read what the chip wants, say so back and mask it.
+    fn acknowledge(&mut self) -> u16 {
+        let isr = self.regs.read16(rtl8111::regs::ISR);
+        self.nic.irq(&mut self.regs, isr);
+        isr
+    }
 }
 
 #[cfg(target_os = "none")]
@@ -297,6 +313,10 @@ mod controller {
     static IRQ: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
     static SKIP: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
     static CORES: [AtomicU32; CARDS] = [const { AtomicU32::new(0) }; CARDS];
+    /// Every status bit seen so far, and above them the ones of the last interrupt.
+    static STATUS: [AtomicU32; CARDS] = [const { AtomicU32::new(0) }; CARDS];
+    /// Cards with an interrupt that found the lock taken.
+    static MISSED: AtomicU64 = AtomicU64::new(0);
     static PENDING: AtomicU64 = AtomicU64::new(0);
     static COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -319,9 +339,10 @@ mod controller {
     /// own entry - it writes the ISR bits back and zeroes the IMR, so a burst costs
     /// one interrupt, and unmasking is `Nic::poll`'s once the rings are empty.
     ///
-    /// A controller whose lock is held elsewhere is not waited for: its frames are
-    /// already in the ring, the ISR bit stays set and the chip will raise again, so
-    /// this counts the interrupt, says the loop must come, and leaves.
+    /// A controller whose lock is held elsewhere is not waited for. Its ISR bits
+    /// stay set then, and a chip with bits standing sends no further message: the
+    /// note in `MISSED` is what makes the next `poll` acknowledge them. Without it
+    /// that one interrupt was the last, and frames waited for the next timer.
     pub fn interrupt(slot: usize, core: usize) -> bool {
         let first = || PENDING.fetch_or(1u64 << slot.min(63), Ordering::Relaxed) & (1u64 << slot.min(63)) == 0;
         let Some(cell) = NIC.get(slot) else { return false };
@@ -329,12 +350,15 @@ mod controller {
             if let Some(s) = SKIP.get(slot) {
                 s.fetch_add(1, Ordering::Relaxed);
             }
+            MISSED.fetch_or(1u64 << slot.min(63), Ordering::Release);
             return first();
         };
         let Some(owner) = held.as_mut() else { return false };
-        let isr = owner.regs.read16(rtl8111::regs::ISR);
-        owner.nic.irq(&mut owner.regs, isr);
+        let isr = owner.acknowledge();
         drop(held);
+        if let Some(s) = STATUS.get(slot) {
+            s.store(s.load(Ordering::Relaxed) & 0xFFFF | isr as u32 | (isr as u32) << 16, Ordering::Relaxed);
+        }
         if let (Some(irq), Some(c)) = (IRQ.get(slot), CORES.get(slot)) {
             irq.fetch_add(1, Ordering::Relaxed);
             c.fetch_or(1u32 << core.min(31), Ordering::Relaxed);
@@ -348,6 +372,21 @@ mod controller {
 
     pub fn clear(slot: usize) {
         PENDING.fetch_and(!(1u64 << slot.min(63)), Ordering::Relaxed);
+    }
+
+    /// Whether an interrupt came by while the controller was taken, and forget it.
+    /// One load when there was none.
+    pub fn missed(slot: usize) -> bool {
+        let bit = 1u64 << slot.min(63);
+        MISSED.load(Ordering::Relaxed) & bit != 0 && MISSED.fetch_and(!bit, Ordering::Acquire) & bit != 0
+    }
+
+    pub fn status(slot: usize) -> u32 {
+        STATUS.get(slot).map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+
+    pub fn count() -> usize {
+        COUNT.load(Ordering::Relaxed).min(CARDS)
     }
 
     /// Take the controller for one pass of the stack's poll.
@@ -392,11 +431,23 @@ pub fn on_interrupt(cookie: usize) {
 #[cfg(target_os = "none")]
 static KICK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 
-/// Interrupts taken, interrupts that found the controller on another core, and the
-/// mask of cores that answered, for one card.
+/// One line per card for /proc/bramble/speed: interrupts taken, those that found
+/// the controller taken, the cores that answered, every status bit seen and those
+/// of the last interrupt, frames the chip has not sent yet, and bad ones received.
 #[cfg(target_os = "none")]
-pub fn interrupts(slot: usize) -> (u64, u64, u32) {
-    controller::read(slot)
+pub fn report(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    for slot in 0..controller::count() {
+        let (taken, busy, cores) = controller::read(slot);
+        let status = controller::status(slot);
+        let (name, waiting, errors, (dropped, held)) = controller::with(slot, |o| (o.nic.name, o.nic.tx.outstanding(), o.nic.rx.errors, (o.nic.irq.dropped(), o.nic.irq.held))).unwrap_or(("?", 0, 0, (0, 0)));
+        let _ = writeln!(
+            out,
+            "net_card {name} interrupts {taken} while_busy {busy} cores {cores:#x} status_seen {:#06x} status_last {:#06x} unsent {waiting} rx_errors {errors} not_listened {dropped:#06x} held {held}",
+            status & 0xFFFF,
+            status >> 16
+        );
+    }
 }
 
 /// The card as the network stack sees it: which controller slot holds it, where its
@@ -411,6 +462,8 @@ pub struct Card {
     pub vectors: Vec<(u16, usize)>,
     pub kind: &'static str,
     ready: bool,
+    /// When a card that interrupts for nothing is listened to again.
+    opens: Option<u64>,
 }
 
 #[cfg(target_os = "none")]
@@ -432,19 +485,12 @@ impl super::super::Device for Card {
     }
 
     /// The batch boundary. The stack has posted every frame it means to send in
-    /// this burst; this stamps EOR on the last one and writes TPPoll once, which
-    /// is what turns the descriptors in memory into frames on the wire.
-    ///
-    /// There is no version of the RTL8111 path that works without this call. The
-    /// transmit engine is enabled during init and then only ever looks at TPPoll;
-    /// a posted descriptor without a doorbell is invisible to it. Everything the
-    /// driver reports - ring slots consumed, frames accepted, descriptors reclaimed
-    /// when the ring wraps - stays true while nothing transmits, which is why this
-    /// is a hook the wiring layer has to own rather than a detail the driver can
-    /// assume.
+    /// this burst; this writes TPPoll once, and the chip sends them all. A posted
+    /// descriptor without that is invisible to it, however healthy the driver's
+    /// own counts look.
     fn kick(&mut self) {
         controller::with(self.slot, |o| {
-            o.nic.flush(&mut o.dma, &mut o.regs);
+            o.nic.flush(&mut o.regs);
         });
     }
 
@@ -475,17 +521,26 @@ impl super::super::Device for Card {
     /// `next_wake` asks for.
     fn poll(&mut self, now: u64) {
         KICK.store(crate::cpu::core_id(), core::sync::atomic::Ordering::Relaxed);
-        if let Some(ready) = controller::with(self.slot, |o| o.nic.poll(&mut o.regs, &mut o.dma, now)) {
+        let missed = controller::missed(self.slot);
+        let step = |o: &mut Owner| {
+            if missed {
+                o.acknowledge();
+            }
+            (o.nic.poll(&mut o.regs, &mut o.dma, now), o.nic.irq.opens_at())
+        };
+        if let Some((ready, opens)) = controller::with(self.slot, step) {
             self.ready |= ready;
+            self.opens = opens;
         }
     }
 
     fn next_wake(&self, now: u64) -> u64 {
-        super::next_wake(self.ready, self.link_up(), controller::pending(self.slot), now)
+        let wake = super::next_wake(self.ready, self.link_up(), controller::pending(self.slot), now);
+        self.opens.map_or(wake, |t| wake.min(t))
     }
 
-    fn quiet(&self, _now: u64) -> bool {
-        !controller::pending(self.slot) && self.ready
+    fn quiet(&self, now: u64) -> bool {
+        !controller::pending(self.slot) && self.ready && self.opens.is_none_or(|t| now < t)
     }
 
     fn speed(&self) -> Option<crate::net::mii::Link> {
@@ -585,7 +640,7 @@ fn bring_up(claim: &Claim, index: usize) -> Result<Card, &'static str> {
         size >> 10,
         cores = vectors.iter().map(|(_, c)| alloc::format!("{c}")).collect::<Vec<_>>().join(","),
     );
-    Ok(Card { slot, vectors, kind, ready: false })
+    Ok(Card { slot, vectors, kind, ready: false, opens: None })
 }
 
 /// Give back every vector taken, on the way out of a failed attach: a bound handler

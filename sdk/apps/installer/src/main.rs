@@ -23,12 +23,12 @@ use bramble_draw::brand;
 use bramble_draw::metrics::M;
 use bramble_draw::ui::{self, draw_centered, ellipsize};
 use bramble_draw::{Face, Rect, Surface, font, mix, rgb, rgba, theme, with_alpha};
-use bramble_gui::window::{CMD, Event, Key, Menu, MenuItem, Window};
+use bramble_gui::sudo;
+use bramble_gui::window::{self, CMD, Event, Key, Menu, MenuItem, Window};
 
 mod ctl;
 mod licence;
 mod pane;
-mod secret;
 
 use ctl::{Account, List, Plan, Row, Status};
 
@@ -37,7 +37,9 @@ use ctl::{Account, List, Plan, Row, Status};
 pub const VERSION_FILE: &str = "/proc/bramble/sysinfo";
 
 const FONT_DIR: &str = "/System/Library/Fonts/";
-const FONTS: [&str; 4] = ["UI-Regular.ttf", "UI-Bold.ttf", "Mono-Regular.ttf", "Mono-Bold.ttf"];
+/// No pane draws in a fixed width, so the two fixed-width typefaces are not loaded: parsing them
+/// at start would cost memory the app never uses.
+const FONTS: [&str; 2] = ["UI-Regular.ttf", "UI-Bold.ttf"];
 /// The frame in points, the same for every pane. The desktop chooses where to put the window and the
 /// app never resizes it, so the layout holds from the first pane to the last.
 const FRAME: (i32, i32) = (640, 560);
@@ -163,8 +165,8 @@ pub struct App {
     chosen: usize,
     plan: Plan,
     status: Status,
-    secret: secret::Field,
-    job: Option<secret::Job>,
+    secret: sudo::Field,
+    job: Option<sudo::Job>,
     note: Option<Note>,
     /// The licence text: which entry is open, how far it is scrolled, and what the layout measured.
     licence: usize,
@@ -277,7 +279,7 @@ impl App {
             chosen: 0,
             plan: Plan::default(),
             status: Status::default(),
-            secret: secret::Field::new(),
+            secret: sudo::Field::new(),
             job: None,
             note: None,
             licence: 0,
@@ -690,8 +692,8 @@ impl App {
         let Some(job) = self.job.as_mut() else { return };
         let where_ = job.poll();
         match where_ {
-            secret::Where::Waiting => {}
-            secret::Where::Ran => {
+            sudo::Where::Waiting => {}
+            sudo::Where::Ran => {
                 self.job = None;
                 if self.restarting {
                     // The machine is going away under us; the window has nothing left to say.
@@ -701,7 +703,7 @@ impl App {
                 self.note = None;
                 self.enter(Step::Running);
             }
-            secret::Where::Denied(text) => {
+            sudo::Where::Denied(text) => {
                 println!("installer: the password was refused: {text}");
                 self.job = None;
                 self.restarting = false;
@@ -840,7 +842,7 @@ impl App {
         self.left = 0;
         self.restarting = true;
         if self.account.admin {
-            self.job = Some(secret::Job::start("sudo reboot"));
+            self.job = Some(sudo::Job::start("restart", "sudo reboot", ""));
             println!("installer: restarting the machine");
         } else {
             self.secret.clear();
@@ -850,18 +852,12 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let secret = self.secret.text().to_string();
-        self.secret.clear();
         self.sheet = Sheet::None;
-        // The helper shell is a *shell*, so the job is handed over in the shape the
-        // command's own help gives it (`install -r DISK -y CONFIRM`), not the shape the
-        // control verb uses. Sent the other way the token lands where the disk belongs.
-        let ask = if self.restarting { String::from("sudo reboot") } else { format!("sudo install -r {} -y {}", self.plan.id, self.plan.token) };
-        let mut job = secret::Job::start(&ask);
-        // The prompt is sudo's to print when it feels like it, so the answer is fed in
-        // and the job kept: what the account system makes of it is the note the pane
-        // gets, and the app does not decide on its own that the helper is broken.
-        job.password(&secret);
+        // The helper session is a shell, so the job has the shape of the command's own help
+        // (`install -r DISK -y CONFIRM`), not that of the control verb.
+        let (act, ask) = if self.restarting { ("restart", String::from("sudo reboot")) } else { ("install", format!("sudo install -r {} -y {}", self.plan.id, self.plan.token)) };
+        let job = sudo::Job::start(act, &ask, self.secret.text());
+        self.secret.clear();
         self.job = Some(job);
         println!("installer: asking the kernel as an administrator");
     }
@@ -964,7 +960,7 @@ impl App {
     /// The first thing under the point that answers, and what to do about it. The hits are copied
     /// out first because answering a click changes the app, and the list is a dozen small records.
     fn down(&mut self, x: i32, y: i32, button: u8) -> bool {
-        if button != 0 {
+        if button != window::LEFT {
             return false;
         }
         self.pressed = None;
@@ -1144,19 +1140,18 @@ fn main() {
                 true
             }
             Event::Focus(on) => {
-                app.pressed = None;
-                if on {
+                // Only on the way out: the click that brings the window to the front is
+                // followed by this event, and it has to count as a click on the button.
+                if !on {
+                    app.pressed = None;
+                } else {
                     app.account = ctl::whoami();
                 }
                 read_theme()
             }
             Event::Move { .. } => false,
-            Event::Down { x, y, button, clicks, .. } => {
-                if clicks >= 2 {
-                    win.zoom();
-                }
-                app.down(x, y, button)
-            }
+            // The window has a title bar of its own, and the desktop zooms it from there.
+            Event::Down { x, y, button, .. } => app.down(x, y, button),
             Event::Up { x, y, .. } => app.up(x, y),
             Event::Wheel { x, y, dy } => app.wheel(x, y, dy),
             Event::Menu(_) => match e.shortcut() {

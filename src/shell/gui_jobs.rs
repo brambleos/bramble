@@ -126,6 +126,11 @@ pub fn add(me: &Account, path: &str) -> Result<(), String> {
     if !window_app(&head) {
         return Err(format!("{} is not an app with windows", title_of(path)));
     }
+    // The loader's own refusal, said here where a person can still act on it
+    // rather than at the login that never comes.
+    if let Some(why) = app::packed_for(app::manifest_value(&head, "arch").as_deref()) {
+        return Err(format!("{} cannot become a login item: {why}", title_of(path)));
+    }
     let now = items(me);
     if now.iter().any(|(_, p)| p == path) {
         return Ok(());

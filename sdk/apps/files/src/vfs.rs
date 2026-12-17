@@ -120,13 +120,11 @@ pub struct Volume {
     pub path: String,
     pub name: String,
     pub kind: String,
-    pub device: String,
     pub total: u64,
     pub free: u64,
     pub read_only: bool,
     pub system: bool,
     pub health: Option<String>,
-    pub checked: Option<String>,
 }
 
 #[derive(Clone)]
@@ -391,13 +389,11 @@ impl Vfs {
                     path: f[0].to_string(),
                     name: f[1].to_string(),
                     kind: f[2].to_string(),
-                    device: f[4].to_string(),
                     total: f[5].parse().unwrap_or(0),
                     free: f[6].parse().unwrap_or(0),
                     read_only: f[7] == "1",
                     system: f[8] == "1",
                     health: (!f[9].is_empty()).then(|| f[9].to_string()),
-                    checked: (!f[10].is_empty()).then(|| f[10].to_string()),
                 })
             })
             .collect()
@@ -417,12 +413,4 @@ impl Vfs {
         }
     }
 
-    pub fn first_aid(&self, id: Id) -> Result<String, String> {
-        let r = ctl(&format!("files firstaid {}", self.path(id)));
-        match r.split_once('\t') {
-            Some(("ok", report)) => Ok(report.to_string()),
-            Some((_, e)) => Err(e.to_string()),
-            None => Err(String::from("the disk could not be checked")),
-        }
-    }
 }

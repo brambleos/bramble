@@ -19,6 +19,14 @@ pub extern crate alloc;
 #[path = "../../../src/arch/x86_64/user.rs"]
 mod user;
 
+/// Where the kernel re-exports the user frame.
+pub mod exception {
+    pub use crate::user::Regs;
+}
+
+#[path = "../../../src/arch/x86_64/user_regs.rs"]
+mod user_regs;
+
 #[path = "../../../src/arch/x86_64/cr.rs"]
 mod cr;
 
@@ -82,3 +90,6 @@ pub use user::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod regs_tests;

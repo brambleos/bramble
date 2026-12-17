@@ -338,12 +338,12 @@ pub fn draw(w: &mut Win, fonts: &mut FontSet, names: &Names, status: bool) {
         let (words, chars) = tab.counts();
         let (a, b) = tab.sel.range();
         let text = if a == b {
-            format!("{} words \u{b7} {} characters", group(words), group(chars))
+            format!("{} \u{b7} {}", count(words, "word"), count(chars, "character"))
         } else {
             let sel = &tab.doc.chars()[a..b];
             let sw = crate::model::words(sel);
             let sc = sel.iter().filter(|&&c| c != '\n').count();
-            format!("{} of {} words \u{b7} {} of {} characters", group(sw), group(words), group(sc), group(chars))
+            format!("{} of {} \u{b7} {} of {}", group(sw), count(words, "word"), group(sc), count(chars, "character"))
         };
         s.fill(r, p.bar);
         s.fill(Rect::new(r.x, r.y, r.w, 1), p.hair);
@@ -381,6 +381,10 @@ fn group(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+fn count(n: usize, thing: &str) -> String {
+    format!("{} {thing}{}", group(n), if n == 1 { "" } else { "s" })
 }
 
 #[allow(clippy::too_many_arguments)]

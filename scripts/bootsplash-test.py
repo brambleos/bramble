@@ -82,7 +82,7 @@ class Boot:
         self.name, self.work = name, os.path.join(work, name)
         os.makedirs(self.work)
         self.sock = os.path.join(self.work, "mon")
-        cmd = qemu + list(extra) + ["-global", f"bcm2835-fb.xres={WIDTH}", "-global", f"bcm2835-fb.yres={HEIGHT}", "-monitor", f"unix:{self.sock},server,nowait"]
+        cmd = qemu + list(extra) + self.screen() + ["-monitor", f"unix:{self.sock},server,nowait"]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.out = b""
         self.start = time.time()
@@ -98,6 +98,9 @@ class Boot:
                 time.sleep(0.02)
         if self.mon is None:
             fail(f"{name}: no QEMU monitor")
+
+    def screen(self):
+        return ["-global", f"bcm2835-fb.xres={WIDTH}", "-global", f"bcm2835-fb.yres={HEIGHT}"]
 
     def read(self, seconds):
         end = time.time() + seconds
@@ -408,4 +411,5 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

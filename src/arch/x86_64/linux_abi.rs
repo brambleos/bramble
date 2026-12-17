@@ -72,8 +72,8 @@ pub enum Special {
     /// poll(fds, nfds, ms): the x86_64 timeout is an int in milliseconds;
     /// the native ppoll wants a 16-byte timespec, which the helper builds.
     Poll(u64, u64, u64),
-    /// select(n, in, out, err, timeval): the x86_64 timeout is a 12-byte
-    /// 32-bit timeval, the arm64 pselect6 wants a 64-bit timespec.
+    /// select(n, in, out, err, timeval): the timeout is a timeval, two
+    /// 64-bit numbers; the arm64 pselect6 wants a timespec.
     Select(u64, u64, u64, u64, u64),
     /// dup2 with oldfd == newfd: return fd if it is open, else -EBADF;
     /// the helper checks it with fcntl(F_GETFD). Never -1 without a check.
@@ -88,11 +88,8 @@ pub enum Special {
     Newfstatat(u64, u64, u64, u64),
     /// fstat(fd, 144-byte x86_64 stat buffer).
     Fstat(u64, u64),
-    /// openat2(dfd, how, size): the x86_64 open_how.flags word must go
-    /// through oflags_to_arm before the native call.
-    Openat2(u64, u64, u64),
-    /// semctl(semid, semnum, cmd, union): the x86_64 semid_ds is 96 bytes
-    /// (extra reserved words), the arm64 one 72.
+    /// semctl(semid, semnum, cmd, union): the x86_64 semid_ds is 104 bytes
+    /// (a reserved word after each time), the arm64 one 88.
     Semctl(u64, u64, u64, u64),
     /// epoll_ctl(epfd, op, fd, event): the x86_64 epoll_event is packed
     /// 12 bytes, the arm64 one 16.
@@ -111,24 +108,19 @@ pub enum Special {
     Time(u64),
     /// alarm(seconds): no arm64 alarm call; the helper uses setitimer.
     Alarm(u64),
-    /// utime(path, utimbuf): the 16-byte {tv_sec i64, tv_usec i32} with
-    /// the old -1 sentinels; becomes the kernel's utimensat pair.
+    /// utime(path, utimbuf): two 64-bit times in whole seconds, access and
+    /// then modification; becomes the kernel's utimensat pair.
     Utime(u64, u64),
-    /// utimes(path, 2 x 16-byte timevals {sec i64, usec i32}): per-field
-    /// sec == -1 means now, usec == -1 means zero subseconds.
+    /// utimes(path, two 16-byte timevals): microseconds become nanoseconds.
     Utimes(u64, u64),
     /// futimesat(dfd, path, 2 x 16-byte timevals): the arm64 utimensat
     /// wants timespecs with tv_nsec = usec * 1000; a NULL stays NULL.
     Futimesat(u64, u64, u64),
-    /// gettimeofday(tv, tz): the x86_64 answer is a 12-byte struct timeval
-    /// ({time_t sec, suseconds_t usec} + 4 pad) while the arm64
-    /// clock_gettime(CLOCK_REALTIME) writes a 16-byte timespec
-    /// ({time_t sec, long nsec}). The pre-rewrite runs the clock_gettime
-    /// (arm 113) directly into the user buffer with the tz argument
-    /// dropped (both kernels ignore it); the post-fixup rewrites the
-    /// 8-byte nsec at tv+8 as the 32-bit usec (nsec / 1000) with a zeroed
-    /// pad, and zero-fills the 8-byte timezone (tz_minuteswest, tz_dstflag)
-    /// when tz is non-null.
+    /// gettimeofday(tv, tz): a timeval is two 64-bit numbers, seconds and
+    /// microseconds; the arm64 clock_gettime(CLOCK_REALTIME) writes seconds
+    /// and nanoseconds. The pre-rewrite runs clock_gettime (arm 113) into the
+    /// user buffer; the post-fixup divides the second number by 1000 and
+    /// zero-fills the 8-byte timezone when tz is not null.
     Gettimeofday { ts: u64, tz: u64 },
 }
 
@@ -914,7 +906,7 @@ pub const CLASSIFY: &[(u64, u8, u64)] = &[
     (434, 0, 434), // pidfd_open
     (435, 0, 435), // clone3
     (436, 0, 436), // close_range
-    (437, 1, 437), // openat2
+    (437, 2, 0), // openat2
     (438, 0, 438), // pidfd_getfd
     (439, 0, 439), // faccessat2
     (440, 0, 440), // process_madvise
@@ -975,7 +967,9 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         284 => Call::Arm(A_EVENTFD2, [a[0], 0, 0, 0, 0, 0]), // eventfd(initval)
         253 => Call::Arm(A_INOTIFY_INIT1, [0, 0, 0, 0, 0, 0]), // inotify_init
         282 => Call::Arm(A_SIGNALFD4, [a[0], a[1], a[2], 0, 0, 0]), // signalfd
-        111 => Call::Arm(A_GETPGID, [a[0], 0, 0, 0, 0, 0]), // getpgrp
+        // getpgrp takes no argument: a program leaves whatever it last had in
+        // RDI, and getpgid must not see that as a process number.
+        111 => Call::Arm(A_GETPGID, [0; 6]), // getpgrp
         90 => Call::Arm(A_FCHMODAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]), // chmod
         92 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]), // chown
         94 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], AT_SYMLINK_NOFOLLOW, 0]), // lchown
@@ -1011,7 +1005,6 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         232 => Call::Special(Special::EpollWait(a[0], a[1], a[2], a[3])), // epoll_wait
         281 => Call::Special(Special::EpollPwait(a[0], a[1], a[2], a[3], a[4], a[5])), // epoll_pwait
         441 => Call::Special(Special::EpollPwait2(a[0], a[1], a[2], a[3], a[4], a[5])), // epoll_pwait2
-        437 => Call::Special(Special::Openat2(a[0], a[1], a[2])), // openat2
         66 => Call::Special(Special::Semctl(a[0], a[1], a[2], a[3])), // semctl
         // x86_64-only with no arm64 counterpart.
         158 => Call::Special(Special::ArchPrctl(a[0], a[1])), // arch_prctl
@@ -1028,9 +1021,10 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         // _sysctl afs_syscall create_module epoll_ctl_old epoll_wait_old
         // get_kernel_syms get_thread_area getpmsg putpmsg query_module
         // security set_thread_area sysfs tuxcall uselib ustat vserver
-        // memfd_secret.
+        // memfd_secret. openat2 is here too: the kernel has no such call, and a
+        // program falls back to openat only when the answer is ENOSYS.
         156 | 183 | 174 | 214 | 215 | 177 | 211 | 181 | 182 | 178 | 185 | 205
-        | 139 | 184 | 134 | 136 | 236 | 447 => Call::NoSys,
+        | 139 | 184 | 134 | 136 | 236 | 447 | 437 => Call::NoSys,
         // Every remaining defined call is a direct number translation;
         // Bramble's private range passes through unchanged.
         _ => match direct(nr) {
@@ -1077,7 +1071,7 @@ pub const UTIME_OMIT: i64 = 0x3fff_fffe;
 pub const UTIME_NOW: i64 = 0x3fff_ffff;
 pub const TIMEVAL_SIZE: usize = 16;
 pub const TIMESPEC_SIZE: usize = 16;
-/// The x86_64 utimbuf(8): tv_sec i64 @ 0, tv_usec i32 @ 8, pad to 16.
+/// struct utimbuf: actime i64 @ 0, modtime i64 @ 8, whole seconds.
 pub const X86_UTIMBUF_SIZE: usize = 16;
 pub const X86_RT_SIGFRAME_SIZE: usize = 792; // rt_sigcontext + 512B FP + retcode + mask
 
@@ -1272,99 +1266,43 @@ pub fn semctl_set_wire_from_x86(src: &[u8; X86_SEMID_DS_SIZE]) -> [u8; SEMCTL_SE
     d
 }
 
-/// A user timeval (sec i64, usec u32, 4 bytes of padding) to a timespec
-/// (sec, nsec). The padding is ignored, so a caller's uninitialised pad
-/// cannot make the conversion fail; None if usec is outside
-/// [0, 999999]. Used by the pselect/ppoll duration conversions.
+/// The timeval select(2) takes (two i64: seconds, microseconds) as a timespec.
+/// select carries microseconds past a second over into the seconds; a negative
+/// half is refused with None.
 pub fn timeval_to_timespec(src: &[u8; TIMEVAL_SIZE]) -> Option<[u8; TIMESPEC_SIZE]> {
     let sec = le_i64(src, 0);
-    let usec = le_u32(src, 8);
-    if usec >= 1_000_000 {
+    let usec = le_i64(src, 8);
+    if sec < 0 || usec < 0 {
         return None;
     }
     let mut d = [0u8; TIMESPEC_SIZE];
-    put_le_i64(&mut d, 0, sec);
-    put_le_u64(&mut d, 8, usec * 1000);
+    put_le_i64(&mut d, 0, sec.saturating_add(usec / 1_000_000));
+    put_le_i64(&mut d, 8, usec % 1_000_000 * 1000);
     Some(d)
 }
 
-/// The x86_64 utimbuf (16 bytes: tv_sec i64 @ 0, tv_usec i32 @ 8, pad)
-/// to the kernel's 32-byte timespec pair for utimensat. Only the mtime
-/// half matters to this kernel (it keeps no access times), so the atime
-/// half is carried as {0, 0}. The old utime(2) sentinels apply to the
-/// single (sec, usec) pair: (-1, -1) sets the time to now (UTIME_NOW in
-/// the nsec slot), (-1, u) zeroes the seconds and keeps u, and (s, -1)
-/// zeroes the subsecond part; otherwise nsec is usec * 1000 and a zero
-/// usec is an explicit zero, not an omit. None if usec is outside
-/// [-1, 999999].
-pub fn utimbuf_to_utimensat(src: &[u8; X86_UTIMBUF_SIZE]) -> Option<[u8; 32]> {
-    let sec = le_i64(src, 0);
-    // Sign-extend the 32-bit usec: a plain `as i64` on the u32 would turn
-    // the -1 sentinel (0xFFFF_FFFF) into 4294967295.
-    let usec = le_u32(src, 8) as i32 as i64;
-    let (ms, ns) = if sec == -1 && usec == -1 {
-        (0, UTIME_NOW)
-    } else if sec == -1 {
-        if usec < 0 || usec >= 1_000_000 {
-            return None;
-        }
-        (0, usec * 1000)
-    } else if usec == -1 {
-        (sec, 0)
-    } else {
-        if usec < 0 || usec >= 1_000_000 {
-            return None;
-        }
-        (sec, usec * 1000)
-    };
+/// struct utimbuf (actime, modtime: whole seconds, i64 each) as the timespec
+/// pair utimensat reads: access first, then modification.
+pub fn utimbuf_to_utimensat(src: &[u8; X86_UTIMBUF_SIZE]) -> [u8; 32] {
     let mut d = [0u8; 32];
-    put_le_i64(&mut d, 16, ms);
-    put_le_i64(&mut d, 24, ns);
-    Some(d)
+    copy_bytes(&mut d, 0, src, 0, 8);
+    copy_bytes(&mut d, 16, src, 8, 8);
+    d
 }
 
-/// The two user timevals utimes(2)/futimesat(2) pass (16 bytes each:
-/// sec i64, usec i32, pad) to the kernel's 32-byte timespec pair.
-/// Per field, sec == -1 is "set to now" (UTIME_NOW in the nsec slot, the
-/// seconds half zeroed) and usec == -1 is "set the subsecond part to
-/// zero"; otherwise nsec is usec * 1000. The atime half is carried but
-/// this kernel's utimensat never reads it. None if a usec is outside
-/// [-1, 999999].
+/// The two timevals of utimes(2) and futimesat(2) (two i64 each: seconds,
+/// microseconds; access, then modification) as the timespec pair utimensat
+/// reads. None when a microsecond count is outside [0, 999999].
 pub fn timeval_pair_to_utimensat(src: &[u8; 32]) -> Option<[u8; 32]> {
-    let a_sec = le_i64(src, 0);
-    // Sign-extend each 32-bit usec (a plain `as i64` on the u32 would
-    // turn the -1 sentinel into 4294967295).
-    let a_usec = le_u32(src, 8) as i32 as i64;
-    let m_sec = le_i64(src, 16);
-    let m_usec = le_u32(src, 24) as i32 as i64;
-    let (a_out, m_out) = {
-        let fa = if a_sec == -1 {
-            (0, UTIME_NOW)
-        } else if a_usec == -1 {
-            (a_sec, 0)
-        } else {
-            if a_usec < 0 || a_usec >= 1_000_000 {
-                return None;
-            }
-            (a_sec, a_usec * 1000)
-        };
-        let fm = if m_sec == -1 {
-            (0, UTIME_NOW)
-        } else if m_usec == -1 {
-            (m_sec, 0)
-        } else {
-            if m_usec < 0 || m_usec >= 1_000_000 {
-                return None;
-            }
-            (m_sec, m_usec * 1000)
-        };
-        (fa, fm)
-    };
     let mut d = [0u8; 32];
-    put_le_i64(&mut d, 0, a_out.0);
-    put_le_i64(&mut d, 8, a_out.1);
-    put_le_i64(&mut d, 16, m_out.0);
-    put_le_i64(&mut d, 24, m_out.1);
+    for at in [0, 16] {
+        let usec = le_i64(src, at + 8);
+        if !(0..1_000_000).contains(&usec) {
+            return None;
+        }
+        copy_bytes(&mut d, at, src, at, 8);
+        put_le_i64(&mut d, at + 8, usec * 1000);
+    }
     Some(d)
 }
 

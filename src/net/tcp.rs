@@ -90,6 +90,23 @@ fn mss_cap(remote: &Ip6) -> usize {
     if super::ipv6::v4(remote).is_some() { MSS } else { MSS6 }
 }
 
+/// What a program asked of a connection's end: SO_KEEPALIVE with the three TCP_KEEP values (`idle`
+/// and `every` in seconds, `count` probes), TCP_USER_TIMEOUT (`patience`, in milliseconds, 0 for
+/// none), and SO_LINGER with no time (`reset`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Care {
+    pub keep: bool,
+    pub idle: u32,
+    pub every: u32,
+    pub count: u32,
+    pub patience: u32,
+    pub reset: bool,
+}
+
+impl Care {
+    pub const NONE: Self = Self { keep: false, idle: 7200, every: 75, count: 9, patience: 0, reset: false };
+}
+
 #[derive(Clone, Copy)]
 struct Header<'a> {
     seq: u32,
@@ -101,7 +118,8 @@ struct Header<'a> {
 
 struct Tcb {
     generation: u32,
-    listener: u16,
+    /// The listener it came in by, or 0 for a connection made from here.
+    listener: u32,
     state: State,
     error: Option<Error>,
     released: bool,
@@ -145,6 +163,12 @@ struct Tcb {
     sacked: Vec<(u32, u32)>,
     high_rxt: u32,
     rcv_mss: usize,
+    care: Care,
+    /// When the peer was last heard of, and the probes sent since.
+    heard: u64,
+    probes: u32,
+    /// When the peer last took something, or when there began to be something for it to take.
+    moved: u64,
 }
 
 impl Tcb {
@@ -234,6 +258,45 @@ impl Tcb {
 
     fn in_flight(&self) -> usize {
         self.nxt.wrapping_sub(self.una) as usize
+    }
+
+    /// Whether the peer has yet to take something: data, or the end of it.
+    fn owes(&self) -> bool {
+        matches!(self.state, State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck)
+            && (!self.send.is_empty() || (self.fin_queued && !self.fin_acked))
+    }
+
+    /// When `look_after` next has something to do, if ever. While the peer owes an answer the
+    /// segments sent again ask after it, and only TCP_USER_TIMEOUT is watched; a quiet connection
+    /// is probed when it asked for that.
+    fn care_at(&self) -> Option<u64> {
+        let c = &self.care;
+        if self.owes() {
+            return (c.patience > 0).then(|| self.moved + us(c.patience as u64 * 1000));
+        }
+        let quiet = c.keep && matches!(self.state, State::Established | State::CloseWait);
+        quiet.then(|| self.heard + us((c.idle as u64 + self.probes as u64 * c.every as u64) * 1_000_000))
+    }
+
+    /// Send a keep-alive probe, or give up on a peer that has been silent for too long (RFC 9293,
+    /// 3.8.3 and 3.8.4). A probe is an empty segment one byte behind, which a live peer answers.
+    fn look_after(&mut self, now: u64, out: &mut Vec<Segment>) -> bool {
+        if self.care_at().is_none_or(|at| now < at) {
+            return false;
+        }
+        let gone = match self.care.patience {
+            _ if self.owes() => true,
+            0 => self.probes >= self.care.count,
+            ms => self.probes > 0 && now.saturating_sub(self.heard) >= us(ms as u64 * 1000),
+        };
+        if gone {
+            out.push(self.seg(self.nxt, RST | ACK, &[], false));
+            self.fail(Error::TimedOut);
+        } else {
+            self.probes = self.probes.saturating_add(1);
+            out.push(self.seg(self.nxt.wrapping_sub(1), ACK, &[], false));
+        }
+        true
     }
 
     fn sent_fin(&mut self) {
@@ -371,6 +434,7 @@ impl Tcb {
             return false;
         }
         if lt(self.una, ack) {
+            self.moved = now;
             let acked = ack.wrapping_sub(self.una) as usize;
             let data = acked.min(self.send.len());
             self.send.drain(..data);
@@ -526,6 +590,8 @@ impl Tcb {
         if self.state == State::Closed {
             return;
         }
+        self.heard = now;
+        self.probes = 0;
         if self.state == State::SynReceived {
             if flags & RST != 0 {
                 self.fail(Error::Reset);
@@ -788,17 +854,36 @@ impl Listener {
     }
 }
 
+/// A port a socket has bound and neither listens nor connects on yet. It stands beside the
+/// listeners and connections, so that bind(2) can refuse the same address and port to a second one.
+struct Bound {
+    id: u32,
+    addr: Option<Ip6>,
+    port: u16,
+    v4: bool,
+    v6: bool,
+}
+
 pub struct Table {
     slots: Vec<Option<Tcb>>,
     generation: u32,
     listeners: Vec<Listener>,
+    bounds: Vec<Bound>,
     pub out: Vec<Segment>,
     owed: bool,
+    /// The last port handed out for a listener that named none.
+    given: u16,
+}
+
+/// Whether two bound addresses collide: the same address, or one of them the
+/// wildcard, which covers every address.
+pub(crate) fn overlaps(a: Option<Ip6>, b: Option<Ip6>) -> bool {
+    a.is_none() || b.is_none() || a == b
 }
 
 impl Table {
     pub const fn new() -> Self {
-        Self { slots: Vec::new(), generation: 0, listeners: Vec::new(), out: Vec::new(), owed: false }
+        Self { slots: Vec::new(), generation: 0, listeners: Vec::new(), bounds: Vec::new(), out: Vec::new(), owed: false, given: 0 }
     }
 
     fn free_slot(&mut self) -> Option<usize> {
@@ -819,35 +904,88 @@ impl Table {
     }
 
     fn port_used(&self, port: u16) -> bool {
-        self.listeners.iter().any(|l| l.port == port) || self.slots.iter().flatten().any(|t| t.lport == port)
+        self.listeners.iter().any(|l| l.port == port)
+            || self.bounds.iter().any(|b| b.port == port)
+            || self.slots.iter().flatten().any(|t| t.lport == port)
+    }
+
+    /// Hold a port for a socket that binds, or a free one for port 0. Busy when a listener or
+    /// another hold covers the address, which no option excuses, or when a connection still has
+    /// the port and the socket did not ask for SO_REUSEADDR: a server that starts again finds the
+    /// connections of the one before it, finished or not.
+    pub fn hold(&mut self, (addr, port): (Option<Ip6>, u16), (v4, v6): (bool, bool), reuse: bool, rnd: u32) -> Result<(u16, u32), Error> {
+        let port = if port == 0 {
+            self.pick_port(rnd)
+        } else if self.claimed(addr, port, (v4, v6), 0) || !reuse && self.connected(addr, port, (v4, v6)) {
+            return Err(Error::Busy);
+        } else {
+            port
+        };
+        let id = self.number();
+        self.bounds.push(Bound { id, addr, port, v4, v6 });
+        Ok((port, id))
+    }
+
+    pub fn unhold(&mut self, id: u32) {
+        self.bounds.retain(|b| b.id != id);
+    }
+
+    /// Whether a listener, or a hold other than `mine`, covers this address and port.
+    fn claimed(&self, addr: Option<Ip6>, port: u16, (v4, v6): (bool, bool), mine: u32) -> bool {
+        self.listeners.iter().any(|l| l.port == port && (l.v4 && v4 || l.v6 && v6) && overlaps(l.addr, addr))
+            || self.bounds.iter().any(|b| b.id != mine && b.port == port && (b.v4 && v4 || b.v6 && v6) && overlaps(b.addr, addr))
+    }
+
+    fn connected(&self, addr: Option<Ip6>, port: u16, (v4, v6): (bool, bool)) -> bool {
+        self.slots.iter().flatten().any(|t| t.lport == port && if super::ipv6::v4(&t.local).is_some() { v4 } else { v6 } && overlaps(Some(t.local), addr))
+    }
+
+    /// A number for a listener, a hold or a connection; never 0, which stands for none.
+    fn number(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    /// A free port for a listener: a random one the first time, then always the
+    /// next, so that two sockets bound one after the other never get the same.
+    pub fn pick_port(&mut self, rnd: u32) -> u16 {
+        loop {
+            self.given = match self.given {
+                0 => 49152 + (rnd % 16384) as u16,
+                u16::MAX => 49152,
+                p => p + 1,
+            };
+            if !self.port_used(self.given) {
+                return self.given;
+            }
+        }
     }
 
     pub fn listens(&self, port: u16) -> bool {
         self.listeners.iter().any(|l| l.port == port)
     }
 
-    pub fn listen(&mut self, (addr, port): (Option<Ip6>, u16), backlog: usize, rnd: u32, (v4, v6): (bool, bool)) -> Result<u16, Error> {
+    /// Take connections on a port, or on a free one for port 0. `hold` is what the socket already
+    /// holds (`hold`), or 0; the listener stands in its place from here on.
+    pub fn listen(&mut self, (addr, port): (Option<Ip6>, u16), backlog: usize, rnd: u32, (v4, v6): (bool, bool), hold: u32) -> Result<(u16, u32), Error> {
         let port = if port == 0 {
-            let mut p = 49152 + (rnd % 16384) as u16;
-            while self.port_used(p) {
-                p = if p == u16::MAX { 49152 } else { p + 1 };
-            }
-            p
-        } else if self.listeners.iter().any(|l| l.port == port && (l.v4 && v4 || l.v6 && v6)) {
+            self.pick_port(rnd)
+        } else if self.claimed(addr, port, (v4, v6), hold) {
             return Err(Error::Busy);
         } else {
             port
         };
-        self.generation = self.generation.wrapping_add(1);
-        self.listeners.push(Listener { port, id: self.generation, addr, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS), v4, v6 });
-        Ok(port)
+        self.unhold(hold);
+        let id = self.number();
+        self.listeners.push(Listener { port, id, addr, queue: VecDeque::new(), backlog: backlog.clamp(1, SLOTS), v4, v6 });
+        Ok((port, id))
     }
 
-    pub fn unlisten(&mut self, port: u16, v6: bool, now: u64) {
-        let Some(at) = self.listeners.iter().position(|l| l.port == port && l.v6 == v6) else { return };
+    pub fn unlisten(&mut self, id: u32, now: u64) {
+        let Some(at) = self.listeners.iter().position(|l| l.id == id) else { return };
         let l = self.listeners.remove(at);
         for slot in self.slots.iter_mut() {
-            if slot.as_ref().is_some_and(|t| t.listener == port && t.state == State::SynReceived && l.takes(port, &t.local)) {
+            if slot.as_ref().is_some_and(|t| t.listener == id && t.state == State::SynReceived) {
                 *slot = None;
             }
         }
@@ -856,16 +994,8 @@ impl Table {
         }
     }
 
-    pub fn accept(&mut self, port: u16, v6: bool) -> Option<Handle> {
-        self.listeners.iter_mut().find(|l| l.port == port && l.v6 == v6)?.queue.pop_front()
-    }
-
-    pub fn pending(&self, port: u16, v6: bool) -> bool {
-        self.listeners.iter().any(|l| l.port == port && l.v6 == v6 && !l.queue.is_empty())
-    }
-
-    pub fn listener_id(&self, port: u16, v6: bool) -> Option<u32> {
-        self.listeners.iter().find(|l| l.port == port && l.v6 == v6).map(|l| l.id)
+    pub fn accept(&mut self, id: u32) -> Option<Handle> {
+        self.listeners.iter_mut().find(|l| l.id == id)?.queue.pop_front()
     }
 
     pub fn waiting(&self, id: u32) -> Option<bool> {
@@ -874,17 +1004,18 @@ impl Table {
 
     fn passive(&mut self, (src, sport): (Ip6, u16), (dst, dport): (Ip6, u16), h: &Header, now: u64, rnd: u32) {
         let Some(l) = self.listeners.iter().find(|l| l.takes(dport, &dst)) else { return };
-        let half = self.slots.iter().flatten().filter(|t| t.listener == dport && t.state == State::SynReceived && l.takes(dport, &t.local)).count();
+        let listener = l.id;
+        let half = self.slots.iter().flatten().filter(|t| t.listener == listener && t.state == State::SynReceived).count();
         if l.queue.len() + half >= l.backlog {
             return;
         }
         let Some(idx) = self.free_slot() else { return };
-        self.generation = self.generation.wrapping_add(1);
+        self.number();
         let iss = rnd.rotate_left(7) ^ (now as u32);
         let o = Opts::parse(h.options);
         let mut t = Tcb {
             generation: self.generation,
-            listener: dport,
+            listener,
             state: State::SynReceived,
             error: None,
             released: true,
@@ -928,6 +1059,10 @@ impl Table {
             sacked: Vec::new(),
             high_rxt: iss,
             rcv_mss: 0,
+            care: Care::NONE,
+            heard: now,
+            probes: 0,
+            moved: now,
         };
         let s = t.seg(iss, SYN | ACK, &[], true);
         self.out.push(s);
@@ -951,6 +1086,15 @@ impl Table {
         self.connect_from(local, lport, remote, port, now, rnd)
     }
 
+    /// Connect from the port a socket is bound to. Busy when a connection from there to the same
+    /// place still stands.
+    pub fn connect_at(&mut self, local: Ip6, lport: u16, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
+        if self.slots.iter().flatten().any(|t| t.lport == lport && t.local == local && t.rport == port && t.remote == remote) {
+            return Err(Error::Busy);
+        }
+        self.connect_from(local, lport, remote, port, now, rnd)
+    }
+
     pub fn connect_reserved(&mut self, local: Ip6, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
         let mut lport = 600 + (rnd % 424) as u16;
         for _ in 0..424 {
@@ -964,7 +1108,7 @@ impl Table {
 
     fn connect_from(&mut self, local: Ip6, lport: u16, remote: Ip6, port: u16, now: u64, rnd: u32) -> Result<Handle, Error> {
         let Some(idx) = self.free_slot() else { return Err(Error::Busy) };
-        self.generation = self.generation.wrapping_add(1);
+        self.number();
         let iss = rnd.rotate_left(13) ^ (now as u32);
         let mut t = Tcb {
             generation: self.generation,
@@ -1012,6 +1156,10 @@ impl Table {
             sacked: Vec::new(),
             high_rxt: iss,
             rcv_mss: 0,
+            care: Care::NONE,
+            heard: now,
+            probes: 0,
+            moved: now,
         };
         let s = t.seg(iss, SYN, &[], true);
         self.out.push(s);
@@ -1058,6 +1206,9 @@ impl Table {
                 return Err(Error::Closed);
             }
             let n = (SEND_CAP - t.send.len()).min(data.len());
+            if t.send.is_empty() {
+                t.moved = now;
+            }
             t.send.extend(&data[..n]);
             t.output(now, &mut out, false, false);
             Ok(n)
@@ -1094,6 +1245,9 @@ impl Table {
             match t.state {
                 State::SynSent => t.state = State::Closed,
                 State::Established | State::CloseWait if !t.fin_queued => {
+                    if t.send.is_empty() {
+                        t.moved = now;
+                    }
                     t.fin_queued = true;
                     t.output(now, &mut out, false, false);
                 }
@@ -1103,10 +1257,30 @@ impl Table {
         self.out = out;
     }
 
+    pub fn care(&mut self, h: Handle, care: Care, now: u64) {
+        if let Some(t) = self.get_mut(h) {
+            if care.keep && !t.care.keep {
+                t.heard = now;
+            }
+            t.probes = 0;
+            t.care = care;
+        }
+    }
+
+    /// Whether the peer has taken everything, or never will: what SO_LINGER waits for.
+    pub fn settled(&self, h: Handle) -> bool {
+        self.get(h).is_none_or(|t| !t.owes())
+    }
+
+    /// The most one segment of the connection carries.
+    pub fn mss(&self, h: Handle) -> Option<usize> {
+        self.get(h).map(|t| t.mss)
+    }
+
     pub fn release(&mut self, h: Handle, now: u64) {
         let Some(t) = self.get_mut(h) else { return };
         t.released = true;
-        let graceful = t.recv.is_empty() && t.error.is_none() && !matches!(t.state, State::SynSent | State::SynReceived);
+        let graceful = !t.care.reset && t.recv.is_empty() && t.error.is_none() && !matches!(t.state, State::SynSent | State::SynReceived);
         if t.state == State::Closed || t.state == State::TimeWait {
             self.slots[h.idx] = None;
         } else if graceful {
@@ -1148,7 +1322,7 @@ impl Table {
                 self.owed |= t.owed;
                 if was == State::SynReceived && t.state != State::SynReceived && t.state != State::Closed {
                     let h = Handle { idx: i, generation: t.generation };
-                    if let Some(l) = self.listeners.iter_mut().find(|l| l.takes(t.listener, &t.local)) {
+                    if let Some(l) = self.listeners.iter_mut().find(|l| l.id == t.listener) {
                         t.released = false;
                         l.queue.push_back(h);
                     }
@@ -1254,6 +1428,7 @@ impl Table {
                 t.on_timer(now, &mut out);
                 fired = true;
             }
+            fired |= t.look_after(now, &mut out);
             if matches!(t.state, State::TimeWait | State::FinWait2) && now >= t.deadline && t.deadline != 0 {
                 t.state = State::Closed;
                 t.timer = None;
@@ -1285,7 +1460,7 @@ impl Table {
         self.slots
             .iter()
             .flatten()
-            .flat_map(|t| [t.timer, matches!(t.state, State::TimeWait | State::FinWait2).then_some(t.deadline)])
+            .flat_map(|t| [t.timer, matches!(t.state, State::TimeWait | State::FinWait2).then_some(t.deadline), t.care_at()])
             .flatten()
             .min()
     }

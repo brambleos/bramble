@@ -51,7 +51,12 @@ for f in "$lib"/_sysconfigdata_*.py "$lib"/_sysconfig_vars_*.json; do
     mv "$f.new" "$f"
 done
 rm -f "$stage/usr/bin/python3"
-mv "$stage/usr/bin/python3.15" "$stage/usr/bin/python3"
+# Packed as a program of its own, as Node and Git are: a bare one may not open network sockets.
+"$(bramble_strip)" --strip-all -o "$stage/usr/bin/.python3.tmp" "$stage/usr/bin/python3.15"
+"$pack" "$stage/usr/bin/.python3.tmp" "$stage/usr/bin/python3" --name python3 --version "$version" \
+    --permissions home,drives,network,shell --launchpad no --stack 8M > /dev/null
+rm -f "$stage/usr/bin/.python3.tmp" "$stage/usr/bin/python3.15"
+chmod 755 "$stage/usr/bin/python3"
 for l in expat zlib; do
     mkdir -p "$stage/usr/share/licenses/python3/$l"
     cp "$libs/usr/share/licenses/$l/"* "$stage/usr/share/licenses/python3/$l/"

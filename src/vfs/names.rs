@@ -17,6 +17,7 @@ pub struct Attrs {
     pub gid: u32,
     pub nlink: u32,
     pub size: u64,
+    pub atime: u64,
     pub mtime: u64,
     pub ctime: u64,
     pub crosses: bool,

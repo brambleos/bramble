@@ -1,0 +1,8 @@
+name = "diskutil"
+title = "Disk Utility"
+version = "1.0.0"
+permissions = ["window", "shell", "drives"]
+icon = "icon.png"
+instances = "one"
+removable = false
+group = "Utilities"

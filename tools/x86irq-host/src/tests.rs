@@ -535,9 +535,10 @@ fn a_line_is_routed_through_the_chip_that_owns_it() {
 
     // The cleanup path: this build cannot write an I/O APIC register, so the
     // route is refused and the vector it had taken goes back in the pool.
-    let before = x86::allocated(2);
-    assert_eq!(x86::route_gsi(4, Polarity::Low, Trigger::Level, 2, Handler::Entry(note, 5)), None);
-    assert_eq!(x86::allocated(2), before, "a refused route keeps no vector behind");
+    // Core 3, because another test takes a vector on core 2 of the same table.
+    let before = x86::allocated(3);
+    assert_eq!(x86::route_gsi(4, Polarity::Low, Trigger::Level, 3, Handler::Entry(note, 5)), None);
+    assert_eq!(x86::allocated(3), before, "a refused route keeps no vector behind");
     assert!(!x86::mask_gsi(2, true), "a line no chip owns cannot be masked");
 }
 

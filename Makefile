@@ -107,6 +107,11 @@ ELF = $(1)/$(notdir $(patsubst %.json,%,$(TRIPLE_$(BOARD))))/release/bramble
 IMG := build/$(BOARD)/kernel8.img
 WYSE_IMG := build/wyse/bramble-wyse.img
 USBSTICK := build/wyse/stick.img
+# The stick starts quietly and ends at the desktop. The tests that type at the
+# text login use a copy with the word `console` in cmdline.txt: $(call text_stick,STICK)
+# makes STICK-text.img next to it (a clone, so it takes no space on APFS).
+text_stick = cp -c $(1) $(1:.img=-text.img) 2>/dev/null || cp $(1) $(1:.img=-text.img); printf 'console\n' > $(1:.img=-cmdline.txt); python3 -I scripts/fatput.py $(1:.img=-text.img) 2048 $(1:.img=-cmdline.txt) cmdline.txt
+TEXTSTICK := $(USBSTICK:.img=-text.img)
 TEST_IMG := build/$(BOARD)/kernel8-test.img
 RUN_IMG := build/$(BOARD)/kernel8-qemu.img
 GUI := gui$(if $(filter sim,$(GPU)),-gpusim)
@@ -139,6 +144,8 @@ DEVTOOLS := build/bramble-devtools.cpio
 LDSO := build/gcc/out/lib/ld-musl-aarch64.so.1
 BASE_LIB = $(if $(wildcard $(LDSO)),lib/ld-musl-aarch64.so.1=$(LDSO))
 CARD_APPS := calculator textedit preview sketch mines notes console characters grapher clock diskmap player
+# The large ones of these: on the Wyse they come as packages, not in the archive read at every start.
+CARD_LARGE := preview player
 TEXT_PORTS := awk toybox less bc bzip2 xz mandoc
 MAN_PAGES := docs/man
 CARD_APPS_DIR := build/card-apps
@@ -161,7 +168,7 @@ INITRD_virt := 0x58000000
 PACK = target/pack/$(HOST)/release/pack
 PACK_APP = target/pack/$(HOST)/release/bramble-app
 
-.PHONY: test-idle-policy test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop usbstick test-boot test-wyse-boot test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-launchd usbstick
+.PHONY: test-idle-policy test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop usbstick test-boot test-wyse-boot test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
 
 all: $(if $(filter wyse,$(BOARD)),$(WYSE_IMG),$(IMG))
 
@@ -184,16 +191,18 @@ usbstick: $(USBSTICK)
 $(USBSTICK): FORCE
 	@$(MAKE) --no-print-directory BOARD=wyse $(WYSE_IMG)
 	@$(MAKE) --no-print-directory BOARD=wyse apps
-	@$(MAKE) --no-print-directory BOARD=wyse system-apps
+	@$(MAKE) --no-print-directory BOARD=wyse card-apps
 	@cd uefi && $(CARGO) build --release --target x86_64-unknown-uefi --target-dir target/uefi
 	@mkdir -p $(dir $(USBSTICK))
-	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-firmware.cpio apps=$(APPS_DIR) system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
 	@rm -rf $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle && mkdir -p $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle/preinstall
 	@cp -R $(PORTS_USR) $(dir $(USBSTICK))usr-root/usr
 	@rm -rf $(dir $(USBSTICK))usr-root/usr/libexec/git-core $(dir $(USBSTICK))usr-root/usr/share/git-core $(dir $(USBSTICK))usr-root/usr/share/man/man[157]/git*.[157].gz $(dir $(USBSTICK))usr-root/usr/share/man/man1/scalar.1.gz
 	@for l in $$(find $(dir $(USBSTICK))usr-root -type l); do t=$$(readlink $$l); case $$t in /*) echo "usbstick: $$l -> $$t escapes the usr tree"; exit 1;; esac; done
+	python3 -I scripts/wyse-card.py $(CARD_APPS_DIR) $(dir $(USBSTICK)) --apps "$(filter-out $(CARD_LARGE),$(CARD_APPS)) dropbear dropbearkey dbclient" --packages "$(CARD_LARGE)"
+	@for a in $(CARD_EXTRA); do cp $$a $(dir $(USBSTICK))apps/ && echo "usbstick: with $$a"; done
+	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-firmware.cpio apps=$(APPS_DIR) apps=$(dir $(USBSTICK))apps system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
 	$(PACK) --kind files $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle/preinstall/wyse-usr-1.0.0.app --name wyse-usr --version 1.0.0 > /dev/null
-	@printf 'wyse-usr\t1.0.0\t%s\n' $$(shasum -a 512 $(dir $(USBSTICK))usr-bundle/preinstall/wyse-usr-1.0.0.app | cut -d' ' -f1) > $(dir $(USBSTICK))usr-bundle/preinstall/installed
+	@printf 'wyse-usr\t1.0.0\t%s\n' $$(shasum -a 512 $(dir $(USBSTICK))usr-bundle/preinstall/wyse-usr-1.0.0.app | cut -d' ' -f1) >> $(dir $(USBSTICK))usr-bundle/preinstall/installed
 	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-packages.cpio preinstall=$(dir $(USBSTICK))usr-bundle/preinstall
 	python3 -I scripts/mkstick.py $(USBSTICK) EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))bramble-firmware.cpio bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
 
@@ -242,13 +251,24 @@ test-wyse-boot: test-boot
 # is satisfied; FAILs with the missing-goal list otherwise.
 test-stage2: FORCE
 	@$(MAKE) --no-print-directory usbstick
-	@python3 -I scripts/wyse-stage2-test.py $(USBSTICK) --persist --timeout 180 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/stage2.log
+	@$(call text_stick,$(USBSTICK))
+	@python3 -I scripts/wyse-stage2-test.py $(TEXTSTICK) --persist --timeout 180 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/stage2.log
 
 # Stage 1 step 5: the boot messages are drawn on the firmware's screen, proved
 # from screendumps of the GOP framebuffer (early `boot:` marks plus the boot
 # log at the login prompt); a PNG crop of the text is the evidence.
 test-wyse-screen: FORCE
-	@$(MAKE) --no-print-directory usbstick && python3 -I scripts/wyse-screen-test.py $(USBSTICK) --timeout 180 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/screen.log --outdir $(CURDIR)/build/wyse/screen
+	@$(MAKE) --no-print-directory usbstick
+	@$(call text_stick,$(USBSTICK))
+	@python3 -I scripts/wyse-screen-test.py $(TEXTSTICK) --timeout 180 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/screen.log --outdir $(CURDIR)/build/wyse/screen
+
+# The quiet start: logo, bar, fade, and what a start that stops shows, judged from
+# pictures of the screen at two sizes (docs/shutdown.md, "Starting up").
+test-wyse-splash: FORCE
+	@$(MAKE) --no-print-directory BOARD=wyse usbstick
+	@$(MAKE) --no-print-directory BOARD=wyse EXTRA_FEATURES=,wyse-savetest TARGET_DIR=target/wyse-savetest WYSE_IMG=build/wyse/bramble-wyse-savetest.img build/wyse/bramble-wyse-savetest.img
+	@python3 -I scripts/wyse-splash-test.py .
+	@python3 -I scripts/wyse-splash-test.py . --size 1280x800 --only quiet
 
 # Stage 3: launchd on the Wyse. The stick's firmware cpio carries the system
 # daemons (apps/, system/, sysapps/, daemons/); this boots it, logs in and asks
@@ -257,7 +277,8 @@ test-wyse-screen: FORCE
 # dispatch runs launchd's first exec - it must report that honestly.
 test-wyse-launchd: FORCE
 	@$(MAKE) --no-print-directory BOARD=wyse usbstick
-	python3 -I scripts/wyse-launchd-test.py $(USBSTICK) --timeout 180 --smp $(SMP) --daemons $(CURDIR)/$(DAEMONS_DIR) --keep-log $(CURDIR)/build/wyse/launchd-boot.log
+	@$(call text_stick,$(USBSTICK))
+	python3 -I scripts/wyse-launchd-test.py $(TEXTSTICK) --timeout 180 --smp $(SMP) --daemons $(CURDIR)/$(DAEMONS_DIR) --keep-log $(CURDIR)/build/wyse/launchd-boot.log
 
 # Login items on the x86 board: the item commands, launchd's view of the job, an
 # app opened at a desktop login and not opened twice, the item taken away again,
@@ -266,7 +287,14 @@ test-wyse-launchd: FORCE
 # `clogin.app` in it: make BOARD=wyse test-stage3 STAGE3_ONLY=cpidfd,clogin first.
 test-wyse-loginitems: FORCE
 	@test -f build/wyse/stage3-stick.img || { echo "build the stage 3 stick first: make BOARD=wyse test-stage3 STAGE3_ONLY=cpidfd,clogin"; exit 1; }
-	python3 -I scripts/wyse-loginitem-test.py build/wyse/stage3-stick.img --work $(CURDIR)/build/wyse/loginitem
+	@$(call text_stick,build/wyse/stage3-stick.img)
+	python3 -I scripts/wyse-loginitem-test.py build/wyse/stage3-stick-text.img --work $(CURDIR)/build/wyse/loginitem
+
+# What wget and curl leave behind when a download works, breaks off, is stopped or may not
+# write. Needs the everyday stick: make BOARD=wyse usbstick.
+test-wyse-wget: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-wget-test.py $(USBSTICK)
 
 # Stage 1 step 10: `reboot` restarts the machine; QEMU runs without -no-reboot
 # and a second `bramble-uefi: starting` after the reset is the proof.
@@ -286,7 +314,8 @@ test-stage2-persist: FORCE
 	@printf 'wyse-savetest hook stick\n' > $(SAVETEST_STICK).marker
 	@python3 -I scripts/fatput.py $(SAVETEST_STICK) 2048 $(SAVETEST_STICK).marker wyse-savetest.txt
 	@rm -f $(SAVETEST_STICK).marker
-	@python3 -I scripts/wyse-stage2-test.py $(SAVETEST_STICK) --persist --timeout 900 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/stage2-persist.log
+	@$(call text_stick,$(SAVETEST_STICK))
+	@python3 -I scripts/wyse-stage2-test.py $(SAVETEST_STICK:.img=-text.img) --persist --timeout 900 --smp $(SMP) --keep-log $(CURDIR)/build/wyse/stage2-persist.log
 
 SMP ?= 4
 
@@ -446,6 +475,27 @@ test-bigpkg: pack system-apps $(TEST_IMG)
 # configure/run steps need docker with an amd64 platform; without it, build
 # still works and configure is skipped (see debian-configure-if).
 DEBIAN_ARCH ?= arm64
+# The Debian multiarch folder name, for the few files we put into the tree
+# ourselves and which name a library directory.
+MULTIARCH_arm64 := aarch64-linux-gnu
+MULTIARCH_amd64 := x86_64-linux-gnu
+MULTIARCH_armhf := arm-linux-gnueabihf
+# The glibc target of the Debian architecture in force, for the host-side zig
+# builds of the sound probes below.
+DEBIAN_GNU_amd64 := x86_64-linux-gnu.2.41
+DEBIAN_GNU_arm64 := aarch64-linux-gnu.2.41
+# The OSS and ALSA probes, with the plain OSS tone program they exercise. zig
+# carries the Linux sound headers itself, so all of this runs on the host for
+# either Debian architecture; alsaossplay links against the Firefox tree's own
+# libasound, so it needs that tree (make debian-firefox first) and is skipped
+# without it. osstone is built once, static, as before.
+define sound_probes
+	cd $(DEBIAN_DIR)/gt && zig cc -target $(DEBIAN_GNU_$(DEBIAN_ARCH)) -O2 -fPIE -pie -o out/ossmix $(CURDIR)/user/linux/glibctest/ossmix.c
+	cd $(DEBIAN_DIR)/gt && zig cc -target $(DEBIAN_GNU_$(DEBIAN_ARCH)) -O2 -fPIE -pie -o out/dspprobe $(CURDIR)/user/linux/glibctest/dspprobe.c
+	@test -e $(DEBIAN_DIR)/firefox/usr/lib/$(MULTIARCH_$(DEBIAN_ARCH))/libasound.so.2 || echo "alsaossplay: no libasound in the Firefox tree; make debian-firefox first" >&2
+	-if [ -e $(DEBIAN_DIR)/firefox/usr/lib/$(MULTIARCH_$(DEBIAN_ARCH))/libasound.so.2 ]; then cd $(DEBIAN_DIR)/gt && zig cc -target $(DEBIAN_GNU_$(DEBIAN_ARCH)) -O2 -fPIE -pie -o out/alsaossplay $(CURDIR)/user/linux/glibctest/alsaossplay.c $(CURDIR)/$(DEBIAN_DIR)/firefox/usr/lib/$(MULTIARCH_$(DEBIAN_ARCH))/libasound.so.2; fi
+	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/osstone/main.c -o $(GLIBC_TEST_DIR)/usr/lib/glibctest/osstone
+endef
 ifeq ($(DEBIAN_ARCH),arm64)
 DEBIAN_DIR := build/debian
 else
@@ -509,6 +559,7 @@ $(DEBIAN_DIR)/$(1).built: $(DEBIAN_DIR)/python3.13 scripts/debroot.py scripts/de
 	$(DEBROOT) build --arch $(DEBIAN_ARCH) --cache $(DEBIAN_CACHE) --out $(DEBIAN_DIR)/$(1) $(DEBIAN_LISTS_$(1))
 	if [ -e $(DEBIAN_DIR)/python3.13 ] && [ -e $(DEBIAN_DIR)/$(1)/usr/bin/python3.13 ]; then cp $(DEBIAN_DIR)/python3.13 $(DEBIAN_DIR)/$(1)/usr/bin/python3.13; fi
 	$(if $(filter 1,$(DEBIAN_DOCKER)),$(DEBROOT) configure $(DEBIAN_DIR)/$(1) $(DEBIAN_LOCALES),@echo "debroot: docker not found, configure skipped (no locales, no caches)")
+	$(if $(filter firefox,$(1)),sed -e 's/@MULTIARCH@/$(MULTIARCH_$(DEBIAN_ARCH))/' sdk/debian/asound.conf > $(DEBIAN_DIR)/$(1)/etc/asound.conf)
 	touch $$@
 endef
 $(foreach t,base gtk firefox gui,$(eval $(call DEBIAN_TREE,$(t))))
@@ -517,6 +568,23 @@ debian-base: $(DEBIAN_DIR)/base.built
 debian-gtk: $(DEBIAN_DIR)/gtk.built
 debian-firefox: $(DEBIAN_DIR)/firefox.built
 debian-gui: $(DEBIAN_DIR)/gui.built
+
+# H.264 and AAC for Firefox: an FFmpeg of our own, decoders only, shared, in the
+# directory Firefox searches without being told. The distro package cannot be
+# used - its DT_NEEDED closure is 84 MiB of codecs and encoders a browser has no
+# way to leave out - so the recipe below builds the same pinned source the other
+# way round. firefox.list keeps its !libavcodec61 lines: the two must not meet.
+FFMPEG_TUNE_amd64 := -O3 -march=goldmont
+FFMPEG_TUNE_arm64 := -O3
+$(DEBIAN_DIR)/firefox.ffmpeg.built: $(DEBIAN_DIR)/firefox.built sdk/debian/ffmpeg-firefox.sh sdk/ports/ffmpeg/build.sh
+	FFMPEG_FIREFOX_WORK=$(DEBIAN_DIR)/ffmpeg-work sh sdk/debian/ffmpeg-firefox.sh $(DEBIAN_DIR)/ffmpeg-out $(DEBIAN_GNU_$(DEBIAN_ARCH)) "$(FFMPEG_TUNE_$(DEBIAN_ARCH))"
+	@mkdir -p $(DEBIAN_DIR)/firefox/usr/lib/$(MULTIARCH_$(DEBIAN_ARCH)) $(DEBIAN_DIR)/firefox/usr/share/doc $(DEBIAN_DIR)/firefox/usr/share/common-licenses
+	cp -a $(DEBIAN_DIR)/ffmpeg-out/usr/lib/lib*.so* $(DEBIAN_DIR)/firefox/usr/lib/$(MULTIARCH_$(DEBIAN_ARCH))/
+	@test -e $(DEBIAN_DIR)/firefox/usr/share/common-licenses/LGPL-2.1 || cp $(DEBIAN_DIR)/ffmpeg-out/usr/share/common-licenses/LGPL-2.1 $(DEBIAN_DIR)/firefox/usr/share/common-licenses/
+	cp -aR $(DEBIAN_DIR)/ffmpeg-out/usr/share/doc/lib* $(DEBIAN_DIR)/firefox/usr/share/doc/
+	rm -rf $(DEBIAN_DIR)/ffmpeg-out
+	touch $@
+debian-firefox: $(DEBIAN_DIR)/firefox.ffmpeg.built
 
 debian-pkgs: pack debian-base debian-gtk
 	@rm -rf $(DEBIAN_DIR)/pkg
@@ -552,8 +620,10 @@ debian-sources: debian-base debian-gtk debian-firefox
 # bundled glibc 2.41 (the amd64 path, same symbol versions as trixie's libc6).
 ifeq ($(DEBIAN_ARCH),arm64)
 glibc-tests: $(DEBIAN_DIR)/sdk.built $(GLIBC_TEST_SRC)
-	@rm -rf $(DEBIAN_DIR)/gt && mkdir -p $(DEBIAN_DIR)/gt $(GLIBC_TEST_DIR)/usr/lib/glibctest
+	@rm -rf $(DEBIAN_DIR)/gt && mkdir -p $(DEBIAN_DIR)/gt/out $(GLIBC_TEST_DIR)/usr/lib/glibctest
 	cp user/linux/glibctest/* $(DEBIAN_DIR)/gt/
+	$(sound_probes)
+	-cp $(DEBIAN_DIR)/gt/out/* $(GLIBC_TEST_DIR)/usr/lib/glibctest/
 	$(DEBROOT) run $(DEBIAN_DIR)/sdk $(DEBIAN_DIR)/gt "sh build.sh"
 	cp $(DEBIAN_DIR)/gt/out/* $(GLIBC_TEST_DIR)/usr/lib/glibctest/
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -dynamic -O2 user/linux/glibctest/mrelay.c -o $(GLIBC_TEST_DIR)/usr/lib/glibctest/mrelay
@@ -569,6 +639,8 @@ glibc-tests: $(GLIBC_TEST_SRC)
 	cd $(DEBIAN_DIR)/gt && zig c++ -target $(ZGNU) -O2 -fPIE -pie -pthread -o out/gexcept gexcept.cc -Lout -lgexc -Wl,-rpath,/usr/lib/glibctest
 	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -o out/nsl nsl.c
 	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -o out/gwr gwr.c
+	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -pthread -o out/gwait gwait.c
+	$(sound_probes)
 	cp $(DEBIAN_DIR)/gt/out/* $(GLIBC_TEST_DIR)/usr/lib/glibctest/
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/glibctest/mrelay.c -o $(GLIBC_TEST_DIR)/usr/lib/glibctest/mrelay
 endif
@@ -1005,12 +1077,12 @@ system-apps: pack
 	@cp system/windowserver/windowserver.app $(SYSTEM_DIR)/
 	@$(MAKE) --no-print-directory launchd
 	@rm -rf $(SYSAPPS_DIR) && mkdir -p $(SYSAPPS_DIR)
-	@for a in activity terminal calendar settings files sysinfo about packages glance $(SYSAPPS_BOARD); do (cd sdk/apps/$$a && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null) || exit 1; cp sdk/apps/$$a/$$a.app $(SYSAPPS_DIR)/; done
+	@for a in activity terminal calendar settings files sysinfo about packages glance diskutil $(SYSAPPS_BOARD); do (cd sdk/apps/$$a && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null) || exit 1; cp sdk/apps/$$a/$$a.app $(SYSAPPS_DIR)/; done
 	@$(PACK) sdk/apps/glance/target/$(USER_TRIPLE_$(BOARD))/release/glance $(SYSTEM_DIR)/glancehat.app --name glancehat --version 1.0.0 --launchpad no --permissions network,home > /dev/null
 
 card-apps: pack system-apps player-libs
 	@rm -rf $(CARD_APPS_DIR) && mkdir -p $(CARD_APPS_DIR)
-	@for a in $(CARD_APPS); do (cd sdk/apps/$$a && $(CURDIR)/$(PACK_APP) build --release > /dev/null) || exit 1; cp sdk/apps/$$a/$$a.app $(CARD_APPS_DIR)/; done
+	@for a in $(CARD_APPS); do (cd sdk/apps/$$a && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null) || exit 1; cp sdk/apps/$$a/$$a.app $(CARD_APPS_DIR)/; done
 	@sh sdk/ports/dropbear/build.sh $(abspath build/dropbear) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(CARD_APPS_DIR)) $(abspath $(PORTS_USR)) > /dev/null
 	@sh sdk/ports/nano/build.sh $(abspath $(PORTS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(CARD_APPS_DIR)) > /dev/null
 	@sh sdk/ports/zsh/build.sh $(abspath $(PORTS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(CARD_APPS_DIR)) > /dev/null
@@ -1088,7 +1160,7 @@ test-archrepo-wyse: archrepo-apps
 	@test -f build/apps/bench.app || { echo "build the aarch64 apps first: make BOARD=virt apps"; exit 1; }
 	python3 -I scripts/wyse-archrepo-test.py $(abspath $(PACK)) $(abspath build/apps) $(abspath $(ARCHREPO_APPS)) 4 build/wyse/stage3-stick.img
 
-# The x86_64 repository this tree built, used the way a person uses it: git, sqlite3 and python3
+# The x86_64 repository this tree built, used the way a person uses it: git, zip and python3
 # installed and run on one start of the machine, and a damaged download refused.
 test-repo-wyse:
 	@test -f build/wyse/stage3-stick.img || { echo "build the stick first: make BOARD=wyse test-stage3 STAGE3_ONLY=shell"; exit 1; }
@@ -1339,6 +1411,17 @@ publish-ports: archivers
 	@echo "now: make test-repo BOARD=virt, then pkg update && pkg install $(ARCHIVE_APPS) on a desktop"
 
 REPO_PORTS_DIR := build/repo-ports
+ifneq ($(PORT_ARCH),aarch64)
+REPO_PORTS_DIR := build/$(PORT_ARCH)/repo-ports
+endif
+
+# The small SDK apps that are published as packages and are not on the card.
+REPO_APPS := archive bedit bterm bview
+.PHONY: repo-apps
+repo-apps: pack
+	@mkdir -p $(REPO_PORTS_DIR)
+	@for a in $(REPO_APPS); do (cd sdk/apps/$$a && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null) || exit 1; cp sdk/apps/$$a/$$a.app $(REPO_PORTS_DIR)/; sed -n 's/^version *= *"\(.*\)"/\1/p' sdk/apps/$$a/Bramble.toml > $(REPO_PORTS_DIR)/$$a.version; done
+	@echo "built $(REPO_APPS) into $(REPO_PORTS_DIR)"
 NET_PORTS = traceroute netcat iperf3
 
 nettools: pack libs
@@ -1725,10 +1808,18 @@ clean:
 # measurement of the x86 system-call dispatch, so most rows read FAIL while it still
 # answers -ENOSYS, and a FAIL here is the answer rather than a broken gate. See
 # scripts/wyse-stage3-test.py for what each row means and what is not run.
-.PHONY: test-stage3
+.PHONY: test-stage3 test-abi
+# The kernel's copies of the C library's numbers, compared with its headers for both
+# processors. Takes a few seconds; the program user/linux/cabi asks the kernel itself.
+test-abi:
+	python3 -I scripts/abi-check.py
 STAGE3_APPS := chello cpath cposix csigchld cconc fileio cseccomp cptrace csock cnet6 smpthreads \
 	smpstress cipc cread cfiles cgrow pcache cstore cadmin ckgaps osstone clatency \
-	swaptest swappress tzc termfile fwatch netstall fwtest cpty manpty cvdso cgsbase cepoll cfpu cflags csigwait cpidfd
+	swaptest swappress tzc termfile fwatch netstall fwtest cpty manpty cvdso cgsbase cepoll cfpu cflags cabi csigwait cpidfd \
+	cattach cacross cleave csockopt cslic slicebench
+# A folder with strace.app and gdb.app for x86_64 adds the rows that run them.
+STAGE3_SAVED_APPS ?=
+STAGE3_DBG_APPS := $(if $(STAGE3_SAVED_APPS),strace gdb,)
 STAGE3_NET := csock cnet6 netstall fwtest
 # What each program is packed with, beyond the network ones. Each line is what the rule that
 # runs this program on the Pi packs it with, taken from the PACK lines, so the gate is not
@@ -1768,7 +1859,8 @@ STAGE3_PERMS := cpath=home cfiles=home cposix=home cipc=home cconc=shell csigchl
   cseccomp=home,accounts smpstress=home,network termfile=home ckgaps=home,network,shell \
   cpty=accounts,shell manpty=shell fileio=home,drives,network,shell cgrow=home cstore=home,drives \
   fwatch=home,drives cnet6=network csock=network fwtest=network swaptest=shell swappress=shell,jit \
-  cpidfd=home
+  cpidfd=home cabi=home,drives,accounts,network \
+  cattach=home,shell cacross=home,shell cleave=home csockopt=network
 # The stack the pack step should give a program, when the default is not enough. The
 # packer's default is 64 KiB (tools/pack/src/main.rs STACK_DEFAULT) and the kernel
 # maps exactly app.stack_size below the top of the user window (src/task.rs
@@ -1780,7 +1872,8 @@ STAGE3_PERMS := cpath=home cfiles=home cposix=home cipc=home cconc=shell csigchl
 # give it: `NAME=PROGRAM=PERMISSIONS`. cpidfd is tested as an ordinary program and
 # as a login item, and a login item has to be an app that opens windows, which
 # would take it off the command line and onto the desktop (src/shell/group.rs).
-STAGE3_BUNDLES := clogin=cpidfd=home,window
+# cjail is cacross without `shell`: it may not trace a program that has it.
+STAGE3_BUNDLES := clogin=cpidfd=home,window cjail=cacross=home
 STAGE3_STACK := swappress=8M
 # The mandoc and less ports the manpty line needs: /bin/man resolves to
 # /Applications/man.app through the app table (src/shell/group.rs), and the port's
@@ -1830,6 +1923,20 @@ test-stage3: FORCE
 	    || { echo "stage3: $$n did not pack"; exit 1; }; \
 	done
 	@cp build/stage3-apps/*.app $(APPS_DIR)/
+	@test -z "$(STAGE3_SAVED_APPS)" || cp $(addprefix $(STAGE3_SAVED_APPS)/,$(addsuffix .app,$(STAGE3_DBG_APPS))) $(APPS_DIR)/
+	# The architecture-rejection rows (`arch` in the gate) need programs of the other
+	# machine on the stick. They are the kernel's own aarch64 ELF test data, packed the
+	# way a package made before the arch key existed was: a manifest with no `arch` key,
+	# which every machine reads as aarch64. They live in build/stage3-arch, not
+	# build/stage3-apps, so the packed-list check and the copy above are untouched; they
+	# are copied into $(APPS_DIR) here so the stage3 cpio carries them to /Applications.
+	@rm -rf build/stage3-arch && mkdir -p build/stage3-arch/pkg/usr
+	@echo note > build/stage3-arch/pkg/usr/note.txt
+	@$(PACK) --kind files build/stage3-arch/pkg build/stage3-arch/wrongarch.pkg --name wrongarch --version 1.0 --arch aarch64
+	@$(PACK) tools/elfx86-host/data/hello-arm64.bin build/stage3-arch/wrongarch.app --name wrongarch --version 1.0 --launchpad no --arch aarch64
+	@$(PACK) tools/elfx86-host/data/hello-arm64.bin build/stage3-arch/wrongarch-win.app --name wrongarch-win --version 1.0 --launchpad no --permissions window --arch aarch64
+	@cp build/stage3-arch/wrongarch.app build/stage3-arch/wrongarch-win.app build/stage3-arch/wrongarch.pkg $(APPS_DIR)/
+	@cp tools/elfx86-host/data/hello-arm64.bin $(APPS_DIR)/wrongarch-elf
 	@# The cpio and the stick are made here, not by `make usbstick`: that rule runs
 	@# `apps`, and `apps` empties $(APPS_DIR) on its way through, which took the
 	@# stage 3 programs out of the image that was then built from it.
@@ -1856,8 +1963,11 @@ test-stage3: FORCE
 	python3 -I scripts/mkstick.py $(dir $(USBSTICK))stage3-stick.img EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))stage3-firmware.cpio bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
 	@echo "stage 3: $(words $(STAGE3_APPS)) programs and $(words $(STAGE3_BUNDLES)) further bundles in $(dir $(USBSTICK))stage3-firmware.cpio and stage3-stick.img"
 	@rm -f $(addprefix $(APPS_DIR)/,$(addsuffix .app,$(STAGE3_APPS) $(STAGE3_MAN_APPS) $(subst =, ,$(STAGE3_BUNDLES))))
-	@python3 -I scripts/wyse-stage3-test.py --stick $(dir $(USBSTICK))stage3-stick.img \
-	  --packed "$(STAGE3_APPS)" --smp $(SMP) $(STAGE3_ARGS) --keep-log $(CURDIR)/build/wyse/stage3.log
+	@rm -f $(APPS_DIR)/wrongarch.app $(APPS_DIR)/wrongarch-win.app $(APPS_DIR)/wrongarch.pkg $(APPS_DIR)/wrongarch-elf
+	@rm -rf build/stage3-arch
+	@$(call text_stick,$(dir $(USBSTICK))stage3-stick.img)
+	@python3 -I scripts/wyse-stage3-test.py --stick $(dir $(USBSTICK))stage3-stick-text.img \
+	  --packed "$(STAGE3_APPS) $(STAGE3_DBG_APPS)" --smp $(SMP) $(STAGE3_ARGS) --keep-log $(CURDIR)/build/wyse/stage3.log
 
 # HD Audio (the Intel 82801 the QEMU q35 machine is given): boot the same wyse
 # stick twice, once with no controller on the machine and once with one, and print
@@ -1893,7 +2003,8 @@ EXTRA_FEATURES = $(if $(HDA_PROOF),$(comma)hda-proof)
 test-hda: FORCE
 	@test "$(BOARD)" = wyse || { echo "the HD Audio lane runs on BOARD=wyse"; exit 1; }
 	@$(MAKE) --no-print-directory usbstick
-	@cp build/wyse/stick.img $(HDA_STICK)
+	@$(call text_stick,$(USBSTICK))
+	@mv $(TEXTSTICK) $(HDA_STICK)
 	@echo "== no controller on the machine: the ready line is the whole check =="
 	@python3 -I scripts/wyse-hda-test.py $(HDA_STICK) --timeout 180 --smp $(SMP) --hda none \
 		--keep-log $(CURDIR)/build/wyse/hda-none.log

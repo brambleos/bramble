@@ -228,6 +228,7 @@ def checks(port, board):
         ("locale and iconv", zsh(f"{d}/bash -c 'LC_ALL=pl_PL.UTF-8 {d}/date -d @0 +%B; LC_ALL=en_US.UTF-8 printf \"%'\"'\"'d\\n\" 1234567; echo zażółć | {d}/iconv -f UTF-8 -t ISO-8859-2 | {d}/od -An -tx1'"), [r"stycznia", r"1,234,567", r"7a 61 bf f3 b3 e6 0a"]),
         ("dpkg reads its database", zsh(f"{d}/dpkg-query -W -f '${{Package}} ${{Status}}\\n' libc6 bash; {d}/dpkg -S /usr/bin/bash"), [r"libc6 install ok installed", r"bash: /usr/bin/bash"]),
         ("glibc test program", "/usr/lib/glibctest/gtest", [r"gtest: all ok"]),
+        ("timed waits take their time", "/usr/lib/glibctest/gwait", [r"gwait: all ok"]),
         ("writev longer than 64 KiB", "zsh -c '/usr/lib/glibctest/gwr; echo gwr-end'", [r"write 1 MiB -> 1048576", r"writev 2 MiB -> 2097152", r"pwrite 1 MiB at 5 MiB -> 1048576", r"size 6291456", r"gwr-end"]),
         ("timed sleeps under a waiting parent", "zsh -c '/usr/lib/glibctest/nsl; echo nsl-end'", [r"nsl: nanosleep r=0 took (2\d\d|3\d\d) ms", r"nsl: clock_nanosleep r=0 took", r"nsl-end"]),
         ("C++ exceptions and threads", "/usr/lib/glibctest/gexcept", [r"gexcept: 0 failed"]),

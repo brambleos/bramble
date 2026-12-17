@@ -108,6 +108,7 @@ pub fn panic(info: &core::panic::PanicInfo) -> ! {
     if PANICKING.swap(true, Ordering::Relaxed) {
         reboot();
     }
+    crate::splash::stopped(format_args!("the kernel panicked"));
     console::restore_screen();
     console::print_unlocked(format_args!("\nPANIC: {info} (core {})\n", crate::smp::core_id()));
     #[cfg(feature = "qemu-exit")]

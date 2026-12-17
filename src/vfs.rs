@@ -649,6 +649,13 @@ pub struct Vfs {
 
 static VFS: Owned<Vfs> = Owned::new(Vfs { mounts: RefCell::new(Vec::new()), next: Cell::new(1), system: RefCell::new(None), store: Cell::new(None), binds: RefCell::new(Vec::new()) });
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+// The raw ramfs node for /Volumes, cached by init so that changed() can post a
+// watch event without taking the non-reentrant ramfs lock. usize::MAX until
+// init runs; notify::event is a no-op for an id nobody watches.
+static VOLUMES_ID: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Disks whose volumes the next poll mounts.
+#[cfg(feature = "wyse")]
+static FRESH: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 static PULLED: SpinLock<Vec<String>> = SpinLock::new(Vec::new());
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static NEXT_FLUSH: AtomicU64 = AtomicU64::new(0);
@@ -912,6 +919,10 @@ pub fn generation() -> u64 {
 
 pub fn changed() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Wake an app that is blocked watching /Volumes (Disk Utility): a disk or a
+    // volume changed. The event carries no name; the app re-reads the list. With
+    // no watcher this is one atomic load.
+    notify::event(VOLUMES_ID.load(Ordering::Relaxed), notify::IN_ATTRIB | notify::IN_ISDIR, 0, "");
 }
 
 pub fn inode(id: Id) -> Id {
@@ -1129,7 +1140,7 @@ impl Vfs {
                 let e = fs.node(id)?;
                 let n = fs.node(fs.real(id)).unwrap_or(e);
                 let (kind, nlink) = ramfs_kind(n);
-                Some(Attrs { id, kind, mode: n.mode, uid: n.uid, gid: n.gid, nlink, size: n.size() as u64, mtime: n.mtime, ctime: n.mtime, crosses })
+                Some(Attrs { id, kind, mode: n.mode, uid: n.uid, gid: n.gid, nlink, size: n.size() as u64, atime: n.atime, mtime: n.mtime, ctime: n.mtime, crosses })
             })
             .flatten();
         }
@@ -1158,7 +1169,11 @@ impl Vfs {
             };
             let nlink = if gone(id) { 0 } else { meta.posix.map_or(if meta.dir { 2 } else { 1 }, |p| p.nlink.max(1)) };
             let ctime = meta.posix.map_or(meta.mtime, |p| p.ctime_ns / 1_000_000_000);
-            Ok(Attrs { id, kind, mode, uid, gid, nlink, size: meta.size, mtime: meta.mtime, ctime, crosses })
+            // The access time comes from the format when it keeps one; the
+            // formats that do not (the card file systems) answer with the
+            // modification time, as they always have.
+            let atime = meta.posix.map_or(meta.mtime, |p| p.atime_ns / 1_000_000_000);
+            Ok(Attrs { id, kind, mode, uid, gid, nlink, size: meta.size, atime, mtime: meta.mtime, ctime, crosses })
         })
         .ok()
     }
@@ -1971,18 +1986,18 @@ impl Vfs {
         });
     }
 
-    /// Set the modification time of a node to a given moment. Unlike `touch`, a failure here is
-    /// reported, because the caller is restoring a timestamp it was told to restore and has to say
-    /// so when it could not.
-    pub fn set_mtime(&self, id: Id, when: u64) -> Result<(), Error> {
-        self.told(self.set_mtime_quiet(id, when), id, notify::IN_ATTRIB)
+    /// Set the access and modification times of a node, leaving alone what is `None`. Unlike
+    /// `touch`, a failure here is reported, because the caller is restoring timestamps it was told
+    /// to restore and has to say so when it could not.
+    pub fn set_times(&self, id: Id, atime: Option<u64>, mtime: Option<u64>) -> Result<(), Error> {
+        self.told(self.set_times_quiet(id, atime, mtime), id, notify::IN_ATTRIB)
     }
 
-    fn set_mtime_quiet(&self, id: Id, when: u64) -> Result<(), Error> {
+    fn set_times_quiet(&self, id: Id, atime: Option<u64>, mtime: Option<u64>) -> Result<(), Error> {
         let _stale = names::Stale(id);
         if vol_of(id) == 0 {
             return ramfs::with(|fs| {
-                fs.set_mtime(id, when);
+                fs.set_times(id, atime, mtime);
                 Ok(())
             })
             .unwrap_or(Err(Error::NotFound));
@@ -1990,7 +2005,7 @@ impl Vfs {
         self.on(id, |m| {
             m.writable()?;
             let ino = self.ino(m, id)?;
-            m.fs.set_mtime(ino, when)?;
+            m.fs.set_times(ino, atime, mtime)?;
             m.later()
         })
     }
@@ -2011,6 +2026,16 @@ impl Vfs {
             Ok(())
         });
         out
+    }
+
+    /// How many files the volume can hold and how many more fit. Zeroes for a
+    /// card, whose formats have no such number.
+    pub fn nodes(&self, id: Id) -> (u64, u64) {
+        if vol_of(id) != 0 {
+            return (0, 0);
+        }
+        let (_, _, count, most) = ramfs::with(|fs| fs.usage()).unwrap_or((0, 0, 0, 0));
+        (most as u64, most.saturating_sub(count) as u64)
     }
 
     pub fn set_mode(&self, id: Id, mode: u16) -> Result<(), Error> {
@@ -2666,7 +2691,7 @@ impl Vfs {
         if !read_only {
             WYSE_POST_CLAIM.store(true, Ordering::Release);
         }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
     }
 
     // The post-claim hook: the settings load, the persistence proof and
@@ -2735,7 +2760,7 @@ impl Vfs {
         };
         let dirs = self.lay(point, vol);
         println!("mount: {}: the developer tools in {DEVTOOLS} are in {TOOLS_AT}, read-only under a layer in memory that takes packages ({dirs} folders)", info.name);
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
     }
 
     fn bind_packages(&self) {
@@ -2766,7 +2791,7 @@ impl Vfs {
             m.exec = true;
         }
         self.note_sub();
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
     }
 
     fn attach_store(&self, st: Box<dyn FileSystem>, info: &block::Info, read_only: bool) {
@@ -2787,7 +2812,7 @@ impl Vfs {
             m.vol
         };
         self.store.set(Some(vol));
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
     }
 
     fn store_homes(&self, sr: Id) -> Vec<&'static str> {
@@ -2801,7 +2826,7 @@ impl Vfs {
                 Err(e) => println!("mount: home folder for {}: {}", a.name, e.text()),
             }
         }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         kept
     }
 
@@ -2843,7 +2868,7 @@ impl Vfs {
             s.bound.extend(kept.iter().copied());
         }
         if !kept.is_empty() {
-            GENERATION.fetch_add(1, Ordering::AcqRel);
+            changed();
         }
         kept
     }
@@ -3015,7 +3040,6 @@ impl Vfs {
     }
 
     /// The block device the volume this machine started from is on.
-    #[cfg(feature = "wyse")]
     pub fn boot_block(&self) -> Option<u32> {
         self.system.borrow().as_ref().map(|s| s.block)
     }
@@ -3030,6 +3054,9 @@ impl Vfs {
     /// Refused if the system keeps files on any of them.
     #[cfg(feature = "wyse")]
     pub fn release_disk(&self, block_id: u32) -> Result<(), Error> {
+        if self.disk_mounts().iter().any(|m| m.block == block_id && m.open.is_some()) {
+            return Err(Error::Busy);
+        }
         let here: Vec<(Id, bool)> = {
             let mounts = self.mounts.borrow();
             mounts.iter().filter(|m| m.block == block_id).map(|m| (m.root(), m.system || Some(m.vol) == self.store.get())).collect()
@@ -3041,26 +3068,99 @@ impl Vfs {
         here.first().map_or(Ok(()), |&(id, _)| self.eject(id).map(|_| ()))
     }
 
-    /// Every mounted volume: the block device it is on, where it is mounted,
-    /// and whether the system itself keeps files on it.
-    #[cfg(feature = "wyse")]
-    pub fn disk_mounts(&self) -> Vec<DiskMount> {
+    /// The mount points of one disk, by block id, as paths. The same facts as
+    /// the wyse-only [`disk_mounts`] but for any board, and the answer an
+    /// explicit attach reports back.
+    fn mounted_paths(&self, block_id: u32) -> Vec<String> {
         let mut out = Vec::new();
-        let mounts = self.mounts.borrow();
-        for m in mounts.iter() {
+        for m in self.mounts.borrow().iter() {
+            if m.block != block_id {
+                continue;
+            }
             let path = if vol_of(m.point) == 0 {
                 ramfs::with(|fs| fs.path(m.point)).unwrap_or_default()
             } else {
                 String::new()
             };
+            if !path.is_empty() {
+                out.push(if path.starts_with('/') { path } else { format!("/{path}") });
+            }
+        }
+        out
+    }
+
+    /// Explicitly scan a disk and mount whatever data it now holds, the way a
+    /// plug-in would, and report where it came up. The volume this machine runs
+    /// from is never one: a machine does not ask to attach the disk it is on.
+    /// A disk with no volumes up is read fresh; one already mounted is reported
+    /// as it is, untouched.
+    fn attach_disk(&self, block_id: u32) -> Result<String, String> {
+        let dev = block::open(block_id).ok_or_else(|| format!("no disk {block_id} is attached"))?;
+        let info = dev.info.clone();
+        let parts = part::scan(&dev);
+        // The firmware's record names the boot partition by its range and GUID.
+        // The guess `attach` falls back on, any stick with a FAT partition,
+        // would refuse the very disks this is for.
+        #[cfg(feature = "wyse")]
+        if crate::saved::match_partition(&parts).is_some() {
+            return Err(String::from("that is the volume this machine starts from"));
+        }
+        #[cfg(not(feature = "wyse"))]
+        if info.system {
+            return Err(String::from("that is the volume this machine starts from"));
+        }
+        let already = self.mounted_paths(block_id);
+        if !already.is_empty() {
+            return Ok(already.join(", "));
+        }
+        for p in parts {
+            if p.kind == PartKind::Efi {
+                continue;
+            }
+            if let Ok(f) = fs::mount_any(dev.clone(), p.start, p.blocks, info.read_only) {
+                self.mount(f, &info);
+            }
+        }
+        let here = self.mounted_paths(block_id);
+        if here.is_empty() {
+            Err(String::from("the disk has no volume this machine can read"))
+        } else {
+            Ok(here.join(", "))
+        }
+    }
+
+    /// Every mounted volume: the block device it is on, where it is mounted,
+    /// and whether the system itself keeps files on it.
+    #[cfg(feature = "wyse")]
+    pub fn disk_mounts(&self) -> Vec<DiskMount> {
+        let mut out = Vec::new();
+        let mut vols = Vec::new();
+        for m in self.mounts.borrow().iter() {
+            let path = if vol_of(m.point) == 0 {
+                ramfs::with(|fs| fs.path(m.point)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            vols.push(m.vol);
             out.push(DiskMount {
                 block: m.block,
                 path: if path.starts_with('/') { path } else { format!("/{path}") },
                 held: m.system || Some(m.vol) == self.store.get(),
+                open: None,
             });
         }
-        drop(mounts);
+        // The path of an open file is looked up in the list of mounts, so the walk is over by now.
+        for (m, vol) in out.iter_mut().zip(vols) {
+            m.open = self.open_on(|v| v == vol);
+        }
         out
+    }
+
+    /// The path of a file that something has open on one of these volumes.
+    #[cfg(feature = "wyse")]
+    fn open_on(&self, vol: impl Fn(usize) -> bool) -> Option<String> {
+        let id = HELD.lock().iter().find(|(id, h)| h.0 > 0 && vol(vol_of(**id))).map(|(id, _)| *id)?;
+        Some(self.path(id))
     }
 
     pub fn boot_files<R>(&self, f: impl FnOnce(&mut dyn FileSystem, Ino, bool) -> R) -> Option<R> {
@@ -3128,7 +3228,7 @@ impl Vfs {
             human(size),
             if read_only { ", read-only" } else { "" }
         );
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
     }
 
     fn detach(&self, block_id: u32, quiet: bool) {
@@ -3168,7 +3268,7 @@ impl Vfs {
                     p.push(m.name.clone());
                 }
             }
-            GENERATION.fetch_add(1, Ordering::AcqRel);
+            changed();
         }
     }
 
@@ -3181,7 +3281,7 @@ impl Vfs {
         }
         let name = m.name.clone();
         let r = m.fs.first_aid();
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         match &r {
             Ok(s) => println!("first aid: {name}: {s}"),
             Err(e) => println!("first aid: {name}: {e}"),
@@ -3238,7 +3338,7 @@ impl Vfs {
         if let Some(m) = self.mounts.borrow_mut().last_mut() {
             m.made = true;
         }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(format!("{VOLUMES}/{name}"))
     }
 
@@ -3361,7 +3461,7 @@ impl Vfs {
             m.fstype = fstype;
             m.root()
         };
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(root)
     }
 
@@ -3374,7 +3474,7 @@ impl Vfs {
             return Err(Error::NotDirectory);
         }
         self.binds.borrow_mut().push((point, source));
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(())
     }
 
@@ -3423,7 +3523,7 @@ impl Vfs {
         let at = binds.iter().rposition(|b| b.0 == point).ok_or(Error::NotFound)?;
         binds.remove(at);
         drop(binds);
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(())
     }
 
@@ -3470,7 +3570,7 @@ impl Vfs {
                 println!("mount: {} ejected; it is safe to remove", m.name);
             }
         }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(m.name)
     }
 
@@ -3489,7 +3589,7 @@ impl Vfs {
         }
         m.read_only = read_only;
         drop(mounts);
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        changed();
         Ok(())
     }
 }
@@ -3525,6 +3625,7 @@ pub fn human(bytes: u64) -> String {
 pub fn init() {
     ramfs::with(|r| {
         if let Ok(id) = r.mkdir_all(VOLUMES, 0, 0) {
+            VOLUMES_ID.store(id, Ordering::Relaxed);
             let _ = r.set_mode(id, 0o755);
         }
     });
@@ -3569,7 +3670,6 @@ pub fn boot_read(path: &str, off: u64, buf: &mut [u8]) -> Result<Result<usize, S
 }
 
 /// The block device the volume this machine started from is on.
-#[cfg(feature = "wyse")]
 pub fn boot_block() -> Option<u32> {
     VFS.take().and_then(|vfs| vfs.boot_block())
 }
@@ -3587,6 +3687,8 @@ pub struct DiskMount {
     pub path: String,
     /// The system keeps files on it, so it cannot be ejected.
     pub held: bool,
+    /// A file on it that a program has open.
+    pub open: Option<String>,
 }
 
 /// Every mounted volume of every disk.
@@ -3604,6 +3706,20 @@ pub fn release_disk(block: u32) -> Result<(), &'static str> {
     }
 }
 
+/// Mount a disk's volumes at the next poll, when the file system is free.
+#[cfg(feature = "wyse")]
+pub fn attach_later(block: u32) {
+    FRESH.lock().push(block);
+}
+
+/// Mount a disk's volumes, on request. Says where they are.
+pub fn attach(block: u32) -> Result<String, String> {
+    match VFS.take() {
+        Some(vfs) => vfs.attach_disk(block),
+        None => Err(String::from("the file system is busy; try again")),
+    }
+}
+
 pub fn poll() {
     let t = timer::now();
     block::poll();
@@ -3613,10 +3729,23 @@ pub fn poll() {
     let t = ppart(1, t);
     {
         let Some(v) = VFS.take() else { return };
+        let mut block_changed = false;
         for e in block::take_events() {
+            block_changed = true;
             match e {
                 block::Event::Added(id) => v.attach(id),
                 block::Event::Removed(id) => v.detach(id, false),
+            }
+        }
+        // A disk that comes or goes without a volume changes the list too.
+        if block_changed {
+            changed();
+        }
+        #[cfg(feature = "wyse")]
+        for id in core::mem::take(&mut *FRESH.lock()) {
+            match v.attach_disk(id) {
+                Ok(at) => println!("mount: the erased disk is mounted at {at}"),
+                Err(e) => println!("mount: the erased disk was not mounted: {e}"),
             }
         }
         v.drop_orphans();
@@ -3767,7 +3896,7 @@ impl Vfs {
             more |= m.fs.background(CHECK_BUDGET_US);
         }
         if CHECKING.swap(more, Ordering::Relaxed) && !more {
-            GENERATION.fetch_add(1, Ordering::AcqRel);
+            changed();
             #[cfg(feature = "qemu-exit")]
             println!("vfs: background checks finished");
         }

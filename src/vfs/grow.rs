@@ -1,4 +1,6 @@
 use alloc::boxed::Box;
+#[cfg(all(feature = "qemu-exit", feature = "wyse"))]
+use alloc::vec::Vec;
 
 use super::{Error, STORE, STORE_MAX, STORE_SPARE, SYSTEM_DIR, human};
 use crate::fs::bfs::{self, Bfs};
@@ -25,7 +27,7 @@ pub(super) fn grow(fat: &mut dyn FileSystem, ino: Ino, dev: &block::Handle, devi
     if want < GROW_MIN || want * 4 < now * 5 || store.commit().is_err() {
         return Ok(Box::new(store));
     }
-    arm(dev);
+    arm(fat, dev);
     let r = extend(fat, ino, dev, device, store, file, want);
     disarm();
     r
@@ -80,19 +82,50 @@ fn extend(fat: &mut dyn FileSystem, ino: Ino, dev: &block::Handle, device: &str,
     }
 }
 
-#[cfg(all(feature = "qemu-exit", not(feature = "virt")))]
-fn arm(dev: &block::Handle) {
+/// The word `storegrow.cut=<n>` asks the card to lose its power after n
+/// writes of the grow, so the power-cut test can prove the journal kept the
+/// store whole. Where the word is read from is the board's: the Pi's test
+/// firmware hands the kernel a command line, and the Wyse has no firmware
+/// command line - its own lives in cmdline.txt on the boot volume, the file
+/// the loader reads at boot.
+#[cfg(all(feature = "qemu-exit", not(feature = "virt"), feature = "wyse"))]
+fn arm(fat: &mut dyn FileSystem, dev: &block::Handle) {
+    let root = fat.root();
+    let line = match fat.lookup(root, "cmdline.txt") {
+        Ok(ino) => {
+            let size = fat.meta(ino).map(|m| m.size).unwrap_or(0).min(4096);
+            let mut buf = alloc::vec![0u8; size as usize];
+            let mut done = 0;
+            while done < buf.len() {
+                match fat.read(ino, done as u64, &mut buf[done..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(got) => done += got,
+                }
+            }
+            buf.truncate(done);
+            buf
+        }
+        Err(_) => Vec::new(),
+    };
+    *block::TRIP.lock() = (dev.info.id, 0, cut(&line));
+}
+
+#[cfg(all(feature = "qemu-exit", not(feature = "virt"), not(feature = "wyse")))]
+fn arm(_fat: &mut dyn FileSystem, dev: &block::Handle) {
     let mut line = [0u8; 256];
     let n = crate::mailbox::command_line(&mut line).unwrap_or(0);
-    let at = line[..n]
-        .split(|&c| c == b' ' || c == b'\n' || c == 0)
-        .find_map(|w| w.strip_prefix(b"storegrow.cut=").and_then(|v| core::str::from_utf8(v).ok()).and_then(|v| v.parse::<u64>().ok()))
-        .unwrap_or(0);
-    *block::TRIP.lock() = (dev.info.id, 0, at);
+    *block::TRIP.lock() = (dev.info.id, 0, cut(&line[..n]));
 }
 
 #[cfg(not(all(feature = "qemu-exit", not(feature = "virt"))))]
-fn arm(_dev: &block::Handle) {}
+fn arm(_fat: &mut dyn FileSystem, _dev: &block::Handle) {}
+
+#[cfg(all(feature = "qemu-exit", not(feature = "virt")))]
+fn cut(line: &[u8]) -> u64 {
+    line.split(|&c| c == b' ' || c == b'\n' || c == b'\r' || c == 0)
+        .find_map(|w| w.strip_prefix(b"storegrow.cut=").and_then(|v| core::str::from_utf8(v).ok()).and_then(|v| v.parse::<u64>().ok()))
+        .unwrap_or(0)
+}
 
 #[cfg(feature = "qemu-exit")]
 fn disarm() {

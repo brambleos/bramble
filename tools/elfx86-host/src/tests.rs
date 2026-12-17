@@ -326,3 +326,91 @@ fn an_entry_point_has_to_be_in_code_but_only_the_intel_build_asks_nothing_more()
     far[24..32].copy_from_slice(&(out + 1).to_le_bytes());
     assert!(app::open(&Program::whole(far), 0).is_err(), "an entry past the image is refused unaligned and aligned alike");
 }
+
+// ---------------------------------------------------------------------------
+// A packed BRAMBLE app names the machine its instructions are for with the
+// manifest's `arch` key; a key-less manifest was packed before the key
+// existed and means aarch64. The refusal lives in app::build, which is the
+// one place every path that starts a program comes through: the shell's load
+// and run, a package's program, a login item and the desktop launch. The ELF
+// refusal above is the same rule for plain ELF files, which name their
+// machine in the header instead.
+
+/// The machine the host manifest key spells: `arch = x86_64` or `arch = aarch64`.
+fn packed_arch_key() -> &'static str {
+    if cfg!(feature = "wyse") { "x86_64" } else { "aarch64" }
+}
+
+/// The machine the other view's key spells.
+fn packed_other_arch_key() -> &'static str {
+    if cfg!(feature = "wyse") { "aarch64" } else { "x86_64" }
+}
+
+/// A minimal packed app in memory: one read-only execute segment, no
+/// relocations, no program headers of its own, and the manifest given. The
+/// point is the shape the loader accepts, so the arch check is all that varies.
+fn packed_app(manifest: &str) -> Vec<u8> {
+    let manifest = manifest.as_bytes();
+    let seg_data_at = 96 + 32; // after the one segment-table row
+    let manifest_at = seg_data_at + 8; // after the segment's eight bytes of code
+    let body_len = manifest_at + manifest.len();
+    let mut file = vec![0u8; body_len + 64]; // the hash follows the body
+    file[..8].copy_from_slice(b"BRAMBLE\0");
+    file[8..10].copy_from_slice(&1u16.to_le_bytes()); // format version
+    file[12..16].copy_from_slice(&96u32.to_le_bytes()); // header size
+    let size = file.len() as u64;
+    file[16..24].copy_from_slice(&size.to_le_bytes()); // size
+    file[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // entry, in the code segment
+    file[32..40].copy_from_slice(&0x2000u64.to_le_bytes()); // image size, two pages
+    file[40..44].copy_from_slice(&0x1_0000u32.to_le_bytes()); // stack, 64 KiB
+    file[44..48].copy_from_slice(&(manifest_at as u32).to_le_bytes());
+    file[48..52].copy_from_slice(&(manifest.len() as u32).to_le_bytes());
+    file[52..56].copy_from_slice(&96u32.to_le_bytes()); // segment table
+    file[56..60].copy_from_slice(&1u32.to_le_bytes()); // one segment
+    file[60..64].copy_from_slice(&(manifest_at as u32).to_le_bytes()); // empty relocation table
+    file[64..68].copy_from_slice(&0u32.to_le_bytes());
+    file[68..72].copy_from_slice(&1u32.to_le_bytes()); // one program header
+    file[72..80].copy_from_slice(&0u64.to_le_bytes()); // its address, outside every segment
+    file[seg_data_at..seg_data_at + 8].copy_from_slice(b"\x94\x00\x00\x51\xc0\x03\x5f\xd6"); // ret
+    // The one segment row: file offset, size, flags, load address, size.
+    file[96..104].copy_from_slice(&(seg_data_at as u64).to_le_bytes());
+    file[104..108].copy_from_slice(&8u32.to_le_bytes());
+    file[108..112].copy_from_slice(&5u32.to_le_bytes()); // read + execute
+    file[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    file[120..128].copy_from_slice(&0x1000u64.to_le_bytes());
+    file[manifest_at..body_len].copy_from_slice(manifest);
+    let sum = crate::sha512::digest(&file[..body_len]);
+    file[body_len..].copy_from_slice(&sum);
+    file
+}
+
+#[test]
+fn a_packed_app_of_this_builds_architecture_is_accepted() {
+    // The key naming this build's machine, and no key at all when this build
+    // is the one a key-less package was packed for: both load.
+    let own = format!("name = packed\nversion = 1.0\narch = {}\n", packed_arch_key());
+    let prog = Program::whole(packed_app(&own));
+    let app = app::open(&prog, 0).unwrap_or_else(|why| panic!("a packed app of this architecture was refused: {why}"));
+    assert!(app.segments.iter().any(|s| s.flags & app::EXECUTE != 0 && s.at <= app.entry && app.entry < s.at + s.size));
+    if !cfg!(feature = "wyse") {
+        let bare = "name = packed\nversion = 1.0\n";
+        assert!(app::open(&Program::whole(packed_app(bare)), 0).is_ok(), "a key-less manifest means aarch64, which this build loads");
+    }
+}
+
+#[test]
+fn a_packed_app_of_the_other_architecture_is_refused_by_name() {
+    let other = format!("name = packed\nversion = 1.0\narch = {}\n", packed_other_arch_key());
+    let why = app::open(&Program::whole(packed_app(&other)), 0).err().expect("a packed app of the other architecture was accepted");
+    assert!(why.starts_with("cannot run this program: "), "{why}");
+    assert!(why.contains(packed_other_arch_key()), "{why} does not name the machine the app is packed for");
+    assert!(why.contains(abi::NAMES), "{why} does not say what this kernel loads");
+    // A key-less manifest is the other machine's on this build: refused the
+    // same way, because gdb.app and strace.app of an old build carry no key.
+    if cfg!(feature = "wyse") {
+        let bare = "name = packed\nversion = 1.0\n";
+        let why = app::open(&Program::whole(packed_app(bare)), 0).err().expect("a key-less packed app was accepted on Intel, where it means an aarch64 package");
+        assert!(why.starts_with("cannot run this program: "), "{why}");
+        assert!(why.contains("aarch64"), "{why} does not say what the app is packed for");
+    }
+}

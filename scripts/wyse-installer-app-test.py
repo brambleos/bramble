@@ -82,7 +82,7 @@ ROOT = ("root", "root")
 PLAIN = ("smith", "smith.password.1")
 PROMPT = re.compile(r"(?m)^\r?\S+[#$] ")   # root's prompt ends with # and every other account's with $
 RUNS = [
-    "keys", "look","smoke", "app-light", "app-dark", "app-stop", "app-failed", "password", "emmc", "saved", "interrupted"]
+    "mouse", "keys", "look","smoke", "app-light", "app-dark", "app-stop", "app-failed", "password", "emmc", "saved", "interrupted"]
 
 OPENED = re.compile(r"desktop: (.+?) opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)")
 PANE = re.compile(r"installer: pane (\w+) screen (\w+)(.*)")
@@ -277,8 +277,14 @@ class Guest:
         self.now()
         self.send_line("desktop present")
         self.wait(PROMPT, "the console to give the screen back", 90)
-        self.wait("windowserver: the desktop has the screen", "the window server to take the screen", 60, whole=True)
+        self.desktop_up()
         self.pump(3.0)
+
+    def desktop_up(self):
+        """Wait for the desktop to have the screen: after `desktop present` on the test
+        stick, from the boot picture on for an installed disk, which starts quietly."""
+        if "the window server takes the screen from the logo" not in self.all():
+            self.wait("windowserver: the desktop has the screen", "the window server to take the screen", 60, whole=True)
 
     def desktop_login(self, who=ROOT, tries=3, picks=0):
         """Answer the desktop's own login window with the keyboard. True if it took it.
@@ -339,6 +345,8 @@ class Guest:
         self.pump(0.6)
 
     gone = 0
+    # The screen's scale, which the pointer's speed goes by.
+    scale = 1.0
 
     def key(self, name, wait=0.15):
         self.monitor(f"sendkey {name}", wait)
@@ -379,19 +387,31 @@ class Guest:
 
     def click(self, x, y, wait=0.8):
         """A real click at a screen position, in a system that has only relative motion."""
-        dx, dy = x - self.mouse[0], y - self.mouse[1]
-        # A PS/2 report carries 127 at most, so a long move is a few reports. QEMU
-        # splits them for us, but the guest only sees what it is told, so the move is
-        # stepped here and the position we believe is the position we asked for.
-        while dx or dy:
-            sx = max(min(dx, 127), -127) or 1 if dx else 0
-            sy = max(min(dy, 127), -127) or 1 if dy else 0
-            self.monitor(f"mouse_move {sx} {sy}", 0.05)
-            dx -= sx
-            dy -= sy
-        self.mouse = (x, y)
+        self.aim(x, y)
         self.monitor("mouse_button 1", 0.06)
         self.monitor("mouse_button 0", wait)
+
+    def aim(self, x, y):
+        """Move the pointer to a screen position, with the kernel's own acceleration counted.
+
+        A move of n points travels n * (0.8 + 0.09 n), at most 3 n (src/cursor.rs), so
+        the steps go along one axis at a time and are added up the way the kernel does.
+        The pointer starts in the corner, where the monitor has put it.
+        """
+        def far(n):
+            return n * min(0.8 + 0.09 * abs(n), 3.0) * self.scale
+
+        at = [float(self.mouse[0]), float(self.mouse[1])]
+        for axis, want in enumerate((x, y)):
+            for _ in range(80):
+                left = want - at[axis]
+                if abs(left) < 0.9 * self.scale:
+                    break
+                n = min(range(1, 41), key=lambda k: abs(abs(left) - far(k)))
+                n = n if left > 0 else -n
+                self.monitor(f"mouse_move {n if axis == 0 else 0} {n if axis else 0}", 0.05)
+                at[axis] += far(n)
+        self.mouse = tuple(at)
 
     def shot(self, name, note=""):
         ppm = os.path.join(self.shots, name + ".ppm")
@@ -554,7 +574,7 @@ class Installer:
         g.now()
         g.send_line("desktop present")
         g.wait(PROMPT, "the desktop to take the screen", 90)
-        g.wait("windowserver: the desktop has the screen", "the window server to take the screen", 60, whole=True)
+        g.desktop_up()
         # A console session is not a desktop session: the desktop keeps its own
         # login window, and the account has to be taken there, with keys to the
         # guest and not to the serial line. Without that the window server says
@@ -610,7 +630,7 @@ class Installer:
         g.wait("installer: frame ", "the app to report its own content", 60, whole=True)
         frame = g.lines("installer: frame ")[-1]
         self.w, self.h = (int(v) for v in re.search(r"frame (\d+) x (\d+)", frame).groups())
-        self.scale = float(re.search(r"at scale ([\d.]+)", frame).group(1))
+        self.scale = g.scale = float(re.search(r"at scale ([\d.]+)", frame).group(1))
         place = None
         for m in OPENED.finditer(g.all()):
             if m.group(1).strip() == TITLE:
@@ -796,13 +816,11 @@ class Installer:
         return int(round(points * self.scale))
 
     def at(self, x, y):
-        """A point the app reported in its own points, in screen pixels.
+        """A point the app reported, as a place on the screen.
 
-        The app draws its own title band inside its own frame, so the frame the desktop
-        reported is the whole window and there is no title bar to go past; the only
-        scaling is the one the app reports.
+        The app reports pixels of its own content, and the desktop's title bar is above it.
         """
-        return (self.x + self.px(x), self.y + self.px(y))
+        return (self.x + x, self.y + self.title + y)
 
     def shot(self, name, pane=None, ink=True):
         # A pane fades in over a quarter of a second, and the dump has to wait for
@@ -1048,6 +1066,56 @@ def run_smoke(stick, work, a):
         q = it.key_press(p, "Continue", "licence")
         check(q.step == "licence", f"Return on the default button moved to the terms pane: {q.line[:60]}")
         it.shot("smoke-licence", q)
+    finally:
+        g.close()
+
+
+def run_mouse(stick, work, a):
+    """The panes before the erase sheet, with the mouse and nothing else.
+
+    Every other run goes by keys, which is how a window that took no click at all
+    once passed all of them.
+    """
+    disk = fresh(work, "target-mouse", a.size)
+    g = boot(work, "mouse", a, disk)
+    it = Installer(g, "mouse")
+    try:
+        it.login()
+        target = pick(g, "sata0", a.disk)
+        p = it.start(False)
+        frames = len(g.lines("installer: frame "))
+        p = it.press(p, "Continue", "licence", timeout=20)
+        check(True, "one click on Continue went to the terms")
+        # Another window in front: the click that brings the installer back counts as well.
+        g.now()
+        g.send_line("calculator.app")
+        g.wait("desktop: Calculator opened window", "the calculator to take the front", 60)
+        g.pump(2.0)
+        m = [m for m in OPENED.finditer(g.all()) if m.group(1).strip() == "Calculator"][-1]
+        cx, cy, cw, ch = (int(m.group(i)) for i in range(2, 6))
+        bx, by = it.at(*p.buttons["agree"])
+        hidden = cx - 4 <= bx <= cx + cw + 4 and cy - 4 <= by <= cy + ch + 4
+        check(not hidden, f"the calculator at {cx} {cy} {cw}x{ch} leaves Agree at {bx} {by} free")
+        p = it.press(p, "Agree", sheet="agree", timeout=20)
+        check(True, "the click that brought the window to the front pressed Agree as well")
+        p = it.press(p, "Agree", "disk", timeout=60)
+        p = it.disk_pane()
+        it.shot("mouse-disk-list", p)
+        for d in p.disks:
+            it.g.click(*it.at(*p.disks[d]))
+            g.pump(0.6)
+            check(it.disk_pane().chosen == d, f"a click chose disk {d}")
+        # The same place twice, as fast as a hand does it.
+        g.aim(*it.at(*p.disks[target]))
+        for _ in range(2):
+            g.monitor("mouse_button 1", 0.05)
+            g.monitor("mouse_button 0", 0.05)
+        g.pump(1.5)
+        check(len(g.lines("installer: frame ")) == frames, "a double click in the window left it its size")
+        p = it.press(it.disk_pane(), "Continue", sheet="erase", timeout=60)
+        it.shot("mouse-erase-sheet", p)
+        p = it.press(p, "Cancel", "disk", timeout=20)
+        check(p.sheet == "none", "Cancel on the erase sheet went back to the list, with nothing written")
     finally:
         g.close()
 

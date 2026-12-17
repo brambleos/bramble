@@ -468,7 +468,8 @@ pub fn attach_screen_at(fb: Framebuffer, row: usize) {
 /// progress marks: a line on the 16550 costs about 3.5 ms at 115200 baud,
 /// one on the screen well under a millisecond, and the marks only matter to
 /// someone looking at a machine that stopped. Heap-free, so it works before
-/// the allocator has any memory. A no-op while no screen is attached.
+/// the allocator has any memory. While the boot picture holds the screen the
+/// line waits in the log, which a start that stops puts on the screen.
 #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
 pub fn screen_note(args: fmt::Arguments) {
     struct Note<'a>(&'a mut Screen);
@@ -478,9 +479,20 @@ pub fn screen_note(args: fmt::Arguments) {
             Ok(())
         }
     }
-    if let Some(mut s) = SCREEN.try_lock()
-        && s.active
+    struct Later<'a>(&'a mut Log);
+    impl Write for Later<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.push(s);
+            Ok(())
+        }
+    }
+    let Some(mut s) = SCREEN.try_lock() else { return };
+    if s.held
+        && let Some(mut log) = LOG.try_lock()
     {
+        let _ = Later(&mut log).write_fmt(format_args!("{args}\n"));
+    }
+    if s.active {
         s.noting = true;
         {
             let mut note = Note(&mut s);
@@ -511,6 +523,14 @@ pub fn screen_size() -> Option<(usize, usize)> {
     }
     let screen = SCREEN.lock();
     (screen.active || screen.held).then_some((screen.cols, screen.rows))
+}
+
+/// The framebuffer the screen draws into, or the empty one before any screen
+/// is attached.  Read-only; `igd` uses it to compare the firmware's picture
+/// memory against the plane the display engine scans.
+#[cfg(feature = "wyse")]
+pub fn framebuffer() -> Framebuffer {
+    SCREEN.lock().fb
 }
 
 pub const TERMINALS: usize = 32;
@@ -855,11 +875,15 @@ struct Capture;
 
 impl Write for Capture {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut out = CAPTURE.lock();
-        if out.len() + s.len() <= CAPTURE_MAX {
-            out.extend_from_slice(s.as_bytes());
-        }
+        keep_capture(s.as_bytes());
         Ok(())
+    }
+}
+
+fn keep_capture(data: &[u8]) {
+    let mut out = CAPTURE.lock();
+    if out.len() + data.len() <= CAPTURE_MAX {
+        out.extend_from_slice(data);
     }
 }
 
@@ -867,19 +891,23 @@ struct TermWriter(usize);
 
 impl Write for TermWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut outs = TERM_OUT.lock();
-        let out = &mut outs[self.0];
-        if out.len() + s.len() <= TERM_OUT_MAX {
-            out.extend_from_slice(s.as_bytes());
-        }
-        #[cfg(feature = "qemu")]
-        for b in s.bytes().filter(|_| self.0 < DESKTOP_TERMINALS) {
-            if b == b'\n' {
-                uart::putc(b'\r');
-            }
-            uart::putc(b);
-        }
+        put_terminal(self.0, s.as_bytes());
         Ok(())
+    }
+}
+
+fn put_terminal(slot: usize, data: &[u8]) {
+    let mut outs = TERM_OUT.lock();
+    let out = &mut outs[slot];
+    if out.len() + data.len() <= TERM_OUT_MAX {
+        out.extend_from_slice(data);
+    }
+    #[cfg(feature = "qemu")]
+    for &b in data.iter().filter(|_| slot < DESKTOP_TERMINALS) {
+        if b == b'\n' {
+            uart::putc(b'\r');
+        }
+        uart::putc(b);
     }
 }
 
@@ -1073,6 +1101,17 @@ pub fn print(args: fmt::Arguments) {
         n => {
             let _ = TermWriter((n - 2) % TERMINALS).write_fmt(args);
         }
+    }
+}
+
+/// What a command wrote, unchanged: a file sent down a pipe or over SSH must
+/// arrive as it was. Only the screen and the logs, which show nothing but
+/// text, get it as text.
+pub fn print_bytes(data: &[u8]) {
+    match SINK.load(Ordering::Relaxed) {
+        SINK_CAPTURE => keep_capture(data),
+        SINK_SCREEN | SINK_LOG | SINK_DMESG => print(format_args!("{}", alloc::string::String::from_utf8_lossy(data))),
+        n => put_terminal((n - 2) % TERMINALS, data),
     }
 }
 

@@ -142,8 +142,13 @@ impl Dsp {
         self.space().1 * self.frame() + self.carry.len()
     }
 
+    /// Frames played since the buffer was set up.
+    fn played_here(&self) -> u64 {
+        self.written.saturating_sub(self.space().1 as u64)
+    }
+
     fn played(&self) -> u64 {
-        self.played_before + self.written.saturating_sub(self.space().1 as u64)
+        self.played_before + self.played_here()
     }
 
     fn accept(&mut self, data: &[u8]) {
@@ -440,13 +445,15 @@ pub fn ioctl(task: &mut Task, s: &mut Sound, request: u64, arg: u64) -> i64 {
         }
         GETOPTR => {
             let frame = d.frame() as u64;
+            // The total goes on over a change of format; the place in the buffer
+            // and the blocks start again with the new buffer.
             let bytes = d.played() * frame;
-            let fragment = d.geometry.fragment as u64;
-            let blocks = bytes / fragment;
+            let here = d.played_here() * frame;
+            let blocks = here / d.geometry.fragment as u64;
             let total = d.geometry.bytes(frame as usize) as u64;
             let since = blocks.saturating_sub(d.blocks_seen);
             d.blocks_seen = blocks;
-            put_words(task, arg, &[bytes as u32, since as u32, (bytes % total.max(1)) as u32])
+            put_words(task, arg, &[bytes as u32, since as u32, (here % total.max(1)) as u32])
         }
         GETODELAY => put(task, arg, d.delay() as u32),
         CURRENT_OPTR => {

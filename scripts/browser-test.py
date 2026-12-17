@@ -328,7 +328,7 @@ def present(g, *paths):
 def launch(g):
     dock = [int(v) for v in re.findall(rb"desktop: dock at ([\d ]+)", g.out)[-1].split()]
     g.click(dock[1], dock[-1], 1.0)
-    g.expect_re(r"launchpad: (\d+) apps, (\d+) installed", "the Launchpad did not open from the dock")
+    g.expect_re(r"launchpad: (\d+) apps installed", "the Launchpad did not open from the dock")
     tiles = {}
     for part in g.last(r"launchpad: tiles ([^\r\n]*)").split("; "):
         n, at = part.rsplit("@", 1)

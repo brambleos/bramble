@@ -1,4 +1,6 @@
 mod chacha;
+
+pub use chacha::wipe;
 mod source;
 #[cfg(not(feature = "wyse"))]
 mod virtio;

@@ -7,7 +7,8 @@
 //!
 //! TX batching: `transmit` queues frames into the ring without touching any
 //! register; `flush` rings the TPPoll doorbell exactly once per batch, so a
-//! burst of N frames costs one MMIO write no matter how big it is.
+//! burst of N frames costs one MMIO write no matter how big it is. The chip
+//! sends what it owns, slot after slot, and stops at the first one it does not.
 //!
 //! RX: every buffer is pre-armed with OWN=1; when the NIC clears OWN the frame
 //! has arrived. `receive` copies the frame out, counts errors, and re-arms the
@@ -20,6 +21,9 @@ use super::Regs;
 
 const DWORDS: usize = 4;
 
+/// The shortest frame Ethernet carries, without the FCS the chip adds.
+const MIN_FRAME: usize = 60;
+
 /// A 16-byte descriptor slot, decoded from its little-endian dwords.
 fn dwords(bytes: &[u8]) -> [u32; DWORDS] {
     let mut w = [0u32; DWORDS];
@@ -30,12 +34,15 @@ fn dwords(bytes: &[u8]) -> [u32; DWORDS] {
     w
 }
 
+/// Hands descriptor `w` to the chip. Word 0 carries OWN and goes last, in one
+/// store: the chip walks on by itself while it is sending and may look at this
+/// slot at any moment, and once OWN is there the address has to be there too.
 fn store(dma: &mut dyn Dma, virt: usize, w: [u32; DWORDS]) {
-    let mut b = [0u8; 16];
-    for i in 0..DWORDS {
-        b[i * 4..i * 4 + 4].copy_from_slice(&w[i].to_le_bytes());
+    for i in 1..DWORDS {
+        dma.write32(virt + i * 4, w[i]);
     }
-    dma.write(virt, &b);
+    dma.fence();
+    dma.write32(virt, w[0]);
 }
 
 /// Read descriptor slot `i` from the ring's DMA memory.
@@ -57,12 +64,8 @@ pub struct TxRing {
     buf: usize,
     buf_phys: u64,
     buf_size: usize,
-    /// Slots posted since the last doorbell, and the slot the last one went into.
-    /// Together they are the batch: `end_batch` stamps EOR on that slot, which is
-    /// what tells the chip to emit everything posted and to raise one TX_OK for
-    /// the whole run rather than one per frame.
+    /// Slots posted since the last doorbell.
     batch: usize,
-    last: usize,
 }
 
 impl TxRing {
@@ -86,7 +89,6 @@ impl TxRing {
             buf_phys: bphys as u64,
             buf_size,
             batch: 0,
-            last: 0,
         })
     }
 
@@ -107,7 +109,9 @@ impl TxRing {
 
     /// Queue one frame. Copies it into the next buffer, arms the descriptor
     /// with OWN=1 (and EOR on the last slot) and returns true. Returns false
-    /// for a frame longer than the buffer or a full ring.
+    /// for a frame longer than the buffer or a full ring. A frame below the
+    /// smallest Ethernet allows is filled up with zeros, so that no revision
+    /// has to be trusted to do it and nothing old in the buffer goes out.
     pub fn transmit(&mut self, dma: &mut dyn Dma, frame: &[u8]) -> bool {
         if self.free == 0 || frame.len() > self.buf_size {
             return false;
@@ -123,51 +127,39 @@ impl TxRing {
         // every real ring did not, and what it did when it did not work was hand
         // the chip descriptors whose addresses and lengths were payload bytes.
         dma.write(self.buf_virt(slot), frame);
+        if frame.len() < MIN_FRAME {
+            dma.write(self.buf_virt(slot) + frame.len(), &[0; MIN_FRAME][frame.len()..]);
+        }
         store(
             dma,
             self.desc_virt(slot),
-            desc::tx_desc(frame.len() as u16, slot == self.count - 1, self.buf_phys(slot)),
+            desc::tx_desc(frame.len().max(MIN_FRAME) as u16, slot == self.count - 1, self.buf_phys(slot)),
         );
-        dma.fence();
         self.next = (slot + 1) & (self.count - 1);
         self.free -= 1;
         self.batch += 1;
-        self.last = slot;
         true
     }
 
-    /// Close the batch: set EOR on the last descriptor posted, so the chip knows
-    /// this is where the frames it has been handed stop, and say whether anything
-    /// is worth a doorbell.
-    ///
-    /// EOR belongs here and not on every descriptor. `desc::tx_desc` deliberately
-    /// posts without it: a descriptor with EOR set is an instruction to emit what
-    /// it holds and stop looking, so stamping it on each frame turns a batch back
-    /// into one doorbell-less transmit per packet and one TX_OK interrupt apiece,
-    /// which is the thing the batch exists to avoid. It belongs on the *last
-    /// descriptor of the batch* - and it has to be on it at all, because a
-    /// descriptor posted without EOR and without a later batch reaching that slot
-    /// leaves the frame sitting in the chip with no reason to ever go out. Earlier
-    /// versions of this file set the flag when the slot index happened to be the
-    /// last of the ring, which is a wrap, not a batch boundary: 1023 frames in
-    /// every 1024 went out only when the ring came around and collected them.
-    pub fn end_batch(&mut self, dma: &mut dyn Dma) -> usize {
-        let n = self.batch;
-        if n == 0 {
-            return 0;
-        }
-        self.batch = 0;
-        let mut w = load(dma, self.desc, self.last);
-        w[0] |= desc::EOR;
-        store(dma, self.desc_virt(self.last), w);
-        dma.fence();
-        n
+    /// Close the batch: how many frames were posted since the last one, and so
+    /// whether there is anything to ring the doorbell for. Nothing is written to
+    /// the ring here. EOR is not a batch mark: it sends the chip's pointer back to
+    /// slot 0, and a driver that set it on each batch had the chip waiting there
+    /// while every later frame was posted further on (the 5070, 17 December: the
+    /// first frame went out and then none).
+    pub fn end_batch(&mut self) -> usize {
+        core::mem::take(&mut self.batch)
     }
 
     /// The TPPoll doorbell: one write per batch, not per frame (8169 1.21
     /// section 6.6). The caller decides the batch boundary.
     pub fn flush(&self, regs: &mut dyn Regs) {
-        regs.write32(r::TP_POLL, 0);
+        regs.write8(r::TP_POLL, r::TP_POLL_NPQ);
+    }
+
+    /// Frames handed to the chip and not yet given back.
+    pub fn outstanding(&self) -> usize {
+        self.count - self.free
     }
 
     /// Slots posted and not yet doorbelled.

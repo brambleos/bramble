@@ -1,5 +1,7 @@
 #[path = "../../../../src/net/tcp.rs"]
 pub mod tcp;
+#[path = "../../../../src/net/udp.rs"]
+pub mod udp;
 #[path = "../../../../src/net/wire.rs"]
 pub mod wire;
 
@@ -29,4 +31,16 @@ pub enum Error {
     TimedOut,
     Closed,
     Busy,
+}
+
+#[derive(Clone)]
+pub struct Packet {
+    pub from: Ip6,
+    pub port: u16,
+    pub scope: u32,
+    pub hops: u8,
+    pub data: Vec<u8>,
+    pub to: Ip6,
+    pub link: u32,
+    pub tos: u8,
 }

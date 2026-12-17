@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::shelf::Shelf;
 use super::ui::Key;
-use super::{Kind, M, art, prefs, veil};
+use super::{M, art, prefs, veil};
 use crate::app;
 use crate::gfx::font::{self, Face};
 use crate::gfx::{Rect, Surface, rgba};
@@ -27,7 +27,6 @@ const DIM: u8 = 70;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Launch {
-    Builtin(Kind),
     App { path: String, window: bool },
 }
 
@@ -168,7 +167,8 @@ pub struct Launchpad {
     show: Show,
     spans: Vec<(i32, i32)>,
     serial: u64,
-    stocked: Option<(usize, usize)>,
+    /// How many apps the shelf left out, once it has been stocked.
+    stocked: Option<usize>,
     spec: String,
     size: (i32, i32),
     pub whole: bool,
@@ -344,7 +344,7 @@ impl Launchpad {
             .map(|s| s.cards.iter().map(|c| Item { name: c.name.clone(), lower: c.name.to_lowercase(), launch: c.launch.clone(), icon: c.icon.clone(), mini: c.mini.clone(), group: c.group.clone(), own: c.own }).collect())
             .unwrap_or_default();
         self.serial = shelf.map_or(0, |s| s.serial);
-        self.stocked = shelf.map(|s| (s.builtin, s.hidden));
+        self.stocked = shelf.map(|s| s.hidden);
         self.spec = prefs::get().launchpad;
         self.entries = self.layout(&self.spec);
         for i in 0..self.entries.len() {
@@ -355,10 +355,10 @@ impl Launchpad {
     }
 
     fn log_open(&self, m: &M) {
-        let Some((builtin, hidden)) = self.stocked else { return };
+        let Some(hidden) = self.stocked else { return };
         let icons = self.items.iter().filter(|i| i.own).count();
         let folders = self.entries.iter().filter(|e| matches!(e, Entry::Folder(_))).count();
-        crate::println!("launchpad: {} apps, {} installed, {icons} with their own icons, {folders} folders, {hidden} hidden", self.items.len(), self.items.len() - builtin);
+        crate::println!("launchpad: {} apps installed, {icons} with their own icons, {folders} folders, {hidden} hidden", self.items.len());
         self.log_tiles(m);
     }
 

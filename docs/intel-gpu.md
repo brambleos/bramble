@@ -576,9 +576,15 @@ matter more to Bramble than a millisecond. Measure in Phase 4.
 Phase 0 — *prove the docs against the silicon* (1-2 days on the machine).
 The probe itself is already written: `src/igd/probe.rs`, host-tested in
 `tools/x86gpu-host` (tests 12-14 replay a synthetic 1080p snapshot through
-it). On the 5070 it is one console command — `igd probe` — which maps BAR0,
-calls `probe::probe(&mut bus, &mut serial)` and prints ~170 lines of
-`name offset value decoded`, read-only, covering DFSM, SFUSE_STRAP, CDCLK,
+it). On the 5070 it is one console command, `igd probe` (root only), which
+maps BAR0, writes no register and prints ~170 lines of `name offset value
+decoded`, then a summary of at most 20 lines and the writes the first flip
+would make (`igd plan` prints only those). The same text is saved as
+`bramble/igd-probe.log` on the stick. The summary compares the plane's
+address with the kernel's picture: the plane holds a graphics address, which
+is the picture's address minus the base of BAR2 (GMADR), and the first and
+last four GGTT entries of the picture are printed beside it. The dump covers
+DFSM, SFUSE_STRAP, CDCLK,
 DE PLL + enable, DBUF state, DC_STATE_EN, stolen-memory mirrors, all three
 TRANS_CONF/PIPECONF, every TRANS_* timing, TRANS_DDI_FUNC_CTL (the Kaby
 60400h/6F400h aliases as applied to Broxton — the big unknown), DDI_BUF_CTL

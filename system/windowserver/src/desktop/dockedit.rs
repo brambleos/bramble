@@ -19,7 +19,6 @@ pub(super) const OWN: i32 = -77_777;
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Carried {
     App { path: String, title: String },
-    Builtin(Kind),
     Paths(Vec<String>),
     Slot(usize),
 }
@@ -254,9 +253,9 @@ impl Desktop {
 
     pub(super) fn kept_extras(&self, v: &mut Vec<Slot>) {
         let hidden = |n: &str| self.prefs.dock_hidden.iter().any(|h| same(h, n));
-        let disks = kind_name(Kind::Disks);
-        if self.prefs.dock_keep.iter().any(|k| same(k, disks)) && !hidden(disks) {
-            v.push(Slot::Kind(Kind::Disks));
+        // Kept from when Disk Utility was a part of the desktop.
+        if self.prefs.dock_keep.iter().any(|k| same(k, "Disk Utility")) && !hidden("Disk Utility") {
+            v.extend(app_slot("/System/Applications/diskutil.app"));
         }
         for path in self.prefs.dock_items.iter().filter(|p| p.ends_with(".app")) {
             if v.iter().any(|s| matches!(s, Slot::App { path: q, .. } if q == path)) {
@@ -429,7 +428,7 @@ impl Desktop {
         let doc_gap = || cs.iter().filter(|(i, _)| *i >= div).find(|&&(_, cx)| cx >= x).map_or(bin, |&(i, _)| i);
         let live = |i: usize, part: i32| self.dock_slots.get(i).is_some_and(|r| (x - (r.x + r.w / 2)).abs() <= part);
         match c {
-            Carried::App { .. } | Carried::Builtin(_) => Offer::Gap(app_gap()),
+            Carried::App { .. } => Offer::Gap(app_gap()),
             Carried::Slot(i) if *i < div => Offer::Gap(app_gap()),
             Carried::Slot(i) if *i < bin => Offer::Gap(doc_gap()),
             Carried::Slot(_) => Offer::Nothing,
@@ -506,7 +505,6 @@ impl Desktop {
             None => {
                 let (title, launch) = self.pad.as_ref()?.drag_launch()?;
                 Some(match launch {
-                    Launch::Builtin(k) => Carried::Builtin(k),
                     Launch::App { path, .. } => Carried::App { path, title },
                 })
             }
@@ -727,7 +725,7 @@ impl Desktop {
     }
 
     pub(super) fn dock_take_launch(&mut self, x: i32, y: i32) -> bool {
-        let Some(c) = self.dock_carried().filter(|c| matches!(c, Carried::App { .. } | Carried::Builtin(_))) else { return false };
+        let Some(c) = self.dock_carried().filter(|c| matches!(c, Carried::App { .. })) else { return false };
         let Offer::Gap(g) = self.offer_for(&c, x, y) else { return false };
         let from = self.ghost.as_ref().map(|g| g.rect).unwrap_or_else(|| Rect::new(x - self.dock_size / 2, y - self.dock_size / 2, self.dock_size, self.dock_size));
         let m = self.m;
@@ -737,7 +735,6 @@ impl Desktop {
         self.pad_damage();
         self.clear_ghost();
         let slot = match c {
-            Carried::Builtin(k) => Slot::Kind(k),
             Carried::App { path, title } => Slot::App { path, title },
             _ => return false,
         };

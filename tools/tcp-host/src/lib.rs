@@ -14,4 +14,6 @@ pub mod timer {
 pub mod net;
 
 #[cfg(test)]
+mod ports;
+#[cfg(test)]
 mod tests;

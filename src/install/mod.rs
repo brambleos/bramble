@@ -64,8 +64,13 @@ use crate::sync::SpinLock;
 use crate::{clock, println, random, sha512, timer, vfs};
 
 pub mod layout;
+pub mod cmd;
+pub mod verdict;
 
 use layout::{Content, Job, Volume, What, CHUNK_SECTORS, FIRST_FILE};
+// The verdict's own types, re-exported so the rest of the module - and anything
+// that names `crate::install::Refusal` - is untouched by the move.
+pub use verdict::{DiskFacts, Refusal, erase_refusal, token_matches};
 
 /// One copied chunk, and one request on the target: a megabyte.
 pub const CHUNK: u64 = CHUNK_SECTORS * layout::SECTOR as u64;
@@ -167,41 +172,26 @@ impl DiskKind {
     }
 }
 
-/// Why a disk cannot be installed to. Every one is checked again at the moment
-/// of writing, from the disk as it is then, and not from what the caller saw.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Refusal {
-    BootVolume,
-    Removable,
-    /// The system itself keeps files on it, at this path.
-    Mounted(String),
-    Swap,
-    ReadOnly,
-    NoQueue,
-    BlockSize(usize),
-    TooSmall(u64),
-    /// The payload is bigger than any volume this machine could write.
-    NoRoom,
-    Gone,
-    NoSource(String),
-    /// The volume the system files are on was held by another reader. Asking
-    /// again is the whole remedy, so this is never a latched answer.
-    Busy,
-}
-
+/// The `Refusal` type and its verdict now live in [`verdict`], one pure
+/// function of the disk's facts; only the user-facing words stay here.
 impl Refusal {
     pub fn text(&self) -> String {
         match self {
             Refusal::BootVolume => String::from("this is the volume the computer started from"),
             Refusal::Removable => String::from("it is removable"),
             Refusal::Mounted(path) => format!("the system is using it, on {path}"),
+            Refusal::OpenFile(path) => format!("{path} is open in a program; close it and try again"),
             Refusal::Swap => String::from("the system is using it for swap; swapctl turns that off"),
             Refusal::ReadOnly => String::from("it is write-protected"),
             Refusal::NoQueue => String::from("its driver cannot queue a request, so an install would have to wait for it"),
             Refusal::BlockSize(n) => format!("it uses {n}-byte blocks, and an installed volume is written for 512"),
-            Refusal::TooSmall(need) => format!("too small: an install needs at least {}", block::size_text(*need as u128)),
+            Refusal::TooSmall { need, erase } => {
+                let what = if *erase { "an erase" } else { "an install" };
+                format!("too small: {what} needs at least {}", block::size_text(*need as u128))
+            },
             Refusal::Gone => String::from("it was taken away"),
             Refusal::NoRoom => String::from("the system on the startup disk is too big to install anywhere"),
+            Refusal::FatLimit { got } => format!("FAT32 tops out at two terabytes, and this disk holds {got} sectors, so it cannot be erased to FAT32"),
             Refusal::NoSource(what) => format!("the stick has no {what} to copy"),
             Refusal::Busy => String::from("the startup disk is busy; ask again"),
         }
@@ -387,6 +377,10 @@ pub struct Engine {
     began: u64,
     t_done: u64,
     passes: u64,
+    /// An erase writes one empty volume and stops at the flush; an install
+    /// copies the system through a copy and a commit stage before it. The two
+    /// differ only in that one stage and the words that close them.
+    erase: bool,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -426,7 +420,7 @@ pub fn boot() {
 fn probe() -> Result<Vec<Content<'static>>, Refusal> {
     let mut out = Vec::new();
     for path in COPIED {
-        match vfs::boot_size(path) {
+        match vfs::boot_size(source(path)) {
             Ok(Some(size)) if size > 0 => out.push(Content { path, size }),
             Ok(Some(_)) => return Err(Refusal::NoSource(format!("{path}, which is empty"))),
             Ok(None) => return Err(Refusal::NoSource(path.to_string())),
@@ -447,11 +441,43 @@ pub fn active() -> bool {
 /// the loader last of all.
 pub const COPIED: [&str; 4] = ["bramble-firmware.cpio", "bramble-packages.cpio", "bramble-wyse.img", "EFI/BOOT/BOOTX64.EFI"];
 
+/// Where a payload file is read from: the set this machine runs. After a system
+/// update that is a slot folder, and the files at the root are an older version.
+/// The new disk always gets them at its root, whichever set they came from.
+fn source(path: &'static str) -> &'static str {
+    match (crate::initrd::BOOT_SLOT.load(Ordering::Relaxed), path) {
+        (1, "bramble-wyse.img") => "bramble-a/bramble-wyse.img",
+        (1, "bramble-firmware.cpio") => "bramble-a/bramble-firmware.cpio",
+        (2, "bramble-wyse.img") => "bramble-b/bramble-wyse.img",
+        (2, "bramble-firmware.cpio") => "bramble-b/bramble-firmware.cpio",
+        _ => path,
+    }
+}
+
 /// The token for one disk: a digest of the facts a swapped disk would change,
 /// salted with the per-boot secret.
 pub fn token(id: u32, model: &str, block_size: usize, blocks: u64) -> String {
     let mut h = sha512::Sha512::new();
     h.update(b"bramble-install-1");
+    h.update(&*NONCE.lock());
+    h.update(&id.to_le_bytes());
+    h.update(model.as_bytes());
+    h.update(&(block_size as u64).to_le_bytes());
+    h.update(&blocks.to_le_bytes());
+    let d = h.finish();
+    let mut out = String::with_capacity(16);
+    for b in &d[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// The erase's confirmation, the same facts digested with a different name, so
+/// an install token is never accepted for an erase and vice versa. It changes
+/// with the disk and the boot nonce, exactly as the install's does.
+pub fn erase_token(id: u32, model: &str, block_size: usize, blocks: u64) -> String {
+    let mut h = sha512::Sha512::new();
+    h.update(b"bramble-erase-1");
     h.update(&*NONCE.lock());
     h.update(&id.to_le_bytes());
     h.update(model.as_bytes());
@@ -544,6 +570,9 @@ pub fn targets() -> Vec<Target> {
             refusal = here.iter().find(|m| m.held).map(|m| Refusal::Mounted(m.path.clone()));
         }
         if refusal.is_none() {
+            refusal = here.iter().find_map(|m| m.open.clone()).map(Refusal::OpenFile);
+        }
+        if refusal.is_none() {
             refusal = missing.clone();
         }
         let partitions = if refusal.is_none() || info.removable { block::open(info.id).map(|d| part::scan(&d)).unwrap_or_default() } else { Vec::new() };
@@ -564,7 +593,7 @@ pub fn targets() -> Vec<Target> {
             if !block::open(info.id).is_some_and(|d| d.queues()) {
                 target.refusal = Some(Refusal::NoQueue);
             } else if info.blocks < need {
-                target.refusal = Some(Refusal::TooSmall(need.saturating_mul(layout::SECTOR as u64)));
+                target.refusal = Some(Refusal::TooSmall { need: need.saturating_mul(layout::SECTOR as u64), erase: false });
             } else {
                 target.token = token(info.id, &info.model, info.block_size, info.blocks);
             }
@@ -687,20 +716,116 @@ pub fn start(id: u32, want: &str, admin: bool) -> Result<String, String> {
     }
 }
 
+/// One disk as an erase sees it. A removable one may be erased, which an install
+/// refuses; the one this machine started from may not.
+pub fn erase_target(id: u32) -> Option<Target> {
+    let info = block::list().into_iter().find(|i| i.id == id)?;
+    let mounts = vfs::disk_mounts();
+    let here: Vec<&vfs::DiskMount> = mounts.iter().filter(|m| m.block == id).collect();
+    let mut refusal = erase_refusal(&DiskFacts {
+        block_size: info.block_size,
+        read_only: info.read_only,
+        boot: vfs::boot_block() == Some(id) || carries_boot_partition(&info),
+        swap: crate::swap::uses_block(id),
+        held: here.iter().find(|m| m.held).map(|m| m.path.clone()),
+        open: here.iter().find_map(|m| m.open.clone()),
+        blocks: info.blocks,
+    });
+    let dev = block::open(id);
+    if refusal.is_none() && !dev.as_ref().is_some_and(|d| d.queues()) {
+        refusal = Some(Refusal::NoQueue);
+    }
+    Some(Target {
+        id,
+        name: info.name.clone(),
+        model: info.model.clone(),
+        kind: DiskKind::of(&info.name),
+        bytes: info.bytes(),
+        block_size: info.block_size,
+        partitions: dev.filter(|_| refusal.is_none()).map(|d| part::scan(&d)).unwrap_or_default(),
+        mounted: here.iter().map(|m| m.path.clone()).collect(),
+        token: if refusal.is_none() { erase_token(id, &info.model, info.block_size, info.blocks) } else { String::new() },
+        refusal,
+        needed: 0,
+    })
+}
+
+/// The only file system an erase writes.
+const ERASE_FORMAT: &str = "fat32";
+const BAD_FORMAT: &str = "only FAT32 can be written by this machine";
+const BAD_NAME: &str = "the name must be one to eleven letters, numbers, dashes or underscores";
+
+/// The erase's confirmation for one disk, in the shape of an install's plan.
+pub fn erase_plan_text(id: u32, format: &str, name: &str) -> String {
+    let Some(t) = erase_target(id) else { return format!("error\tno disk {id} is attached\n") };
+    let mut out = format!("disk\t{}\nname\t{}\nmodel\t{}\nkind\t{}\nsize\t{}\n", t.id, t.name, t.model, t.kind.word(), t.bytes);
+    let label = layout::volume_name(name);
+    let no = match (&t.refusal, &label) {
+        (Some(r), _) => Some(r.text()),
+        _ if format != ERASE_FORMAT => Some(String::from(BAD_FORMAT)),
+        (None, None) => Some(String::from(BAD_NAME)),
+        _ => None,
+    };
+    if let Some(why) = no {
+        out.push_str(&format!("error\t{why}\n"));
+        return out;
+    }
+    out.push_str("erase\tEverything on this disk will be deleted and cannot be recovered.\n");
+    out.push_str(&format!("was\t{}\n", parts_text(&t.partitions)));
+    for path in &t.mounted {
+        out.push_str(&format!("eject\t{path}\n"));
+    }
+    out.push_str(&format!("format\t{ERASE_FORMAT}\nlabel\t{}\ntoken\t{}\n", label.unwrap_or_default(), t.token));
+    out
+}
+
+/// Begin an erase. Every rule is re-checked here, against the disk as it is now
+/// and not against what the caller was told a moment ago, with the erase's own
+/// token. An administrator is needed, as for an install.
+pub fn erase_start(id: u32, want: &str, format: &str, name: &str, admin: bool) -> Result<String, String> {
+    if !admin {
+        return Err(String::from("only an administrator can erase a disk"));
+    }
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return Err(String::from("a job is already running"));
+    }
+    match Engine::erase_new(id, want, format, name) {
+        Ok(engine) => {
+            let label = engine.vol.label.clone();
+            let text = format!(
+                "erasing {} ({}): a fresh FAT32 volume named {} on a {} disk",
+                engine.target.name,
+                engine.target.kind.word(),
+                label,
+                block::size_text(engine.target.bytes as u128)
+            );
+            println!("install: {text}");
+            *LAST.lock() = None;
+            *ENGINE.lock() = Some(engine);
+            Ok(text)
+        }
+        Err(e) => {
+            ACTIVE.store(false, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
 /// Ask for a cancel. Refused once the erase has begun: the half-written states
 /// the write order below leaves behind are ones no user should be asked to read
 /// about, and the erase is what the confirmation was for.
 pub fn cancel() -> Result<String, String> {
     if !ACTIVE.load(Ordering::Relaxed) {
-        return Err(String::from("no install is running"));
+        return Err(String::from("no job is running"));
     }
     let mut lock = ENGINE.lock();
-    let Some(e) = lock.as_mut() else { return Err(String::from("no install is running")) };
+    let Some(e) = lock.as_mut() else { return Err(String::from("no job is running")) };
+    let kind = if e.erase { "erase" } else { "install" };
     if e.erased {
-        return Err(String::from("the disk is being erased, so the install can no longer be stopped"));
+        return Err(String::from("the disk is being erased, so the job can no longer be stopped"));
     }
     e.cancel = true;
-    Ok(String::from("the install is stopping; nothing has been changed on the disk"))
+    Ok(format!("the {kind} is stopping; nothing has been changed on the disk"))
 }
 
 /// The progress to draw.
@@ -748,10 +873,11 @@ pub fn status_text() -> String {
         out.push_str(&format!("err\t{e}\n"));
     }
     // The engine's own counters, for a log or a test that wants to know whether
-    // a run is waiting on the disk or is not being run at all.
+    // a run is waiting on the disk or is not being run at all, and whether the
+    // run is an install or an erase.
     if let Some(e) = ENGINE.lock().as_ref() {
         let now = timer::now();
-        out.push_str(&format!("pass\t{}\nsince\t{}\n", e.passes, timer::ticks_to_us(now.saturating_sub(e.t_done))));
+        out.push_str(&format!("job\t{}\npass\t{}\nsince\t{}\n", if e.erase { "erase" } else { "install" }, e.passes, timer::ticks_to_us(now.saturating_sub(e.t_done))));
     }
     if ACTIVE.load(Ordering::Relaxed) {
         return out;
@@ -775,7 +901,7 @@ impl Engine {
         if let Some(r) = &target.refusal {
             return Err(r.text());
         }
-        if target.token != want {
+        if !token_matches(&target.token, want) {
             return Err(String::from("the disk is not the one this confirmation was issued for"));
         }
         let dev = block::open(id).ok_or_else(|| Refusal::Gone.text())?;
@@ -786,7 +912,7 @@ impl Engine {
         let (ftime, fdate) = layout::dos_time(clock::now());
         let (disk_guid, part_guid) = layout::random_guids();
         let vol = layout::build(dev.info.blocks, &found, disk_guid, part_guid, ftime, fdate)
-            .ok_or_else(|| Refusal::TooSmall(layout::SECTOR as u64 * layout::needed(&found)).text())?;
+            .ok_or_else(|| Refusal::TooSmall { need: layout::SECTOR as u64 * layout::needed(&found), erase: false }.text())?;
         let mut files: Vec<File> = Vec::new();
         for (n, path) in COPIED.iter().enumerate() {
             let base = path.rsplit('/').next().unwrap_or(path);
@@ -838,6 +964,71 @@ impl Engine {
             began: timer::now(),
             t_done: timer::now(),
             passes: 0,
+            erase: false,
+        })
+    }
+
+    /// Build the erase: the same machine as an install, with no payload to copy
+    /// and no commit to make, that stops at the flush instead. Every rule the
+    /// install checks is checked here against the disk as it is now, with the
+    /// erase's own token and the erase's own layout.
+    fn erase_new(id: u32, want: &str, format: &str, name: &str) -> Result<Engine, String> {
+        if format != ERASE_FORMAT {
+            return Err(String::from(BAD_FORMAT));
+        }
+        let label = layout::volume_name(name).ok_or(BAD_NAME)?;
+        let target = erase_target(id).ok_or(format!("no disk {id} is attached"))?;
+        if let Some(r) = &target.refusal {
+            return Err(r.text());
+        }
+        if !token_matches(&target.token, want) {
+            return Err(String::from("the disk is not the one this confirmation was issued for"));
+        }
+        let dev = block::open(id).ok_or_else(|| Refusal::Gone.text())?;
+        if !dev.queues() {
+            return Err(Refusal::NoQueue.text());
+        }
+        let (ftime, fdate) = layout::dos_time(clock::now());
+        let (disk_guid, part_guid) = layout::random_guids();
+        let vol = layout::erase_build(dev.info.blocks, &label, disk_guid, part_guid, ftime, fdate)
+            .ok_or_else(|| Refusal::TooSmall { need: layout::SECTOR as u64 * layout::erase_min_blocks(), erase: true }.text())?;
+        let jobs = |v: &[Job]| v.iter().map(|j| j.sectors).sum::<u64>() * layout::SECTOR as u64;
+        let total = jobs(&vol.erase_jobs(layout::META_SECTORS))
+            + jobs(&vol.table_jobs())
+            + jobs(&vol.volume_jobs())
+            + jobs(&vol.commit_jobs());
+        let queue = VecDeque::from(vol.erase_jobs(layout::META_SECTORS));
+        // Last, when nothing else can refuse: a volume still mounted here would
+        // go on writing its own caches over the fresh volume.
+        vfs::release_disk(id).map_err(|e| format!("{} could not be ejected: {e}", target.name))?;
+        Ok(Engine {
+            dev,
+            target,
+            vol,
+            files: Vec::new(),
+            phase: Phase::Erase,
+            checking: false,
+            queue,
+            copies: VecDeque::new(),
+            staged: Vec::new(),
+            verify: VecDeque::new(),
+            total,
+            written: 0,
+            slots: (0..WINDOW).map(|_| Slot::empty()).collect(),
+            pool: Vec::new(),
+            rate: 0,
+            samples: 0,
+            error: None,
+            cancel: false,
+            erased: false,
+            flush: 0,
+            flush_began: 0,
+            flushed: false,
+            printed: None,
+            began: timer::now(),
+            t_done: timer::now(),
+            passes: 0,
+            erase: true,
         })
     }
 
@@ -1079,7 +1270,7 @@ impl Engine {
         let copy = self.slots[i].copy;
         let at = self.slots[i].at;
         let total = self.slots[i].total;
-        let path = self.files[copy.file].path;
+        let path = source(self.files[copy.file].path);
         // The chunk covers whole sectors, and a file's last chunk ends inside
         // one. Only the bytes the file has are read; the rest of the sector is
         // zeroed here, so what reaches the disk does not depend on what the
@@ -1248,6 +1439,12 @@ impl Engine {
                 Phase::Table => {
                     self.queue = VecDeque::from(self.vol.volume_jobs());
                     Phase::Volume
+                }
+                Phase::Volume if self.erase => {
+                    // An erase has nothing to copy after the volume and nothing
+                    // to commit: the flush is the whole rest of it. This is the
+                    // one stage an erase skips, and the one an install keeps.
+                    Phase::Flush
                 }
                 Phase::Volume => {
                     self.build_copies();
@@ -1423,6 +1620,7 @@ pub fn poll(now: u64) {
     }
     let name = e.target.name.clone();
     let (began, wrote, passes) = (e.began, e.written, e.passes);
+    let (erase, label, disk) = (e.erase, e.vol.label.clone(), e.target.id);
     let from = vfs::boot_label();
     *engine = None;
     ACTIVE.store(false, Ordering::Release);
@@ -1436,17 +1634,23 @@ pub fn poll(now: u64) {
     let end = match err {
         Some(e) if e == *"cancelled" => {
             println!("install: cancelled; {name} was left alone");
-            Err(String::from("the install was cancelled"))
+            Err(String::from(if erase { "the erase was cancelled" } else { "the install was cancelled" }))
         }
         Some(e) => {
             println!("install: failed: {e}");
             Err(format!("{name}: {e}"))
         }
         None if ok => {
-            println!("install: {name} now holds Bramble. Take out the stick and restart to use it.");
-            Ok(String::from("the installation was successful"))
+            if erase {
+                println!("install: {name} now holds a fresh FAT32 volume named {label}");
+                vfs::attach_later(disk);
+                Ok(String::from("the erase was successful"))
+            } else {
+                println!("install: {name} now holds Bramble. Take out the stick and restart to use it.");
+                Ok(String::from("the installation was successful"))
+            }
         }
-        None => Err(String::from("the install stopped")),
+        None => Err(String::from(if erase { "the erase stopped" } else { "the install stopped" })),
     };
     *LAST.lock() = Some(match &end {
         Ok(m) => Ok(m.clone()),
@@ -1466,17 +1670,23 @@ install - put a copy of Bramble from the startup disk onto this machine's own di
                      install onto DISK, where CONFIRM is the confirmation the
                      previous command printed. Nothing is written before it.
 
-  install status     how far the install has got, in tab-separated fields
+  install -e DISK [-n NAME]
+                     what would be erased, and the confirmation to pass back
+  install -e DISK -y CONFIRM [-n NAME]
+                     make DISK one empty FAT32 volume called NAME, or DATA
+
+  install status     how far the job has got, in tab-separated fields
   install cancel     stop, while the disk has not been touched yet
 
-Only an administrator can start an install. The disk the computer started from
+Only an administrator can start an install or an erase. The disk the computer started from
 is never a target, and neither is a removable disk, a write-protected one, one
 the system keeps files or swap on, or one whose driver cannot queue a request.
 Volumes on the chosen disk are ejected before it is erased. The work is done by
 the kernel in the background, a small piece at a time, and an install that fails
 or loses power leaves a disk that does not boot, never a half installed one that
 seems to. The copy is checked against the startup disk before
-the command says it worked.
+the command says it worked. An erase takes a removable disk too, and puts no
+system on it.
 ";
 
 /// One line of the `install` answer for `ctl`, with the verbs the app uses. The
@@ -1501,6 +1711,28 @@ pub fn ctl(me: &crate::accounts::Account, rest: &str) -> String {
                 None => String::from("error\tusage: install run DISK-ID CONFIRM\n"),
             }
         }
+        "eraseplan" => {
+            let id = words.next().and_then(|s| s.parse::<u32>().ok());
+            let format = words.next().unwrap_or("fat32");
+            let name = words.next().unwrap_or("DATA");
+            match id {
+                Some(id) => erase_plan_text(id, format, name),
+                None => String::from("error\tusage: install eraseplan DISK-ID FORMAT NAME\n"),
+            }
+        }
+        "erase" => {
+            let id = words.next().and_then(|s| s.parse::<u32>().ok());
+            let want = words.next().unwrap_or("");
+            let format = words.next().unwrap_or("fat32");
+            let name = words.next().unwrap_or("DATA");
+            match id {
+                Some(id) => match erase_start(id, want, format, name, me.is_admin()) {
+                    Ok(text) => format!("ok\t{text}\n"),
+                    Err(e) => format!("error\t{e}\n"),
+                },
+                None => String::from("error\tusage: install erase DISK-ID CONFIRM FORMAT NAME\n"),
+            }
+        }
         "status" => status_text(),
         "cancel" => match cancel() {
             Ok(text) => format!("ok\t{text}\n"),
@@ -1512,70 +1744,10 @@ pub fn ctl(me: &crate::accounts::Account, rest: &str) -> String {
 
 /// The command line, which is the same rules in a different shape.
 pub fn command(args: &[String], admin: bool) -> (String, i32) {
-    let mut list = false;
-    let mut run = false;
-    let mut yes = false;
-    let mut disk: Option<u32> = None;
-    let mut confirm: Option<String> = None;
-    let mut verb: Option<String> = None;
-    let mut bad = None;
-    for a in args {
-        let w = a.as_str();
-        if let Some(f) = w.strip_prefix("--") {
-            match f {
-                "list" => list = true,
-                "run" => run = true,
-                "yes" => yes = true,
-                "confirm" => confirm = Some(String::new()),
-                "help" => return (HELP.to_string(), 0),
-                _ => bad = Some(format!("install: unknown option --{f}")),
-            }
-            continue;
-        }
-        if w == "-h" || w == "--help" {
-            return (HELP.to_string(), 0);
-        }
-        if w.starts_with('-') && w.len() > 1 {
-            // `-yCONFIRM` and `-rDISK` carry their value glued on, so a script
-            // can pass the plan's token without the word order mattering.
-            if let Some(t) = w.strip_prefix("-y") {
-                yes = true;
-                if !t.is_empty() {
-                    confirm = Some(t.to_string());
-                }
-                continue;
-            }
-            if let Some(d) = w.strip_prefix("-r") {
-                run = true;
-                if let Ok(id) = d.parse::<u32>() {
-                    disk = Some(id);
-                    continue;
-                }
-            }
-            for c in w[1..].chars() {
-                match c {
-                    'l' => list = true,
-                    'r' => run = true,
-                    'y' => yes = true,
-                    _ => bad = Some(format!("install: unknown option -{c}")),
-                }
-            }
-            continue;
-        }
-        if let Ok(id) = w.parse::<u32>() {
-            disk = Some(id);
-        } else if w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit()) && (run || confirm.is_some()) {
-            // The confirmation from `install DISK`. Only a word of its shape,
-            // and only where a run was asked for, so a mistyped disk name is
-            // still reported as one.
-            confirm = Some(w.to_string());
-        } else if matches!(w, "status" | "cancel" | "help") {
-            verb = Some(w.to_string());
-        } else if COPIED.iter().any(|p| p.rsplit('/').next() == Some(w)) {
-            bad = Some(format!("install: {w} is part of the system being copied, not a disk; name a disk by its id, as install -l shows"));
-        } else {
-            bad = Some(format!("install: {w} is not a disk"));
-        }
+    let (cmd, bad) = cmd::parse_cmd(args, &COPIED);
+    let cmd::Cmd { list, run, erase, yes, help, disk, confirm, format, name, verb } = cmd;
+    if help {
+        return (HELP.to_string(), 0);
     }
     if let Some(e) = bad {
         return (format!("{e}\n"), 2);
@@ -1590,6 +1762,25 @@ pub fn command(args: &[String], admin: bool) -> (String, i32) {
             }
         }
         _ => {}
+    }
+    if erase {
+        let Some(id) = disk else {
+            return (String::from("usage: install -e DISK [-n NAME], then the same with -y CONFIRM\n"), 2);
+        };
+        let (format, name) = (format.as_deref().unwrap_or(ERASE_FORMAT), name.as_deref().unwrap_or("DATA"));
+        return match confirm.filter(|c| yes && !c.is_empty()) {
+            Some(claim) => match erase_start(id, &claim, format, name, admin) {
+                Ok(t) => (format!("{t}\n"), 0),
+                Err(e) => (format!("install: {e}\n"), 1),
+            },
+            None => {
+                let mut out = erase_plan_text(id, format, name);
+                if let Some(t) = field_after(&out, "token") {
+                    out.push_str(&format!("install: nothing was written. To erase it: install -e {id} -y {t} -n {name}\n"));
+                }
+                (out, 1)
+            }
+        };
     }
     if run {
         let Some(id) = disk else {

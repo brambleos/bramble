@@ -104,10 +104,16 @@ pub fn sys_missing(path: &str) -> bool {
 }
 
 pub fn read(o: &mut Open, max: usize) -> Vec<u8> {
-    let n = max.min(o.data.len().saturating_sub(o.offset));
-    let out = o.data[o.offset..o.offset + n].to_vec();
-    o.offset += n;
+    let out = read_at(o, o.offset, max).to_vec();
+    o.offset += out.len();
     out
+}
+
+/// What stands from `at` on, at most `max` bytes. A program may move past the end with lseek(2):
+/// there is nothing there.
+pub fn read_at(o: &Open, at: usize, max: usize) -> &[u8] {
+    let rest = o.data.get(at..).unwrap_or(&[]);
+    &rest[..max.min(rest.len())]
 }
 
 pub fn signal(from: &str, uid: u32, pid: i64, sig: i64) -> i64 {

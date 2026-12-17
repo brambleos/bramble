@@ -64,14 +64,18 @@ const READ_MAX: u64 = 1 << 20;
 pub struct File {
     pub id: usize,
     pub append: bool,
+    /// Opened for reading: false only for O_WRONLY.
+    pub readable: bool,
     pub writable: bool,
     pub sync: bool,
+    /// Kept for F_GETFL only: a file never makes anybody wait.
+    pub nonblock: bool,
     pub pos: Arc<Pos>,
 }
 
 impl File {
     pub fn new(id: usize, append: bool, writable: bool) -> File {
-        File { id, append, writable, sync: false, pos: Arc::new(Pos { at: AtomicU64::new(0), pages: SpinLock::new(Weak::new()) }) }
+        File { id, append, readable: true, writable, sync: false, nonblock: false, pos: Arc::new(Pos { at: AtomicU64::new(0), pages: SpinLock::new(Weak::new()) }) }
     }
 
     fn relink(&self) {
@@ -243,6 +247,8 @@ pub struct Stirs {
     notes: u64,
     wakes: Wakes,
     pub until: u64,
+    /// Lives as long as the wait does, for who counts the waiters (semctl(2)).
+    pub mark: Option<alloc::sync::Arc<()>>,
 }
 
 impl Stirs {
@@ -251,7 +257,7 @@ impl Stirs {
     }
 
     pub fn since(seen: u64) -> Self {
-        Self { keys: Vec::new(), seen, net: crate::net::events(), notes: crate::notify::events(), wakes: Wakes::Keyed, until: u64::MAX }
+        Self { keys: Vec::new(), seen, net: crate::net::events(), notes: crate::notify::events(), wakes: Wakes::Keyed, until: u64::MAX, mark: None }
     }
 
     pub fn after(seen: u64) -> Self {
@@ -911,6 +917,9 @@ pub fn drain_notes() {
 }
 
 pub fn quick_file_io(f: &File, write: bool, ptr: u64, len: u64, at: Option<u64>) -> Option<i64> {
+    if !write && !f.readable {
+        return None;
+    }
     if write && len == 0 && f.writable {
         QUICK_FILE[1].fetch_add(1, Ordering::Relaxed);
         return Some(0);
@@ -1120,10 +1129,16 @@ fn quick_write(pipe: &PipeRef, ptr: u64, len: u64) -> Option<i64> {
     Some(n as i64)
 }
 
+pub const RLIMIT_DATA: usize = 2;
+pub const RLIMIT_NPROC: usize = 6;
+pub const RLIMIT_AS: usize = 9;
+
 pub struct Table {
     files: Vec<Option<Slot>>,
     mirror: Mirror,
     pub nofile: [u64; 2],
+    /// The other limits of setrlimit(2), soft and hard, by resource number.
+    pub limits: [[u64; 2]; 16],
     pub tty: Rc<RefCell<super::tty::Tty>>,
     pub group: bool,
     pub retry_until: Option<u64>,
@@ -1153,6 +1168,7 @@ impl Table {
             files,
             mirror: Arc::new(SpinLock::new(Vec::new())),
             nofile: [FD_MAX, FD_HARD],
+            limits: [[u64::MAX; 2]; 16],
             tty: Rc::new(RefCell::new(super::tty::Tty::new())),
             group: false,
             retry_until: None,
@@ -1181,6 +1197,7 @@ impl Table {
             files: self.files.clone(),
             mirror: Arc::new(SpinLock::new(Vec::new())),
             nofile: self.nofile,
+            limits: self.limits,
             tty: self.tty.clone(),
             group: false,
             retry_until: None,
@@ -1214,6 +1231,18 @@ impl Table {
         }
         self.mirror_all();
         self.permissions &= permissions & !(PERM_SYSTEM | crate::app::PERM_SERVER);
+    }
+
+    /// Puts the limits on memory where the memory calls look.
+    pub fn limit(&self, task: &crate::task::Task) {
+        task.set_limits(self.limits[RLIMIT_DATA][0], self.limits[RLIMIT_AS][0]);
+    }
+
+    /// Whether RLIMIT_NPROC lets this user have one more process or thread.
+    /// Root is exempt, as the getrlimit manual page says.
+    pub fn may_fork(&self) -> bool {
+        let most = self.limits[RLIMIT_NPROC][0];
+        self.ruid == 0 || most == u64::MAX || (super::threads::count(&crate::process::of_user(self.ruid)) as u64) < most
     }
 
     pub fn mirror(&self) -> Mirror {
@@ -1433,6 +1462,7 @@ impl Table {
             && e != self.uid
         {
             self.uid = e;
+            crate::process::set_uid(crate::process::current(), e);
             if let Some(a) = crate::accounts::list().into_iter().find(|a| a.uid == e) {
                 self.home = String::from(a.home);
             }
@@ -2065,10 +2095,9 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     } else if flags & O_DIRECTORY != 0 {
         return ENOTDIR;
     }
-    if writable && !node.allows_in(table.uid, table.gid, &table.groups, 2) {
-        return EACCES;
-    }
-    if access == 0 && !node.allows_in(table.uid, table.gid, &table.groups, 4) {
+    // The mode given to open is for the next one: whoever makes a file with it
+    // may read and write through this descriptor all the same.
+    if !created && ((writable && !node.allows_in(table.uid, table.gid, &table.groups, 2)) || (access != 1 && !node.allows_in(table.uid, table.gid, &table.groups, 4))) {
         return EACCES;
     }
     let id = if writable && !dir {
@@ -2089,6 +2118,8 @@ pub fn open(table: &mut Table, dirfd: i64, path: &str, flags: u64, mode: u64) ->
     }
     let mut file = File::new(id, flags & O_APPEND != 0, writable);
     file.sync = flags & O_DSYNC != 0;
+    file.nonblock = flags & O_NONBLOCK != 0;
+    file.readable = access != 1;
     if writable && !dir {
         vfs::with(|fs| fs.ready_writes(id));
         file.relink();
@@ -2314,7 +2345,7 @@ pub fn put_output(desc: &Rc<RefCell<Desc>>, data: &[u8]) -> Option<usize> {
         Desc::Device(_) => Some(data.len()),
         Desc::Terminal => {
             let _session = crate::console::session_output();
-            crate::print!("{}", String::from_utf8_lossy(data));
+            crate::console::print_bytes(data);
             Some(data.len())
         }
         Desc::Socket(sk) => super::sock::put_stdio(sk, data),
@@ -2378,6 +2409,9 @@ pub fn read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, fd: u64, ptr: u64
         Desc::File(_) | Desc::Socket(_) | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => {}
     }
     let Some(file) = table.get(fd) else { return EBADF };
+    if !file.readable {
+        return EBADF;
+    }
     if len == 0 {
         return 0;
     }
@@ -2541,7 +2575,19 @@ pub fn pread(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, offset
     {
         return super::shm::read(task, m, ptr, len, Some(offset));
     }
-    let Some(file) = table.get(fd) else { return EBADF };
+    if let Some(desc) = table.desc(fd)
+        && let Desc::Proc(o) = &*desc.borrow()
+    {
+        if o.dir.is_some() {
+            return EISDIR;
+        }
+        let data = super::procfs::read_at(o, offset as usize, len.min(READ_MAX) as usize);
+        return if task.write(ptr, data) { data.len() as i64 } else { EFAULT };
+    }
+    let Some(file) = table.get(fd) else { return if table.is_open(fd) { syscall::ESPIPE } else { EBADF } };
+    if !file.readable {
+        return EBADF;
+    }
     let len = len.min(READ_MAX);
     let mut data = Vec::new();
     if data.try_reserve(len as usize).is_err() {
@@ -2567,7 +2613,7 @@ pub fn pwrite(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, offse
     {
         return super::shm::write(task, m, ptr, len, Some(offset));
     }
-    let Some(file) = table.get(fd) else { return EBADF };
+    let Some(file) = table.get(fd) else { return if table.is_open(fd) { syscall::ESPIPE } else { EBADF } };
     if !file.writable {
         return EBADF;
     }
@@ -2726,11 +2772,10 @@ fn stat_bytes(node: &vfs::Attrs, ino: u64) -> [u8; 128] {
     out[48..56].copy_from_slice(&node.size.to_le_bytes());
     out[56..60].copy_from_slice(&4096u32.to_le_bytes());
     out[64..72].copy_from_slice(&node.size.div_ceil(512).to_le_bytes());
-    let seconds = node.mtime as i64;
-    let nanos = 0i64;
-    for at in [72, 88, 104] {
-        out[at..at + 8].copy_from_slice(&seconds.to_le_bytes());
-        out[at + 8..at + 16].copy_from_slice(&nanos.to_le_bytes());
+    let seconds = |when: u64| (when as i64).to_le_bytes();
+    for (at, when) in [(72, node.atime), (88, node.mtime), (104, node.ctime)] {
+        out[at..at + 8].copy_from_slice(&seconds(when));
+        out[at + 8..at + 16].copy_from_slice(&0i64.to_le_bytes());
     }
     out
 }
@@ -2922,7 +2967,7 @@ pub fn copy_range(task: &mut Task, table: &mut Table, fd_in: u64, off_in: u64, f
     let (Some(src), Some(dst)) = (table.get(fd_in), table.get(fd_out)) else {
         return if table.get(fd_out).is_some_and(|d| !d.writable || d.append) { EBADF } else { EINVAL };
     };
-    if !dst.writable || dst.append {
+    if !src.readable || !dst.writable || dst.append {
         return EBADF;
     }
     let (Ok(a), Ok(b)) = (table.node(src.id), table.node(dst.id)) else { return ENOENT };
@@ -3020,6 +3065,9 @@ pub fn rename(table: &Table, olddir: i64, old: &str, newdir: i64, new: &str, fla
     }
     if let Err(e) = table.check(&to, true) {
         return code(e);
+    }
+    if super::shm::is_shm(&normalize(&from)) || super::shm::is_shm(&normalize(&to)) {
+        return super::shm::rename(table, &normalize(&from), &normalize(&to));
     }
     let (id, real_from) = match table.resolve_link(olddir, old) {
         Ok(v) => v,
@@ -3138,8 +3186,13 @@ pub fn link(table: &Table, olddir: i64, old: &str, newdir: i64, new: &str, flags
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return EINVAL;
     }
-    if let Err(e) = table.check(&full_path(table, newdir, new), true) {
+    let to = full_path(table, newdir, new);
+    if let Err(e) = table.check(&to, true) {
         return code(e);
+    }
+    let from = normalize(&full_path(table, olddir, old));
+    if super::shm::is_shm(&from) || super::shm::is_shm(&normalize(&to)) {
+        return super::shm::link(&from, &normalize(&to));
     }
     let found = if flags & AT_SYMLINK_FOLLOW != 0 { table.resolve(olddir, old) } else { table.resolve_link(olddir, old) };
     let (id, real_from) = match found {
@@ -3275,10 +3328,11 @@ fn set_owner(table: &Table, id: usize, uid: u64, gid: u64) -> i64 {
     }
 }
 
-/// utimensat(2): put a modification time back the way an archive said it was. A null timespec means
-/// "now", and UTIME_OMIT in one half means leave that half alone. Access times are not kept here at
-/// all, so an access-time-only call succeeds having done nothing, which is the same white lie the
-/// shell's own `touch` tells.
+/// utimensat(2): put the access and modification times back the way an
+/// archive said they were. A null timespec means "now", and UTIME_OMIT in a
+/// half means leave that time alone. The RAM file system keeps both times;
+/// reads do not move the access time (see ramfs::Node), so an access time
+/// only moves when this call or a create says so.
 pub fn utimensat(table: &Table, task: &mut Task, dirfd: i64, path: Option<&str>, times: u64, flags: u64) -> i64 {
     let id = match path {
         // futimens(3) reaches the kernel as utimensat(fd, NULL, times, 0): the descriptor is in
@@ -3290,9 +3344,11 @@ pub fn utimensat(table: &Table, task: &mut Task, dirfd: i64, path: Option<&str>,
             if table.pty(dirfd as u64).is_some() {
                 return 0;
             }
+            // utimensat(2): no path is a bad address only for the working directory.
             match table.get(dirfd as u64) {
+                _ if dirfd == AT_FDCWD => return EFAULT,
                 Some(file) if dirfd >= 0 => file.id,
-                _ => return EFAULT,
+                _ => return EBADF,
             }
         }
         Some(path) => {
@@ -3305,28 +3361,44 @@ pub fn utimensat(table: &Table, task: &mut Task, dirfd: i64, path: Option<&str>,
             }
         }
     };
-    let (sec, nsec) = if times == 0 {
-        (0, UTIME_NOW)
+    let (asec, ansec, msec, mnsec) = if times == 0 {
+        (0, UTIME_NOW, 0, UTIME_NOW)
     } else {
         let Some(raw) = task.read(times, 32) else { return EFAULT };
         let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
-        (word(2), word(3))
+        (word(0), word(1), word(2), word(3))
     };
-    if nsec == UTIME_OMIT {
+    // Each half is UTIME_OMIT (leave that time alone), UTIME_NOW, or a moment of its own. Times
+    // are kept from 1970 on, so an archive's older one becomes that.
+    let pick = |sec: u64, nsec: u64| -> Result<Option<u64>, i64> {
+        if nsec == UTIME_OMIT {
+            Ok(None)
+        } else if nsec == UTIME_NOW {
+            Ok(Some(crate::clock::now()))
+        } else if nsec >= 1_000_000_000 {
+            Err(EINVAL)
+        } else {
+            Ok(Some((sec as i64).max(0) as u64))
+        }
+    };
+    let (atime, mtime) = match (pick(asec, ansec), pick(msec, mnsec)) {
+        (Ok(a), Ok(m)) => (a, m),
+        _ => return EINVAL,
+    };
+    if atime.is_none() && mtime.is_none() {
         return 0;
     }
-    let when = if nsec == UTIME_NOW { crate::clock::now() } else { sec };
-    set_mtime(table, id, when)
+    set_times(table, id, atime, mtime)
 }
 
-/// fchmod()-shaped ownership check around vfs::set_mtime, so a user cannot rewrite the clock on a
-/// file that is not theirs.
-fn set_mtime(table: &Table, id: usize, when: u64) -> i64 {
+/// fchmod()-shaped ownership check around vfs::set_times, so a user cannot rewrite the clock on a
+/// file that is not theirs. `None` leaves that time alone, the UTIME_OMIT of utimensat(2).
+fn set_times(table: &Table, id: usize, atime: Option<u64>, mtime: Option<u64>) -> i64 {
     let Ok(node) = table.node(id) else { return ENOENT };
     if table.uid != 0 && table.uid != node.uid {
         return EPERM;
     }
-    match vfs::with(|fs| fs.set_mtime(id, when)).unwrap_or(Err(Error::NotFound)) {
+    match vfs::with(|fs| fs.set_times(id, atime, mtime)).unwrap_or(Err(Error::NotFound)) {
         Ok(()) => 0,
         Err(e) => code(e),
     }
@@ -3337,7 +3409,7 @@ fn set_mtime(table: &Table, id: usize, when: u64) -> i64 {
 /// RAM quota or the card driver. The magic number is tmpfs, which is what the root really is, and
 /// the one thing a caller can be relied on to look at is whether the magic means a network filesystem
 /// - libarchive uses it that way to decide whether to trust what it is about to read.
-fn statfs_bytes(total: u64, free: u64) -> [u8; 120] {
+fn statfs_bytes((total, free): (u64, u64), (nodes, spare): (u64, u64)) -> [u8; 120] {
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     const BLOCK: u64 = 4096;
     let mut out = [0u8; 120];
@@ -3347,6 +3419,8 @@ fn statfs_bytes(total: u64, free: u64) -> [u8; 120] {
         (16, total / BLOCK),
         (24, free / BLOCK),
         (32, free / BLOCK),
+        (40, nodes),
+        (48, spare),
         (64, 255),
     ] {
         out[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -3376,8 +3450,8 @@ pub fn statfs_fd(table: &Table, task: &mut Task, fd: u64, ptr: u64) -> i64 {
 }
 
 fn write_statfs(_table: &Table, task: &mut Task, id: usize, ptr: u64) -> i64 {
-    let (total, free) = vfs::with(|fs| fs.space(id)).unwrap_or((0, 0));
-    if task.write(ptr, &statfs_bytes(total, free)) {
+    let (space, nodes) = vfs::with(|fs| (fs.space(id), fs.nodes(id))).unwrap_or_default();
+    if task.write(ptr, &statfs_bytes(space, nodes)) {
         0
     } else {
         EFAULT
@@ -3390,7 +3464,11 @@ fn target(table: &Table, dirfd: i64, path: &str, flags: u64) -> Result<usize, i6
         return Ok(file.id);
     }
     let full = full_path(table, dirfd, path);
-    table.check(&full, true).map_err(code)?;
+    if let Err(e) = table.check(&full, true) {
+        // A path through something that is not a folder says so first.
+        let over = normalize(&full).rsplit_once('/').map(|(up, _)| table.resolve(AT_FDCWD, up).and_then(|(id, _)| table.node(id)));
+        return Err(if matches!(over, Some(Ok(n)) if !n.is_dir()) { ENOTDIR } else { code(e) });
+    }
     let found = if flags & AT_SYMLINK_NOFOLLOW != 0 { table.resolve_link(dirfd, path) } else { table.resolve(dirfd, path) };
     let (id, real) = found.map_err(code)?;
     table.check(&real, true).map_err(code)?;
@@ -3837,6 +3915,22 @@ pub fn drop_locks(owner: u64, file: Option<usize>) {
     if changed {
         wake();
     }
+}
+
+/// close(2). The last descriptor of a connection with SO_LINGER and a time waits until the peer
+/// has taken what was sent; when the time is up the connection goes on closing by itself.
+pub fn close_wait(table: &mut Table, fd: u64, retry: &mut Option<u64>) -> i64 {
+    if let Some(desc) = table.desc(fd)
+        && Rc::strong_count(&desc) == 2
+        && let Desc::Socket(s) = &*desc.borrow()
+        && let Some(secs) = s.lingers()
+    {
+        let until = *retry.get_or_insert_with(|| crate::timer::deadline_us(secs * 1_000_000));
+        if !s.hang_up() && crate::timer::now() < until {
+            return BLOCK;
+        }
+    }
+    close(table, fd)
 }
 
 pub fn close(table: &mut Table, fd: u64) -> i64 {

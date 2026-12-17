@@ -70,6 +70,7 @@ impl Sha512 {
     }
 }
 
+#[allow(dead_code)] // the UEFI loader hashes by stream, not by one shot
 pub fn digest(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(data);

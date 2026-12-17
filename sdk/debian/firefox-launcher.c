@@ -42,6 +42,8 @@ static const char *prefs[] = {
     "gfx.webrender.software", "true",
     "layers.acceleration.disabled", "true",
     "media.hardware-video-decoding.enabled", "false",
+    // With it a Web Audio page never gets its stream; the content sandbox is off as well.
+    "media.cubeb.sandbox", "false",
     "browser.cache.disk.enable", "false",
     "browser.cache.memory.enable", "true",
     "browser.cache.memory.capacity", "65536",

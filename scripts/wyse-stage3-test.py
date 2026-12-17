@@ -340,11 +340,79 @@ CASES = [
     # x87 control word across futex sleeps, signals and core moves, and checks that
     # a new thread inherits the creator's control words.
     Case("cfpu", "cfpu.app", 150, "fpu state: all ok"),
+    # cslic looks at the hand-over between slices from the receiving thread's
+    # side: 200 signals to a worker that only makes system calls, with the
+    # percentiles printed and every handler accounted for. A signal that is
+    # delayed by seconds shows as a missing handler or as a row that times out,
+    # which is what a kernel that loses the hand-over does here. The cases where
+    # the thread is stopped, traced, moved or killed while a successor is posted
+    # for its core cannot be asked from inside the process they test, and belong
+    # in a row of their own with a server and a driver, as cattach's rows are.
+    Case("cslic", "cslic.app lat 1 2 0 200", 90, "lat sent 200, handlers 200, missing 0"),
+    # The hand-over bench, as a row that asks only that it runs and answers: what
+    # the round trip costs is a number for the log, not a verdict a machine can
+    # hold a kernel to on a shared host.
+    Case("slicebench", "slicebench.app ping 4 500 200", 120, "slicebench: ping"),
+    Case("slicebench", "slicebench.app spin 4 400", 120, "slicebench: spin"),
     Case("cflags", "cflags.app", 150, "flags: all ok",
          note="every flag a program can set, held over timer ticks on four cores; a "
               "floating-point comparison that is interrupted before its branch; and copies "
               "from the end into memory that is touched for the first time, where the kernel "
               "answers a page fault while the direction flag is set"),
+    Case("cabi", "cabi.app", 120, "abi: all ok",
+         note="the numbers and structures a program and the kernel agree on, asked for with "
+              "the bare system calls: vectors of IOV_MAX pieces, the smallest signal stack, the "
+              "old calls only this processor has (getpgrp, time, utime, select, alarm), what a "
+              "descriptor opened one way refuses, the state /proc shows for a process that "
+              "waits, and the notes of a core file"),
+    # A tracer in one process group and its tracee in another, which is what `strace -p` and
+    # `gdb -p` from a second shell are: threads, single steps, forks, and the refusals.
+    # A command that has ended does not take along what it started: not a child in its own
+    # session, and not a daemon that has yet to call setsid.
+    Case("cleave", "cleave.app --orphan /tmp/lo; cleave.app --nohup /tmp/ln; cleave.app --double /tmp/ld; cleave.app --check /tmp/lo /tmp/ln /tmp/ld", 60, "leave checks: 0 failed"),
+    Case("cacross", "cacross.app", 180, "across checks: 0 failed"),
+    Case("cacross", "cacross.app --serve /tmp/ax; cacross.app --trace /tmp/ax", 180, "across checks: 0 failed"),
+    Case("cjail", "cacross.app --serve /tmp/jx; cjail.app --jail /tmp/jx1", 120, "across checks: 0 failed"),
+    # What a peek costs inside one group, and across two.
+    Case("cattach", "cattach.app --timed-self /tmp/tm0.txt; cattach.app --timed /tmp/tm0.txt", 120, "cross group"),
+    Case("cattach", "cattach.app --suite", 300, "attach checks: 0 failed"),
+    Case("cattach", "cattach.app --seize", 120, "attach checks: 0 failed"),
+    Case("cattach", "cattach.app --death", 120, "when the tracer dies the tracee runs on"),
+    Case("cattach", "cattach.app --exitkill", 120, "attach checks: 0 failed"),
+    Case("cattach", "cattach.app --exitkill2; cattach.app --alive $(cat /tmp/cattach-xk.txt.pid); rm -f /tmp/cattach-xk.txt*", 120, "died with the tracer"),
+    Case("cattach", "cattach.app --killed", 120, "the parent is told the tracee died"),
+    # Two commands, two groups: root may, an ordinary user may not take a root process,
+    # and an ordinary user may take his own. `setreuid` is not one of this kernel's x86
+    # numbers, so the id change is `sudo -u`, as elsewhere in this gate.
+    Case("cattach",
+         "cattach.app --serve /tmp/ta.txt; ls -l /tmp/ta.txt.pid; sleep 3; ls -l /tmp/ta.txt.pid; cat /tmp/ta.txt; cattach.app --attach $(cat /tmp/ta.txt.pid) --file /tmp/ta.txt --expect-ok",
+         120, "attach checks: 0 failed"),
+    Case("cattach",
+         "printf 'testpass1\\ntestpass1\\n' | adduser tester; cattach.app --serve /tmp/tb.txt; sudo -u tester cattach.app --attach $(cat /tmp/tb.txt.pid) --file /tmp/tb.txt --expect-deny",
+         150, "an ordinary user is refused a root process"),
+    Case("cattach",
+         "printf 'testpass1\\ntestpass1\\n' | adduser tester; sudo -u tester cattach.app --serve /tmp/tc.txt; sudo -u tester cattach.app --attach $(cat /tmp/tc.txt.pid) --file /tmp/tc.txt --expect-ok",
+         150, "attach checks: 0 failed"),
+    # The real debuggers, run by the shell (an app may not exec another app): a backtrace
+    # and a detach from gdb, and a transcript from strace, against a target in a group of
+    # its own that has to be found working afterwards.
+    # What a refused caller may not do. A seize with PTRACE_O_EXITKILL that was said no
+    # to must not be a promise the kernel keeps later, and a stranger throwing requests
+    # at a tracee must not disturb the tracer that holds it: the guard traces as root and
+    # reports what it saw, and the stranger (uid 1000) sends a thousand requests.
+    Case("cattach",
+         "cattach.app --serve /tmp/px.txt; printf 'testpass1\\ntestpass1\\n' | adduser tester; sudo -u tester cattach.app --poison $(cat /tmp/px.txt.pid); cattach.app --alive $(cat /tmp/px.txt.pid) /tmp/px.txt",
+         150, "the target kept working after its tracer went"),
+    Case("cattach",
+         "cattach.app --serve /tmp/te.txt; cattach.app --guard /tmp/te.txt /tmp/te.guard; printf 'testpass1\\ntestpass1\\n' | adduser tester; sudo -u tester cattach.app --steal $(cat /tmp/te.txt.pid) /tmp/te.txt; sleep 16; cat /tmp/te.guard",
+         240, "guard: 0 wrong peeks, 0 heartbeats lost"),
+    Case("cattach", "cattach.app --serve /tmp/tw.txt; cattach.app --peek-signal $(cat /tmp/tw.txt.pid) /tmp/tw.txt", 180, "a peek interrupted by a signal does not lend its answer to the next"),
+    Case("strace", "cattach.app --serve-sleepy /tmp/st1.txt; strace.app -p $(cat /tmp/st1.txt.pid) -tt -o /tmp/st1.tr; tail -8 /tmp/st1.tr", 180, "nanosleep"),
+    Case("strace", "cattach.app --serve-brief /tmp/st2.txt; strace.app -p $(cat /tmp/st2.txt.pid) -tt -o /tmp/st2.tr; tail -8 /tmp/st2.tr", 180, "getpid("),
+    Case("gdb", "cattach.app --serve /tmp/gd1.txt; gdb.app -p $(cat /tmp/gd1.txt.pid) -batch -ex bt -ex detach; cattach.app --alive $(cat /tmp/gd1.txt.pid) /tmp/gd1.txt", 240, "the target kept working after its tracer went"),
+    Case("gdb", "cattach.app --serve-brief /tmp/gd2.txt; gdb.app -p $(cat /tmp/gd2.txt.pid) -batch -ex bt -ex detach", 240, "#0"),
+    Case("cattach", "cattach.app --timed-self /tmp/tm9.txt; cattach.app --timed /tmp/tm9.txt", 120, "cross group"),
+    Case("csockopt", "csockopt.app", 60, ", 0 failed"),
     Case("csock", "csock.app 10.0.2.2 {tcp} {udp}", 90, "csock ok", needs_net=True),
     # cnet6 answers with `cnet6 ok` when everything worked; the `cnet6:` prefix belongs to
     # its error lines, so asking for that asked for a failure. It ran clean at 10:36 and was
@@ -531,6 +599,216 @@ CASES = [
               "The claim is that the call answers and reports time for the "
               "process that asked, not a particular number: the child's time is "
               "kept as the kernel's own record has it"),
+    # The four ways a program reaches the loader, and the refusal each must give
+    # when it was packed for the other machine. `wrongarch.app` is a real aarch64
+    # program packed before the `arch` key existed, so its manifest carries no key
+    # and the machine reads it as aarch64; `wrongarch-elf` is the same program as a
+    # bare ELF file; `wrongarch-win.app` is an app with windows (the login-item
+    # shape); `wrongarch.pkg` is a package whose manifest names aarch64. Each row
+    # is the refusal, the exit status, and nothing started: the .app and the ELF are
+    # refused by the loader with one line and status 126, the package at install,
+    # the login item when it is asked for.
+    Case("arch", "/Applications/wrongarch.app", 60,
+         "cannot run this program: it is packed for arm64 (aarch64), and this Bramble runs x86_64 (amd64)",
+         expects=126,
+         note="the .app file: a packed program of the other architecture, started by "
+              "name from the command line. The loader refuses it before any instruction "
+              "is mapped, so the machine does not crash, and the shell answers 126"),
+    Case("arch", "/Applications/wrongarch-elf", 60,
+         "cannot run this ELF program: it is not built for x86_64 (amd64)",
+         expects=126,
+         note="the plain ELF file: the same aarch64 program as a bare ELF, which the "
+              "loader reads by its e_machine header and refuses with the ELF wording, "
+              "status 126, nothing started"),
+    Case("arch", "pkg install /Applications/wrongarch.pkg", 90,
+         "wrongarch is for aarch64 machines; this one is x86_64", expects=1,
+         note="the package: a files package whose manifest names aarch64. pkg refuses it "
+              "at install, before a single file is laid down, and the answer is an error"),
+    Case("arch", "ctl loginitem add /Applications/wrongarch-win.app", 60,
+         "cannot become a login item: it is packed for arm64 (aarch64)", expects=1,
+         note="the login item: an app with windows that this machine cannot start. It is "
+              "refused when it is asked for, so no plist is written that could never run "
+              "at login; the refusal names the machine the app was packed for"),
+    Case("arch", "ctl loginitem add /Applications/clogin.app; ctl loginitem remove "
+                 "/Applications/clogin.app; printf 'items left %s\\n' \"$(ctl loginitems "
+                 "| grep -c '^item')\"",
+         60, ("login items: root opens /Applications/clogin.app at login",
+              "login items: root no longer opens /Applications/clogin.app at login",
+              "items left 0"),
+         note="the refusal's counterpart: clogin.app is the same program packed for this "
+              "machine, so the check lets it in and takes it out again. Without this row "
+              "a check that refused every app would still pass the four above"),
+    # ---- Stage 3 rows for everything that lists disks and volumes (fleet/ai-disk-rows.md) ----
+    # Item 2: every listing command runs while files are held open, one on the boot volume
+    # and one on the store (here the same bramblefs volume, at two places of it) and one on
+    # the stick's FAT volume. `cattach.app --serve PATH` is the shell line that holds: it
+    # double-forks a tracee into its own session, the tracee opens PATH and keeps writing a
+    # heartbeat to it for thirty seconds, and it outlives the serve, so the file stays open
+    # and held while the command after the semicolons runs. The verdicts are the answers
+    # themselves: the stick is in the list, the sizes are the stick's, and the volume the
+    # system uses is called out as the one it started from.
+    Case("rows-df",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat;"
+         " df > /tmp/rows-df.out; a=$(grep -c '^usb0-1' /tmp/rows-df.out); b=$(grep -c '522208.* /Packages$' /tmp/rows-df.out);"
+         " c=$(grep -c '^usb0-1.* /$' /tmp/rows-df.out); [ \"$a\" -eq 2 ] && [ \"$b\" -eq 1 ] && [ \"$c\" -eq 1 ]"
+         " && echo held-listing checks: 0 failed || echo held-listing checks: failed",
+         60, "held-listing checks: 0 failed",
+         note="with files held open: both volumes of the stick are in the listing, on their own points, and the store volume at its own 522208 1K-block size; "
+              "the system volume's size is built into the stick, so the row asserts its presence, not its number"),
+    Case("rows-lsblk",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; lsblk",
+         60, ("usb0-1", "512M", "QEMU QEMU HARDDISK"),
+         note="with files held open: the stick is in the device list at its own size"),
+    Case("rows-lsblk-b",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; lsblk -b",
+         60, "536870912",
+         note="with files held open: the stick's size in bytes"),
+    Case("rows-mount",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; mount",
+         60, ("/dev/usb0-1 on / (bramblefs, local)", "/dev/usb0-1 on /Packages (vfat, local)"),
+         note="with files held open: both of the stick's volumes are mounted, on their own points"),
+    Case("rows-proc-mounts",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; cat /proc/mounts",
+         60, ("usb0-1 / bramblefs rw,label=Bramble 0 0", "usb0-1 /Packages vfat rw,label=BRAMBLE 0 0"),
+         note="with files held open: /proc/mounts names both volumes with their labels"),
+    Case("rows-install-l",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; install -l",
+         90, ("usb0-1", "536.9 MB", "this is the volume the computer started from"),
+         note="with files held open this is the December 17 shape: a held file on a mounted "
+              "volume while install lists the disks. The refusal is the in-use mark: the only "
+              "disk here is the boot volume, and the verdict order asks that before a held file "
+              "could speak, so the sentence is what a held volume says on this stick"),
+    Case("rows-ctl-disks",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; ctl disks",
+         60, ("disk\t1\tusb0-1", "Bramble\t/\tusb0-1", "BRAMBLE\t/Packages\tusb0-1"),
+         note="with files held open: the disk and both of its volumes, with their mount points"),
+    Case("rows-ctl-install-ep",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /Packages/chold-fat; ctl install eraseplan 1 fat32 DATA",
+         60, ("size\t536870912", "this is the volume the computer started from"), expects=1,
+         note="with files held open: the erase plan for the boot disk answers with the disk's own size and the in-use mark, and writes nothing; the plan is what the -e form shows before a confirmation"),
+    Case("rows-install-list",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /Packages/chold-fat; ctl install list",
+         60, ("usb0-1", "this is the volume the computer started from"),
+         note="the word form of the list through the ctl side, with files held open: the stick is in the list, and the boot volume carries the in-use mark; "
+              "the console's install does not take the word - it is a ctl verb"),
+    Case("rows-install-status",
+         "install status",
+         60, ("phase\tready",),
+         note="no install in flight: the status answers with its ready phase and its zero counters, which is the answer a quiet machine gives"),
+    Case("rows-swapctl",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid; touch /chold-boot /root/chold-store /Packages/chold-fat;"
+         " cattach.app --serve /chold-boot; cattach.app --serve /root/chold-store; cattach.app --serve /Packages/chold-fat; swapctl",
+         60, "Device",
+         note="with files held open: the header only, because nothing here is swapped on"),
+    # Item 3: the same questions from an ordinary account. What the kernel may not show is
+    # refused with a sentence; what it may show comes back the same as it does to root, and
+    # no question here crashes. The account is made with the same line the cattach rows use.
+    Case("rows-user-ensure", "printf 'testpass1\\ntestpass1\\n' | adduser tester; sudo -u tester true", 30,
+         "tester",
+         note="the ordinary account the next rows ask as, the same line the cattach rows use; "
+              "a repeated gate finds it already made and adduser says so, and the sudo -u "
+              "tester true at the end is what proves the account answers"),
+    Case("rows-u-df",
+         "sudo -u tester df > /tmp/rows-u-df.out; a=$(grep -c '^usb0-1' /tmp/rows-u-df.out); b=$(grep -c '522208.* /Packages$' /tmp/rows-u-df.out);"
+         " c=$(grep -c '^usb0-1.* /$' /tmp/rows-u-df.out); [ \"$a\" -eq 2 ] && [ \"$b\" -eq 1 ] && [ \"$c\" -eq 1 ]"
+         " && echo u-held-listing checks: 0 failed || echo u-held-listing checks: failed",
+         60, "u-held-listing checks: 0 failed",
+         note="an ordinary account reads the listing: the same two volumes, on their own points, at the store's own size"),
+    Case("rows-u-lsblk", "sudo -u tester lsblk", 30, ("usb0-1", "512M"),
+         note="an ordinary account reads the device list"),
+    Case("rows-u-mount", "sudo -u tester mount", 30,
+         ("/dev/usb0-1 on / (bramblefs, local)", "/dev/usb0-1 on /Packages (vfat, local)"),
+         note="an ordinary account reads the mount table"),
+    Case("rows-u-proc-mounts", "sudo -u tester cat /proc/mounts", 30,
+         ("usb0-1 / bramblefs rw,label=Bramble 0 0", "usb0-1 /Packages vfat rw,label=BRAMBLE 0 0"),
+         note="an ordinary account reads /proc/mounts"),
+    Case("rows-u-install-l", "sudo -u tester install -l", 60,
+         ("usb0-1", "this is the volume the computer started from"),
+         note="an ordinary account lists the disks: the stick is there, and the boot volume is "
+              "refused with the same sentence root gets"),
+    Case("rows-u-ctl-ep",
+         "sudo -u tester ctl install eraseplan 1 fat32 DATA",
+         60, ("this is the volume the computer started from",), expects=1,
+         note="an ordinary account asks for the erase plan of the boot disk: the same refusal sentence root gets, no crash"),
+    Case("rows-u-swapctl", "sudo -u tester swapctl", 30, "Device",
+         note="an ordinary account lists swap: the header only, nothing crashed"),
+    # Item 4: the wrong and the damaged. Every one of these is refused before it can write,
+    # and the group proves it from inside the guest, where the raw disk is not readable: the
+    # guest carries no block device nodes, and the QEMU drive is snapshot=on, so the host's
+    # image cannot be the comparison. The baseline and the after line list the stick's own
+    # volumes from inside and compare: if any of these had written, the FAT listing or the
+    # package checksum would have changed.
+    Case("rows-dmg-baseline",
+         "rm -f /chold-boot /chold-boot.pid /root/chold-store /root/chold-store.pid /Packages/chold-fat /Packages/chold-fat.pid /Packages/chold-fat2 /Packages/chold-fat2.pid;"
+         " md5sum /Packages/wyse-usr.list > /tmp/s3-dmg-before.md5;"
+         " ls -l /Packages > /tmp/s3-dmg-before-ls;"
+         " ls -l / > /tmp/s3-dmg-before-root;"
+         " echo baseline taken",
+         60, "baseline taken",
+         note="the held-file scratch is removed first, so the before and the after list the "
+              "same names; the gate's QEMU drive is snapshot=on and the guest has no block "
+              "device nodes, so the stick's volumes, read from inside, are the comparison"),
+    Case("rows-dmg-nodisk", "install 99", 30, "no disk 99 is attached", expects=0,
+         note="a disk number that is not attached: the list answers with a sentence"),
+    Case("rows-dmg-e-nodisk", "install -e 99", 30, "no disk 99 is attached", expects=1),
+    Case("rows-dmg-bare", "install", 30,
+         ("usb0-1", "this is the volume the computer started from"),
+         note="no number at all: the bare form lists rather than fails"),
+    Case("rows-dmg-nonum", "install -e", 30, "usage: install -e DISK", expects=2),
+    Case("rows-dmg-notdisk", "install abc", 30, "abc is not a disk", expects=2),
+    Case("rows-dmg-long",
+         "install " + "a" * 512,
+         30, "is not a disk", expects=2,
+         note="a word of 512 a's: the shell and the answer carry it whole, and it ends in a "
+              "sentence"),
+    Case("rows-dmg-e-boot", "install -e 1", 30,
+         ("this is the volume the computer started from"), expects=1,
+         note="an erase of the disk Bramble started from: refused with a sentence"),
+    Case("rows-dmg-e-boot-held",
+         "touch /Packages/chold-fat2; cattach.app --serve /Packages/chold-fat2; install -e 1 -y banana",
+         60, "this is the volume the computer started from", expects=1,
+         note="an erase of the boot disk with a file held open on it and a confirmation that "
+              "is wrong: the boot-volume refusal speaks first, and nothing is written"),
+    Case("rows-dmg-r-wrong", "install -r 1 -y banana", 30,
+         "this is the volume the computer started from", expects=1,
+         note="an install onto the boot disk with a wrong confirmation: refused"),
+    Case("rows-dmg-r-noconfirm", "install -r 1", 30,
+         "an install erases the disk, so it needs -y as well as the confirmation", expects=1),
+    Case("rows-dmg-eject-99", "ctl eject 99", 30,
+         "The disk couldn't be ejected", expects=1),
+    Case("rows-dmg-eject-bare", "ctl eject", 30, "That disk is not known.", expects=1),
+    Case("rows-dmg-lsblk-x", "lsblk -x", 30, "invalid option", expects=1),
+    Case("rows-dmg-ep-nodisk",
+         "ctl install eraseplan 99 fat32 DATA",
+         60, ("no disk 99 is attached",), expects=1,
+         note="an erase plan for a disk that is not attached: a sentence, not a write"),
+    Case("rows-dmg-ep-bare",
+         "ctl install eraseplan",
+         60, ("usage: install eraseplan DISK-ID FORMAT NAME",), expects=1,
+         note="an erase plan with no disk at all: the usage sentence"),
+    Case("rows-dmg-df-junk", "df --junkflag", 30, "unrecognized option", expects=1),
+    Case("rows-dmg-after",
+         "rm -f /Packages/chold-fat2 /Packages/chold-fat2.pid;"
+         " md5sum /Packages/wyse-usr.list > /tmp/s3-dmg-after.md5;"
+         " ls -l /Packages > /tmp/s3-dmg-after-ls;"
+         " ls -l / > /tmp/s3-dmg-after-root;"
+         " cmp /tmp/s3-dmg-before.md5 /tmp/s3-dmg-after.md5 &&"
+         " cmp /tmp/s3-dmg-before-ls /tmp/s3-dmg-after-ls &&"
+         " cmp /tmp/s3-dmg-before-root /tmp/s3-dmg-after-root &&"
+         " echo nothing written",
+         60, "nothing written",
+         note="the stick's volumes as the guest reads them, before and after the damaged "
+              "inputs: the package checksum, the FAT listing and the system-volume listing "
+              "are the same, so none of them wrote"),
 ]
 
 # Programs in user/linux/* that this gate does not run, and why. The gate has to say
@@ -910,7 +1188,13 @@ def main():
     image_at = int(image_at_raw, 0) if image_at_raw else IMAGE_AT
     # The programs the stick was made with. One without a case here would be
     # packed, never run, and never missed.
-    untested = set((flag("--packed") or "").split()) - {c.name for c in CASES}
+    packed = set((flag("--packed") or "").split())
+    if "strace" not in packed:
+        # The debuggers come from the port builds, which are not part of this
+        # repository's own tree: see STAGE3_SAVED_APPS. Without them the rows are
+        # dropped here and the packed list above is unchanged, so nothing is missed.
+        CASES[:] = [c for c in CASES if c.name not in ("strace", "gdb")]
+    untested = packed - {c.name for c in CASES}
     if untested:
         sys.exit("wyse-stage3-test: packed but never run: " + ", ".join(sorted(untested)))
     replay = flag("--from-log")

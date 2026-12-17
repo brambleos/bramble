@@ -85,7 +85,6 @@ const A_RT_SIGRETURN: u64 = 139;
 const F_GETFD: u64 = 1;
 const A_FSTAT: u64 = 80;
 const A_GETDENTS64: u64 = 61;
-const A_OPENAT2: u64 = 437;
 // The kernel's newfstatat (79), whose handler writes the 128-byte arm64
 // stat this adapter's post converts; 291 is statx and its handler's
 // argument reading does not match the stat shape.
@@ -103,8 +102,7 @@ const A_UTIMENSAT: u64 = 88;
 
 /// utime/utimes/futimesat, all of them to the kernel's utimensat: a NULL
 /// times pointer is the handler's "now" case; otherwise the 32-byte
-/// timespec pair lands in the scratch and the handler applies the mtime
-/// half. `utimbuf` selects the 16-byte utimbuf shape (utime) over the
+/// timespec pair (access, then modification) lands in the scratch. `utimbuf` selects struct utimbuf (utime: whole seconds) over the
 /// two-timeval shape (utimes, futimesat).
 fn utimensat_pre(dfd: u64, path: u64, buf: u64, utimbuf: bool, mem: &mut impl UserMem, frame: &mut Frame) -> Pre {
     if buf == 0 {
@@ -117,10 +115,7 @@ fn utimensat_pre(dfd: u64, path: u64, buf: u64, utimbuf: bool, mem: &mut impl Us
         if !mem.load(buf, &mut u) {
             return Pre::Done(EFAULT);
         }
-        match abi::utimbuf_to_utimensat(&u) {
-            Some(p) => p,
-            None => return Pre::Done(EINVAL),
-        }
+        abi::utimbuf_to_utimensat(&u)
     } else {
         let mut t = [0u8; 32];
         if !mem.load(buf, &mut t) {
@@ -185,13 +180,14 @@ pub enum Post {
     Stat { buf: u64 },
     /// fcntl F_GETFL: the arm64 flag word through oflags_to_x86.
     Getfl,
-    /// time: the clock_gettime timespec in the scratch becomes the
-    /// 8-byte time_t at `tloc`, or the return value when `tloc` is 0.
+    /// time: the seconds of the clock_gettime timespec in the scratch are the
+    /// return value, and also go to `tloc` when it is not 0.
     Time { tloc: u64, scratch: u64 },
-    /// alarm: the setitimer old itimerval in the scratch is the answer.
+    /// alarm: the old itimerval in the scratch, rounded to whole seconds, is
+    /// the answer.
     Alarm { scratch: u64 },
     /// semctl IPC_STAT: the kernel's 88-byte semid_ds wire blob in the
-    /// scratch becomes the 96-byte x86_64 userspace one at `buf`.
+    /// scratch becomes the 104-byte x86_64 userspace one at `buf`.
     Semctl { buf: u64, cmd: u64, scratch: u64 },
     /// epoll_wait / pwait / pwait2: the 16-byte events in the scratch are
     /// packed to the 12-byte ones at the user array `events`.
@@ -199,11 +195,9 @@ pub enum Post {
     /// getdents: the dirent64 records in the scratch become linux_dirent
     /// records at `buf`, stopping at `count` user bytes.
     Getdents { buf: u64, scratch: u64, count: u64 },
-    /// gettimeofday: the kernel's clock_gettime wrote an arm64 timespec
-    /// (8-byte nsec at +8) into the user buffer; the post rewrites those
-    /// 8 bytes as the 32-bit usec (nsec / 1000) with a zeroed pad — the
-    /// x86_64 struct timeval shape — and zero-fills the 8-byte timezone
-    /// at `tz` when it is non-null.
+    /// gettimeofday: clock_gettime wrote seconds and nanoseconds into the
+    /// user buffer; the post turns the second number into microseconds and
+    /// zero-fills the 8-byte timezone at `tz` when it is not null.
     Gettimeofday { ts: u64, tz: u64 },
     /// dup2(fd, fd): the fcntl(F_GETFD) answer becomes `fd`, or stays
     /// the error (EBADF for a closed descriptor).
@@ -269,7 +263,7 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
         // the scratch. A negative timeout arrives as the plain Arm form
         // (NULL timespec), so it never reaches here.
         Special::Poll(fds, nfds, ms) => {
-            let ms = ms as i64;
+            let ms = ms as i32 as i64; // an int: the upper half of the register is anything
             if ms < 0 {
                 frame.nr = A_PPOLL;
                 frame.a = [fds, nfds, 0, 0, 0, 0];
@@ -291,7 +285,11 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
                 frame.a = [n, in_, out, err, 0, 0];
                 Pre::Run { post: None }
             } else {
-                let Some(ts) = timeval_at(tv, mem) else {
+                let mut t = [0u8; abi::TIMEVAL_SIZE];
+                if !mem.load(tv, &mut t) {
+                    return Pre::Done(EFAULT);
+                }
+                let Some(ts) = abi::timeval_to_timespec(&t) else {
                     return Pre::Done(EINVAL);
                 };
                 if !mem.store(frame.scratch + TS, &ts) {
@@ -314,30 +312,8 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
             frame.a = [fd, buf, 0, 0, 0, 0];
             Pre::Run { post: Some(Post::Stat { buf }) }
         }
-        // (a): open_how is the same 12-byte struct on both arches; only
-        // the four arch-differing O_ bits in its flags word move, and
-        // they are patched in place in the user struct.
-        // (a): the open_how.flags word is patched in place so the native
-        // handler sees arm64 oflags; the answer (an fd or an error) is
-        // identical on both arches, so no post.
-        Special::Openat2(_dfd, how, size) => {
-            if size != 12 {
-                return Pre::Done(EINVAL);
-            }
-            let mut h = [0u8; 12];
-            if !mem.load(how, &mut h) {
-                return Pre::Done(EFAULT);
-            }
-            let flags = u32::from_le_bytes(h[0..4].try_into().unwrap()) as u64;
-            h[0..4].copy_from_slice(&(abi::oflags_to_arm(flags) as u32).to_le_bytes());
-            if !mem.store(how, &h) {
-                return Pre::Done(EFAULT);
-            }
-            frame.nr = A_OPENAT2;
-            Pre::Run { post: None }
-        }
-        // (c): IPC_SET bounces the 96-byte x86_64 semid_ds through the
-        // scratch to the 72-byte arm64 one; IPC_STAT comes back the
+        // (c): IPC_SET bounces the 104-byte x86_64 semid_ds through the
+        // scratch to the 88-byte arm64 one; IPC_STAT comes back the
         // other way in the post; IPC_RMID needs no structure.
         // semctl(semid, semnum, cmd, arg), the x86_64 order musl passes
         // (IPC_64 is 0 there). Until 14 Dec the adapter read semnum as the
@@ -399,17 +375,17 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
         // move.
         Special::EpollWait(epfd, events, max, ms) => {
             frame.nr = A_EPOLL_PWAIT;
-            frame.a = [epfd, frame.scratch + EPOLL, max.min(EPOLL_MAX), ms, 0, 0];
+            frame.a = [epfd, frame.scratch + EPOLL, events_room(max), ms, 0, 0];
             Pre::Run { post: Some(Post::Epoll { events, scratch: frame.scratch }) }
         }
         Special::EpollPwait(epfd, events, max, ms, mask, set) => {
             frame.nr = A_EPOLL_PWAIT;
-            frame.a = [epfd, frame.scratch + EPOLL, max.min(EPOLL_MAX), ms, mask, set];
+            frame.a = [epfd, frame.scratch + EPOLL, events_room(max), ms, mask, set];
             Pre::Run { post: Some(Post::Epoll { events, scratch: frame.scratch }) }
         }
         Special::EpollPwait2(epfd, events, max, ms, mask, set) => {
             frame.nr = A_EPOLL_PWAIT2;
-            frame.a = [epfd, frame.scratch + EPOLL, max.min(EPOLL_MAX), ms, mask, set];
+            frame.a = [epfd, frame.scratch + EPOLL, events_room(max), ms, mask, set];
             Pre::Run { post: Some(Post::Epoll { events, scratch: frame.scratch }) }
         }
         // (b): no arm64 time call; clock_gettime writes a timespec into
@@ -426,7 +402,7 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
         // interval half stays zero.
         Special::Alarm(sec) => {
             let mut it = [0u8; 32];
-            it[16..24].copy_from_slice(&sec.to_le_bytes());
+            it[16..24].copy_from_slice(&(sec as u32 as u64).to_le_bytes());
             if !mem.store(frame.scratch + ALARM, &it) {
                 return Pre::Done(EFAULT);
             }
@@ -437,9 +413,8 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
         // (a): the timevals become utimensat timespecs in the scratch.
         // A NULL buffer is EINVAL on x86_64, answered here.
         // (a): the utimbuf/timevals become the inline two-timespec array
-        // this kernel's utimensat handler reads (32 bytes, mtime in the
-        // second half; the atime half is carried but the handler keeps
-        // no access times). A NULL pointer is the handler's "now".
+        // this kernel's utimensat handler reads (32 bytes: access, then
+        // modification). A NULL pointer is the handler's "now".
         Special::Utime(path, buf) => utimensat_pre(abi::AT_FDCWD, path, buf, true, mem, frame),
         Special::Utimes(path, buf) => utimensat_pre(abi::AT_FDCWD, path, buf, false, mem, frame),
         Special::Futimesat(dfd, path, buf) => utimensat_pre(dfd, path, buf, false, mem, frame),
@@ -457,6 +432,10 @@ fn special(s: Special, frame: &mut Frame, mem: &mut impl UserMem) -> Pre {
         // the nsec -> usec shape. The tz argument is dropped from the call
         // (both kernels ignore it) but its pointer is remembered so the
         // post can zero-fill the x86_64 timezone on success.
+        Special::Gettimeofday { ts: 0, tz } => {
+            // Only the zone is asked for.
+            Pre::Done(if tz == 0 || mem.store(tz, &[0u8; 8]) { 0 } else { EFAULT })
+        }
         Special::Gettimeofday { ts, tz } => {
             frame.nr = A_CLOCK_GETTIME;
             frame.a = [0, ts, 0, 0, 0, 0];
@@ -506,13 +485,10 @@ pub fn post(p: Post, ret: i64, mem: &mut impl UserMem) -> i64 {
                 return EFAULT;
             }
             let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
-            if tloc == 0 {
-                sec
-            } else if mem.store(tloc, &sec.to_le_bytes()) {
-                0
-            } else {
-                EFAULT
+            if tloc != 0 && !mem.store(tloc, &sec.to_le_bytes()) {
+                return EFAULT;
             }
+            sec
         }
         Post::Alarm { scratch } => {
             if ret < 0 {
@@ -520,12 +496,15 @@ pub fn post(p: Post, ret: i64, mem: &mut impl UserMem) -> i64 {
             }
             // The kernel writes the old itimerval at the old pointer
             // (ALARM + 32): interval first, then value; the answer is the
-            // old it_value, sixteen bytes in.
-            let mut old = [0u8; 8];
+            // old it_value, sixteen bytes in, to the nearest second. An alarm
+            // that is still to come never answers 0: that means there was none.
+            let mut old = [0u8; 16];
             if !mem.load(scratch + ALARM + 32 + 16, &mut old) {
                 return EFAULT;
             }
-            u64::from_le_bytes(old) as i64
+            let sec = i64::from_le_bytes(old[..8].try_into().unwrap());
+            let usec = i64::from_le_bytes(old[8..].try_into().unwrap());
+            sec + i64::from(usec >= 500_000 || (sec == 0 && usec > 0))
         }
         Post::Semctl { buf, cmd, scratch } => {
             if ret < 0 || !matches!(cmd & 0xff, IPC_STAT | SEM_STAT | SEM_STAT_ANY) {
@@ -597,14 +576,10 @@ pub fn post(p: Post, ret: i64, mem: &mut impl UserMem) -> i64 {
     }
 }
 
-/// One user timeval (16 bytes) as a timespec, None on fault or a usec
-/// outside [0, 999999].
-fn timeval_at(tv: u64, mem: &mut impl UserMem) -> Option<[u8; 16]> {
-    let mut t = [0u8; 16];
-    if !mem.load(tv, &mut t) {
-        return None;
-    }
-    abi::timeval_to_timespec(&t)
+/// The event count of the epoll calls, an int: what the scratch holds at most,
+/// and 0, which the handler refuses, for a count that is not positive.
+fn events_room(max: u64) -> u64 {
+    (max as i32).clamp(0, EPOLL_MAX as i32) as u64
 }
 
 const DIRWIN: usize = 512;

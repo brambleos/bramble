@@ -12,6 +12,7 @@ pub struct Plane {
     pub w: i32,
     pub h: i32,
     pub opaque: bool,
+    pub alpha: u8,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);

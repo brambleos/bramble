@@ -81,6 +81,19 @@ pub fn dword(offset: usize) -> u32 {
     BUS.lock().unwrap().as_ref().map(|f| f.regs[offset / 4]).unwrap_or(0)
 }
 
+/// One data transfer issued but not yet finished, in deferred mode: the
+/// bytes the card will move and everything the finish pass needs to do the
+/// move when the check says the device has had time.
+pub(crate) struct Pending {
+    pub(crate) arg: u32,
+    pub(crate) size: usize,
+    pub(crate) count: usize,
+    pub(crate) dma: bool,
+    pub(crate) read: bool,
+    /// The bytes a read brings back, captured when the command was issued.
+    pub(crate) bytes: Vec<u8>,
+}
+
 pub struct Fake {
     pub regs: [u32; 0x400],
     /// Every command issued, with its argument, in order.
@@ -95,6 +108,47 @@ pub struct Fake {
     pub ocr: u32,
     phase: Option<Phase>,
     writes: Vec<u8>,
+    /// The data commands issued, as (index, argument, block count), in
+    /// order, so a check can pin the merges.
+    data: Vec<(u8, u32, usize)>,
+    /// Deferred completion: a data transfer does not finish inside the
+    /// command write but waits for `tick`, the way the real device needs
+    /// the clock to pass. The default, off, is how the checks have always
+    /// run and how every test but the queue's does.
+    pub deferred: bool,
+    /// When the deferred transfer finishes, `tick` also raises the
+    /// driver's interrupt, the way the real device asserts its line.
+    /// Off models a lost interrupt: the status is set, the line is not.
+    pub fire_irq: bool,
+    /// A block transfer whose argument carries this LBA times out instead
+    /// of completing, every time it is issued - the data timeout bit of
+    /// the error half goes up and no bytes move - so a request that keeps
+    /// retrying the same block keeps failing while the rest of the queue,
+    /// at other LBAs, goes on. `None` (the default) lets every transfer
+    /// complete.
+    pub fail_lba: Option<u32>,
+    /// Data transfers issued but not yet finished, at most one: the driver
+    /// holds one in flight, and so does the device.
+    pub pending: Option<Pending>,
+    /// Interrupts the fake has raised into the driver.
+    pub fired: u32,
+}
+
+/// Run one check against the one installed fake, by name.
+pub fn with_fake<T>(f: impl FnOnce(&mut Fake) -> T) -> T {
+    f(BUS.lock().unwrap().as_mut().unwrap())
+}
+
+/// The deferred transfer finishes now: the bytes move, the status is set,
+/// and the line is raised when the check has asked for it.
+pub fn tick() {
+    with_fake(|f| f.tick());
+}
+
+/// The data commands the fake saw, as (index, argument, block count) in
+/// issue order, so a check can pin the merges.
+pub fn data() -> Vec<(u8, u32, usize)> {
+    with_fake(|f| f.data.clone())
 }
 
 enum Phase {
@@ -121,7 +175,7 @@ impl Fake {
         ext[213] = 0x86;
         ext[214] = 0x01;
         ext[196] = 0x0B;
-        Fake { regs, cmds: Vec::new(), sd, ext, store: BTreeMap::new(), ocr: 0xC0FF_8080, phase: None, writes: Vec::new() }
+        Fake { regs, cmds: Vec::new(), data: Vec::new(), sd, ext, store: BTreeMap::new(), ocr: 0xC0FF_8080, phase: None, writes: Vec::new(), deferred: false, fire_irq: false, fail_lba: None, pending: None, fired: 0 }
     }
 
     fn reset_regs(&mut self) {
@@ -133,6 +187,7 @@ impl Fake {
         self.regs[0x48 / 4] = keep[3];
         self.regs[STATUS / 4] = CAN_READ | CAN_WRITE;
         self.phase = None;
+        self.pending = None;
     }
 
     pub fn read(&mut self, offset: usize) -> u32 {
@@ -172,11 +227,45 @@ impl Fake {
         let idx = ((value >> 24) & 0x3F) as u8;
         let arg = self.regs[ARG1 / 4];
         let data = (value >> 21) & 1 != 0; // Data Present Select
+        // A block transfer whose LBA the check has marked fails: the data
+        // timeout bit of the error half goes up and no bytes move, whether
+        // the transfer is an ADMA2 one or a programmed-I/O one the driver
+        // is polling for.
+        let fail = data && matches!(idx, 17 | 18 | 24 | 25) && self.fail_lba == Some(arg & 0xFFFF);
         self.cmds.push((idx, arg));
         if data {
             let size = (self.regs[BLKSIZECNT / 4] & 0xFFFF) as usize;
             let count = ((self.regs[BLKSIZECNT / 4] >> 16) & 0xFFFF).max(1) as usize;
-            self.start_data(idx, arg, size, count, tm & 1 != 0, tm & 0x10 != 0);
+            let read = tm & 0x10 != 0;
+            let dma = tm & 1 != 0;
+            self.data.push((idx, arg, count));
+            // Deferred completion models the ADMA2 block transfers only,
+            // the ones the queue rides on: the device takes the command
+            // and moves the bytes when it has had time, `tick` and the
+            // interrupt later. A programmed-I/O transfer the driver polls
+            // for its bytes in the data register finishes inside that
+            // polling, and the control-plane transfers the driver issues
+            // synchronously - the EXT_CSD read on CMD8, the CMD6 switches
+            // - finish inside the command write, the way a real device
+            // finishes them inside the driver's deadline. Without this a
+            // re-initialisation in the middle of a retry would time out
+            // on its own EXT_CSD read and declare the card down.
+            let adma = (self.regs[CONTROL0 / 4] >> 3) & 3 != 0;
+            let deferred = self.deferred && adma && matches!(idx, 17 | 18 | 24 | 25) && !fail;
+            if deferred {
+                // The device takes the command and will move the bytes when
+                // it has had time; the status stays quiet until `tick`.
+                let bytes = if read {
+                    if idx == 8 { self.ext.to_vec() } else { self.source(arg, size * count) }
+                } else {
+                    Vec::new()
+                };
+                self.pending = Some(Pending { arg, size, count, dma, read, bytes });
+            } else if fail {
+                self.set_status(1 << 20);
+            } else {
+                self.start_data(idx, arg, size, count, dma, read);
+            }
             if count > 1 {
                 // The Auto CMD12 traceback the driver reads after a multi-block
                 // transfer: the card, idle and ready.
@@ -185,10 +274,55 @@ impl Fake {
         }
         self.respond(idx, arg, (value >> 16) & 7, data);
         self.set_status(CMD_DONE);
-        if data && self.phase.is_none() {
+        if data && !fail && self.phase.is_none() && self.pending.is_none() {
             // A transfer that finished inside start_data (ADMA, or a read the
             // fake serves in one go) is already complete.
             self.set_status(DATA_DONE);
+        }
+    }
+
+    /// The deferred transfer finishes now: a timed-out one sets the data
+    /// timeout bit and moves nothing; a good one moves the bytes, sets the
+    /// data done bit, and raises the line when asked.
+    fn tick(&mut self) {
+        let Some(mut p) = self.pending.take() else { return };
+        if p.dma {
+            let total = p.size * p.count;
+            let table = (self.regs[ADMA_ADDR / 4] as u64) | (self.regs[ADMA_ADDR_HI / 4] as u64) << 32;
+            let wide = (self.regs[CONTROL0 / 4] >> 3) & 3 == 3;
+            let mut at = table;
+            let mut done = 0;
+            while done < total {
+                let attr = get(at);
+                let len = ((attr >> 16) & 0xFFFF) as usize;
+                let addr = if wide { get(at + 4) as u64 | (get(at + 8) as u64) << 32 } else { get(at + 4) as u64 };
+                let n = len.min(total - done);
+                if p.read {
+                    for i in 0..n {
+                        let ptr = (addr + i as u64) as *mut u8;
+                        unsafe { ptr.write_volatile(p.bytes[done + i]); }
+                    }
+                } else {
+                    p.bytes.resize(total, 0);
+                    for i in 0..n {
+                        let ptr = (addr + i as u64) as *const u8;
+                        p.bytes[done + i] = unsafe { ptr.read_volatile() };
+                    }
+                }
+                done += n;
+                if attr & 2 != 0 {
+                    break; // END
+                }
+                at += if wide { 16 } else { 8 };
+            }
+            if !p.read {
+                self.store.insert(p.arg, p.bytes);
+            }
+        }
+        self.set_status(DATA_DONE);
+        if self.fire_irq {
+            self.fired += 1;
+            crate::sd::on_irq();
         }
     }
 
@@ -303,7 +437,10 @@ impl Fake {
         }
         match (self.sd, idx) {
             (_, 0) => {} // no response, ever
-            (false, 1) => self.regs[RESP0 / 4] = if arg & 1 << 30 != 0 { 0x40FF_8080 } else { 0x00FF_8080 },
+            // CMD1 on an eMMC answers with the OCR register: bit 31 marks
+            // the power-up done and bit 30 echoes the access-mode request
+            // (JESD84-B51 A.6.1 step 6).
+            (false, 1) => self.regs[RESP0 / 4] = 0x80FF_8080 | (arg >> 30 & 1) << 30,
             (true, 8) => self.regs[RESP0 / 4] = 0x01AA, // the check pattern, no state bits over it
             (true, 41) => self.regs[RESP0 / 4] = self.ocr,
             (true, 3) => self.regs[RESP0 / 4] = R1_TRAN_READY | 0x1234_0000,

@@ -6,6 +6,9 @@
 
 #[path = "bootinfo.rs"]
 mod bootinfo;
+#[path = "../../src/sha512.rs"]
+mod sha512;
+mod bootfile;
 mod edid;
 mod efi;
 mod load;
@@ -14,10 +17,11 @@ use core::arch::{asm, x86_64::_rdtsc};
 use core::fmt::{self, Write as _};
 use core::mem::size_of;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bootinfo::{
-    BootInfo, BOOTINFO_MAGIC, BOOTINFO_VERSION, FB_BGRX, FB_NONE, FB_RGBX, PART_GPT, PART_MBR,
-    PART_NONE,
+    BI_EXT_LAYOUT, BI_EXT_SLOT, BI_EXT_TOTAL, BI_EXT_TRIAL, BI_LAYOUT_EXT, BootInfo, BOOTINFO_MAGIC, BOOTINFO_VERSION,
+    FB_BGRX, FB_NONE, FB_RGBX, FLAG_CONSOLE, FLAG_VERBOSE, PART_GPT, PART_MBR, PART_NONE, SLOT_NONE,
 };
 use crate::efi::*;
 use crate::load::{Kernel, LoadErr};
@@ -25,12 +29,20 @@ use crate::load::{Kernel, LoadErr};
 const STACK_PAGES: usize = 16; // 64 KiB
 const MMAP_SLACK_DESCRIPTORS: usize = 8;
 
+// The start is quiet: a line goes to the serial port, and to the screen only
+// when it reports a failure or `cmdline.txt` asked for the messages.
+static TALK: AtomicBool = AtomicBool::new(false);
+
 macro_rules! say {
-    ($st:expr, $($a:tt)*) => { say($st, format_args!($($a)*)) };
+    ($st:expr, $($a:tt)*) => {{
+        com1(format_args!($($a)*));
+        if TALK.load(Ordering::Relaxed) {
+            say($st, format_args!($($a)*));
+        }
+    }};
 }
 
-// One line to COM1 as well: with -display none the firmware console goes
-// nowhere, and the boot log the tests read is the 16550. Poll the Line
+// One line to COM1: the boot log the tests read is the 16550. Poll the Line
 // Status Register (bit 5: transmit holding empty), bounded, so an absent
 // port costs a few microseconds and never hangs the boot.
 fn com1(args: fmt::Arguments) {
@@ -61,10 +73,6 @@ fn com1(args: fmt::Arguments) {
             asm!("out dx, al", in("dx") 0x3F8u16, in("al") b);
         }
     }
-}
-
-macro_rules! com1ln {
-    ($($a:tt)*) => { com1(format_args!($($a)*)) };
 }
 
 // Print one line on ConOut, converting to UTF-16 with CRLF line endings.
@@ -116,6 +124,7 @@ fn exit_code(status: usize) -> Status {
 
 // Print a failure and wait 10 s before giving the machine back to the firmware.
 fn die(st: *const SystemTable, bs: &BootServices, msg: fmt::Arguments, status: usize) -> Status {
+    TALK.store(true, Ordering::Relaxed);
     say!(st, "bramble-uefi: error: {}\n", msg);
     // Stall is mandatory in the spec and OVMF implements it; the pause lets a
     // human read the line on a screen console before the firmware reboots.
@@ -139,12 +148,63 @@ macro_rules! bs_call {
 // Fetch a protocol interface from an object handle.
 fn proto<T>(bs: &BootServices, handle: Handle, guid: &Guid) -> Result<*mut T, usize> {
     let mut out: *mut u8 = null_mut();
-    let _dbg = (handle, guid);
     let status = bs_call!(bs, handle_protocol(handle, guid as *const Guid, &raw mut out));
     if status != STATUS_SUCCESS || out.is_null() {
         return Err(status);
     }
     Ok(out as *mut T)
+}
+
+// Read a file into a pool buffer, refusing to allocate more than `max`
+// bytes: the slot record is small by design, and a volume that lies about
+// its size must not be able to spend the loader's memory on it.
+// Ok(None) when the file is not there.
+fn read_small(bs: &BootServices, root: *mut File, name: &[u16], max: usize) -> Result<Option<(*mut u8, usize)>, usize> {
+    let mut file: *mut File = null_mut();
+    let status = unsafe { ((*root).open)(root, &mut file, name.as_ptr(), EFI_FILE_MODE_READ, 0) };
+    if status == STATUS_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != STATUS_SUCCESS {
+        return Err(status);
+    }
+    let mut pos = 0u64;
+    unsafe {
+        if ((*file).set_position)(file, EFI_FILE_POSITION_EOF) != STATUS_SUCCESS
+            || ((*file).get_position)(file, &mut pos) != STATUS_SUCCESS
+        {
+            ((*file).close)(file);
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+    }
+    let size = pos as usize;
+    if size > max {
+        unsafe { ((*file).close)(file) };
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if size == 0 {
+        unsafe { ((*file).close)(file) };
+        return Ok(None);
+    }
+    // The size probe left the read cursor at EOF; rewind or Read returns zero.
+    if unsafe { ((*file).set_position)(file, 0) } != STATUS_SUCCESS {
+        unsafe { ((*file).close)(file) };
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut buf: *mut u8 = null_mut();
+    let status = bs_call!(bs, allocate_pool(MEM_LOADER_DATA, size, &mut buf));
+    if status != STATUS_SUCCESS {
+        unsafe { ((*file).close)(file) };
+        return Err(status);
+    }
+    let mut got = size;
+    let status = unsafe { ((*file).read)(file, &mut got, buf) };
+    unsafe { ((*file).close)(file) };
+    if status != STATUS_SUCCESS || got != size {
+        bs_call!(bs, free_pool(buf));
+        return Err(if status != STATUS_SUCCESS { status } else { STATUS_INVALID_PARAMETER });
+    }
+    Ok(Some((buf, size)))
 }
 
 // Read a whole file into a pool buffer. Ok(None) when it is not there.
@@ -202,7 +262,9 @@ fn temp_map(bs: &BootServices) -> Result<(*mut MemoryDescriptor, usize, usize), 
     }
     let alloc = size + 0x1000;
     let mut buf: *mut u8 = null_mut();
-    status = bs_call!(bs, allocate_pool(MEM_BOOT_SERVICES_DATA, alloc, &mut buf));
+    // Loader data, not boot services: the kernel reads the map after
+    // ExitBootServices, and the firmware frees boot service pools then.
+    status = bs_call!(bs, allocate_pool(MEM_LOADER_DATA, alloc, &mut buf));
     if status != STATUS_SUCCESS {
         return Err(status);
     }
@@ -472,23 +534,230 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
         return die(st, bs, format_args!("open_volume failed ({})", status), status);
     }
 
-    // Kernel image: missing or bad is fatal after a 10 s pause on screen.
-    let kernel_img = match read_file(bs, root, &bramble_wide(b"\\bramble-wyse.img")) {
-        Ok(Some(f)) => f,
-        Ok(None) => return die(st, bs, format_args!("no bramble-wyse.img on boot partition"), STATUS_NOT_FOUND),
-        Err(s) => return die(st, bs, format_args!("bramble-wyse.img read failed ({})", s), s),
+    // The words for the start, as on the Pi: `verbose` and `console`.
+    let mut flags = 0;
+    if let Ok(Some(f)) = read_file(bs, root, &bramble_wide(b"\\cmdline.txt")) {
+        for word in unsafe { slice(f.0, f.1) }.split(|b| b.is_ascii_whitespace() || *b == 0) {
+            flags |= match word {
+                b"verbose" => FLAG_VERBOSE,
+                b"console" => FLAG_VERBOSE | FLAG_CONSOLE,
+                _ => 0,
+            };
+        }
+        bs_call!(bs, free_pool(f.0));
+    }
+    TALK.store(flags & FLAG_VERBOSE != 0, Ordering::Relaxed);
+
+    // The slot record, if the volume keeps one: which set is the good one,
+    // whether a trial is armed, and what the trial was checked against. A
+    // missing or damaged record starts the file set at the root of the
+    // volume - the 0.152.0 sticks start that way, and they must keep
+    // starting.
+    let mut rec: Option<bootfile::BootFile> = None;
+    let mut rec_buf: *mut u8 = null_mut();
+    let mut rec_len = 0usize;
+    match read_small(bs, root, &bramble_wide(b"\\bramble-boot.txt"), bootfile::MAX) {
+        Ok(Some((p, n))) => match bootfile::parse(unsafe { slice(p, n) }) {
+            Some(bf) => {
+                rec_buf = p;
+                rec_len = n;
+                rec = Some(bf);
+            }
+            None => {
+                say!(st, "bramble-uefi: bramble-boot.txt is damaged; starting the files at the root of the disk\n");
+                bs_call!(bs, free_pool(p));
+            }
+        },
+        Ok(None) => {}
+        Err(s) => {
+            say!(st, "bramble-uefi: bramble-boot.txt read failed ({}); starting the files at the root of the disk\n", s);
+        }
+    }
+    let (good, trial, used) = match rec {
+        Some(bf) => (bf.good, bf.trial, bf.used),
+        None => (bootfile::ROOT, bootfile::NONE, bootfile::NONE),
+    };
+    // An armed trial is checked before it is started: both of its files must
+    // match the record, or the good set starts instead and the trial is not
+    // tried again. The check is timed, because it is the only work the slots
+    // add to every boot.
+    let mut pick = good;
+    let mut is_trial = false;
+    // A trial file that matched its record stays in its pool: the verified
+    // bytes are exactly what the jump wants, and a second read of the file
+    // could bring different ones.
+    let mut trial_kernel: (*mut u8, usize) = (null_mut(), 0);
+    let mut trial_cpio: (*mut u8, usize) = (null_mut(), 0);
+    if trial != bootfile::NONE && trial != used && !rec_buf.is_null() {
+        let recf = rec.unwrap();
+        let tsc0 = unsafe { _rdtsc() };
+        let mut ok = true;
+        let mut checked = 0u64;
+        for role in [bootfile::ROLE_KERNEL, bootfile::ROLE_CPIO] {
+            let f = recf.files.iter().find(|f| f.role == role).unwrap();
+            let (p, n) = file_path(f.slot, role);
+            let wide = wide_path(&p[..n]);
+            match read_file(bs, root, &wide) {
+                Ok(Some((q, sz))) => {
+                    let data = unsafe { slice(q, sz) };
+                    let matched = sz as u64 == f.size && {
+                        let mut h = sha512::Sha512::new();
+                        h.update(data);
+                        h.finish() == f.sha
+                    };
+                    if matched {
+                        checked += sz as u64;
+                        if role == bootfile::ROLE_KERNEL {
+                            trial_kernel = (q, sz);
+                        } else {
+                            trial_cpio = (q, sz);
+                        }
+                    } else {
+                        ok = false;
+                        bs_call!(bs, free_pool(q));
+                    }
+                }
+                Ok(None) | Err(_) => ok = false,
+            }
+        }
+        let tsc1 = unsafe { _rdtsc() };
+        let ticks = tsc1.saturating_sub(tsc0);
+        if ok {
+            // Mark the trial as used before it starts, in place: a power cut
+            // in the middle of the start then lands on the good set, never on
+            // a half-tried one, and the next start will not re-check it.
+            // The mark is proven on the medium before the jump: write, flush,
+            // close, and read it back on a fresh open. If any step fails the
+            // trial is not started - an unmarked trial would be tried again
+            // at every start, and a broken version must never run twice.
+            let m = unsafe { core::slice::from_raw_parts_mut(rec_buf, rec_len) };
+            let mut marked = false;
+            if let Some(off) = bootfile::used_offset(m) {
+                bootfile::mark_used(m, off, trial);
+                let mut file: *mut File = null_mut();
+                let status = unsafe {
+                    ((*root).open)(
+                        root,
+                        &mut file,
+                        bramble_wide(b"\\bramble-boot.txt").as_ptr(),
+                        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+                        0,
+                    )
+                };
+                if status == STATUS_SUCCESS {
+                    let mut wrote = 4usize;
+                    let ws = unsafe {
+                        let sp = ((*file).set_position)(file, off as u64);
+                        if sp != STATUS_SUCCESS {
+                            sp
+                        } else {
+                            ((*file).write)(file, &mut wrote, m[off..off + 4].as_ptr())
+                        }
+                    };
+                    let fs = if ws == STATUS_SUCCESS && wrote == 4 && unsafe { (*file).revision } >= 0x00020000 {
+                        unsafe { ((*file).flush)(file) }
+                    } else {
+                        STATUS_SUCCESS
+                    };
+                    let cs = unsafe { ((*file).close)(file) };
+                    if ws == STATUS_SUCCESS && wrote == 4 && fs == STATUS_SUCCESS && cs == STATUS_SUCCESS {
+                        let mut back: *mut File = null_mut();
+                        let b0 = unsafe {
+                            ((*root).open)(
+                                root,
+                                &mut back,
+                                bramble_wide(b"\\bramble-boot.txt").as_ptr(),
+                                EFI_FILE_MODE_READ,
+                                0,
+                            )
+                        };
+                        if b0 == STATUS_SUCCESS {
+                            let mut got = 4usize;
+                            let mut bytes = [0u8; 4];
+                            let bs1 = unsafe {
+                                let sp = ((*back).set_position)(back, off as u64);
+                                if sp != STATUS_SUCCESS {
+                                    sp
+                                } else {
+                                    ((*back).read)(back, &mut got, bytes.as_mut_ptr())
+                                }
+                            };
+                            let _ = unsafe { ((*back).close)(back) };
+                            marked = bs1 == STATUS_SUCCESS && got == 4 && bytes == m[off..off + 4];
+                        }
+                    }
+                }
+            }
+            if marked {
+                pick = trial;
+                is_trial = true;
+                say!(st, "bramble-uefi: slot {} checked ({} KB, {} tsc ticks); starting it\n", slot_word(trial), checked / 1024, ticks);
+            } else {
+                say!(st, "bramble-uefi: warning: the trial mark would not keep; starting the good set\n");
+            }
+        } else {
+            say!(st, "bramble-uefi: slot {} does not match its record; starting the previous system\n", slot_word(trial));
+        }
+        if !is_trial {
+            // The good set starts: nothing of the checked trial is wanted.
+            if !trial_kernel.0.is_null() {
+                bs_call!(bs, free_pool(trial_kernel.0));
+            }
+            if !trial_cpio.0.is_null() {
+                bs_call!(bs, free_pool(trial_cpio.0));
+            }
+        }
+    }
+    // The record's pool is not needed once the decision is made; the bytes
+    // that matter are on the volume.
+    if !rec_buf.is_null() {
+        bs_call!(bs, free_pool(rec_buf));
+    }
+
+    // The file set the decision landed on. When its kernel cannot be read the
+    // files at the root of the disk start instead: an older system is better
+    // than none. `pick` moves with it, so the firmware archive comes from the
+    // same set and the kernel is told the truth about where it came from.
+    let mut slot_kernel = is_trial.then_some(trial_kernel);
+    if slot_kernel.is_none() && pick != bootfile::ROOT {
+        let (p, n) = file_path(pick, bootfile::ROLE_KERNEL);
+        match read_file(bs, root, &wide_path(&p[..n])) {
+            Ok(Some(f)) => slot_kernel = Some(f),
+            other => {
+                say!(
+                    st,
+                    "bramble-uefi: warning: the kernel of slot {} cannot be read ({}); starting the files at the root of the disk\n",
+                    slot_word(pick),
+                    other.err().unwrap_or(STATUS_NOT_FOUND)
+                );
+                pick = bootfile::ROOT;
+            }
+        }
+    }
+    let kernel_img = match slot_kernel {
+        Some(f) => f,
+        None => match read_file(bs, root, &bramble_wide(b"\\bramble-wyse.img")) {
+            Ok(Some(f)) => f,
+            Ok(None) => return die(st, bs, format_args!("no bramble-wyse.img on boot partition"), STATUS_NOT_FOUND),
+            Err(s) => return die(st, bs, format_args!("bramble-wyse.img read failed ({})", s), s),
+        },
     };
 
     // Firmware archive: missing is only a warning.
-    let firmware = match read_file(bs, root, &bramble_wide(b"\\bramble-firmware.cpio")) {
-        Ok(Some(f)) => Some(f),
-        Ok(None) => {
-            say!(st, "bramble-uefi: warning: no bramble-firmware.cpio, initrd = 0\n");
-            None
-        }
-        Err(s) => {
-            say!(st, "bramble-uefi: warning: bramble-firmware.cpio read failed ({}), initrd = 0\n", s);
-            None
+    let (cp, cn) = file_path(pick, bootfile::ROLE_CPIO);
+    let firmware = if is_trial && !trial_cpio.0.is_null() {
+        Some(trial_cpio)
+    } else {
+        match read_file(bs, root, &wide_path(&cp[..cn])) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) => {
+                say!(st, "bramble-uefi: warning: no bramble-firmware.cpio, initrd = 0\n");
+                None
+            }
+            Err(s) => {
+                say!(st, "bramble-uefi: warning: bramble-firmware.cpio read failed ({}), initrd = 0\n", s);
+                None
+            }
         }
     };
     // Optional screen request: one line `WxH`. Missing is the ordinary
@@ -559,19 +828,14 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     if let Some((w, h)) = request
         && honored != Some((w, h))
     {
-        com1ln!("bramble-uefi: warning: screen request {}x{} not honored\n", w, h);
         say!(st, "bramble-uefi: warning: screen request {}x{} not honored\n", w, h);
     }
-    // One line on both consoles: the modes the firmware offered, the EDID
+    // One line: the modes the firmware offered, the EDID
     // preferred size (or none), then the mode chosen (the kernel gets the
     // choice in BootInfo's fb fields).
     let list = core::str::from_utf8(&mode_list[..nmode_list]).unwrap_or("");
     match (panel, honored) {
         (Some((w, h)), Some((rw, rh))) => {
-            com1ln!(
-                "bramble-uefi: screen modes {}edid preferred {}x{}, requested {}x{}, chose {}x{} {}\n",
-                list, w, h, rw, rh, fb_width, fb_height, fb_name(fb_format)
-            );
             say!(
                 st,
                 "bramble-uefi: screen modes {}edid preferred {}x{}, requested {}x{}, chose {}x{} {}\n",
@@ -579,10 +843,6 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
             );
         }
         (Some((w, h)), None) => {
-            com1ln!(
-                "bramble-uefi: screen modes {}edid preferred {}x{}, chose {}x{} {}\n",
-                list, w, h, fb_width, fb_height, fb_name(fb_format)
-            );
             say!(
                 st,
                 "bramble-uefi: screen modes {}edid preferred {}x{}, chose {}x{} {}\n",
@@ -590,10 +850,6 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
             );
         }
         (None, Some((rw, rh))) => {
-            com1ln!(
-                "bramble-uefi: screen modes {}no edid, requested {}x{}, chose {}x{} {}\n",
-                list, rw, rh, fb_width, fb_height, fb_name(fb_format)
-            );
             say!(
                 st,
                 "bramble-uefi: screen modes {}no edid, requested {}x{}, chose {}x{} {}\n",
@@ -601,10 +857,6 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
             );
         }
         (None, None) => {
-            com1ln!(
-                "bramble-uefi: screen modes {}no edid, chose {}x{} {}\n",
-                list, fb_width, fb_height, fb_name(fb_format)
-            );
             say!(
                 st,
                 "bramble-uefi: screen modes {}no edid, chose {}x{} {}\n",
@@ -634,7 +886,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     // Handoff memory: BootInfo, memory map with slack, 64 KiB stack, all in
     // MEM_BOOTINFO, before the final GetMemoryMap.
     let mut bi_ptr: *mut u8 = null_mut();
-    let status = bs_call!(bs, allocate_pool(MEM_LOADER_DATA, size_of::<BootInfo>(), &mut bi_ptr));
+    let status = bs_call!(bs, allocate_pool(MEM_LOADER_DATA, BI_EXT_TOTAL, &mut bi_ptr));
     if status != STATUS_SUCCESS {
         return die(st, bs, format_args!("BootInfo allocation failed ({})", status), status);
     }
@@ -699,10 +951,12 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     // nothing on screen. The fence above should make this impossible; this
     // says so on screen, while boot services can still print, if it did not.
     let handoff = [
-        ("BootInfo", bi_ptr as u64, size_of::<BootInfo>() as u64),
+        ("BootInfo", bi_ptr as u64, BI_EXT_TOTAL as u64),
         ("stack", stack, (STACK_PAGES * 0x1000) as u64),
         ("memory map", mmap_buf as u64, alloc as u64),
         ("firmware archive", initrd, initrd_size),
+        // Read before the fence went up, and the source of that copy.
+        ("kernel file", kernel_img.0 as u64, kernel_img.1 as u64),
     ];
     for (what, at, len) in handoff {
         if load::overlaps(at, len, kernel.start, kernel.end) {
@@ -745,6 +999,19 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     bi.boot_part_size_lba = part.size_lba;
     bi.boot_part_signature = part.signature;
     bi.loader_tsc_start = tsc_start;
+    bi.flags = flags;
+    // The tail past the v1 prefix: which set this start is, and whether it is
+    // the trial of an armed update. A kernel that predates the slots reads
+    // only the prefix and starts anyway; one with the extension sees the
+    // marker word and the two values.
+    unsafe {
+        core::ptr::write_unaligned((bi_ptr.wrapping_add(BI_EXT_LAYOUT)) as *mut u32, BI_LAYOUT_EXT);
+        core::ptr::write_unaligned((bi_ptr.wrapping_add(BI_EXT_SLOT)) as *mut u32, pick as u32);
+        core::ptr::write_unaligned(
+            (bi_ptr.wrapping_add(BI_EXT_TRIAL)) as *mut u32,
+            if is_trial { trial as u32 } else { SLOT_NONE },
+        );
+    }
 
     let exit_status = unsafe { bs.exit_boot_services(image, key) };
     if exit_status == STATUS_INVALID_PARAMETER {
@@ -815,6 +1082,54 @@ const fn bramble_wide(name: &[u8]) -> [u16; 32] {
         i += 1;
     }
     out
+}
+
+// The same, for paths built at run time; the longest one is
+// `\bramble-b\bramble-firmware.cpio`.
+const fn wide_path(name: &[u8]) -> [u16; 48] {
+    let mut out = [0u16; 48];
+    let mut i = 0;
+    while i < name.len() && i < 47 {
+        out[i] = name[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+// The volume path of one slot file: the root for a pre-slot system, the
+// slot's folder after the first update.
+fn file_path(slot: u8, role: u8) -> ([u8; 48], usize) {
+    let mut out = [0u8; 48];
+    let mut i = 0;
+    let mut put = |b: &[u8]| {
+        for &c in b {
+            if i < 47 {
+                out[i] = c;
+                i += 1;
+            }
+        }
+    };
+    (put)(b"\\");
+    let dir = bootfile::slot_dir(slot);
+    if !dir.is_empty() {
+        (put)(dir.as_bytes());
+        (put)(b"\\");
+    }
+    (put)(if role == bootfile::ROLE_KERNEL {
+        b"bramble-wyse.img"
+    } else {
+        b"bramble-firmware.cpio"
+    });
+    (out, i)
+}
+
+fn slot_word(s: u8) -> &'static str {
+    match s {
+        bootfile::ROOT => "root",
+        bootfile::A => "a",
+        bootfile::B => "b",
+        _ => "?",
+    }
 }
 
 unsafe fn slice(p: *mut u8, len: usize) -> &'static [u8] {

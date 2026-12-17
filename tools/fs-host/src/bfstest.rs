@@ -826,6 +826,42 @@ pub fn check_store(img: &std::path::Path) -> Result<String, String> {
     Ok(format!("{} MB in {} pieces, {} blocks; {summary}\n{}", size >> 20, ext.len(), fs.blocks(), lines.join("\n")))
 }
 
+/// Read one file out of the store of a whole stick image, by path from the
+/// store root (`root/slog.bin`). Returns the bytes.
+pub fn get_store_file(img: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
+    let h = crate::block::Handle::new(Box::new(crate::block::FileDev::open(img, 512)));
+    let p = crate::fs::part::scan(&h).first().cloned().ok_or("no partition")?;
+    let mut fat = crate::fs::mount_any(h.clone(), p.start, p.blocks, true).map_err(|e| format!("mount: {e:?}"))?;
+    let e = |x: Error| x.text().to_string();
+    let dir = fat.lookup(fat.root(), "bramble").map_err(e)?;
+    let ino = fat.lookup(dir, "system.bfs").map_err(e)?;
+    let ext = fat.extents(ino).map_err(e)?;
+    let dev = Dev::new(h, &ext).map_err(e)?;
+    let mut fs = Bfs::open(dev, true).map_err(|x| format!("mount: {}", x.text()))?;
+    let mut ino = ROOT_INO;
+    for part in name.split('/').filter(|s| !s.is_empty()) {
+        let next = fs.lookup(ino, part).map_err(|x| format!("{name}: {}: {}", part, x.text()))?;
+        let m = fs.meta(next).map_err(e)?;
+        if m.dir {
+            ino = next;
+            continue;
+        }
+        let size = m.size;
+        let mut out = vec![0u8; size as usize];
+        let mut at = 0;
+        while at < out.len() {
+            let got = fs.read(next, at as u64, &mut out[at..]).map_err(e)?;
+            if got == 0 {
+                break;
+            }
+            at += got;
+        }
+        out.truncate(at);
+        return Ok(out);
+    }
+    Err(format!("{name}: is a folder, not a file"))
+}
+
 pub fn suite(rep: &mut Report, quick: bool, work: &std::path::Path) {
     crc(rep);
     on_fat(rep, work);

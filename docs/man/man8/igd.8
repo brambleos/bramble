@@ -1,0 +1,29 @@
+.Dd December 17, 2026
+.Dt IGD 8
+.Os
+.Sh NAME
+.Nm igd
+.Nd look at the Intel display engine
+.Sh SYNOPSIS
+.Nm
+.Cm probe | plan
+.Sh DESCRIPTION
+.Nm
+is a tool for work on the graphics driver of the Dell Wyse 5070.
+Only the root user may use it, and neither command changes a register.
+.Bl -tag -width probe
+.It Cm probe
+Print how the firmware left the display engine: its planes, pipes, outputs and
+clocks.
+The same text is saved as
+.Pa igd-probe.log
+in the
+.Pa bramble
+folder of the boot volume.
+.It Cm plan
+Print the register writes the driver would make to show another picture,
+without making them.
+.El
+.Sh SEE ALSO
+.Xr acpi 8 ,
+.Xr gpu 8

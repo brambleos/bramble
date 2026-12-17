@@ -70,7 +70,7 @@ of the user buffer and the staging region.
 - **320 plain calls.** One `translate` match plus a frame copy; no memory
   traffic. This is the whole adapter cost for the common case.
 - **Timeout and pair rewrites** (poll, select, utime, utimes, futimesat,
-  openat2, time, alarm): one small store into the scratch (16–32 B) and, for
+  time, alarm): one small store into the scratch (16–32 B) and, for
   the timeval/utimbuf cases, one user load. `time` and `alarm` add one small
   post load and, for `time`, an 8-byte store at the user pointer.
 - **Stat family** (stat, lstat, newfstatat, fstat): the handler writes its
@@ -114,21 +114,20 @@ dispatcher calls the native kernel helper that owns that state.
 | 33     | dup2 (oldfd = newfd)   | (d)      | native fd check (fcntl F_GETFD), not a blind -1     |
 | 4, 6, 262 | stat / lstat / newfstatat | (b) | handler writes arm64 128 B, post converts in place to the 144-byte x86_64 layout |
 | 5      | fstat                  | (b)      | as stat                                             |
-| 437    | openat2                | (a)      | `open_how.flags` patched in place to arm64 oflags; the fd answer is identical, no post |
 | 66     | semctl                 | (c)      | IPC_SET: the 96-byte x86_64 semid_ds → the kernel's 48-byte perm wire in `SEM` (pre); IPC_STAT: the kernel's 88-byte blob → the 96-byte x86_64 semid_ds (post); IPC_RMID: as-is |
 | 233    | epoll_ctl              | (c)      | ADD/MOD: the one 12-byte event unpacked to the 16-byte arm64 one in `EPOLL` |
 | 232    | epoll_wait             | (c)      | arm64 has no `epoll_wait`: targets the **pwait** handler (22) with the milliseconds in a3 and a NULL mask (23 is `dup` on arm64); handler writes 16-byte events to `EPOLL`, post packs 12-byte ones into the user array |
 | 281    | epoll_pwait            | (c)      | as epoll_wait, mask passes through                  |
 | 441    | epoll_pwait2           | (c)      | as epoll_pwait                                      |
-| 201    | time                   | (a)+(b)  | no arm64 time: clock_gettime(CLOCK_REALTIME, `TS`); post stores the 8-byte seconds (or returns them for a NULL pointer) |
+| 201    | time                   | (a)+(b)  | no arm64 time: clock_gettime(CLOCK_REALTIME, `TS`); the post returns the seconds and stores them at the pointer, if there is one |
 | 96     | gettimeofday           | (a)+(b)  | no arm64 gettimeofday: clock_gettime(CLOCK_REALTIME, tv) directly into the user buffer; post rewrites the 8-byte nsec at +8 as the 32-bit usec (nsec/1000) with a zeroed pad, and zero-fills the 8-byte timezone at tz when non-null |
-| 37     | alarm                  | (a)+(b)  | no arm64 alarm: one-shot setitimer, the seconds in the it_value slot of `ITIM` (zero interval); post reads the old seconds back |
-| 132    | utime                  | (a)      | the 16-byte `{tv_sec i64, tv_usec i32}` with the old -1 sentinels (`(-1,-1)` → UTIME_NOW, `(-1,u)` → seconds zero, `(s,-1)` → subseconds zero) becomes the inline pair in `TS_PAIR` → utimensat; a NULL utimbuf is the handler's "now" (null array) |
-| 235    | utimes                 | (a)      | two 16-byte `{sec i64, usec i32}` timevals, per-field `-1` sentinels (sec → UTIME_NOW, usec → zero subseconds), → the inline pair → utimensat |
+| 37     | alarm                  | (a)+(b)  | no arm64 alarm: one-shot setitimer, the seconds in the it_value slot (zero interval); the post answers the old alarm to the nearest second, never 0 while one is to come |
+| 132    | utime                  | (a)      | `struct utimbuf` (access and modification time in whole seconds, 64 bits each) becomes the pair in `TS_PAIR` → utimensat; a NULL utimbuf is the handler's "now" (null array) |
+| 235    | utimes                 | (a)      | two timevals (64-bit seconds and microseconds) → the inline pair → utimensat; EINVAL for microseconds outside 0..999999 |
 | 261    | futimesat              | (a)      | as utimes with the caller's dirfd                   |
 
-The utimensat target reads an *inline* 32-byte timespec pair (second half the
-mtime), not the stock Linux pointer array: that is the convention of this
+The utimensat target reads an *inline* 32-byte timespec pair (access, then
+modification), not the stock Linux pointer array: that is the convention of this
 kernel's arm64 handler (`src/shell/files.rs:3278`), and the utime/utimes NULL
 and -1 sentinels map onto its sentinels (`UTIME_OMIT = 0x3fff_fffe`, `UTIME_NOW =
 0x3fff_ffff`). A zero usec is a plain zero, never an omit.

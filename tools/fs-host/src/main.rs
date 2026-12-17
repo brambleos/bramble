@@ -69,6 +69,24 @@ fn main() {
             }
         }
     }
+    if what == "get" {
+        // Extract one file from the store of a stick image to stdout:
+        //   fs-host <work> get --only <stick.img> --name root/slog.bin
+        let img = only.expect("get needs --only <stick.img>");
+        let name = opt("--name").expect("get needs --name <path in store>");
+        match bfstest::get_store_file(std::path::Path::new(&img), &name) {
+            Ok(data) => {
+                use std::io::Write;
+                std::io::stdout().write_all(&data).ok();
+                eprintln!("got {name}: {} bytes", data.len());
+                return;
+            }
+            Err(e) => {
+                eprintln!("get FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut rep = Report::new();
     let all = what == "all";
     let mut rng = Rng(0xB4A3_B1E5_0000_0001);

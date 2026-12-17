@@ -94,9 +94,13 @@ fn pow2_at_most(n: usize) -> usize {
     if n <= 1 { 1 } else { 1 << (usize::BITS - 1 - n.leading_zeros()) }
 }
 
+/// The buffer for a request. A program may take its request as granted: ALSA's
+/// OSS plug-in counts the position round the buffer it asked for, so a larger
+/// one sends its arithmetic wrong at the first wrap. Only what could not play
+/// without gaps is raised: the mixer takes a block every 8 ms, so 20 ms.
 pub fn geometry(rate: u32, frame: usize, request: u32) -> Geometry {
     let frame = frame.max(1);
-    let low = (rate as usize / 16).max(256);
+    let low = (rate as usize / 50).max(256);
     let high = rate as usize * 2;
     let default = (rate as usize / 2).max(4096);
     let (size, count) = (request & 0xffff, request >> 16);

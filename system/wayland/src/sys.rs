@@ -79,7 +79,7 @@ const SYS_ACCEPT4: u64 = 288;
 #[cfg(target_arch = "aarch64")]
 const SYS_MEMFD_CREATE: u64 = 279;
 #[cfg(target_arch = "x86_64")]
-const SYS_MEMFD_CREATE: u64 = 279;
+const SYS_MEMFD_CREATE: u64 = 319;
 
 const AT_FDCWD: i64 = -100;
 const AF_UNIX: u64 = 1;

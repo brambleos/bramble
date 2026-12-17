@@ -2709,6 +2709,49 @@ fn retiring_a_root_another_core_runs_parks_it_there() {
     assert_eq!(pool_frames() + ctx::parked(), live, "the root came back into the ring and the drain spent nothing extra");
 }
 
+/// A core that clears its own parking slots never puts anything into another core's.
+/// On the machine the other core may finish between the look and the entry: it steps
+/// off, tears the root down, answers the release, and the late entry then waits for a
+/// directory page that has gone back to the heap. Here core 2 stands on the directory
+/// without an entry of its own, which is what core 1 saw in that moment.
+#[test]
+fn a_drain_parks_nothing_on_another_core() {
+    let _e = Engine::on();
+    let dir = new_dir(0, 0x4_0000_0000);
+    let other = new_dir(0, 0x9_0000_0000);
+    ctx::switch_and_load(1, dir);
+    assert!(ctx::eject(0, dir), "core 1 runs it and gets the only entry");
+    ctx::switch_and_load(2, dir);
+    ctx::drain_parked_here(1);
+    assert_eq!(ctx::parked_releases(1), 0, "core 1 is done with it");
+    assert_eq!(ctx::held_by(dir), 1 << 2, "only core 2 is left, and by its own claim");
+    assert_eq!(ctx::parked_releases(2), 0, "nothing was queued on core 2");
+    assert_ne!(root_of_dir(dir), 0, "and the root stays while core 2 stands on it");
+    ctx::switch_and_load(2, other);
+    assert_eq!(ctx::held_by(dir), 0, "nobody holds it, so the page may go");
+    ctx::retire(2, dir);
+    assert_eq!(root_of_dir(dir), 0, "the last answer tears it down");
+    assert_eq!(ctx::parked_releases(1) + ctx::parked_releases(2), 0, "and nothing is left that could touch the page later");
+}
+
+/// Two cores meeting a directory for the first time both build a root, and one of them
+/// has claimed the page but not written its root yet when the other looks. The second
+/// core gets a root all the same: refusing the switch there would end a program that has
+/// done nothing wrong.
+#[test]
+fn a_core_that_meets_a_half_built_directory_still_gets_a_root() {
+    let _e = Engine::on();
+    let dir = new_dir(0, 0x4_0000_0000);
+    words_at(dir)[CFG.token_at] = 0x1_0000;
+    let d = ctx::switch_and_load(1, dir);
+    assert_ne!(d.cr3, 0, "the switch happens");
+    assert_eq!(d.cr3 & paging::FRAME, root_of_dir(dir), "on the root the page names");
+    let before = pool_frames() + ctx::parked();
+    let second = ctx::switch_and_load(2, dir);
+    assert_eq!(second.cr3 & paging::FRAME, root_of_dir(dir), "one root for the address space, whoever built it");
+    assert_eq!(pool_frames() + ctx::parked(), before, "and no second table");
+}
+
 /// The same rule at the other place an entry dies: an id coming round the ring
 /// clears the entry that held it, and a stale one gives up its root then. The wrap
 /// is 4093 switches away against a cache of eight and a test cannot walk there, so

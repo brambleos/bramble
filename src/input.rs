@@ -358,9 +358,7 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
     if pressed && DESKTOP.load(Ordering::Acquire) {
         arrived(now);
     }
-    // The Pi's boot splash takes the keyboard while it is on screen. The Wyse
-    // build has no splash, so every keystroke goes to the queue.
-    #[cfg(not(feature = "wyse"))]
+    // Esc and Cmd+V show the boot messages while the boot picture is up.
     if pressed && crate::splash::wants_key(usage, mods) {
         return;
     }

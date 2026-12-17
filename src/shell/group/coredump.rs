@@ -8,14 +8,7 @@ use crate::{println, vfs};
 
 const CORE_SIGNALS: [i32; 10] = [3, 4, 5, 6, 7, 8, 11, 24, 25, 31];
 const NT_PRSTATUS: u32 = 1;
-#[cfg(target_arch = "aarch64")]
 const NT_FPREGSET: u32 = 2;
-#[cfg(target_arch = "x86_64")]
-const NT_PRFPREG: u32 = 0x100;
-#[cfg(target_arch = "aarch64")]
-const NT_FPNOTE: u32 = NT_FPREGSET;
-#[cfg(target_arch = "x86_64")]
-const NT_FPNOTE: u32 = NT_PRFPREG;
 const NT_PRPSINFO: u32 = 3;
 const NT_AUXV: u32 = 6;
 const NT_SIGINFO: u32 = 0x5349_4749;
@@ -215,7 +208,7 @@ impl Group {
                 note(&mut notes, "CORE", NT_AUXV, &task.auxv());
                 note(&mut notes, "CORE", NT_FILE, &file_note(&task.regions()));
             }
-            note(&mut notes, "CORE", NT_FPNOTE, &fpregs(&regs));
+            note(&mut notes, "CORE", NT_FPREGSET, &fpregs(&regs));
             #[cfg(target_arch = "aarch64")]
             note(&mut notes, "LINUX", NT_ARM_TLS, &task.tls().to_le_bytes());
         }

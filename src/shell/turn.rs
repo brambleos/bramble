@@ -196,6 +196,7 @@ fn turn(st: &mut State, link: &Link) -> Option<Turn> {
                 let inner = console::swap_sink(outer);
                 files::put_output(&output, b"^Z");
                 console::restore_sink(inner);
+                unread(&input, queue_cell.borrow_mut().drain(at + 1..));
                 link.stopped.set(false);
                 link.stop.set(true);
                 fiber::wait(timer::now());
@@ -254,6 +255,9 @@ fn turn(st: &mut State, link: &Link) -> Option<Turn> {
         }
     };
     *queue = queue_cell.into_inner();
+    if end.is_some() {
+        unread(&input, queue.drain(..));
+    }
     if lending {
         host::piped(pid, false);
         host::take_back(pid);
@@ -287,6 +291,13 @@ fn gather(input: &Rc<RefCell<files::Desc>>, queue: &mut VecDeque<u8>) -> Input {
         }
     }
     Input::Open
+}
+
+/// What was typed while a command ran is for whoever reads the terminal next.
+fn unread(input: &Rc<RefCell<files::Desc>>, left: impl Iterator<Item = u8>) {
+    if let files::Desc::Pty(p) = &*input.borrow() {
+        p.unread(left);
+    }
 }
 
 fn relay(slot: usize, outer: usize, output: &Rc<RefCell<files::Desc>>, held: &mut Vec<u8>) -> bool {

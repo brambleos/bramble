@@ -91,6 +91,7 @@ pub enum Call {
     RtSigprocmask,
     Sigaltstack,
     SetRobustList,
+    GetRobustList,
     Brk,
     Munmap,
     Mremap,
@@ -256,6 +257,10 @@ pub enum Call {
     Semget,
     Semctl,
     Semtimedop,
+    Msgget,
+    Msgctl,
+    Msgrcv,
+    Msgsnd,
     Semop,
     SchedSetaffinity,
     Membarrier,
@@ -285,12 +290,13 @@ pub enum Call {
     Seccomp,
 }
 
-const CALLS: [(u64, Call); 255] = [
+const CALLS: [(u64, Call); 261] = [
     (64, Call::Write),
     (93, Call::Exit),
     (94, Call::ExitGroup),
     (96, Call::SetTidAddress),
     (99, Call::SetRobustList),
+    (100, Call::GetRobustList),
     (101, Call::Nanosleep),
     (113, Call::ClockGettime),
     (114, Call::ClockGetres),
@@ -462,6 +468,10 @@ const CALLS: [(u64, Call); 255] = [
     (195, Call::Shmctl),
     (196, Call::Shmat),
     (197, Call::Shmdt),
+    (186, Call::Msgget),
+    (187, Call::Msgctl),
+    (188, Call::Msgrcv),
+    (189, Call::Msgsnd),
     (190, Call::Semget),
     (191, Call::Semctl),
     (192, Call::Semtimedop),
@@ -540,6 +550,7 @@ const CALLS: [(u64, Call); 255] = [
     (31, Call::Compat(31)),
     (452, Call::Compat(452)),
     (269, Call::Compat(269)),
+    (243, Call::Compat(243)),
     (277, Call::Seccomp),
 ];
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install Bramble onto a machine's own disk in QEMU, then boot that disk alone.
 
-Usage: python3 -I scripts/wyse-install-test.py STICK.img [--target BYTES]
+Usage: python3 -I scripts/wyse-install-test.py STICK.img [--target BYTES] [--bus sata|emmc]
        [--timeout S] [--work DIR] [--keep-log FILE] [--disk ID] [--reuse IMAGE]
        python3 -I scripts/wyse-install-test.py --skip-install --reuse IMAGE
        python3 -I scripts/wyse-install-test.py --selftest
@@ -28,6 +28,9 @@ switches the machine off. Run C starts the disk again and wants that file back.
 
 Exit 0 only when every run passes everything. Every QEMU run here has a timeout and
 -display none, and the only disk it offers is a file this script made.
+
+With --bus emmc the target is an eMMC behind an sdhci-pci host, as in the Wyse
+5070. QEMU's firmware cannot start from one, so run B has the image on AHCI.
 """
 
 import argparse
@@ -62,7 +65,7 @@ ENTRY_RE = re.compile(r"^bramble: x86_64 entry", re.M)
 SMP_RE = re.compile(r"smp: (\d+) of \d+ cores online", re.M)
 READY_RE = re.compile(r"^ready in (\d+) us", re.M)
 # One row of `install -l`: id, name the driver gave it, kind, size.
-DISK_RE = re.compile(r"^\s*(\d+)\s+(sata\d+|mmc\d+)\s+(\S+)\s+([\d.,]+ [KMGT]?B)")
+DISK_RE = re.compile(r"^\s*(\d+)\s+(sata\d+|mmc\d+|emmc)\s+(\S+)\s+([\d.,]+ [KMGT]?B)")
 TOKEN_RE = re.compile(r"^token\t([0-9a-f]{16})$", re.M)
 STARTED_RE = re.compile(r"^install: installing onto (\S+) \((\w+)\)", re.M)
 STAGE_RE = re.compile(r"^install: (erasing the old system|writing the partition table|building the file system|copying the system|putting the loader in place|flushing the disk)$", re.M)
@@ -493,7 +496,7 @@ def new_vars(work, tag):
     return path
 
 
-def qemu(stick, target, vars_path, only_target):
+def qemu(stick, target, vars_path, only_target, bus="sata"):
     cmd = [
         QEMU,
         "-machine",
@@ -525,7 +528,12 @@ def qemu(stick, target, vars_path, only_target):
             "-device",
             "usb-storage,drive=stick,bootindex=0",
         ]
-    cmd += ["-drive", f"if=none,id=target,format=raw,file={target}", "-device", f"ide-hd,drive=target,bus=ide.0" + (",bootindex=0" if only_target else "")]
+    cmd += ["-drive", f"if=none,id=target,format=raw,file={target}"]
+    if bus == "emmc":
+        # More than 2 GiB: below that QEMU's card takes byte addresses.
+        cmd += ["-device", "sdhci-pci,sd-spec-version=3", "-device", f"emmc,drive=target" + (",bootindex=0" if only_target else "")]
+    else:
+        cmd += ["-device", f"ide-hd,drive=target,bus=ide.0" + (",bootindex=0" if only_target else "")]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
@@ -651,11 +659,11 @@ class Session:
         return False
 
 
-def run_install(stick, target, work, timeout, echo, want_id):
+def run_install(stick, target, work, timeout, echo, want_id, bus="sata"):
     """Run A: boot, log in, ask what an install can do, do it, and power off."""
     vars_path = new_vars(work, "a")
     log = open(os.path.join(work, "install-serial.log"), "w")
-    proc = qemu(stick, target, vars_path, False)
+    proc = qemu(stick, target, vars_path, False, bus)
     sent = []
 
     def write(chunk):
@@ -880,6 +888,7 @@ def selftest():
     for line, want in [
         ("1    sata0   SATA   8192 MB  QEMU HARDDISK      nothing on it     go here", True),
         ("0    sd0     USB      30 GB  BRAMBLE STICK      fat \"BRAMBLE\"     this is the volume the computer started from", False),
+        ("1    emmc    eMMC     4.3 GB  QEMU!      nothing on it     go here", True),
     ]:
         if bool(DISK_RE.match(line)) != want:
             fails.append(f"the row {line!r} matched {not want}")
@@ -1202,7 +1211,9 @@ def report(fails, work):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("stick", nargs="?")
-    ap.add_argument("--target", type=int, default=DEFAULT_TARGET, help="bytes of the empty target disk, sparse (default 8 GiB)")
+    ap.add_argument("--bus", choices=["sata", "emmc"], default="sata",
+                    help="where the target disk sits: q35's AHCI port (default) or an sdhci-pci host with an eMMC behind it, as on the Wyse 5070")
+    ap.add_argument("--target", type=int, default=None, help="bytes of the empty target disk, sparse (default 8 GiB on SATA, 4 GiB on eMMC; the eMMC must be above 2 GiB or QEMU models it byte-addressed)")
     ap.add_argument("--timeout", type=float, default=480.0)
     ap.add_argument("--work", default=None, help="where the target image and the logs go (default: a temporary directory)")
     ap.add_argument("--keep-log", default=None, help="also copy run A's serial here")
@@ -1220,13 +1231,16 @@ def main():
     work = a.work or tempfile.mkdtemp(prefix="wyse-install-")
     os.makedirs(work, exist_ok=True)
     target = a.reuse or os.path.join(work, "target.img")
+    default = (4 << 30) if a.bus == "emmc" else DEFAULT_TARGET
+    if a.target is None:
+        a.target = default
     if not os.path.exists(target):
         with open(target, "wb") as f:
             f.truncate(a.target)
         print(f"wyse-install-test: made an empty target at {target} ({a.target >> 20} MiB of zeros)")
     fails = []
     if not a.skip_install:
-        st = run_install(a.stick, target, work, a.timeout, not a.quiet, a.disk)
+        st = run_install(a.stick, target, work, a.timeout, not a.quiet, a.disk, a.bus)
         # The whole session text, not the lines: the kernel writes its stage
         # lines between one chunk and the next, and a prompt can share a line.
         text = st["text"]
@@ -1268,7 +1282,7 @@ def main():
             fails.append("run C: the file saved in run B was gone")
         if fails:
             report(fails, work)
-    print("PASS: installed onto an empty SATA disk, the image holds one ESP with a FAT32 volume whose files match the stick byte for byte, and the machine started twice from that disk with no stick in it, switched itself off, and kept a file between the two")
+    print(f"PASS: installed onto an empty {a.bus} disk, the image holds one ESP with a FAT32 volume whose files match the stick byte for byte, and the machine started twice from that disk with no stick in it, switched itself off, and kept a file between the two")
     print(f"wyse-install-test: the serial logs are in {work}")
 
 

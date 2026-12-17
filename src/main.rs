@@ -25,6 +25,8 @@ mod console;
 #[cfg(feature = "wyse")]
 mod acpi;
 #[cfg(feature = "wyse")]
+mod aml;
+#[cfg(feature = "wyse")]
 mod acpi_s5;
 mod cursor;
 mod crypt;
@@ -50,6 +52,8 @@ mod hda;
 mod gpt;
 mod health;
 mod heap;
+#[cfg(feature = "wyse")]
+mod igd;
 #[cfg(feature = "wyse")]
 mod idle_policy;
 mod initrd;
@@ -98,7 +102,6 @@ mod uart;
 #[cfg(feature = "wyse")]
 #[path = "arch/x86_64/uart.rs"]
 mod uart;
-#[cfg(not(feature = "wyse"))]
 mod update;
 mod usb;
 mod vdso;
@@ -336,9 +339,11 @@ enum Outcome {
 #[cfg(not(feature = "wyse"))]
 fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
     let mut ahead = VecDeque::new();
+    smp::pass_start();
     loop {
         smp::count_pass(0);
         let now = timer::now();
+        smp::note_pass();
         polls(now);
         {
             let _part = smp::section(smp::LAP_SESSION);
@@ -446,6 +451,15 @@ fn polls(now: u64) {
     {
         let _part = smp::section(smp::LAP_HEALTH);
         health::poll(now);
+    }
+    #[cfg(feature = "wyse")]
+    {
+        // No health monitor on this machine, but the update engine keeps its
+        // own lap here: the trial becomes the good set 20 s after a healthy
+        // start, and this is the pass that does it. The cost is one atomic
+        // load a pass; the wake is the shared 1 s fallback in the loop.
+        let _part = smp::section(smp::LAP_HEALTH);
+        update::poll(now);
     }
     #[cfg(feature = "wyse")]
     smp::take_release_core0();
@@ -567,9 +581,10 @@ fn idle(now: u64, until: u64) {
     cpu::irq_enable();
 }
 
-// Shared between the boards: it is the wait a command does while it runs. The
-// window server is polled here too, so the desktop goes on while a console
-// command is in the foreground. Cost: one `due` check a pass, as in the main loop.
+// The wait a command does while it runs, the same on both boards: one round is one
+// pass of the main loop, with the same laps and accounting. Left out on purpose: the
+// console session, which is the caller, the actions a pass may take, and any step
+// that can run past `until` - the caller waits for those, so they must not wait here.
 fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shell::Poll {
     let _kernel = console::kernel_output();
     loop {
@@ -577,6 +592,8 @@ fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shel
             return p;
         }
         let now = timer::now();
+        smp::count_pass(0);
+        smp::note_pass();
         let _polling = console::polling();
         polls(now);
         power::watchdog_pet(WATCHDOG_SECONDS);
@@ -591,6 +608,8 @@ fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shel
             let _part = smp::section(smp::LAP_WINSERVER);
             winserver::poll(now);
         }
+        // No share job here: `ctl_files::step` runs one to its end and waits inside
+        // it, up to the whole connect time, so a command would wait for the job.
         if let Some(p) = shell::from_queue(ahead, want) {
             return p;
         }

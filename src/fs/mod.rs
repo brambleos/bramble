@@ -73,6 +73,16 @@ pub trait FileSystem: Send {
     fn remove(&mut self, dir: Ino, name: &str) -> Result<(), Error>;
     fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error>;
     fn set_mtime(&mut self, ino: Ino, secs: u64) -> Result<(), Error>;
+    /// Set the access and modification times; `None` leaves a time alone, which
+    /// is what utimensat(2) does with UTIME_OMIT. The default keeps what the
+    /// format can: only the modification time, where the format has no field
+    /// for an access time on disk.
+    fn set_times(&mut self, ino: Ino, _atime: Option<u64>, mtime: Option<u64>) -> Result<(), Error> {
+        match mtime {
+            Some(when) => self.set_mtime(ino, when),
+            None => Ok(()),
+        }
+    }
     fn usage(&mut self) -> Result<(u64, u64), Error>;
     fn sync(&mut self) -> Result<(), Error>;
     fn background(&mut self, _budget_us: u64) -> bool {

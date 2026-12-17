@@ -403,6 +403,25 @@ const EM_X86_64: u16 = 62;
 /// The machine this kernel loads, and the name the message uses.
 const EM_HOST: u16 = if cfg!(feature = "wyse") { EM_X86_64 } else { EM_AARCH64 };
 const ARCH_NAME: &str = if cfg!(feature = "wyse") { "x86_64 (amd64)" } else { "arm64 (aarch64)" };
+
+fn machine_name(arch: u16) -> &'static str {
+    match arch {
+        EM_X86_64 => "x86_64 (amd64)",
+        _ => "arm64 (aarch64)",
+    }
+}
+
+/// The refusal a packed program gets for being packed for another machine, or
+/// None when this machine is the one it was packed for. `value` is the manifest
+/// `arch` key as `manifest_value` reads it; a pack made before the key existed
+/// carries none, and it was packed for aarch64, which a missing value stands for.
+pub fn packed_for(value: Option<&str>) -> Option<String> {
+    let packed = match value {
+        Some("x86_64") => EM_X86_64,
+        _ => EM_AARCH64,
+    };
+    (packed != EM_HOST).then(|| format!("it is packed for {}, and this Bramble runs {ARCH_NAME}", machine_name(packed)))
+}
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
@@ -857,7 +876,17 @@ fn build(src: Source<'_>, body: usize) -> Result<App<'_>, String> {
         return Err(damaged("the manifest is over 128 KiB"));
     }
     let manifest_at = region(body, u32_at(file, 44) as u64, manifest_len, 1, "manifest")?;
-    manifest(src.get(manifest_at.clone())?)?;
+    let manifest_text = src.get(manifest_at.clone())?;
+    manifest(manifest_text)?;
+    // Every path that starts a program comes through here, so a program for
+    // another machine is refused before any of its segments are mapped. An ELF
+    // file gets the same refusal from the e_machine check in layout().
+    let arch = core::str::from_utf8(manifest_text).ok()
+        .and_then(|t| t.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "arch"))
+        .map(|(_, v)| v.trim());
+    if let Some(why) = packed_for(arch) {
+        return Err(format!("cannot run this program: {why}"));
+    }
     let count = u32_at(file, 56) as u64;
     if count == 0 || count > SEGMENTS_MAX {
         return Err(damaged(&format!("{count} segments, expected 1 to {SEGMENTS_MAX}")));

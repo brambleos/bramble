@@ -1,0 +1,17 @@
+[package]
+name = "aml-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# The included kernel module references the `wyse` feature and re-exports a few
+# names the tests do not use; both are harmless here and only meaningful in the
+# kernel build, so allow them in this host-only crate.
+[lints.rust]
+unexpected_cfgs = "allow"
+unused_imports = "allow"
+
+[workspace]

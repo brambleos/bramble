@@ -50,9 +50,8 @@ pub struct Spotlight {
     icons: BTreeMap<usize, Surface>,
 }
 
-const APPS: [(&str, Kind); 2] = [
+const APPS: [(&str, Kind); 1] = [
     ("Launchpad", Kind::Launchpad),
-    ("Disk Utility", Kind::Disks),
 ];
 
 fn found(name: &str, what: &str, target: Target) -> Found {
@@ -101,8 +100,7 @@ fn score(f: &Found, q: &str) -> Option<usize> {
 
 fn icon_for(f: &Found, size: i32) -> Surface {
     match &f.target {
-        Target::App(Kind::Launchpad) => art::launchpad_icon(size),
-        Target::App(_) => art::disks_icon(size),
+        Target::App(_) => art::launchpad_icon(size),
         Target::Installed(path) => art::app_icon_for(size, path, &f.name),
         Target::Pane(_) => art::settings_icon(size),
         Target::Folder(_) => art::folder_icon(size),

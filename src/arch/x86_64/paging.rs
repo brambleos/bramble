@@ -2513,8 +2513,8 @@ pub mod ctx {
     }
 
     /// Build the root for `dir` and publish it. Two cores may find the same
-    /// directory cold at once; both build, the first store of a token wins, and
-    /// the loser frees its table rather than leaving two roots for one space.
+    /// directory cold at once; both build, the first to store its root wins, and
+    /// the loser frees its table and uses the winner's.
     fn build_root(dir: u64) -> u64 {
         let Some(c) = config() else {
             return 0;
@@ -2562,24 +2562,18 @@ pub mod ctx {
             }
         }
         unsafe { core::ptr::write_volatile(page.add(c.root_slot), dir | PRESENT | WRITABLE | USER) };
-        // Claim the directory. The winner's table is the one that stays; the
-        // token is written first so a reader that sees a root always sees the
-        // token that goes with it.
+        // The token goes in first, so a reader that sees a root always sees the
+        // token that goes with it; of two builders the first one's stays, and
+        // either will do. The root word itself decides who won: deciding on the
+        // token left a gap in which the winner had claimed the directory and not
+        // written its root yet, and the loser read a zero there and refused to
+        // run a perfectly good program.
         let fresh = NEXT_TOKEN.fetch_add(2, Ordering::Relaxed);
-        match compare_and_set(dir, c.token_at, fresh) {
-            Some(0) => {}
-            Some(old) => {
-                // Somebody else claimed it between the read and the store. Their
-                // root is the one for this directory, so ours goes back and we
-                // use theirs - which is in the page, not the token we lost.
-                (c.hooks.give)(root);
-                debug_assert!(old != 0, "a claim never stores zero");
-                let _ = old;
-                return root_of(dir);
-            }
-            None => {}
+        compare_and_set(dir, c.token_at, fresh);
+        if let Some(theirs) = compare_and_set(dir, c.root_at, root) {
+            (c.hooks.give)(root);
+            return theirs & FRAME;
         }
-        put_word(dir, c.root_at, root);
         HALF_CLOSED.fetch_add(1, Ordering::Release);
         root
     }
@@ -3867,6 +3861,24 @@ pub mod ctx {
     /// hit on the page by clearing the token, and hand the root table back.
     /// Nothing else may free a root, and nothing else may load one after this.
     pub fn retire(core: usize, dir: u64) {
+        let_go(core, dir, true);
+    }
+
+    /// [`retire`], and the same for a directory this core had parked, which is the
+    /// case `queue` is false for: a drain never parks anything on another core.
+    ///
+    /// Every core that ran the directory got its own parking entry from [`eject`]
+    /// before the first of them could drain. A second entry from here could only
+    /// come late: this core saw the other one still on the directory, the other one
+    /// stepped off, tore the root down, emptied its slot and answered the release,
+    /// and only then did the entry arrive. Nobody was owed that answer any more, so
+    /// the directory page went back to the heap with a teardown still waiting for
+    /// it, which later cleared two words of another program's page and gave the
+    /// ring a root read out of its data (17 Dec, mt-pthread-exit-cancel on two
+    /// cores). A core seen on the directory here drains it itself, and if each of
+    /// two cores saw the other, the last answer does it: `task::free_deferred`
+    /// calls [`retire`] once nobody holds the directory.
+    fn let_go(core: usize, dir: u64, queue: bool) {
         if dir == 0 {
             return;
         }
@@ -3905,7 +3917,9 @@ pub mod ctx {
                 continue;
             }
             if pinned(row, dir) {
-                push_park(other, dir);
+                if queue {
+                    push_park(other, dir);
+                }
                 running = true;
             } else {
                 purge_cached(row, dir);
@@ -4083,7 +4097,7 @@ pub mod ctx {
         for p in row.park.iter() {
             let d = p.load(Ordering::Acquire);
             if claim_park(p, d) {
-                retire(core, d);
+                let_go(core, d, false);
                 p.store(0, Ordering::Release);
                 return Some(d);
             }
@@ -4160,7 +4174,7 @@ pub mod ctx {
                 continue;
             }
             if claim_park(p, d) {
-                retire(core, d);
+                let_go(core, d, false);
                 p.store(0, Ordering::Release);
             }
         }

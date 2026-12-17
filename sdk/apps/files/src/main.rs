@@ -1,7 +1,6 @@
 mod connect;
 mod copier;
 mod decoder;
-mod disks;
 mod files;
 mod info;
 mod picture;
@@ -265,7 +264,6 @@ enum Pane {
     Browse(Box<Browse>),
     Info(Box<info::Info>),
     Viewer(Box<viewer::Viewer>),
-    Disks(Box<disks::Disks>),
     Show(Option<Box<slideshow::Show>>, Vec<String>, usize),
     Progress(Box<progress::Progress>),
 }
@@ -310,7 +308,7 @@ impl App {
         if matches!(pane, Pane::Browse(_)) {
             win.accept_drops();
         }
-        if matches!(pane, Pane::Browse(_) | Pane::Disks(_)) {
+        if matches!(pane, Pane::Browse(_)) {
             win.set_style(FULL);
         }
         self.wins.push(Win { win, pane, dirty: true, active: true });
@@ -336,8 +334,6 @@ impl App {
             self.open_info(p, kind_at(p));
         } else if let Some(p) = req.strip_prefix("view:") {
             self.open_viewer(p, kind_at(p), false);
-        } else if req == "disks:" {
-            self.open_disks();
         } else if !req.is_empty() {
             let path = if req.starts_with('/') { req.to_string() } else { self.home.clone() };
             if std::fs::metadata(&path).is_ok_and(|m| !m.is_dir()) {
@@ -396,13 +392,6 @@ impl App {
         if let Some(id) = self.add(&title, w, h, Pane::Info(Box::new(x))) {
             println!("files: info window {id} {w}x{h}");
         }
-    }
-
-    fn open_disks(&mut self) {
-        if self.wins.iter().any(|w| matches!(w.pane, Pane::Disks(_))) {
-            return;
-        }
-        self.add("Disk Utility", 700, 460, Pane::Disks(Box::new(disks::Disks::new())));
     }
 
     fn start_show(&mut self, from: u32, paths: Vec<String>, start: usize) {
@@ -651,7 +640,9 @@ impl App {
                 let bin = b.files().bin();
                 b.f().go(&bin, true);
             }
-            Cmd::Disks => self.open_disks(),
+            Cmd::Disks => {
+                desk_open("app:Disk Utility");
+            }
             Cmd::ConnectServer => {
                 if b.sheet.is_none() {
                     b.alert = None;
@@ -794,10 +785,6 @@ impl App {
                     false
                 }
             }
-            Pane::Disks(d) => {
-                let a = d.key(key_of(k));
-                return self.disks_action(i, a);
-            }
             Pane::Show(Some(sh), ..) => {
                 if mods & CMD != 0 && matches!(k, WKey::Char('w' | '.' | 'y')) {
                     true
@@ -820,36 +807,6 @@ impl App {
         }
     }
 
-    fn disks_action(&mut self, i: usize, a: disks::Action) {
-        match a {
-            disks::Action::None => {}
-            disks::Action::Redraw => self.wins[i].dirty = true,
-            disks::Action::FirstAid(vol, name) => {
-                let r = vfs::with(|fs| fs.first_aid(vol)).unwrap_or_else(|| Err(String::from("the disks are busy; try again")));
-                let text = match r {
-                    Ok(s) if s == "checking" || s == "already checking" => format!("First Aid is checking “{name}”…"),
-                    Ok(s) => format!("First Aid on “{name}”: {s}"),
-                    Err(e) => format!("First Aid found a problem: {e}"),
-                };
-                if let Pane::Disks(d) = &mut self.wins[i].pane {
-                    d.status = text;
-                    d.refresh(u64::MAX);
-                }
-                self.wins[i].dirty = true;
-            }
-            disks::Action::Eject(vol) => {
-                if let Err(e) = vfs::with(|fs| fs.eject(vol)).unwrap_or(Err(vfs::Error::Busy))
-                    && let Pane::Disks(d) = &mut self.wins[i].pane
-                {
-                    d.status = format!("The disk couldn't be ejected because {}.", files::why(e));
-                }
-                self.wins[i].dirty = true;
-            }
-            disks::Action::Open(path) => {
-                self.browse(&path);
-            }
-        }
-    }
 
     fn context(&mut self, i: usize, x: i32, y: i32) {
         let m = metrics(&self.wins[i].win);
@@ -1111,13 +1068,6 @@ impl App {
                     self.wins[i].dirty = true;
                 }
             }
-            Pane::Disks(d) => {
-                if d.in_band(&m, x, y) {
-                    return self.band(i, clicks);
-                }
-                let a = d.click(x, y);
-                self.disks_action(i, a);
-            }
             Pane::Progress(p) => {
                 if let Some(id) = p.click(x, y) {
                     println!("files: stop pressed for operation {id}");
@@ -1202,7 +1152,6 @@ impl App {
                     c
                 }
                 Pane::Viewer(v) => v.tick(),
-                Pane::Disks(d) => d.refresh(now),
                 Pane::Info(x) => x.tick(now, true),
                 Pane::Show(Some(sh), ..) => sh.tick(&m, now),
                 Pane::Show(None, ..) => false,
@@ -1278,7 +1227,7 @@ impl App {
                 Pane::Browse(b) if b.sheet.as_ref().is_some_and(|s| s.busy()) => now + 50_000,
                 Pane::Browse(b) => b.tabs.iter().filter_map(|f| f.deadline(now)).min().unwrap_or(due),
                 Pane::Viewer(v) if v.loading() => now,
-                Pane::Info(_) | Pane::Disks(_) => now + 500_000,
+                Pane::Info(_) => now + 500_000,
                 Pane::Show(Some(sh), ..) => sh.deadline(now),
                 _ => due,
             };
@@ -1408,7 +1357,6 @@ impl App {
                 }
                 Pane::Info(x) => x.draw(&mut s, &m),
                 Pane::Viewer(v) => v.draw(&mut s, &m),
-                Pane::Disks(d) => d.draw(&mut s, &m, w.active),
                 Pane::Show(Some(sh), ..) => {
                     let b = s.bounds();
                     s.copy_from(&sh.surface, 0, 0, b);

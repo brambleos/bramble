@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::app::{self as host, State};
 use super::commands::{self, Ctx, Info, Out};
-use super::group::{bit, ignored_by_default};
+use super::group::{QUEUED_MAX, SIGRTMIN, bit, ignored_by_default};
 use super::{Poll, Want, files};
 use crate::accounts::Account;
 use crate::app::{self, PERM_SEALED, PERM_WINDOW};
@@ -89,14 +89,12 @@ const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
 const SIGCHLD: u32 = 17;
 const SIGSTOP: u32 = 19;
-const SIGRTMIN: u32 = 32;
 const NSIG: u64 = 64;
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
 const SA_RESTART: u64 = 0x1000_0000;
 const SI_USER: i32 = 0;
 const SI_TKILL: i32 = -6;
-const SIGNALS_MAX: usize = 64;
 const WNOHANG: u64 = 1;
 const WSTOPPED: u64 = 2;
 const WEXITED: u64 = 4;
@@ -589,7 +587,7 @@ impl Proc {
     }
 
     fn raise(&mut self, tid: u32, sig: u32, info: [u8; super::group::SIGINFO]) {
-        if self.signals.len() >= SIGNALS_MAX || (sig < SIGRTMIN && self.signals.iter().any(|(t, s, _)| *t == tid && *s == sig)) {
+        if self.signals.len() >= QUEUED_MAX || (sig < SIGRTMIN && self.signals.iter().any(|(t, s, _)| *t == tid && *s == sig)) {
             return;
         }
         self.signals.push((tid, sig, info));
@@ -724,7 +722,7 @@ impl Proc {
         if flags & need != need || stack == 0 {
             return ENOSYS;
         }
-        if self.others.len() + 1 >= THREADS_MAX {
+        if self.others.len() + 1 >= THREADS_MAX || !self.table.may_fork() {
             return syscall::EAGAIN;
         }
         let mut child = self.task.thread(stack);
@@ -756,7 +754,7 @@ impl Proc {
     // with its own copy of the file table, which is what fork promises; CLONE_VFORK needs no
     // park here because the C library synchronises on a pipe it hands the child.
     fn clone_fork(&mut self, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
-        if self.others.len() + 1 >= THREADS_MAX {
+        if self.others.len() + 1 >= THREADS_MAX || !self.table.may_fork() {
             return syscall::EAGAIN;
         }
         let mut child = match self.task.fork(stack) {
@@ -893,6 +891,7 @@ impl Proc {
         *self.task = fresh;
         self.table.exec(permissions);
         self.table.exe = exe;
+        self.table.limit(&self.task);
         self.state.sigactions.retain(|(_, a)| u64::from_le_bytes(a[..8].try_into().unwrap()) == SIG_IGN);
         if !self.forked {
             self.name = name;
@@ -1054,6 +1053,11 @@ impl Proc {
         if self.forked {
             self.end_slot((status & 0xff) << 8, status);
             return;
+        }
+        for lock in self.task.orphan_locks(self.tid as u32) {
+            if let Some(key) = self.task.futex_key(lock) {
+                self.futex_wake(key, 1);
+            }
         }
         if self.others.iter().all(|t| t.gone) {
             self.exited = Some(status);
@@ -1267,7 +1271,10 @@ impl Proc {
                 let before = host.barrier();
                 let began = timer::now();
                 let result = if let Some(r) = self.seccomp_entry() { r } else { self.call(number, host) };
-                super::speed::call(if self.tid == 1 { self.pid } else { self.tid }, self.pid, true, number, timer::now() - began, false, false);
+                super::speed::call(if self.tid == 1 { self.pid } else { self.tid }, self.pid, true, number, {
+                    let x = self.task.regs().x;
+                    [x[0], x[1], x[2]]
+                }, timer::now() - began, false, false);
                 if let Some(b) = host.barrier()
                     && before != Some(b)
                 {
@@ -1330,7 +1337,7 @@ impl Proc {
         }
         let ran = self.busy_ticks - busy;
         let here = self.local_ticks - local;
-        crate::process::account(self.pid, ran - here, here, now - at, self.task.memory(), self.on_core);
+        crate::process::account(self.pid, ran - here, here, now - at, self.task.memory(), self.on_core.filter(|&c| !crate::smp::waits(c)));
         self.reported = (self.busy_ticks, self.local_ticks, now);
     }
 

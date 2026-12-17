@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ed25519;
-use crate::plan::{self, Phase, Role, Running, Slot, Staged, Start, State};
+use crate::bootfile;
+use crate::plan::{self, Phase, Record, Role, Running, Slot, Staged, Start, State};
 use crate::sha512;
 
 const FACTORY: &str = include_str!("../../../boot/config.txt");
@@ -375,4 +376,101 @@ fn unmarked_initramfs_is_the_factory_build() {
     assert_eq!(plan::running(Some(b"bramble-release 2\nversion 9\n"), "0.7.0").marked, false);
     assert_eq!(plan::running(Some(b"bramble-release 1\nboard pi5\nversion 0.9.1\n"), "0.7.0"), Running { version: "0.9.1".into(), board: Some("pi5".into()), marked: true });
     assert_eq!(plan::running(Some(b"bramble-release 1\nboard pi5\nversion nine\n"), "0.7.0").marked, false);
+}
+
+fn wyse(phase: Phase, slot: Slot, version: &str) -> State {
+    State { board: "wyse".into(), ..state(phase, slot, version, 5) }
+}
+
+fn armed(good: Slot, slot: Slot) -> Record {
+    let file = |name: &str, size, b| Staged { name: name.into(), size, digest: [b; 64] };
+    Record { good, ..Record::fresh() }.arm(slot, &file("k", 6_650_208, 0xa1), &file("c", 20_639_920, 0x0c))
+}
+
+#[test]
+fn the_loader_reads_the_record_the_kernel_writes() {
+    for (good, g) in [(Slot::Factory, bootfile::ROOT), (Slot::A, bootfile::A), (Slot::B, bootfile::B)] {
+        let text = Record { good, ..Record::fresh() }.text();
+        let b = bootfile::parse(text.as_bytes()).unwrap();
+        assert_eq!((b.good, b.trial, b.used, b.nfiles), (g, bootfile::NONE, bootfile::NONE, 0));
+        assert_eq!(Record::parse(&text), Some(Record { good, ..Record::fresh() }));
+    }
+    for (slot, n) in [(Slot::A, bootfile::A), (Slot::B, bootfile::B)] {
+        let r = armed(slot.other(), slot);
+        let text = r.text();
+        assert!(text.len() <= bootfile::MAX, "{} bytes", text.len());
+        let b = bootfile::parse(text.as_bytes()).unwrap();
+        assert_eq!((b.trial, b.used, b.nfiles), (n, bootfile::NONE, 2));
+        let of = |role| b.files.iter().find(|f| f.role == role).unwrap();
+        assert_eq!((of(bootfile::ROLE_KERNEL).size, of(bootfile::ROLE_KERNEL).sha), (6_650_208, [0xa1; 64]));
+        assert_eq!((of(bootfile::ROLE_CPIO).size, of(bootfile::ROLE_CPIO).sha), (20_639_920, [0x0c; 64]));
+        assert_eq!(Record::parse(&text), Some(r));
+    }
+}
+
+#[test]
+fn the_loader_marks_a_trial_in_place() {
+    let before = armed(Slot::Factory, Slot::A).text();
+    let mut bytes = before.clone().into_bytes();
+    let at = bootfile::used_offset(&bytes).unwrap();
+    bootfile::mark_used(&mut bytes, at, bootfile::A);
+    assert_eq!(bytes.len(), before.len());
+    assert_eq!(bytes.iter().zip(before.as_bytes()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).all(|i| (at..at + 4).contains(&i)), true, "only the mark changes");
+    assert_eq!(bootfile::parse(&bytes).unwrap().used, bootfile::A);
+    let r = Record::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!((r.good, r.trial, r.used), (Slot::Factory, Slot::A, Slot::A));
+    // Arming again clears the mark, or the loader would refuse the second try.
+    assert_eq!(armed(Slot::Factory, Slot::A).used, Slot::None);
+    assert_eq!(r.disarm().trial, Slot::None);
+    let kept = r.promote(Slot::A).text();
+    assert_eq!(bootfile::parse(kept.as_bytes()).map(|b| (b.good, b.trial, b.nfiles)), Some((bootfile::A, bootfile::NONE, 0)));
+}
+
+#[test]
+fn damage_is_never_half_believed() {
+    let good = armed(Slot::B, Slot::A).text();
+    for cut in 0..good.len() {
+        let part = &good[..cut];
+        // A record that lost its end is no record for either reader, except when
+        // all that went is the last line's newline.
+        let (l, k) = (bootfile::parse(part.as_bytes()).is_some(), Record::parse(part).is_some());
+        assert_eq!((l, k), (cut == good.len() - 1, cut == good.len() - 1), "cut at {cut}");
+    }
+    for (from, to) in [("good b", "good c"), ("good b   ", "good none"), ("trial a", "trial b"), ("used none", "used nope"), ("kernel", "cpio"), ("6650208", "0"), ("bramble-boot 1", "bramble-boot 2")] {
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good, "{from}");
+        assert!(bootfile::parse(bad.as_bytes()).is_none() && Record::parse(&bad).is_none(), "{from} -> {to}");
+    }
+}
+
+#[test]
+fn a_wyse_update_never_lands_on_the_good_set() {
+    let text = index_text("").replace("pi3", "wyse").replace("initramfs", "cpio");
+    let rel = plan::parse_index(&text, "wyse").unwrap();
+    let plan_on = |r: Option<&Record>, s: Option<&State>| plan::plan_install_record(r, s, &rel, &running("1.0.0"), "wyse");
+    assert_eq!(plan_on(None, None), Ok(Slot::A));
+    for (good, want) in [(Slot::Factory, Slot::A), (Slot::A, Slot::B), (Slot::B, Slot::A)] {
+        assert_eq!(plan_on(Some(&Record { good, ..Record::fresh() }), None), Ok(want));
+    }
+    let trying = wyse(Phase::Trying, Slot::A, "1.2.0");
+    assert!(plan_on(None, Some(&trying)).unwrap_err().contains("being tried"), "its files are the ones this start runs from");
+}
+
+#[test]
+fn the_loaders_word_decides_a_wyse_trial() {
+    let run = |v: &str| Running { board: Some("wyse".into()), ..running(v) };
+    for phase in [Phase::Trying, Phase::Ready] {
+        let s = wyse(phase, Slot::A, "0.8.0");
+        assert_eq!(plan::on_boot_slot(Some(&s), &run("0.8.0"), "wyse", Slot::A), Start::Trial, "{phase:?}");
+    }
+    let s = wyse(Phase::Trying, Slot::A, "0.8.0");
+    assert_eq!(plan::on_boot_slot(Some(&s), &run("0.7.0"), "wyse", Slot::None), Start::FellBack);
+    assert_eq!(plan::on_boot_slot(Some(&s), &run("0.8.0"), "wyse", Slot::None), Start::FellBack, "the same version, copied to the root by hand");
+    assert_eq!(plan::on_boot_slot(Some(&s), &run("0.8.0"), "wyse", Slot::B), Start::FellBack);
+    let waiting = wyse(Phase::Ready, Slot::A, "0.8.0");
+    assert_eq!(plan::on_boot_slot(Some(&waiting), &run("0.7.0"), "wyse", Slot::None), Start::Normal, "downloaded, not asked for yet");
+    for phase in [Phase::Committed, Phase::Failed] {
+        assert_eq!(plan::on_boot_slot(Some(&wyse(phase, Slot::A, "0.8.0")), &run("0.8.0"), "wyse", Slot::A), Start::Normal);
+    }
+    assert!(plan::fell_back(&s, &run("0.7.0")).note.contains("so this disk went back to 0.7.0"));
 }

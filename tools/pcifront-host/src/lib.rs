@@ -27,6 +27,13 @@ pub mod block {
         Busy,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Flush {
+        Queued(u64),
+        Busy,
+        Unsupported,
+    }
+
     pub trait Device: Send {
         fn block_size(&self) -> usize;
         fn blocks(&self) -> u64;
@@ -35,6 +42,9 @@ pub mod block {
         fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error>;
         fn flush(&mut self) -> Result<(), Error> {
             Ok(())
+        }
+        fn queue_flush(&mut self, _req: u64) -> Flush {
+            Flush::Unsupported
         }
         fn queues(&self) -> bool {
             false
@@ -89,6 +99,18 @@ pub mod sync {
 pub mod exception {
     pub fn probe_faults(_addr: u64, _write: bool) -> bool {
         true
+    }
+}
+
+/// The kernel's log; the host keeps nothing.
+pub mod console {
+    pub fn log_line(_s: &str) {}
+}
+
+/// The kernel's clock: a tick is a microsecond here.
+pub mod timer {
+    pub fn us_to_ticks(us: u64) -> u64 {
+        us
     }
 }
 

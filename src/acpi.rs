@@ -1,5 +1,6 @@
 #![allow(dead_code)] // not wired into the kernel until the Wyse boot path arrives
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 // ACPI table reader: RSDP (v0 and v2), the RSDT/XSDT walk, the MADT, FADT,
 // HPET, MCFG and the decoded summary in `log_lines`.
@@ -253,17 +254,160 @@ pub fn parse<'a>(
     Ok(acpi)
 }
 
+/// Read a slice of identity-mapped physical memory. `None` when the address
+/// is null, the length is zero, or the range overflows the 64-bit address
+/// space. Only safe once the UEFI identity map covers every physical page.
+fn phys_read(addr: u64, len: usize) -> Option<&'static [u8]> {
+    if addr == 0 || len == 0 || addr > u64::MAX - len as u64 {
+        return None;
+    }
+    unsafe { Some(core::slice::from_raw_parts(addr as *const u8, len)) }
+}
+
 /// `parse` over identity-mapped physical memory. Only safe once the UEFI
 /// identity map covers every physical page.
 pub unsafe fn parse_phys(rsdp_addr: u64) -> Result<Acpi, Error> {
-    fn phys_read(addr: u64, len: usize) -> Option<&'static [u8]> {
-        if addr == 0 || len == 0 || addr > u64::MAX - len as u64 {
-            return None;
-        }
-        unsafe { Some(core::slice::from_raw_parts(addr as *const u8, len)) }
-    }
     parse(rsdp_addr, &phys_read)
 }
+
+/// The RSDP physical address, set once at boot and read by the `acpi` command
+/// at run time. Zero means the machine has no usable RSDP. Held in an atomic
+/// because it is written by the boot core and read later by the shell's core;
+/// no lock is needed, and nothing is spent until the command reads it.
+static RSDP: AtomicU64 = AtomicU64::new(0);
+
+/// Record the RSDP address at boot so the `acpi` command can re-walk the
+/// tables later, without keeping any parsed table alive.
+pub fn store_rsdp(addr: u64) {
+    RSDP.store(addr, Ordering::Relaxed);
+}
+
+/// The recorded RSDP address, or zero when the machine has no ACPI.
+pub fn rsdp() -> u64 {
+    RSDP.load(Ordering::Relaxed)
+}
+
+/// One ACPI table as the `acpi` command finds it at run time: its physical
+/// address, its four-letter signature and its declared length.
+#[derive(Clone, Copy, Debug)]
+pub struct TableRef {
+    pub addr: u64,
+    pub sig: [u8; 4],
+    pub len: u32,
+}
+
+/// Validate one table at `addr`: its four-letter signature must match `sig`,
+/// its declared length must be possible, and (unless `need_checksum` is false)
+/// its checksum must still hold. The FACS is mutable at run time (its Global
+/// Lock moves under us), so it is checked without its checksum. Returns the
+/// table's address, signature and length when it is sound.
+fn table_ref(addr: u64, sig: &[u8; 4], need_checksum: bool) -> Option<TableRef> {
+    if addr == 0 {
+        return None;
+    }
+    let h = phys_read(addr, 36)?;
+    if &h[0..4] != sig {
+        return None;
+    }
+    let len = le32(h, 4) as usize;
+    if !(36..=MAX_TABLE).contains(&len) {
+        return None;
+    }
+    let body = phys_read(addr, len)?;
+    if need_checksum && sum(body) != 0 {
+        return None;
+    }
+    Some(TableRef {
+        addr,
+        sig: [h[0], h[1], h[2], h[3]],
+        len: len as u32,
+    })
+}
+
+/// Re-walk the RSDT/XSDT from the recorded RSDP at run time and list every
+/// table, with its signature and length, in namespace order: the DSDT first
+/// (it is never in the RSDT/XSDT - the FACP points to it), then the tables in
+/// the list (the SSDTs among them), then the FACS when the FACP names it. A
+/// table whose header cannot be read, whose declared length is impossible, or
+/// whose checksum no longer holds is skipped, not a failure: `acpi save` must
+/// work even when some table has gone. An error means the RSDP itself, or the
+/// list it points at, is unreadable.
+pub fn table_list() -> Result<alloc::vec::Vec<TableRef>, Error> {
+    let rsdp_addr = RSDP.load(Ordering::Relaxed);
+    if rsdp_addr == 0 {
+        return Err(Error::NotFound);
+    }
+    let r = read_rsdp(rsdp_addr, &phys_read)?;
+    let (addr, expected, stride) = if r.revision >= 2 && r.xsdt != 0 {
+        (r.xsdt, "XSDT", 8)
+    } else {
+        (r.rsdt, "RSDT", 4)
+    };
+    let (tables, n) = read_list(addr, expected, stride, &phys_read)?;
+    let mut out = alloc::vec::Vec::new();
+    // The DSDT and the FACS come from the FACP's pointers, not the list; the
+    // DSDT first, because the namespace loads it before every table in the
+    // list. The FACS is added at the end (it is not part of the namespace).
+    let mut facs = None;
+    for &taddr in tables[..n].iter() {
+        if taddr == 0 {
+            continue;
+        }
+        let Some(h) = phys_read(taddr, 36) else {
+            continue;
+        };
+        if &h[0..4] != b"FACP" {
+            continue;
+        }
+        let len = le32(h, 4) as usize;
+        if !(36..=MAX_TABLE).contains(&len) {
+            continue;
+        }
+        if let Some(body) = phys_read(taddr, len) {
+            let f = parse_fadt(body);
+            if let Some(d) = table_ref(f.dsdt, b"DSDT", true) {
+                out.push(d);
+            }
+            facs = table_ref(f.facs, b"FACS", false);
+        }
+        break;
+    }
+    for &taddr in tables[..n].iter() {
+        if taddr == 0 {
+            continue;
+        }
+        let Some(h) = phys_read(taddr, 36) else {
+            continue;
+        };
+        let len = le32(h, 4) as usize;
+        if !(36..=MAX_TABLE).contains(&len) {
+            continue;
+        }
+        let Some(body) = phys_read(taddr, len) else {
+            continue;
+        };
+        if sum(body) != 0 {
+            continue;
+        }
+        out.push(TableRef {
+            addr: taddr,
+            sig: [h[0], h[1], h[2], h[3]],
+            len: len as u32,
+        });
+    }
+    if let Some(f) = facs {
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// The raw bytes of the table at `addr`, length `len`, read from the identity
+/// map. `None` when the table is no longer readable at its original address.
+pub fn table_bytes(addr: u64, len: u32) -> Option<alloc::vec::Vec<u8>> {
+    let body = phys_read(addr, len as usize)?;
+    Some(body.to_vec())
+}
+
 
 /// A Generic Address Structure: how to reach one register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +736,9 @@ pub struct Fadt {
     pub hw_reduced: bool,
     /// The DSDT address; X_DSDT preferred over DSDT.
     pub dsdt: u64,
+    /// The FACS address; X_FIRMWARE_CTRL preferred over FIRMWARE_CTRL. Zero
+    /// when the firmware names no FACS (legal for hardware-reduced ACPI).
+    pub facs: u64,
 }
 
 /// An event block's base: the 64-bit X_ register where the table has one, else
@@ -640,6 +787,14 @@ fn parse_fadt(t: &[u8]) -> Fadt {
         cmos_rtc_absent: iapc & 0x20 != 0,
         hw_reduced: flags & (1 << 20) != 0,
         dsdt: if covers(40, 4) { le32(t, 40) as u64 } else { 0 },
+        // FIRMWARE_CTRL is at byte 36; X_FIRMWARE_CTRL at byte 132.
+        facs: if covers(132, 8) && le64(t, 132) != 0 {
+            le64(t, 132)
+        } else if covers(36, 4) {
+            le32(t, 36) as u64
+        } else {
+            0
+        },
     };
     // X_DSDT wins over DSDT when present and non-zero.
     if covers(140, 8) && le64(t, 140) != 0 {
@@ -907,5 +1062,4 @@ impl Acpi {
         }
     }
 }
-
 

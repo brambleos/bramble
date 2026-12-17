@@ -62,11 +62,35 @@ pub struct Irq {
     masked: bool,
     /// ISR bits seen while masked, kept for logging and for the wiring layer.
     pending: u16,
+    /// Interrupts in a row that left nothing to do and came right after the last one.
+    idle: u16,
+    /// Fault bits that kept coming back for nothing and are not listened to any more.
+    dropped: u16,
+    /// The mask was closed since the last turn of the driver.
+    fresh: bool,
+    /// When the mask was last opened.
+    opened: u64,
+    /// How often the mask was kept back, for the report.
+    pub held: u32,
 }
+
+/// So many interrupts in a row for nothing are a condition the card keeps reporting,
+/// not traffic.
+const STORM: u16 = 1000;
+/// The time from one opening of the mask to the next while that lasts. It is also how
+/// close together two interrupts are to be taken for parts of the same storm.
+const HOLD_US: u64 = 1_000;
+fn hold() -> u64 {
+    crate::timer::us_to_ticks(HOLD_US)
+}
+
+/// What may be dropped then. Frames, sends and the link are always listened to: the
+/// counters of the other three are read without an interrupt as well.
+const DROPPABLE: u16 = r::INT_RX_ERR | r::INT_TX_ERR | r::INT_FIFO_OF;
 
 impl Irq {
     pub const fn new(imr: u16) -> Self {
-        Self { imr, saved: 0, masked: false, pending: 0 }
+        Self { imr, saved: 0, masked: false, pending: 0, idle: 0, dropped: 0, fresh: false, opened: 0, held: 0 }
     }
 
     /// The mask currently programmed.
@@ -95,6 +119,7 @@ impl Irq {
             self.imr = 0;
             regs.write16(r::IMR, 0);
             self.masked = true;
+            self.fresh = true;
         }
     }
 
@@ -102,22 +127,62 @@ impl Irq {
     /// true means no more completed descriptors, so the mask is restored and
     /// the device may fire again. While not fully drained the device stays
     /// masked and the caller is expected to re-poll (or rely on the timer
-    /// mitigation to wake it).
-    pub fn exit(&mut self, regs: &mut dyn Regs, drained: bool) {
-        if self.masked && drained {
-            self.imr = self.saved;
-            regs.write16(r::IMR, self.saved);
-            self.masked = false;
-            self.pending = 0;
+    /// mitigation to wake it). `useful` says that the turn found something to do.
+    ///
+    /// A card that interrupts again the moment it is listened to, and has nothing to
+    /// say, would keep core 0 awake for good. After `STORM` of those the fault bits
+    /// behind it are dropped; when it is not a fault bit, the mask opens once in
+    /// `HOLD_US` and no more. The first pause or the first frame ends that.
+    pub fn exit(&mut self, regs: &mut dyn Regs, drained: bool, useful: bool, now: u64) {
+        if !self.masked || !drained {
+            return;
         }
+        let late = now.saturating_sub(self.opened) > hold();
+        if core::mem::take(&mut self.fresh) {
+            if late {
+                self.idle = 0;
+            } else if useful {
+                self.idle = if self.idle >= STORM { STORM - 32 } else { 0 };
+            } else if self.idle < STORM {
+                self.idle += 1;
+            }
+            if self.idle >= STORM {
+                let faults = self.pending & DROPPABLE;
+                if faults != 0 {
+                    self.idle = 0;
+                    self.dropped |= faults;
+                    self.saved &= !faults;
+                } else {
+                    self.held = self.held.wrapping_add(1);
+                }
+            }
+        }
+        if self.idle >= STORM && !late {
+            return;
+        }
+        self.imr = self.saved;
+        regs.write16(r::IMR, self.saved);
+        self.masked = false;
+        self.pending = 0;
+        self.opened = now;
+    }
+
+    /// When a mask that is kept back is due to be opened.
+    pub fn opens_at(&self) -> Option<u64> {
+        (self.masked && self.idle >= STORM).then(|| self.opened.saturating_add(hold() + 1))
+    }
+
+    /// The fault bits no longer listened to.
+    pub fn dropped(&self) -> u16 {
+        self.dropped
     }
 
     /// Change the standing mask (e.g. add the timer bit for mitigation) and
     /// program the IMR. A no-op write is skipped when already masked.
     pub fn set_mask(&mut self, regs: &mut dyn Regs, imr: u16) {
-        self.imr = imr;
+        self.saved = imr;
         if !self.masked {
-            self.saved = imr;
+            self.imr = imr;
             regs.write16(r::IMR, imr);
         }
     }

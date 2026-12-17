@@ -145,13 +145,7 @@ fn run_with(text: &str, me: Account, info: &Info, may_read: &dyn Fn(&str) -> boo
         #[cfg(feature = "wyse")]
         "btanswer" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         "net" => net_text(),
-        #[cfg(not(feature = "wyse"))]
         "update" => crate::update::status_text(),
-        #[cfg(feature = "wyse")]
-        // The engine plans A/B slots for a named board and edits the Pi
-        // firmware's config.txt; there is neither here. The reason is the
-        // same one the `softwareupdate` command gives.
-        "update" => not_yet("software update", super::unavail::NO_UPDATE),
         #[cfg(feature = "wyse")]
         "install" => crate::install::ctl(&me, rest),
         "packages" => super::pkg::listing(&me),

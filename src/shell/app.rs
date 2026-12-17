@@ -37,7 +37,7 @@ const GRND_NONBLOCK: u64 = 1;
 const GRND_RANDOM: u64 = 2;
 const GRND_INSECURE: u64 = 4;
 const IOVEC: u64 = 16;
-const IOV_MAX: u64 = 64;
+const IOV_MAX: u64 = 1024;
 const POLLFD: u64 = 8;
 const POLLIN: u16 = 1;
 const POLLOUT: u16 = 4;
@@ -574,6 +574,10 @@ fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, tab
         Call::Shmat => Ok(super::shm::shmat(task, table, a0, a1, a2)),
         Call::Shmdt => Ok(super::shm::shmdt(task, a0)),
         Call::Shmctl => Ok(super::shm::shmctl(task, table, a0, a1, a2)),
+        Call::Msgget => Ok(super::msgq::msgget(table, a0, a1)),
+        Call::Msgsnd => Ok(super::msgq::msgsnd(task, table, a0, a1, a2, a3)),
+        Call::Msgrcv => Ok(super::msgq::msgrcv(task, table, a0, a1, a2, a3 as i64, a4)),
+        Call::Msgctl => Ok(super::msgq::msgctl(task, table, a0, a1, a2)),
         Call::Semget => Ok(super::shm::semget(table, a0, a1, a2)),
         Call::Semop => Ok(super::shm::semop(task, table, a0, a1, a2, None)),
         Call::Semtimedop => Ok(super::shm::semop(task, table, a0, a1, a2, Some(a3))),
@@ -587,11 +591,17 @@ fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, tab
         Call::RtSigprocmask => rt_sigprocmask(task, state, a0, a1, a2, a3),
         Call::Sigaltstack => Ok(state.alt.call(task, a0, a1)),
         Call::SetRobustList => {
-            if a0 != 0 && a1 != 0 && task.read(a0, ROBUST_LIST).is_none() {
-                return Ok(EFAULT);
+            if a1 != ROBUST_LIST {
+                return Ok(EINVAL);
             }
+            task.set_robust(a0);
             Ok(0)
         }
+        Call::GetRobustList if a0 as u32 == 0 => {
+            let head = task.robust();
+            Ok(robust_out(task, head, a1, a2))
+        }
+        Call::GetRobustList => Ok(syscall::EPERM),
         Call::Brk => Ok(task.brk(a0) as i64),
         Call::Mmap if a3 & MAP_ANON == 0 => Ok(map_file(task, table, [a0, a1, a2, a3, a4, a5])),
         Call::Mmap => match task.mmap(a0, a1, a2, a3) {
@@ -772,7 +782,7 @@ fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, tab
             if let Some(f) = table.get(a0) {
                 files::drop_locks(ctx.pid as u64, Some(f.id));
             }
-            Ok(files::close(table, a0))
+            retrying(table, |t, r| files::close_wait(t, a0, r))
         }
         Call::Dup => Ok(table.dup(a0)),
         Call::Dup3 => Ok(table.dup3(a0, a1, a2 & files::O_CLOEXEC != 0)),
@@ -962,7 +972,7 @@ fn map_file_inner(task: &mut Task, table: &files::Table, [at, len, prot, flags, 
     if offset % crate::task::PAGE != 0 || len == 0 || (!shared && flags & MAP_TYPE != MAP_PRIVATE) {
         return EINVAL;
     }
-    if shared && prot & PROT_WRITE != 0 && !file.writable {
+    if !file.readable || (shared && prot & PROT_WRITE != 0 && !file.writable) {
         return syscall::EACCES;
     }
     if shared && prot & PROT_EXEC == 0 {
@@ -1137,7 +1147,7 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
             0
         }
         F_GETFL => match &*desc.borrow() {
-            files::Desc::File(f) => (if f.writable { 2 } else { 0 }) | if f.append { O_APPEND as i64 } else { 0 },
+            files::Desc::File(f) => (if !f.writable { 0 } else if f.readable { 2 } else { 1 }) | if f.append { O_APPEND as i64 } else { 0 } | if f.nonblock { files::O_NONBLOCK as i64 } else { 0 },
             files::Desc::Pipe(end) => (if end.nonblock { files::O_NONBLOCK as i64 } else { 0 }) | if end.is_write() { 1 } else { 0 },
             files::Desc::Socket(s) => s.flags(),
             files::Desc::Pty(p) => 2 | if p.nonblock { files::O_NONBLOCK as i64 } else { 0 },
@@ -1152,6 +1162,11 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
         },
         F_SETFL => {
             match &mut *desc.borrow_mut() {
+                files::Desc::File(f) => {
+                    f.append = arg & O_APPEND != 0;
+                    f.nonblock = arg & files::O_NONBLOCK != 0;
+                }
+                files::Desc::Shm(m) => m.append = arg & O_APPEND != 0,
                 files::Desc::Event(e) => e.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Pipe(end) => end.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Socket(s) => s.nonblock = arg & files::O_NONBLOCK != 0,
@@ -1209,7 +1224,7 @@ pub fn ppoll_whys() -> [u64; 19] {
 }
 
 fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, count: u64, timeout: u64) -> Result<i64, i32> {
-    if count > table.nofile[0].max(IOV_MAX) {
+    if count > table.nofile[0].max(64) {
         return Ok(EINVAL);
     }
     let Some(raw) = task.read(fds, count * POLLFD) else { return Ok(EFAULT) };
@@ -1671,11 +1686,15 @@ fn times(task: &mut Task, at: u64) -> i64 {
     clock(timer::ticks_to_us(timer::now()))
 }
 
+pub(super) fn robust_out(task: &mut Task, head: u64, at: u64, size: u64) -> i64 {
+    if task.write(size, &ROBUST_LIST.to_le_bytes()) && task.write(at, &head.to_le_bytes()) { 0 } else { EFAULT }
+}
+
 fn rlimit(task: &mut Task, table: &mut files::Table, resource: u64, new: u64, old: u64) -> i64 {
     let now = match resource {
         RLIMIT_NOFILE => table.nofile,
         _ if calls::is_stack_limit(resource) => [task.stack_size(); 2],
-        _ if resource < RLIMIT_NLIMITS => [u64::MAX; 2],
+        _ if resource < RLIMIT_NLIMITS => table.limits[resource as usize],
         _ => return EINVAL,
     };
     let want = if new == 0 {
@@ -1695,13 +1714,19 @@ fn rlimit(task: &mut Task, table: &mut files::Table, resource: u64, new: u64, ol
     if old != 0 && !task.write(old, &out) {
         return EFAULT;
     }
-    if let Some([cur, max]) = want
-        && resource == RLIMIT_NOFILE
-    {
-        if max > files::FD_HARD || (max > now[1] && table.uid() != 0) {
+    if let Some([cur, max]) = want {
+        if calls::is_stack_limit(resource) {
+            return 0;
+        }
+        if (resource == RLIMIT_NOFILE && max > files::FD_HARD) || (max > now[1] && table.uid() != 0) {
             return syscall::EPERM;
         }
-        table.nofile = [cur, max];
+        if resource == RLIMIT_NOFILE {
+            table.nofile = [cur, max];
+        } else {
+            table.limits[resource as usize] = [cur, max];
+            table.limit(task);
+        }
     }
     0
 }

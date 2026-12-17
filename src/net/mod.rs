@@ -20,6 +20,7 @@ pub mod pf;
 mod route;
 pub mod sntp;
 mod tcp;
+mod udp;
 #[cfg(any(feature = "virt", feature = "wyse"))]
 mod virtio;
 #[cfg(feature = "wyse")]
@@ -43,6 +44,11 @@ pub struct Packet {
     pub scope: u32,
     pub hops: u8,
     pub data: Vec<u8>,
+    /// The address it was sent to, and the number of the interface it came in by (0 for none).
+    pub to: Ip6,
+    pub link: u32,
+    /// The type of service, or the traffic class.
+    pub tos: u8,
 }
 
 const BROADCAST: Mac = [0xFF; 6];
@@ -57,8 +63,6 @@ const DEFAULT_TTL: u8 = 64;
 const ARP_RETRY_US: u64 = 1_000_000;
 const ARP_TRIES: u8 = 3;
 const RX_BUDGET: usize = 128;
-const UDP_SOCKETS: usize = 8;
-const UDP_QUEUE: usize = 16;
 const RAW_SOCKETS: usize = 8;
 const RAW_QUEUE: usize = 32;
 const ECHO_QUEUE: usize = 16;
@@ -293,17 +297,6 @@ impl Iface {
     }
 }
 
-struct UdpPort {
-    port: u16,
-    id: u64,
-    v4: bool,
-    v6: bool,
-    addr: Option<Ip6>,
-    queue: VecDeque<Packet>,
-    ttl: u8,
-    refused: Option<(Ip, u16)>,
-}
-
 struct RawSock {
     id: u32,
     v6: bool,
@@ -317,11 +310,10 @@ struct RawSock {
 struct Stack {
     ifaces: Vec<Iface>,
     tcp: tcp::Table,
-    udp: Vec<UdpPort>,
+    udp: udp::Ports,
     raws: Vec<RawSock>,
     next_raw: u32,
     echoes: VecDeque<Echo>,
-    next_port: u16,
     ip_id: u16,
     seed: u64,
     backlog: bool,
@@ -892,59 +884,56 @@ pub fn step(wait: Wait, deadline: u64) -> Result<(), Error> {
     r
 }
 
-pub struct Udp(u16);
+/// An open UDP socket: its port and its number.
+pub struct Udp(u16, u64);
 
 impl Udp {
     pub fn open() -> Result<Self, Error> {
-        Self::open_as(true, false)
+        Self::bind_on((None, 0, false), (true, false))
     }
 
     pub fn open6(v6only: bool) -> Result<Self, Error> {
-        Self::open_as(!v6only, true)
-    }
-
-    fn open_as(v4: bool, v6: bool) -> Result<Self, Error> {
-        let mut s = NET.lock();
-        if s.udp.len() >= UDP_SOCKETS {
-            return Err(Error::Busy);
-        }
-        let mut port = s.next_port;
-        while port < 49152 || s.udp.iter().any(|u| u.port == port) {
-            port = if port < 49152 { 49152 + (s.rand() % 16384) as u16 } else { port.wrapping_add(1) };
-        }
-        s.next_port = port.wrapping_add(1);
-        s.udp.push(UdpPort { port, id: udp_id(), v4, v6, addr: None, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
-        Ok(Udp(port))
+        Self::bind_on((None, 0, false), (!v6only, true))
     }
 
     pub fn send(&self, dst: Ip, port: u16, data: &[u8]) -> Result<(), Error> {
-        let mut s = NET.lock();
-        let now = timer::now();
-        s.busy_until = now + timer::us_to_ticks(BUSY_US);
-        if wire::multicast(dst) {
-            return s.send_multicast(dst, self.0, port, data);
-        }
-        let src = s.source4(dst)?;
-        let u = wire::udp(src, dst, self.0, port, data);
-        let ttl = s.udp.iter().find(|u| u.port == self.0).map_or(DEFAULT_TTL, |u| u.ttl);
-        s.send_ip_ttl(Some(src), dst, 17, &u, ttl, now)
+        self.send_as(None, (ipv6::mapped(dst), 0, port), data)
     }
 
     pub fn send6(&self, dst: Ip6, scope: u32, port: u16, data: &[u8]) -> Result<(), Error> {
-        if let Some(ip) = ipv6::v4(&dst) {
-            return self.send(ip, port, data);
-        }
+        self.send_as(None, (dst, scope, port), data)
+    }
+
+    /// Send from one of this machine's own addresses (IP_PKTINFO, IPV6_PKTINFO): `NotFound` when
+    /// `from` is not one.
+    pub fn send_as(&self, from: Option<Ip6>, (dst, scope, port): (Ip6, u32, u16), data: &[u8]) -> Result<(), Error> {
         let mut s = NET.lock();
         let now = timer::now();
         s.busy_until = now + timer::us_to_ticks(BUSY_US);
+        if from.is_some_and(|ip| !s.local(&ip)) {
+            return Err(Error::NotFound);
+        }
+        let (ttl, group_ttl) = s.udp.get(self.1).map_or((0, None), |u| (u.ttl, u.group_ttl));
         let sport = self.0;
-        s.send6(None, &dst, scope, 17, |src| wire::udp6(src, &dst, sport, port, data), now).map(|_| ())
+        let Some(ip) = ipv6::v4(&dst) else {
+            let hops = if ipv6::multicast(&dst) { group_ttl } else { Some(ttl).filter(|&t| t != 0) };
+            return s.send6_hops(from, &dst, scope, (17, hops), |src| wire::udp6(src, &dst, sport, port, data), now).map(|_| ());
+        };
+        if wire::multicast(ip) {
+            return s.send_multicast(ip, sport, port, data, group_ttl.unwrap_or(255));
+        }
+        let src = match from.and_then(|a| ipv6::v4(&a)) {
+            Some(src) => src,
+            None => s.source4(ip)?,
+        };
+        let u = wire::udp(src, ip, sport, port, data);
+        s.send_ip_ttl(Some(src), ip, 17, &u, if ttl == 0 { DEFAULT_TTL } else { ttl }, now)
     }
 
     pub fn recv(&self) -> Option<Datagram> {
         let mut s = NET.lock();
         s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
-        let q = &mut s.udp.iter_mut().find(|u| u.port == self.0)?.queue;
+        let q = &mut s.udp.get_mut(self.1)?.queue;
         while let Some(p) = q.pop_front() {
             if let Some(ip) = ipv6::v4(&p.from) {
                 return Some((ip, p.port, p.data));
@@ -956,43 +945,33 @@ impl Udp {
     pub fn recv6(&self) -> Option<Packet> {
         let mut s = NET.lock();
         s.busy_until = timer::now() + timer::us_to_ticks(BUSY_US);
-        s.udp.iter_mut().find(|u| u.port == self.0)?.queue.pop_front()
+        s.udp.get_mut(self.1)?.queue.pop_front()
     }
 
     pub fn bind(port: u16) -> Result<Self, Error> {
-        Self::bind_on((None, port), (true, false))
+        Self::bind_on((None, port, false), (true, false))
     }
 
-    pub fn bind_on((addr, port): (Option<Ip6>, u16), (v4, v6): (bool, bool)) -> Result<Self, Error> {
-        let u = if port == 0 { Self::open_as(v4, v6)? } else {
-            let mut s = NET.lock();
-            if s.udp.len() >= UDP_SOCKETS || s.udp.iter().any(|u| u.port == port) {
-                return Err(Error::Busy);
-            }
-            s.udp.push(UdpPort { port, id: udp_id(), v4, v6, addr, queue: VecDeque::new(), ttl: DEFAULT_TTL, refused: None });
-            return Ok(Udp(port));
-        };
-        if let Some(p) = NET.lock().udp.iter_mut().find(|p| p.port == u.0) {
-            p.addr = addr;
-        }
-        Ok(u)
+    /// `share` is SO_REUSEADDR: sockets that all have it may stand on one port.
+    pub fn bind_on((addr, port, share): (Option<Ip6>, u16, bool), families: (bool, bool)) -> Result<Self, Error> {
+        let mut s = NET.lock();
+        let rnd = s.rand();
+        s.udp.open(port, udp::Want { addr, families, share }, 0, rnd).map(|(port, id)| Udp(port, id))
     }
 
-    pub fn set_ttl(&self, ttl: u8) {
-        if let Some(u) = NET.lock().udp.iter_mut().find(|u| u.port == self.0) {
-            u.ttl = if ttl == 0 { DEFAULT_TTL } else { ttl };
+    /// The time to live of what goes to one address (0 for the stack's own), and to a group.
+    pub fn set_ttl(&self, ttl: u8, group: u8) {
+        if let Some(u) = NET.lock().udp.get_mut(self.1) {
+            (u.ttl, u.group_ttl) = (ttl, Some(group));
         }
     }
 
     pub fn refused(&self, peer: Ip, port: u16, take: bool) -> bool {
-        let mut s = NET.lock();
-        let Some(u) = s.udp.iter_mut().find(|u| u.port == self.0) else { return false };
-        u.refused_by((peer, port), take)
+        NET.lock().udp.get_mut(self.1).is_some_and(|u| u.refused_by((peer, port), take))
     }
 
     pub fn quick(&self, peer: Option<(Ip, u16)>) -> Option<UdpRef> {
-        let id = NET.read().udp.iter().find(|u| u.port == self.0)?.id;
-        Some(UdpRef(self.0, id, peer))
+        Some(UdpRef(self.1, peer))
     }
 
     pub fn port(&self) -> u16 {
@@ -1005,7 +984,7 @@ impl Udp {
     }
 
     pub fn peek6(&self) -> Option<Packet> {
-        NET.read().udp.iter().find(|u| u.port == self.0)?.queue.front().cloned()
+        NET.read().udp.get(self.1)?.queue.front().cloned()
     }
 
     pub fn source_for(dst: Ip) -> Option<Ip> {
@@ -1015,7 +994,7 @@ impl Udp {
 
 impl Drop for Udp {
     fn drop(&mut self) {
-        NET.lock().udp.retain(|u| u.port != self.0);
+        NET.lock().udp.close(self.1);
     }
 }
 
@@ -1111,7 +1090,7 @@ impl Drop for Raw {
     }
 }
 
-pub use tcp::{Info as TcpInfo, Recv, State as TcpState};
+pub use tcp::{Care as TcpCare, Info as TcpInfo, Recv, State as TcpState};
 
 pub struct Tcp(tcp::Handle);
 
@@ -1147,15 +1126,22 @@ impl Tcp {
     }
 
     pub fn start(ip: Ip, port: u16) -> Result<Self, Error> {
-        Self::start6(ipv6::mapped(ip), 0, port)
+        Self::start6(ipv6::mapped(ip), 0, port, None)
     }
 
-    pub fn start6(ip: Ip6, scope: u32, port: u16) -> Result<Self, Error> {
+    /// `from` is the address and port the socket is bound to, when it is.
+    pub fn start6(ip: Ip6, scope: u32, port: u16, from: Option<(Option<Ip6>, u16)>) -> Result<Self, Error> {
         let mut s = NET.lock();
         let now = timer::now();
-        let src = s.source(ip, scope)?;
+        let src = match from {
+            Some((Some(addr), _)) => addr,
+            _ => s.source(ip, scope)?,
+        };
         let rnd = s.rand();
-        let h = s.tcp.connect(src, ip, port, now, rnd)?;
+        let h = match from {
+            Some((_, lport)) if lport != 0 => s.tcp.connect_at(src, lport, ip, port, now, rnd)?,
+            _ => s.tcp.connect(src, ip, port, now, rnd)?,
+        };
         s.flush(now);
         Ok(Tcp(h))
     }
@@ -1195,6 +1181,20 @@ impl Tcp {
 
     pub fn readable(&self) -> bool {
         NET.read().tcp.readable(self.0)
+    }
+
+    /// The most one segment of the connection carries.
+    pub fn mss(&self) -> Option<usize> {
+        NET.read().tcp.mss(self.0)
+    }
+
+    pub fn care(&self, care: tcp::Care) {
+        self.with(|s, now| s.tcp.care(self.0, care, now));
+    }
+
+    /// Whether the peer has taken everything that was sent, or never will.
+    pub fn settled(&self) -> bool {
+        NET.read().tcp.settled(self.0)
     }
 
     pub fn info(&self) -> Option<TcpInfo> {
@@ -1247,30 +1247,14 @@ impl Tcp {
 #[derive(Clone, Copy)]
 pub struct TcpRef(tcp::Handle);
 
-static UDP_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
-fn udp_id() -> u64 {
-    UDP_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-}
-
-impl UdpPort {
-    fn refused_by(&mut self, peer: (Ip, u16), take: bool) -> bool {
-        let hit = self.refused == Some(peer);
-        if take || self.refused.is_some_and(|r| r != peer) {
-            self.refused = None;
-        }
-        hit
-    }
-}
-
 #[derive(Clone, Copy)]
-pub struct UdpRef(u16, u64, Option<(Ip, u16)>);
+pub struct UdpRef(u64, Option<(Ip, u16)>);
 
 impl UdpRef {
     pub fn poll(&self) -> Option<(bool, bool, bool)> {
         let mut s = NET.lock();
-        let u = s.udp.iter_mut().find(|u| u.port == self.0 && u.id == self.1)?;
-        let readable = !u.queue.is_empty() || self.2.is_some_and(|p| u.refused_by(p, false));
+        let u = s.udp.get_mut(self.0)?;
+        let readable = !u.queue.is_empty() || self.1.is_some_and(|p| u.refused_by(p, false));
         Some((readable, true, false))
     }
 }
@@ -1297,18 +1281,33 @@ impl ListenRef {
     }
 }
 
-pub struct Listener(u16, bool);
+/// Hold a port for a TCP socket that has bound and neither listens nor connects yet, so that a
+/// second bind of the same address and port is refused (Busy, EADDRINUSE to bind(2)). Port 0 asks
+/// for a free one. Answers the port and the number of the hold, which `tcp_unhold` lets go of.
+pub fn tcp_hold(at: (Option<Ip6>, u16), families: (bool, bool), reuse: bool) -> Result<(u16, u32), Error> {
+    let mut s = NET.lock();
+    let rnd = s.rand();
+    s.tcp.hold(at, families, reuse, rnd)
+}
+
+pub fn tcp_unhold(hold: u32) {
+    NET.lock().tcp.unhold(hold);
+}
+
+/// A port that takes connections: the port and the number of the listener.
+pub struct Listener(u16, u32);
 
 impl Listener {
     pub fn bind(port: u16, backlog: usize) -> Result<Self, Error> {
-        Self::bind6((None, port), backlog, (true, false))
+        Self::bind6((None, port), backlog, (true, false), 0)
     }
 
-    pub fn bind6(at: (Option<Ip6>, u16), backlog: usize, families: (bool, bool)) -> Result<Self, Error> {
+    /// `hold` is the socket's own hold on the port (`tcp_hold`), or 0.
+    pub fn bind6(at: (Option<Ip6>, u16), backlog: usize, families: (bool, bool), hold: u32) -> Result<Self, Error> {
         let bound = {
             let mut s = NET.lock();
             let rnd = s.rand();
-            s.tcp.listen(at, backlog, rnd, families).map(|p| Listener(p, families.1))
+            s.tcp.listen(at, backlog, rnd, families, hold).map(|(port, id)| Listener(port, id))
         };
         if bound.is_ok() {
             pf::follow_sshd();
@@ -1321,15 +1320,15 @@ impl Listener {
     }
 
     pub fn quick(&self) -> Option<ListenRef> {
-        NET.read().tcp.listener_id(self.0, self.1).map(ListenRef)
+        Some(ListenRef(self.1))
     }
 
     pub fn accept(&self) -> Option<Tcp> {
-        NET.lock().tcp.accept(self.0, self.1).map(Tcp)
+        NET.lock().tcp.accept(self.1).map(Tcp)
     }
 
     pub fn pending(&self) -> bool {
-        NET.read().tcp.pending(self.0, self.1)
+        NET.read().tcp.waiting(self.1) == Some(true)
     }
 }
 
@@ -1337,7 +1336,7 @@ impl Drop for Listener {
     fn drop(&mut self) {
         let mut s = NET.lock();
         let now = timer::now();
-        s.tcp.unlisten(self.0, self.1, now);
+        s.tcp.unlisten(self.1, now);
         s.flush(now);
     }
 }
@@ -1353,11 +1352,10 @@ impl Stack {
         Self {
             ifaces: Vec::new(),
             tcp: tcp::Table::new(),
-            udp: Vec::new(),
+            udp: udp::Ports::new(),
             raws: Vec::new(),
             next_raw: 0,
             echoes: VecDeque::new(),
-            next_port: 0,
             ip_id: 0,
             seed: 0x2545_F491_4F6C_DD1D,
             backlog: false,
@@ -1627,7 +1625,7 @@ impl Stack {
             1 => {
                 let id = self.next_id();
                 let whole = wire::ipv4(src, dst, 1, id, payload);
-                self.icmp_input((src, dst), 64, payload, &whole, now);
+                self.icmp_input(0, (src, dst), 64, payload, &whole, now);
             }
             6 => self.loop_tcp(ipv6::mapped(src), ipv6::mapped(dst), payload, now),
             17 => self.loop_udp((ipv6::mapped(src), ipv6::mapped(dst)), payload),
@@ -1643,16 +1641,15 @@ impl Stack {
 
     fn loop_udp(&mut self, (from, to): (Ip6, Ip6), u: &[u8]) {
         if u.len() >= 8
-            && !self.udp_deliver((to, be16(u, 2)), Packet { from, port: be16(u, 0), scope: 0, hops: 64, data: u[8..].to_vec() })
+            && !self.udp_deliver((to, be16(u, 2)), false, Packet { from, port: be16(u, 0), scope: 0, hops: 64, data: u[8..].to_vec(), to, link: 0, tos: 0 })
             && let Some(ip) = ipv6::v4(&from)
         {
-            self.udp_refused(be16(u, 0), (ip, be16(u, 2)));
+            self.udp_refused((from, be16(u, 0)), (ip, be16(u, 2)));
         }
     }
 
-    fn udp_refused(&mut self, port: u16, peer: (Ip, u16)) {
-        if let Some(u) = self.udp.iter_mut().find(|u| u.port == port && u.v4) {
-            u.refused = Some(peer);
+    fn udp_refused(&mut self, from: (Ip6, u16), peer: (Ip, u16)) {
+        if self.udp.refused(from, peer) {
             happened();
         }
     }
@@ -1716,15 +1713,12 @@ impl Stack {
         }
     }
 
-    fn udp_deliver(&mut self, (to, port): (Ip6, u16), got: Packet) -> bool {
-        let v4 = ipv6::v4(&got.from).is_some();
-        let Some(u) = self.udp.iter_mut().find(|u| u.port == port && u.addr.is_none_or(|a| a == to) && if v4 { u.v4 } else { u.v6 }) else { return false };
-        if u.queue.len() >= UDP_QUEUE {
-            u.queue.pop_front();
+    fn udp_deliver(&mut self, to: (Ip6, u16), many: bool, got: Packet) -> bool {
+        let taken = self.udp.deliver(to, many, got);
+        if taken {
+            happened();
         }
-        u.queue.push_back(got);
-        happened();
-        true
+        taken
     }
 
     fn route_from(&self, src: Option<Ip>, dst: Ip) -> Result<(usize, Ip, Ip), Error> {
@@ -1760,17 +1754,21 @@ impl Stack {
         Ok(())
     }
 
-    fn send_multicast(&mut self, group: Ip, sport: u16, dport: u16, data: &[u8]) -> Result<(), Error> {
-        let mut sent = false;
+    fn send_multicast(&mut self, group: Ip, sport: u16, dport: u16, data: &[u8], ttl: u8) -> Result<(), Error> {
+        // With no hop to make it stays on this machine.
+        let mut sent = ttl == 0;
         for i in 0..self.ifaces.len() {
             let f = &self.ifaces[i];
+            if ttl == 0 {
+                break;
+            }
             let Some((src, _)) = f.addr.filter(|_| f.up) else { continue };
             let u = wire::udp(src, group, sport, dport, data);
             if self.fw_out4(i, (src, group), 17, &u).is_err() {
                 continue;
             }
             let id = self.next_id();
-            let packet = wire::ipv4_ttl(src, group, 17, id, 255, &u);
+            let packet = wire::ipv4_ttl(src, group, 17, id, ttl, &u);
             self.transmit(i, wire::multicast_mac(group), 0x0800, &packet);
             sent = true;
         }
@@ -1961,22 +1959,22 @@ impl Stack {
             return;
         }
         match proto {
-            1 if local.is_some_and(|(ip, _)| dst == ip) => self.icmp_input((src, dst), ttl, body, &p[..total], now),
+            1 if local.is_some_and(|(ip, _)| dst == ip) => self.icmp_input(i as u32 + 1, (src, dst), ttl, body, &p[..total], now),
             6 if local.is_some_and(|(ip, _)| dst == ip) => {
                 let rnd = self.rand();
                 self.tcp.input(ipv6::mapped(src), ipv6::mapped(dst), body, now, rnd);
                 happened();
             }
-            17 => self.udp_input(i, src, dst, body, now),
+            17 => self.udp_input(i, (src, dst), (ttl, p[1]), body, now),
             _ => {}
         }
     }
 
-    fn icmp_input(&mut self, (src, dst): (Ip, Ip), ttl: u8, m: &[u8], whole: &[u8], now: u64) {
+    fn icmp_input(&mut self, link: u32, (src, dst): (Ip, Ip), ttl: u8, m: &[u8], whole: &[u8], now: u64) {
         if m.len() < 8 || wire::checksum(m) != 0 {
             return;
         }
-        self.raw_in(false, Packet { from: ipv6::mapped(src), port: 0, scope: 0, hops: ttl, data: whole.to_vec() }, m);
+        self.raw_in(false, Packet { from: ipv6::mapped(src), port: 0, scope: 0, hops: ttl, data: whole.to_vec(), to: ipv6::mapped(dst), link, tos: whole[1] }, m);
         match m[0] {
             8 => {
                 let mut r = m.to_vec();
@@ -2003,14 +2001,14 @@ impl Stack {
                 let inner = &m[8..];
                 let ihl = (inner[0] & 15) as usize * 4;
                 if inner.len() >= ihl + 4 {
-                    self.udp_refused(be16(inner, ihl), (ip_at(inner, 16), be16(inner, ihl + 2)));
+                    self.udp_refused((ipv6::mapped(ip_at(inner, 12)), be16(inner, ihl)), (ip_at(inner, 16), be16(inner, ihl + 2)));
                 }
             }
             _ => {}
         }
     }
 
-    fn udp_input(&mut self, i: usize, src: Ip, dst: Ip, u: &[u8], now: u64) {
+    fn udp_input(&mut self, i: usize, (src, dst): (Ip, Ip), (hops, tos): (u8, u8), u: &[u8], now: u64) {
         if u.len() < 8 {
             return;
         }
@@ -2036,7 +2034,8 @@ impl Stack {
         if self.ifaces[i].addr.is_none() {
             return;
         }
-        self.udp_deliver((ipv6::mapped(dst), dport), Packet { from: ipv6::mapped(src), port: sport, scope: 0, hops: 0, data: u[8..].to_vec() });
+        let many = wire::multicast(dst) || dst == [255; 4] || self.ifaces[i].addr.is_some_and(|(ip, p)| dst == broadcast_of(ip, p));
+        self.udp_deliver((ipv6::mapped(dst), dport), many, Packet { from: ipv6::mapped(src), port: sport, scope: 0, hops, data: u[8..].to_vec(), to: ipv6::mapped(dst), link: i as u32 + 1, tos });
     }
 
     fn flush(&mut self, now: u64) {

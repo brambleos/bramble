@@ -30,7 +30,9 @@ def run(*args, **kw):
 
 
 def div255(x):
-    return (x + 1 + (x >> 8)) >> 8
+    """To the nearest, as bramble-gui's image module rounds."""
+    t = x + 128
+    return (t + (t >> 8)) >> 8
 
 
 def argb(rgba):

@@ -71,7 +71,7 @@ struct Plan<'a> {
 
 fn attach(ctx: &mut Ctx, mut p: Plan, input: Option<&[u8]>) -> i32 {
     let owner = Owner::of(&ctx.user);
-    let mut piped = Input { piped: input };
+    let mut piped = Input::new(input);
     let mut typed = false;
     loop {
         let remember = p.remember.unwrap_or(false);
@@ -199,7 +199,7 @@ pub fn open(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i
 
 fn view_shares(ctx: &mut Ctx, mut url: Url, all: bool, input: Option<&[u8]>, out: &mut Out) -> i32 {
     let owner = Owner::of(&ctx.user);
-    let mut piped = Input { piped: input };
+    let mut piped = Input::new(input);
     let mut typed = false;
     loop {
         let r = {

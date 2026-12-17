@@ -32,7 +32,7 @@ fn secs() -> u64 {
 }
 
 fn open() -> Option<Udp> {
-    Udp::bind(PORT).or_else(|_| Udp::open()).ok()
+    Udp::bind_on((None, PORT, true), (true, false)).or_else(|_| Udp::open()).ok()
 }
 
 fn activate(st: &mut Option<State>, now: u64) {

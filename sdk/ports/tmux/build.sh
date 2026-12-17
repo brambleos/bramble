@@ -2,6 +2,8 @@
 set -eu
 
 version=3.8a
+# A package version is numbers only, so the letter of a tmux release becomes the next part.
+pkgversion=3.8.1
 sha256=fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9
 curses_version=6.6
 event_version=2.1.13-stable
@@ -20,8 +22,8 @@ curses=$work/ncursesw-$curses_version
 event=$work/libevent-inst-$event_version
 
 pack_tmux() {
-    "$pack" "$src/tmux" "$out/tmux.app" --name tmux --version "$version" --permissions home,drives,shell --launchpad no --stack 4M
-    echo "$version" > "$out/tmux.version"
+    "$pack" "$src/tmux" "$out/tmux.app" --name tmux --version "$pkgversion" --permissions home,drives,shell --launchpad no --stack 4M
+    echo "$pkgversion" > "$out/tmux.version"
 }
 
 stamp=$(cat "$0" "$dir/../ncurses/build.sh" "$dir/../libevent/build.sh" | shasum -a 256 | cut -c1-64)

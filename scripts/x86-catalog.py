@@ -2,7 +2,7 @@
 # Build the first Intel (x86_64) package catalogue: a local, signed repository holding every
 # x86_64 package the Wyse build has produced, for a Wyse to point `pkg repo` at.
 #
-#   make BOARD=wyse libs textports devports archivers nano zsh nettools nginxpkg
+#   make BOARD=wyse libs devports archivers nano nettools nginxpkg opensshpkg gitpkg tools servers repo-apps
 #   python3 -I scripts/x86-catalog.py
 #
 # It scans the x86_64 build outputs (ports, libraries, net tools), writes a recipes file, signs
@@ -56,7 +56,9 @@ def scan(build):
         os.path.join(build, "libs", "pkg"),
         os.path.join(build, "ports"),
         os.path.join(build, "ports", "pkg"),
-        os.path.join(ROOT, "build", "repo-ports"),
+        os.path.join(build, "tools", "pkg"),
+        os.path.join(build, "servers", "pkg"),
+        os.path.join(build, "repo-ports"),
     ]
     found = {}
     for d in dirs:
@@ -96,7 +98,13 @@ def main():
 
     if not os.path.isdir(build):
         sys.exit(f"error: no x86_64 build at {build}; run make BOARD=wyse first")
-    found = scan(build)
+    recipes = os.path.join(out, "recipes.txt")
+    # The programs every card carries (make card-apps) need no package, as on the Pi; one that
+    # sdk/packages.txt names is published all the same.
+    sums = summaries()
+    card = os.path.join(build, "card-apps")
+    carried = {f[:-4] for f in os.listdir(card) if f.endswith(".app")} - set(sums) if os.path.isdir(card) else set()
+    found = {n: f for n, f in scan(build).items() if n not in carried}
     if not found:
         sys.exit("error: no x86_64 packages found; build the ports first")
 
@@ -118,8 +126,27 @@ def main():
     for n in stale:
         del found[n]
 
-    sums = summaries()
-    recipes = os.path.join(out, "recipes.txt")
+    # The last catalogue's packages stay in this one unless the build holds a newer copy: the big
+    # ones (PostgreSQL, Erlang, FFmpeg) are often built in another tree and only their package is here.
+    kept = os.path.join(build, "catalog.kept")
+    shutil.rmtree(kept, ignore_errors=True)
+    pool = os.path.join(out, "x86_64", "pool")
+    for line in open(recipes, encoding="utf-8") if os.path.isfile(recipes) else []:
+        field = line.split()
+        if len(field) < 3 or field[0].startswith("#") or field[0] in found or field[0] in carried:
+            continue
+        name, version = field[:2]
+        for end in (".app", ".pkg"):
+            old = os.path.join(pool, f"{name}-{version}{end}")
+            if os.path.exists(old) and pkgrepo.package_arch(open(old, "rb").read()) == "x86_64":
+                os.makedirs(kept, exist_ok=True)
+                os.rename(old, os.path.join(kept, name + end))
+                found[name] = (version, os.path.join(kept, name + end))
+                stale.pop(name, None)
+                print(f"kept from the last catalogue: {name} {version}")
+    if not found:
+        sys.exit("error: no x86_64 packages found, in the build or in the last catalogue; the catalogue is left as it is")
+
     # The repository contents are a function of the build tree, so a rerun starts from an empty
     # pool: a rebuilt package with the same version is new contents, and the builder refuses a
     # name that is already published differently rather than quietly reusing it.

@@ -6,7 +6,7 @@
 //! (step 5) replace the COM1 banner and the halting-point stop.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::serial;
 use crate::println;
@@ -14,6 +14,7 @@ use crate::println;
 #[path = "../../../uefi/src/bootinfo.rs"]
 mod bootinfo;
 use bootinfo::{BootInfo, BOOTINFO_MAGIC, BOOTINFO_VERSION};
+pub use bootinfo::{FLAG_CONSOLE, FLAG_VERBOSE};
 
 unsafe extern "C" {
     static __kernel_start: u8;
@@ -25,7 +26,6 @@ unsafe extern "C" {
 /// Text rows left to the boot loader's lines when the kernel attaches the
 /// screen at entry: two lines in the firmware font, plus the handoff line and
 /// room for one warning.
-const LOADER_ROWS: usize = 4;
 
 /// A boot progress mark on the screen only (`console::screen_note`): what a
 /// photo of a real machine that stopped shows, at no cost on the serial line.
@@ -38,6 +38,17 @@ macro_rules! mark {
 /// CR3 of the kernel map, shared by every core; the APs (step 9) load this
 /// same PML4 rather than build their own.
 pub static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+
+/// The screen rows the loader's lines may take.
+const LOADER_ROWS: usize = 4;
+
+/// The words of `cmdline.txt` on the boot partition, read by the loader: the
+/// FLAG_ values of BootInfo.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+
+pub fn asked(flag: u32) -> bool {
+    ASKED.load(Ordering::Relaxed) & flag != 0
+}
 
 /// Bytes at `p`, read without trusting alignment.
 fn u64_at(p: usize) -> u64 {
@@ -102,14 +113,14 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
         let _ = writeln!(com1, "bramble: bootinfo size {} want {}", info.size, core::mem::size_of::<BootInfo>());
         halt()
     }
+    ASKED.store(info.flags, Ordering::Relaxed);
 
-    // The screen first. Everything up to the console used to reach only the
-    // 16550, so the real 5070's first start stopped with the loader's two lines
-    // on screen and no way to tell where. Attached here - still on the
-    // firmware's page tables, which map the GOP framebuffer - every progress
-    // mark below and every fault report from the trap path is drawn as well,
-    // below the loader's lines. The pixel format decides the byte swap; the
-    // GOP pitch is in pixels, the framebuffer's is in bytes.
+    // The screen first, while still on the firmware's page tables, which map
+    // the GOP framebuffer. It goes black and waits for the boot picture; a
+    // fault before that brings the text up with the log so far. With `verbose`
+    // every mark below is drawn under the loader's lines instead. The
+    // pixel format decides the byte swap; the GOP pitch is in pixels, the
+    // framebuffer's is in bytes.
     let mut screen = None;
     if info.fb_base != 0 && info.fb_size != 0 && info.fb_format != bootinfo::FB_NONE {
         let fb = crate::framebuffer::Framebuffer {
@@ -124,7 +135,11 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
             // and only an RGBX screen needs red and blue exchanged.
             swap_rb: info.fb_format == bootinfo::FB_RGBX,
         };
-        crate::console::attach_screen_at(fb, LOADER_ROWS);
+        if asked(FLAG_VERBOSE) {
+            crate::console::attach_screen_at(fb, LOADER_ROWS);
+        } else {
+            crate::splash::begin(Some(fb));
+        }
         screen = Some(fb);
     }
     mark!("kernel entered, bootinfo {:#x}", bootinfo);
@@ -222,6 +237,9 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
         Ok(_) => mark!("acpi tables read"),
         Err(e) => mark!("acpi tables NOT read: {:?}", e),
     }
+    // Record the RSDP so the `acpi` command can re-walk the tables at run time
+    // (only the address, nothing else is kept alive).
+    crate::acpi::store_rsdp(info.rsdp);
     if let Ok(a) = &acpi {
         if a.madt.local != 0 && ndev < devices.len() {
             devices[ndev] = (a.madt.local, a.madt.local + 0x1000);
@@ -347,6 +365,9 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
     // core with the context engine before it can take an interrupt.
     super::mmu::boot_contexts();
     mark!("kernel page tables live");
+    // The heap is up and the picture memory is mapped write-combining: the logo.
+    crate::gfx::font::install();
+    crate::splash::start();
     // The firmware archive rides at the address the loader picked; the
     // shared discovery path wants a device tree or a fixed address, and a
     // UEFI handoff has neither, so bind it straight from the table. RAM is
@@ -354,6 +375,26 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
     if info.initrd != 0 && info.initrd_size >= 110 {
         crate::initrd::bind(info.initrd, info.initrd + info.initrd_size);
     }
+    // Which file set the loader started, and whether this is the trial of an
+    // armed update: the update engine keeps the slot record straight from it,
+    // so a power cut can never leave it guessing which half of the disk is
+    // the one that works. The values sit in the extension region past the v1
+    // prefix (bootinfo.rs); a loader without the slots leaves it untouched,
+    // so the marker word must match and both values must be slot values we
+    // understand before they are trusted.
+    let layout = u32_at(bi + bootinfo::BI_EXT_LAYOUT);
+    let mut slot = u32::MAX;
+    let mut trial = bootinfo::SLOT_NONE;
+    if layout == bootinfo::BI_LAYOUT_EXT {
+        let s = u32_at(bi + bootinfo::BI_EXT_SLOT);
+        let t = u32_at(bi + bootinfo::BI_EXT_TRIAL);
+        if s <= 2 && t <= 3 {
+            slot = s;
+            trial = t;
+        }
+    }
+    crate::initrd::BOOT_SLOT.store(slot, Ordering::Relaxed);
+    crate::initrd::BOOT_TRIAL.store(trial, Ordering::Relaxed);
     super::exception::init();
     mark!("interrupt table loaded");
     // Step 9: core 0's GS area and TSC_AUX = 0 (after the GDT load zeroed GS).
@@ -378,7 +419,9 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
     // at 1080p on the real machine. The clear is one fill through the
     // kernel's own mapping of the framebuffer, now live.
     if let Some(fb) = screen {
-        crate::console::attach_screen(fb);
+        if asked(FLAG_VERBOSE) {
+            crate::console::attach_screen(fb);
+        }
         // The window server draws into this same framebuffer: hand it to the
         // gpu module (framebuffer()); the display engine answers "not
         // supported" and the desktop composites on the CPU.

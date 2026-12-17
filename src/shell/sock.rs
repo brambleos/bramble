@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::files::{self, Desc, PipeEnd, Table, BLOCK};
 use crate::app::PERM_NETWORK;
-use crate::net::{self, Ip6, Listener, Raw, Recv, Tcp, TcpState, Udp, ipv6};
-use crate::syscall::{self, EBADF, EFAULT, EINVAL};
+use crate::net::{self, Ip6, Listener, Raw, Recv, Tcp, TcpCare, TcpState, Udp, ipv6};
+use crate::syscall::{self, EACCES, EBADF, EFAULT, EINVAL};
 use crate::task::Task;
 use crate::timer;
 
@@ -38,12 +38,25 @@ const IPPROTO_UDP: u64 = 17;
 const IPPROTO_IPV6: u64 = 41;
 const IPPROTO_ICMPV6: u64 = 58;
 const SOL_RAW: u64 = 255;
+const IP_TOS: u64 = 1;
 const IP_TTL: u64 = 2;
+const IP_PKTINFO: u64 = 8;
+const IP_RECVERR: u64 = 11;
 const IP_RECVTTL: u64 = 12;
+const IP_RECVTOS: u64 = 13;
+const IP_MULTICAST_TTL: u64 = 33;
+const IP_ADD_MEMBERSHIP: u64 = 35;
+const IP_DROP_MEMBERSHIP: u64 = 36;
 const IPV6_UNICAST_HOPS: u64 = 16;
+const IPV6_RECVERR: u64 = 25;
 const IPV6_V6ONLY: u64 = 26;
 const IPV6_RECVHOPLIMIT: u64 = 51;
 const IPV6_HOPLIMIT: u64 = 52;
+const IPV6_MULTICAST_HOPS: u64 = 18;
+const IPV6_RECVPKTINFO: u64 = 49;
+const IPV6_PKTINFO: u64 = 50;
+const IPV6_RECVTCLASS: u64 = 66;
+const IPV6_TCLASS: u64 = 67;
 const ICMP_FILTER: u64 = 1;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
@@ -52,6 +65,14 @@ const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
 const SO_RCVTIMEO: u64 = 20;
+const SO_SNDTIMEO: u64 = 21;
+const SO_REUSEADDR: u64 = 2;
+const SO_REUSEPORT: u64 = 15;
+const SO_BROADCAST: u64 = 6;
+const SO_KEEPALIVE: u64 = 9;
+const SO_OOBINLINE: u64 = 10;
+const SO_PRIORITY: u64 = 12;
+const SO_LINGER: u64 = 13;
 const SO_BINDTODEVICE: u64 = 25;
 const IFNAMSIZ: u64 = 16;
 const ENODEV: i64 = -19;
@@ -68,6 +89,7 @@ const SUN_PATH: u64 = 108;
 const CMSG_HDR: usize = 16;
 const RIGHTS_MAX: usize = 253;
 const MSG_DONTWAIT: u64 = 0x40;
+const MSG_ERRQUEUE: u64 = 0x2000;
 const SHUT_RD: u64 = 0;
 const SADDR: u64 = 16;
 const SADDR6: u64 = 28;
@@ -93,13 +115,34 @@ const EHOSTUNREACH: i64 = -113;
 const EALREADY: i64 = -114;
 const EINPROGRESS: i64 = -115;
 const ENOPROTOOPT: i64 = -92;
+const EDOM: i64 = -33;
 const TCP_INFO: u64 = 11;
+const TCP_NODELAY: u64 = 1;
+const TCP_MAXSEG: u64 = 2;
+const TCP_CORK: u64 = 3;
+const TCP_KEEPIDLE: u64 = 4;
+const TCP_KEEPINTVL: u64 = 5;
+const TCP_KEEPCNT: u64 = 6;
+const TCP_USER_TIMEOUT: u64 = 18;
+/// The most that TCP_KEEPIDLE and TCP_KEEPINTVL take, and TCP_KEEPCNT.
+const KEEP_SECS: i32 = 32767;
+const KEEP_PROBES: i32 = 127;
 const TCP_INFO_LEN: usize = 232;
 const EIO: i64 = -5;
 
 type Peer = (Ip6, u16, u32);
-type Received = (Vec<u8>, Option<Peer>, Option<u8>);
+type Received = (Vec<u8>, Option<Peer>, Option<Way>);
 type Message = (u64, u64, Vec<(u64, u64)>);
+
+/// How a packet came: the hops it had left, its type of service, the address it was sent to and
+/// the interface.
+#[derive(Clone, Copy)]
+struct Way {
+    hops: u8,
+    tos: u8,
+    to: Ip6,
+    link: u32,
+}
 
 type Shared = Rc<RefCell<Desc>>;
 
@@ -279,7 +322,8 @@ impl Drop for Packets {
 pub struct Got {
     fds: Vec<Shared>,
     truncated: bool,
-    hops: Option<(i32, i32, i32)>,
+    /// Control messages about the packet: level, type and what they carry.
+    notes: Vec<(u64, u64, Vec<u8>)>,
     cred: Option<[u32; 3]>,
 }
 
@@ -292,9 +336,19 @@ pub struct Inet {
     proto: u8,
     ttl: u8,
     device: u32,
+    /// SO_REUSEADDR: bind(2) takes a TCP port that only connections still have, and UDP sockets
+    /// that all ask for it share one.
+    reuse: bool,
+    /// SO_REUSEPORT: the same for UDP. For TCP it is only remembered: one listener has a port.
+    reuse_port: bool,
 }
 
 impl Inet {
+    /// The families a socket speaks: IPv4, IPv6.
+    fn families(&self) -> (bool, bool) {
+        if self.v6 { (!self.v6only, true) } else { (true, false) }
+    }
+
     fn any(self) -> Ip6 {
         if self.v6 { ipv6::UNSPECIFIED } else { ipv6::mapped([0; 4]) }
     }
@@ -303,8 +357,23 @@ impl Inet {
         self.addr.unwrap_or(self.any())
     }
 
-    fn hops(self) -> (i32, i32) {
-        if self.v6 { (IPPROTO_IPV6 as i32, IPV6_HOPLIMIT as i32) } else { (IPPROTO_IP as i32, IP_TTL as i32) }
+    fn hops_note(self, hops: u8) -> (u64, u64, Vec<u8>) {
+        let (level, kind) = if self.v6 { (IPPROTO_IPV6, IPV6_HOPLIMIT) } else { (IPPROTO_IP, IP_TTL) };
+        (level, kind, (hops as i32).to_le_bytes().to_vec())
+    }
+
+    fn tos_note(self, tos: u8) -> (u64, u64, Vec<u8>) {
+        if self.v6 { (IPPROTO_IPV6, IPV6_TCLASS, (tos as i32).to_le_bytes().to_vec()) } else { (IPPROTO_IP, IP_TOS, alloc::vec![tos]) }
+    }
+
+    /// `struct in6_pktinfo`, or `struct in_pktinfo` with the address twice: as the one to answer
+    /// from and as the one in the packet.
+    fn way_note(self, way: Way) -> (u64, u64, Vec<u8>) {
+        let link = way.link.to_le_bytes();
+        match ipv6::v4(&way.to).filter(|_| !self.v6) {
+            Some(ip) => (IPPROTO_IP, IP_PKTINFO, [link, ip, ip].concat()),
+            None => (IPPROTO_IPV6, IPV6_PKTINFO, [&way.to[..], &link].concat()),
+        }
     }
 }
 
@@ -339,7 +408,7 @@ fn paired(seq: bool, nonblock: bool, a: (Option<Vec<u8>>, [u32; 3]), b: (Option<
     y.out = Some(Rc::downgrade(&x.inp));
     (x.local, x.peer) = (a.0.clone(), b.0.clone());
     (y.local, y.peer) = (b.0, a.0);
-    let wrap = |p| Socket { kind: Kind::Packet(p), nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false };
+    let wrap = |p| Socket { kind: Kind::Packet(p), nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false, opts: Opts::default() };
     (wrap(x), wrap(y))
 }
 
@@ -425,7 +494,8 @@ impl Drop for UnixListener {
 }
 
 pub enum Kind {
-    Tcp { conn: Option<Tcp>, told: bool, error: i64, bound: u16 },
+    /// `hold` is the port bind(2) took, held until the socket closes or listens.
+    Tcp { conn: Option<Tcp>, told: bool, error: i64, bound: u16, hold: Hold },
     Listen(Listener),
     Udp { sock: Option<Udp>, port: u16, peer: Option<Peer> },
     Raw { sock: Raw, ping: bool, peer: Option<Peer> },
@@ -445,8 +515,8 @@ fn connected(nonblock: bool, a: (Option<Vec<u8>>, [u32; 3]), b: (Option<Vec<u8>>
     let (ab, ba) = (Rc::new(RefCell::new(Rights::default())), Rc::new(RefCell::new(Rights::default())));
     let first = Link { local: a.0.clone(), peer: b.0.clone(), cred: b.1, out: ab.clone(), inp: ba.clone() };
     let second = Link { local: b.0, peer: a.0, cred: a.1, out: ba, inp: ab };
-    let x = Socket { kind: Kind::Pair { read: PipeEnd::new(&two, false, nonblock), write: PipeEnd::new(&one, true, nonblock), link: first }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false };
-    let y = Socket { kind: Kind::Pair { read: PipeEnd::new(&one, false, nonblock), write: PipeEnd::new(&two, true, nonblock), link: second }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false };
+    let x = Socket { kind: Kind::Pair { read: PipeEnd::new(&two, false, nonblock), write: PipeEnd::new(&one, true, nonblock), link: first }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false, opts: Opts::default() };
+    let y = Socket { kind: Kind::Pair { read: PipeEnd::new(&one, false, nonblock), write: PipeEnd::new(&two, true, nonblock), link: second }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false, opts: Opts::default() };
     (x, y)
 }
 
@@ -503,6 +573,52 @@ pub struct Socket {
     shut_read: bool,
     inet: Inet,
     passcred: bool,
+    opts: Opts,
+}
+
+/// Options a program sets and reads back; accept(2) gives the new socket a copy.
+#[derive(Clone)]
+struct Opts {
+    care: TcpCare,
+    /// SO_SNDTIMEO in microseconds; 0 waits for ever.
+    sndtimeo: u64,
+    linger_on: bool,
+    linger_sec: i32,
+    /// IP_TOS or IPV6_TCLASS, SO_PRIORITY, SO_OOBINLINE: kept, as nothing here acts on them.
+    tos: u8,
+    priority: u8,
+    oobinline: bool,
+    /// TCP_NODELAY and TCP_CORK: kept, as a segment is never held back.
+    nodelay: bool,
+    cork: bool,
+    broadcast: bool,
+    /// IP_PKTINFO, IPV6_RECVPKTINFO.
+    pktinfo: bool,
+    /// IP_RECVTOS, IPV6_RECVTCLASS.
+    recv_tos: bool,
+    /// IP_RECVERR, IPV6_RECVERR: kept, as a connected socket is told of a refusal with it or
+    /// without, and there is nothing in the error queue.
+    recv_err: bool,
+    /// IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS.
+    group_ttl: u8,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { care: TcpCare::NONE, sndtimeo: 0, linger_on: false, linger_sec: 0, tos: 0, priority: 0, oobinline: false, nodelay: false, cork: false, broadcast: false, pktinfo: false, recv_tos: false, recv_err: false, group_ttl: 1 }
+    }
+}
+
+/// The number of a TCP port held in the network stack, or 0 for none. Letting go of it frees the
+/// port; a listener has taken it over by then (`net::Listener::bind6`).
+pub(crate) struct Hold(u32);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            net::tcp_unhold(self.0);
+        }
+    }
 }
 
 impl Socket {
@@ -514,6 +630,30 @@ impl Socket {
             Kind::Pair { read, .. } => read.queued(),
             Kind::Packet(p) => p.inp.borrow().messages.front().map_or(0, |m| m.data.len()),
             _ => 0,
+        }
+    }
+
+    /// The seconds close(2) may wait for the peer to take what was sent (SO_LINGER).
+    pub fn lingers(&self) -> Option<u64> {
+        let asked = self.opts.linger_on && self.opts.linger_sec > 0 && matches!(self.kind, Kind::Tcp { conn: Some(_), .. });
+        asked.then_some(self.opts.linger_sec as u64)
+    }
+
+    /// Send the end of the data, and say whether the peer has taken all of it.
+    pub fn hang_up(&self) -> bool {
+        match &self.kind {
+            Kind::Tcp { conn: Some(c), .. } => {
+                c.shutdown();
+                c.settled()
+            }
+            _ => true,
+        }
+    }
+
+    /// Tell the connection, when there is one, what this socket asks of it.
+    fn take_care(&self) {
+        if let Kind::Tcp { conn: Some(c), .. } = &self.kind {
+            c.care(self.opts.care);
         }
     }
 
@@ -659,17 +799,26 @@ fn with<R>(table: &Table, fd: u64, f: impl FnOnce(&mut Socket) -> R) -> Result<R
 }
 
 fn wait(s: &Socket, nonblock: bool, retry: &mut Option<u64>) -> i64 {
-    if s.nonblock || nonblock {
+    wait_for(s.nonblock || nonblock, s.timeout, retry)
+}
+
+fn wait_for(nonblock: bool, limit: u64, retry: &mut Option<u64>) -> i64 {
+    if nonblock {
         return syscall::EAGAIN;
     }
-    if s.timeout > 0 {
-        let until = *retry.get_or_insert_with(|| timer::deadline_us(s.timeout));
+    if limit > 0 {
+        let until = *retry.get_or_insert_with(|| timer::deadline_us(limit));
         if timer::now() >= until {
             *retry = None;
             return syscall::EAGAIN;
         }
     }
     BLOCK
+}
+
+/// The same for a call that sends or connects, which SO_SNDTIMEO bounds.
+fn wait_to_send(s: &Socket, nonblock: bool, retry: &mut Option<u64>) -> i64 {
+    wait_for(s.nonblock || nonblock, s.opts.sndtimeo, retry)
 }
 
 fn netlink(link: &Link) -> bool {
@@ -693,7 +842,7 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
         local[0] = AF_NETLINK as u8;
         let link = Link { local: Some(local), peer: None, cred: creds(table), out: Rc::default(), inp: Rc::default() };
         let read = PipeEnd::new(&files::Pipe::shared(), false, nonblock);
-        let s = Socket { kind: Kind::Pair { read, write: PipeEnd::closed(), link }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false };
+        let s = Socket { kind: Kind::Pair { read, write: PipeEnd::closed(), link }, nonblock, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false, opts: Opts::default() };
         return table.install(Desc::Socket(s), ty & SOCK_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64);
     }
     if domain == AF_UNIX {
@@ -707,7 +856,7 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
             (SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, _) => return EPROTONOSUPPORT,
             _ => return EINVAL,
         };
-        let s = Socket { kind, nonblock: ty & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false };
+        let s = Socket { kind, nonblock: ty & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet: Inet::default(), passcred: false, opts: Opts::default() };
         return table.install(Desc::Socket(s), ty & SOCK_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64);
     }
     let v6 = domain == AF_INET6 as u64;
@@ -720,7 +869,7 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
     let icmp = if v6 { IPPROTO_ICMPV6 } else { IPPROTO_ICMP };
     let raw = |ping: bool| Raw::open(v6, ping).map(|sock| Kind::Raw { sock, ping, peer: None });
     let kind = match (ty & SOCK_TYPE, protocol) {
-        (SOCK_STREAM, 0 | IPPROTO_TCP) => Kind::Tcp { conn: None, told: false, error: 0, bound: 0 },
+        (SOCK_STREAM, 0 | IPPROTO_TCP) => Kind::Tcp { conn: None, told: false, error: 0, bound: 0, hold: Hold(0) },
         (SOCK_DGRAM, 0 | IPPROTO_UDP) => Kind::Udp { sock: None, port: 0, peer: None },
         (SOCK_DGRAM, p) if p == icmp => match raw(true) {
             Ok(k) => k,
@@ -734,8 +883,8 @@ pub fn socket(table: &mut Table, domain: u64, ty: u64, protocol: u64) -> i64 {
         (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _) => return EPROTONOSUPPORT,
         _ => return EINVAL,
     };
-    let inet = Inet { v6, v6only: false, addr: None, recv_ttl: false, proto: protocol as u8, ttl: 0, device: 0 };
-    let s = Socket { kind, nonblock: ty & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet, passcred: false };
+    let inet = Inet { v6, v6only: false, addr: None, recv_ttl: false, proto: protocol as u8, ttl: 0, device: 0, reuse: false, reuse_port: false };
+    let s = Socket { kind, nonblock: ty & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet, passcred: false, opts: Opts::default() };
     table.install(Desc::Socket(s), ty & SOCK_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64)
 }
 
@@ -829,7 +978,7 @@ pub fn bind(task: &Task, table: &Table, fd: u64, at: u64, len: u64, umask: u32) 
             if sock.is_some() {
                 return EINVAL;
             }
-            match Udp::bind_on((at.filter(|_| here), port), if inet.v6 { (!inet.v6only, true) } else { (true, false) }) {
+            match Udp::bind_on((at.filter(|_| here), port, inet.reuse || inet.reuse_port), inet.families()) {
                 Ok(u) => {
                     *want = u.port();
                     *sock = Some(u);
@@ -841,8 +990,17 @@ pub fn bind(task: &Task, table: &Table, fd: u64, at: u64, len: u64, umask: u32) 
             }
         }
         Kind::Tcp { conn: None, .. } if at.is_some() && !here => EADDRNOTAVAIL,
-        Kind::Tcp { conn: None, bound, .. } if *bound == 0 => {
-            *bound = port;
+        Kind::Tcp { conn: None, bound, hold, .. } if *bound == 0 => {
+            // POSIX: port 0 asks for one now, and getsockname(2) tells it before listen(2). The
+            // port is held from here on, so that a second bind hears of it and not its listen(2).
+            match net::tcp_hold((at, port), inet.families(), inet.reuse) {
+                Ok((port, id)) => {
+                    *bound = port;
+                    *hold = Hold(id);
+                }
+                Err(net::Error::Busy) => return EADDRINUSE,
+                Err(e) => return code(e),
+            }
             s.inet.addr = at;
             0
         }
@@ -879,7 +1037,7 @@ pub fn listen(table: &Table, fd: u64, backlog: u64) -> i64 {
         }
         Kind::Unix { bound: None, .. } => EINVAL,
         Kind::Packet(_) => EOPNOTSUPP,
-        Kind::Tcp { conn: None, bound, .. } => match Listener::bind6((s.inet.addr, *bound), backlog.min(128) as usize, if s.inet.v6 { (!s.inet.v6only, true) } else { (true, false) }) {
+        Kind::Tcp { conn: None, bound, hold, .. } => match Listener::bind6((s.inet.addr, *bound), backlog.min(128) as usize, s.inet.families(), hold.0) {
             Ok(l) => {
                 s.kind = Kind::Listen(l);
                 0
@@ -930,18 +1088,21 @@ pub fn accept(task: &mut Task, table: &mut Table, fd: u64, at: u64, len_at: u64,
     }
     let got = with(table, fd, |s| match &s.kind {
         Kind::Listen(l) => match l.accept() {
-            Some(c) => Ok((c, s.inet)),
+            Some(c) => Ok((c, s.inet, s.opts.clone())),
             None => Err(wait(s, false, retry)),
         },
         _ => Err(EINVAL),
     });
-    let (conn, inet) = match got {
+    let (conn, inet, opts) = match got {
         Ok(Ok(c)) => c,
         Ok(Err(e)) | Err(e) => return e,
     };
     *retry = None;
     let peer = conn.ends6().map(|(_, r)| r);
-    let s = Socket { kind: Kind::Tcp { conn: Some(conn), told: true, error: 0, bound: 0 }, nonblock: flags & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet, passcred: false };
+    let s = Socket { kind: Kind::Tcp { conn: Some(conn), told: true, error: 0, bound: 0, hold: Hold(0) }, nonblock: flags & SOCK_NONBLOCK != 0, timeout: 0, shut_read: false, inet, passcred: false, opts };
+    if s.opts.care != TcpCare::NONE {
+        s.take_care();
+    }
     let Some(new) = table.install(Desc::Socket(s), flags & SOCK_CLOEXEC != 0) else { return syscall::EMFILE };
     if let Some((ip, port)) = peer {
         let e = write_addr(task, at, len_at, inet.v6, (ip, port, 0));
@@ -1029,11 +1190,14 @@ pub fn connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &m
                 }
                 Err(e) => e,
             },
-            Kind::Tcp { conn, told, error, .. } => {
+            Kind::Tcp { conn, told, error, bound, .. } => {
                 if let Some(c) = conn {
                     return match c.state() {
                         Ok(TcpState::SynSent) if nonblock => EALREADY,
-                        Ok(TcpState::SynSent) => BLOCK,
+                        Ok(TcpState::SynSent) => match wait_for(false, s.opts.sndtimeo, retry) {
+                            BLOCK => BLOCK,
+                            _ => EINPROGRESS,
+                        },
                         Ok(_) if *told => EISCONN,
                         Ok(_) => {
                             *told = true;
@@ -1051,11 +1215,15 @@ pub fn connect(task: &Task, table: &Table, fd: u64, at: u64, len: u64, retry: &m
                     Ok(a) => a,
                     Err(e) => return e,
                 };
-                match Tcp::start6(ip, scope, p) {
+                match Tcp::start6(ip, scope, p, Some((inet.addr, *bound))) {
                     Ok(c) => {
+                        if s.opts.care != TcpCare::NONE {
+                            c.care(s.opts.care);
+                        }
                         *conn = Some(c);
                         if nonblock { EINPROGRESS } else { BLOCK }
                     }
+                    Err(net::Error::Busy) if *bound != 0 => EADDRNOTAVAIL,
                     Err(e) => code(e),
                 }
             }
@@ -1116,11 +1284,11 @@ fn udp_refused(sock: &Option<Udp>, peer: &Option<Peer>, take: bool) -> bool {
     }
 }
 
-fn send_bytes(s: &mut Socket, data: &[u8], to: Option<Peer>, nonblock: bool, retry: &mut Option<u64>) -> i64 {
+fn send_bytes(s: &mut Socket, data: &[u8], (from, to): (Option<Ip6>, Option<Peer>), nonblock: bool, retry: &mut Option<u64>) -> i64 {
     let inet = s.inet;
     match &mut s.kind {
         Kind::Tcp { conn: Some(c), .. } => match c.try_send(data) {
-            Ok(0) if !data.is_empty() => wait(s, nonblock, retry),
+            Ok(0) if !data.is_empty() => wait_to_send(s, nonblock, retry),
             Ok(n) => n as i64,
             Err(net::Error::Closed) => syscall::EPIPE,
             Err(e) => code(e),
@@ -1128,6 +1296,9 @@ fn send_bytes(s: &mut Socket, data: &[u8], to: Option<Peer>, nonblock: bool, ret
         Kind::Tcp { conn: None, .. } | Kind::Listen(_) | Kind::Unix { .. } | Kind::UnixListen(_) => ENOTCONN,
         Kind::Udp { sock, port, peer } => {
             let Some((ip, p, scope)) = to.or(*peer) else { return EDESTADDRREQ };
+            if !s.opts.broadcast && ipv6::v4(&ip) == Some([255; 4]) {
+                return EACCES;
+            }
             if sock.is_none() {
                 match if inet.v6 { Udp::open6(inet.v6only) } else { Udp::open() } {
                     Ok(u) => {
@@ -1140,9 +1311,11 @@ fn send_bytes(s: &mut Socket, data: &[u8], to: Option<Peer>, nonblock: bool, ret
             if to.is_none() && udp_refused(sock, peer, true) {
                 return ECONNREFUSED;
             }
-            sock.as_ref().unwrap().set_ttl(inet.ttl);
-            match sock.as_ref().unwrap().send6(ip, scope, p, data) {
+            let u = sock.as_ref().unwrap();
+            u.set_ttl(inet.ttl, s.opts.group_ttl);
+            match u.send_as(from, (ip, scope, p), data) {
                 Ok(()) => data.len() as i64,
+                Err(net::Error::NotFound) => EINVAL,
                 Err(e) => code(e),
             }
         }
@@ -1170,7 +1343,7 @@ fn recv_bytes(s: &mut Socket, max: u64, flags: u64, retry: &mut Option<u64>) -> 
     let got = |p: net::Packet, max: u64| {
         let mut data = p.data;
         data.truncate(max as usize);
-        (data, Some((p.from, p.port, p.scope)), Some(p.hops))
+        (data, Some((p.from, p.port, p.scope)), Some(Way { hops: p.hops, tos: p.tos, to: p.to, link: p.link }))
     };
     match &mut s.kind {
         Kind::Tcp { conn: Some(c), .. } => match if flags & MSG_PEEK != 0 { c.try_peek(max as usize) } else { c.try_recv(max as usize) } {
@@ -1208,7 +1381,7 @@ pub fn read(task: &mut Task, table: &Table, fd: u64, ptr: u64, len: u64, retry: 
 }
 
 pub fn write(task: &Task, table: &Table, fd: u64, ptr: u64, len: u64, retry: &mut Option<u64>) -> i64 {
-    send_from(task, table, fd, &[(ptr, len)], None, 0, retry, (Vec::new(), creds(table)))
+    send_from(task, table, fd, &[(ptr, len)], None, 0, retry, Sent::plain(table))
 }
 
 pub fn send_buffer(table: &Table, fd: u64, data: &[u8], retry: &mut Option<u64>) -> i64 {
@@ -1218,7 +1391,7 @@ pub fn send_buffer(table: &Table, fd: u64, data: &[u8], retry: &mut Option<u64>)
     if let Kind::Pair { write, .. } = &s.kind {
         return write.push(&data[..data.len().min(IO_MAX as usize)], s.nonblock);
     }
-    send_bytes(s, &data[..data.len().min(IO_MAX as usize)], None, false, retry)
+    send_bytes(s, &data[..data.len().min(IO_MAX as usize)], (None, None), false, retry)
 }
 
 pub fn recv_buffer(table: &Table, fd: u64, max: u64, retry: &mut Option<u64>) -> Result<Vec<u8>, i64> {
@@ -1244,7 +1417,7 @@ pub fn recv_buffer(table: &Table, fd: u64, max: u64, retry: &mut Option<u64>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option<Dest>, flags: u64, retry: &mut Option<u64>, (fds, cred): (Vec<Shared>, [u32; 3])) -> i64 {
+fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option<Dest>, flags: u64, retry: &mut Option<u64>, Sent { fds, cred, from }: Sent) -> i64 {
     let packet = with(table, fd, |s| matches!(s.kind, Kind::Packet(_))).unwrap_or(false);
     let limit = if packet { PACKET_MAX } else { IO_MAX };
     if packet && iov.iter().try_fold(0u64, |a, (_, l)| a.checked_add(*l)).is_none_or(|t| t > PACKET_MAX) {
@@ -1278,7 +1451,7 @@ fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option
                 n
             }
             Err(Some(e)) => e,
-            Err(None) => wait(s, flags & MSG_DONTWAIT != 0, retry),
+            Err(None) => wait_to_send(s, flags & MSG_DONTWAIT != 0, retry),
         };
     }
     if let Kind::Pair { write, link, .. } = &s.kind {
@@ -1303,7 +1476,7 @@ fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option
                 write.unmark();
             }
         }
-        return if n == BLOCK && nonblock { syscall::EAGAIN } else { n };
+        return if n == BLOCK { wait_to_send(s, nonblock, retry) } else { n };
     }
     let to = match to {
         Some(Dest::Inet(a)) => Some(a),
@@ -1311,7 +1484,7 @@ fn send_from(task: &Task, table: &Table, fd: u64, iov: &[(u64, u64)], to: Option
         None => None,
     };
     let fresh = matches!(s.kind, Kind::Udp { sock: None, .. });
-    let r = send_bytes(s, &data, to, flags & MSG_DONTWAIT != 0, retry);
+    let r = send_bytes(s, &data, (from, to), flags & MSG_DONTWAIT != 0, retry);
     if fresh && matches!(s.kind, Kind::Udp { sock: Some(_), .. }) {
         drop(d);
         table.remirror(fd);
@@ -1328,6 +1501,9 @@ fn recv_into(task: &mut Task, table: &Table, fd: u64, iov: &[(u64, u64)], flags:
     };
     let mut d = desc.borrow_mut();
     let Desc::Socket(s) = &mut *d else { return ENOTSOCK };
+    if flags & MSG_ERRQUEUE != 0 {
+        return syscall::EAGAIN;
+    }
     let nonblock = s.nonblock || flags & MSG_DONTWAIT != 0;
     if s.shut_read && matches!(s.kind, Kind::Pair { .. } | Kind::Packet(_)) {
         return 0;
@@ -1396,19 +1572,24 @@ fn recv_into(task: &mut Task, table: &Table, fd: u64, iov: &[(u64, u64)], flags:
                 read.unmark();
             }
         }
-        return if n == BLOCK && nonblock { syscall::EAGAIN } else { n };
+        return if n == BLOCK { wait(s, nonblock, retry) } else { n };
     }
-    let inet = s.inet;
-    let (data, src, hops) = match recv_bytes(s, total, flags, retry) {
+    let (inet, pktinfo, recv_tos) = (s.inet, s.opts.pktinfo, s.opts.recv_tos);
+    let (data, src, way) = match recv_bytes(s, total, flags, retry) {
         Ok(v) => v,
         Err(e) => return e,
     };
     drop(d);
-    if inet.recv_ttl
-        && let Some(h) = hops
-    {
-        let (level, kind) = inet.hops();
-        got.hops = Some((level, kind, h as i32));
+    if let Some(way) = way {
+        if pktinfo {
+            got.notes.push(inet.way_note(way));
+        }
+        if inet.recv_ttl {
+            got.notes.push(inet.hops_note(way.hops));
+        }
+        if recv_tos {
+            got.notes.push(inet.tos_note(way.tos));
+        }
     }
     let mut done = 0usize;
     for &(at, len) in iov {
@@ -1436,7 +1617,7 @@ pub fn sendto(task: &Task, table: &Table, fd: u64, buf: u64, len: u64, flags: u6
         Ok(d) => d,
         Err(e) => return e,
     };
-    send_from(task, table, fd, &[(buf, len)], to, flags, retry, (Vec::new(), creds(table)))
+    send_from(task, table, fd, &[(buf, len)], to, flags, retry, Sent::plain(table))
 }
 
 static RECV_WHY: [core::sync::atomic::AtomicU64; 9] = [const { core::sync::atomic::AtomicU64::new(0) }; 9];
@@ -1463,12 +1644,25 @@ fn control(task: &Task, at: u64) -> Result<(u64, u64), i64> {
     Ok((u64::from_le_bytes(raw[..8].try_into().unwrap()), u64::from_le_bytes(raw[8..].try_into().unwrap())))
 }
 
-fn rights(task: &Task, table: &Table, at: u64) -> Result<(Vec<Shared>, [u32; 3]), i64> {
+/// What the control messages of a sendmsg(2) asked for.
+struct Sent {
+    fds: Vec<Shared>,
+    cred: [u32; 3],
+    /// The address to send from (IP_PKTINFO, IPV6_PKTINFO).
+    from: Option<Ip6>,
+}
+
+impl Sent {
+    fn plain(table: &Table) -> Self {
+        Self { fds: Vec::new(), cred: creds(table), from: None }
+    }
+}
+
+fn sent(task: &Task, table: &Table, at: u64) -> Result<Sent, i64> {
     let (ptr, len) = control(task, at)?;
-    let mut fds = Vec::new();
-    let mut cred = creds(table);
+    let Sent { mut fds, mut cred, mut from } = Sent::plain(table);
     if ptr == 0 || len < CMSG_HDR as u64 {
-        return Ok((fds, cred));
+        return Ok(Sent { fds, cred, from });
     }
     let buf = task.read(ptr, len.min(4096)).ok_or(EFAULT)?;
     let mut off = 0;
@@ -1498,12 +1692,18 @@ fn rights(task: &Task, table: &Table, at: u64) -> Result<(Vec<Shared>, [u32; 3])
             }
             cred = asked;
         }
+        let body = &buf[off + CMSG_HDR..off + size];
+        match (level as u64, ty as u64) {
+            (IPPROTO_IP, IP_PKTINFO) => from = Some(ipv6::mapped(body.get(4..8).ok_or(EINVAL)?.try_into().unwrap())),
+            (IPPROTO_IPV6, IPV6_PKTINFO) => from = Some(body.get(..20).ok_or(EINVAL)?[..16].try_into().unwrap()),
+            _ => {}
+        }
         off += (size + 7) & !7;
     }
     if fds.len() > RIGHTS_MAX {
         return Err(EINVAL);
     }
-    Ok((fds, cred))
+    Ok(Sent { fds, cred, from: from.filter(|ip| !unspecified(ip)) })
 }
 
 fn message(task: &Task, at: u64) -> Result<Message, i64> {
@@ -1527,11 +1727,11 @@ pub fn sendmsg(task: &Task, table: &Table, fd: u64, at: u64, flags: u64, retry: 
         Ok(d) => d,
         Err(e) => return e,
     };
-    let fds = match rights(task, table, at) {
-        Ok(f) => f,
+    let sent = match sent(task, table, at) {
+        Ok(s) => s,
         Err(e) => return e,
     };
-    send_from(task, table, fd, &iov, to, flags, retry, fds)
+    send_from(task, table, fd, &iov, to, flags, retry, sent)
 }
 
 pub fn recvmsg(task: &mut Task, table: &mut Table, fd: u64, at: u64, flags: u64, retry: &mut Option<u64>) -> i64 {
@@ -1599,14 +1799,14 @@ pub fn recvmsg(task: &mut Task, table: &mut Table, fd: u64, at: u64, flags: u64,
             used += (((size + 7) & !7) as u64).min(room);
         }
     }
-    if let Some((level, kind, value)) = extra.hops {
-        let size = CMSG_HDR + 4;
+    for (level, kind, value) in extra.notes {
+        let size = CMSG_HDR + value.len();
         if ptr != 0 && room >= used + size as u64 {
             let mut c = Vec::with_capacity(size);
             c.extend_from_slice(&(size as u64).to_le_bytes());
-            c.extend_from_slice(&level.to_le_bytes());
-            c.extend_from_slice(&kind.to_le_bytes());
-            c.extend_from_slice(&value.to_le_bytes());
+            c.extend_from_slice(&(level as i32).to_le_bytes());
+            c.extend_from_slice(&(kind as i32).to_le_bytes());
+            c.extend_from_slice(&value);
             if !task.write(ptr + used, &c) {
                 return EFAULT;
             }
@@ -1642,106 +1842,103 @@ pub fn setsockopt(task: &Task, table: &Table, fd: u64, level: u64, name: u64, at
         })
         .unwrap_or_else(|e| e);
     }
-    let int = if len >= 4 && name != SO_RCVTIMEO {
-        match task.read(at, 4) {
-            Some(r) => i32::from_le_bytes([r[0], r[1], r[2], r[3]]),
-            None => return EFAULT,
-        }
-    } else {
-        0
+    let room = match (level, name) {
+        (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => 16,
+        (SOL_SOCKET, SO_LINGER) | (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => 8,
+        (SOL_SOCKET, SO_BINDTODEVICE) => len.min(IFNAMSIZ),
+        // This level takes a byte for an int.
+        (IPPROTO_IP, _) if (1..4).contains(&len) => 1,
+        _ => 4,
     };
-    let value = if len >= 16 && name == SO_RCVTIMEO {
-        match task.read(at, 16) {
-            Some(r) => {
-                let secs = u64::from_le_bytes(r[..8].try_into().unwrap());
-                let micros = u64::from_le_bytes(r[8..].try_into().unwrap());
-                secs.saturating_mul(1_000_000).saturating_add(micros)
-            }
-            None => return EFAULT,
-        }
-    } else {
-        0
-    };
-    let small = match len {
-        0 => None,
-        1..=3 if name == IP_TTL => task.read(at, 1).map(|r| r[0] as i32),
-        1..=3 => None,
-        _ => Some(int),
-    };
-    let device = if (level, name) == (SOL_SOCKET, SO_BINDTODEVICE) {
-        match task.read(at, len.min(IFNAMSIZ)) {
-            Some(r) => Some(String::from_utf8_lossy(r.split(|&b| b == 0).next().unwrap_or(&[])).into_owned()),
-            None => return EFAULT,
-        }
-    } else {
-        None
-    };
-    let flag = if name == SO_PASSCRED && len >= 4 {
-        match task.read(at, 4) {
-            Some(r) => u32::from_le_bytes(r[..4].try_into().unwrap()) != 0,
-            None => return EFAULT,
-        }
-    } else {
-        false
-    };
-    with(table, fd, |s| match (level, name) {
-        (SOL_SOCKET, SO_RCVTIMEO) => {
-            s.timeout = value;
-            0
-        }
-        (IPPROTO_IPV6, IPV6_V6ONLY) if s.inet.v6 => {
-            let bound = match &s.kind {
-                Kind::Tcp { conn, bound, .. } => conn.is_some() || *bound != 0,
-                Kind::Udp { sock, .. } => sock.is_some(),
-                _ => true,
-            };
-            if bound {
-                return EINVAL;
-            }
-            s.inet.v6only = int != 0;
-            0
-        }
-        (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) | (IPPROTO_IP, IP_RECVTTL) => {
-            s.inet.recv_ttl = int != 0;
-            0
-        }
-        (IPPROTO_IP, IP_TTL) => match small {
-            Some(-1) => {
-                s.inet.ttl = 0;
-                0
-            }
-            Some(t @ 1..=255) => {
-                s.inet.ttl = t as u8;
-                0
-            }
-            _ => EINVAL,
-        },
-        (SOL_SOCKET, SO_BINDTODEVICE) => match &device {
-            _ if table.uid() != 0 => syscall::EPERM,
-            Some(name) if name.is_empty() => {
-                s.inet.device = 0;
-                0
-            }
-            Some(name) => match net::index_of(name) {
-                Some(i) => {
-                    s.inet.device = i;
-                    0
+    if len < room {
+        return EINVAL;
+    }
+    let Some(raw) = task.read(at, room) else { return EFAULT };
+    let word = |at: usize| raw.get(at..at + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+    let int = word(0).unwrap_or(raw.first().map_or(0, |&b| b as i32));
+    let flag = int != 0;
+    with(table, fd, |s| {
+        let before = s.opts.care;
+        match (level, name) {
+            (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+                let long = |at: usize| i64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+                let (secs, micros) = (long(0), long(8));
+                if secs < 0 || !(0..1_000_000).contains(&micros) {
+                    return EDOM;
                 }
-                None => ENODEV,
-            },
-            None => EINVAL,
-        },
-        (SOL_SOCKET, SO_PASSCRED) => {
-            s.passcred = flag;
-            if let Kind::Pair { read, .. } = &s.kind
-                && flag
-            {
-                read.keep_on_core0();
+                let us = (secs as u64).saturating_mul(1_000_000).saturating_add(micros as u64);
+                *(if name == SO_RCVTIMEO { &mut s.timeout } else { &mut s.opts.sndtimeo }) = us;
             }
-            0
+            (SOL_SOCKET, SO_LINGER) => {
+                (s.opts.linger_on, s.opts.linger_sec) = (flag, word(4).unwrap_or(0).max(0));
+                s.opts.care.reset = flag && s.opts.linger_sec == 0;
+            }
+            (SOL_SOCKET, SO_KEEPALIVE) => s.opts.care.keep = flag,
+            (SOL_SOCKET, SO_BROADCAST) => s.opts.broadcast = flag,
+            (SOL_SOCKET, SO_OOBINLINE) => s.opts.oobinline = flag,
+            (SOL_SOCKET, SO_PRIORITY) if (0..=6).contains(&int) => s.opts.priority = int as u8,
+            // A wish, as everywhere: getsockopt(2) tells the size there is.
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {}
+            (SOL_SOCKET, SO_REUSEADDR) => s.inet.reuse = flag,
+            (SOL_SOCKET, SO_REUSEPORT) => s.inet.reuse_port = flag,
+            (SOL_SOCKET, SO_BINDTODEVICE) => {
+                if table.uid() != 0 {
+                    return syscall::EPERM;
+                }
+                let name = String::from_utf8_lossy(raw.split(|&b| b == 0).next().unwrap_or(&[]));
+                s.inet.device = match net::index_of(&name) {
+                    _ if name.is_empty() => 0,
+                    Some(i) => i,
+                    None => return ENODEV,
+                };
+            }
+            (SOL_SOCKET, SO_PASSCRED) => {
+                s.passcred = flag;
+                if let Kind::Pair { read, .. } = &s.kind
+                    && flag
+                {
+                    read.keep_on_core0();
+                }
+            }
+            (IPPROTO_IP, IP_TOS) => s.opts.tos = int as u8,
+            (IPPROTO_IPV6, IPV6_TCLASS) if s.inet.v6 && (-1..=255).contains(&int) => s.opts.tos = int.max(0) as u8,
+            (IPPROTO_IP, IP_TTL) if int == -1 || (1..=255).contains(&int) => s.inet.ttl = int.max(0) as u8,
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS) if s.inet.v6 && (-1..=255).contains(&int) => s.inet.ttl = int.max(0) as u8,
+            (IPPROTO_IP, IP_MULTICAST_TTL) if (-1..=255).contains(&int) => s.opts.group_ttl = if int < 0 { 1 } else { int as u8 },
+            (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) if s.inet.v6 && (-1..=255).contains(&int) => s.opts.group_ttl = if int < 0 { 1 } else { int as u8 },
+            (IPPROTO_IP, IP_TTL | IP_MULTICAST_TTL) => return EINVAL,
+            (IPPROTO_IPV6, IPV6_TCLASS | IPV6_UNICAST_HOPS | IPV6_MULTICAST_HOPS) if s.inet.v6 => return EINVAL,
+            (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) | (IPPROTO_IP, IP_RECVTTL) => s.inet.recv_ttl = flag,
+            (IPPROTO_IPV6, IPV6_RECVPKTINFO) | (IPPROTO_IP, IP_PKTINFO) => s.opts.pktinfo = flag,
+            (IPPROTO_IPV6, IPV6_RECVTCLASS) | (IPPROTO_IP, IP_RECVTOS) => s.opts.recv_tos = flag,
+            (IPPROTO_IPV6, IPV6_RECVERR) | (IPPROTO_IP, IP_RECVERR) => s.opts.recv_err = flag,
+            // The stack is in this group at all times, and in no other that a socket can ask for.
+            (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) if raw[..4] == net::MDNS_GROUP => {}
+            (IPPROTO_IPV6, IPV6_V6ONLY) if s.inet.v6 => {
+                let bound = match &s.kind {
+                    Kind::Tcp { conn, bound, .. } => conn.is_some() || *bound != 0,
+                    Kind::Udp { sock, .. } => sock.is_some(),
+                    _ => true,
+                };
+                if bound {
+                    return EINVAL;
+                }
+                s.inet.v6only = flag;
+            }
+            (IPPROTO_TCP, _) if !matches!(s.kind, Kind::Tcp { .. } | Kind::Listen(_)) => return ENOPROTOOPT,
+            (IPPROTO_TCP, TCP_NODELAY) => s.opts.nodelay = flag,
+            (IPPROTO_TCP, TCP_CORK) => s.opts.cork = flag,
+            (IPPROTO_TCP, TCP_KEEPIDLE) if (1..=KEEP_SECS).contains(&int) => s.opts.care.idle = int as u32,
+            (IPPROTO_TCP, TCP_KEEPINTVL) if (1..=KEEP_SECS).contains(&int) => s.opts.care.every = int as u32,
+            (IPPROTO_TCP, TCP_KEEPCNT) if (1..=KEEP_PROBES).contains(&int) => s.opts.care.count = int as u32,
+            (IPPROTO_TCP, TCP_USER_TIMEOUT) if int >= 0 => s.opts.care.patience = int as u32,
+            (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_USER_TIMEOUT) => return EINVAL,
+            _ => return ENOPROTOOPT,
         }
-        (SOL_SOCKET, _) | (IPPROTO_TCP, _) | (IPPROTO_IP, _) | (IPPROTO_IPV6, _) => 0,
-        _ => ENOPROTOOPT,
+        if s.opts.care != before {
+            s.take_care();
+        }
+        0
     })
     .unwrap_or_else(|e| e)
 }
@@ -1785,6 +1982,17 @@ fn tcp_info(state: u8, info: Option<net::TcpInfo>) -> [u8; TCP_INFO_LEN] {
     b
 }
 
+/// Give back as much of an option as the program has room for, and say how much that is.
+fn answer(task: &mut Task, at: u64, len_at: u64, value: &[u8]) -> i64 {
+    let Some(raw) = task.read(len_at, 4) else { return EFAULT };
+    let room = i32::from_le_bytes(raw[..4].try_into().unwrap());
+    if room < 0 {
+        return EINVAL;
+    }
+    let n = value.len().min(room as usize);
+    if task.write(at, &value[..n]) && task.write(len_at, &(n as u32).to_le_bytes()) { 0 } else { EFAULT }
+}
+
 pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64, at: u64, len_at: u64) -> i64 {
     if (level, name) == (IPPROTO_TCP, TCP_INFO) {
         let info = match with(table, fd, |s| match &s.kind {
@@ -1795,9 +2003,7 @@ pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64
             Ok(Ok(i)) => i,
             Ok(Err(e)) | Err(e) => return e,
         };
-        let Some(raw) = task.read(len_at, 4) else { return EFAULT };
-        let n = (u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize).min(TCP_INFO_LEN);
-        return if task.write(at, &info[..n]) && task.write(len_at, &(n as u32).to_le_bytes()) { 0 } else { EFAULT };
+        return answer(task, at, len_at, &info);
     }
     if (level, name) == (SOL_SOCKET, SO_PEERCRED) {
         let cred = match with(table, fd, |s| match &s.kind {
@@ -1812,7 +2018,20 @@ pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64
         for (k, v) in cred.iter().enumerate() {
             b[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        return if task.write(at, &b) && task.write(len_at, &12u32.to_le_bytes()) { 0 } else { EFAULT };
+        return answer(task, at, len_at, &b);
+    }
+    let shaped = with(table, fd, |s| match (level, name) {
+        (SOL_SOCKET, SO_LINGER) => Some([(s.opts.linger_on as u32).to_le_bytes(), s.opts.linger_sec.to_le_bytes()].concat()),
+        (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+            let us = if name == SO_RCVTIMEO { s.timeout } else { s.opts.sndtimeo };
+            Some([(us / 1_000_000).to_le_bytes(), (us % 1_000_000).to_le_bytes()].concat())
+        }
+        _ => None,
+    });
+    match shaped {
+        Ok(Some(b)) => return answer(task, at, len_at, &b),
+        Ok(None) => {}
+        Err(e) => return e,
     }
     let value = with(table, fd, |s| match (level, name) {
         (SOL_SOCKET, SO_ERROR) => match &mut s.kind {
@@ -1847,28 +2066,52 @@ pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64
             Kind::Udp { .. } => IPPROTO_UDP as i32,
             _ => s.inet.proto as i32,
         }),
-        (IPPROTO_IPV6, IPV6_V6ONLY) if s.inet.v6 => Ok(s.inet.v6only as i32),
-        (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) | (IPPROTO_IP, IP_RECVTTL) => Ok(s.inet.recv_ttl as i32),
-        (IPPROTO_IP, IP_TTL) if s.inet.ttl != 0 => Ok(s.inet.ttl as i32),
-        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) | (IPPROTO_IP, IP_TTL) => Ok(64),
+        (SOL_SOCKET, SO_KEEPALIVE) => Ok(s.opts.care.keep as i32),
+        (SOL_SOCKET, SO_BROADCAST) => Ok(s.opts.broadcast as i32),
+        (SOL_SOCKET, SO_OOBINLINE) => Ok(s.opts.oobinline as i32),
+        (SOL_SOCKET, SO_PRIORITY) => Ok(s.opts.priority as i32),
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(65536),
+        (IPPROTO_IP, IP_TOS) => Ok(s.opts.tos as i32),
+        (IPPROTO_IP, IP_TTL) => Ok(if s.inet.ttl == 0 { 64 } else { s.inet.ttl as i32 }),
+        (IPPROTO_IP, IP_MULTICAST_TTL) => Ok(s.opts.group_ttl as i32),
+        (IPPROTO_IP, IP_PKTINFO) => Ok(s.opts.pktinfo as i32),
+        (IPPROTO_IP, IP_RECVTTL) => Ok(s.inet.recv_ttl as i32),
+        (IPPROTO_IP, IP_RECVTOS) => Ok(s.opts.recv_tos as i32),
+        (IPPROTO_IP, IP_RECVERR) => Ok(s.opts.recv_err as i32),
+        (IPPROTO_IPV6, _) if !s.inet.v6 => Err(ENOPROTOOPT),
+        (IPPROTO_IPV6, IPV6_TCLASS) => Ok(s.opts.tos as i32),
+        (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => Ok(if s.inet.ttl == 0 { 64 } else { s.inet.ttl as i32 }),
+        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => Ok(s.opts.group_ttl as i32),
+        (IPPROTO_IPV6, IPV6_RECVPKTINFO) => Ok(s.opts.pktinfo as i32),
+        (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => Ok(s.inet.recv_ttl as i32),
+        (IPPROTO_IPV6, IPV6_RECVTCLASS) => Ok(s.opts.recv_tos as i32),
+        (IPPROTO_IPV6, IPV6_RECVERR) => Ok(s.opts.recv_err as i32),
+        (IPPROTO_IPV6, IPV6_V6ONLY) => Ok(s.inet.v6only as i32),
         (SOL_RAW, ICMP_FILTER) => match &s.kind {
             Kind::Raw { sock, ping: false, .. } if !s.inet.v6 => Ok(sock.filter()[0] as i32),
             _ => Err(ENOPROTOOPT),
         },
         (SOL_SOCKET, SO_ACCEPTCONN) => Ok(matches!(s.kind, Kind::Listen(_) | Kind::UnixListen(_)) as i32),
+        (SOL_SOCKET, SO_REUSEADDR) => Ok(s.inet.reuse as i32),
+        (SOL_SOCKET, SO_REUSEPORT) => Ok(s.inet.reuse_port as i32),
         (SOL_SOCKET, SO_PASSCRED) => Ok(s.passcred as i32),
-        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(65536),
-        (IPPROTO_TCP, 1) => Ok(1),
+        (IPPROTO_TCP, _) if !matches!(s.kind, Kind::Tcp { .. } | Kind::Listen(_)) => Err(ENOPROTOOPT),
+        (IPPROTO_TCP, TCP_NODELAY) => Ok(s.opts.nodelay as i32),
+        (IPPROTO_TCP, TCP_CORK) => Ok(s.opts.cork as i32),
+        (IPPROTO_TCP, TCP_KEEPIDLE) => Ok(s.opts.care.idle as i32),
+        (IPPROTO_TCP, TCP_KEEPINTVL) => Ok(s.opts.care.every as i32),
+        (IPPROTO_TCP, TCP_KEEPCNT) => Ok(s.opts.care.count as i32),
+        (IPPROTO_TCP, TCP_USER_TIMEOUT) => Ok(s.opts.care.patience as i32),
+        (IPPROTO_TCP, TCP_MAXSEG) => {
+            let mss = if let Kind::Tcp { conn: Some(c), .. } = &s.kind { c.mss() } else { None };
+            Ok(mss.map_or(536, |m| m as i32))
+        }
         _ => Err(ENOPROTOOPT),
     });
-    let v = match value {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) | Err(e) => return e,
-    };
-    if !task.write(at, &v.to_le_bytes()) || !task.write(len_at, &4u32.to_le_bytes()) {
-        return EFAULT;
+    match value {
+        Ok(Ok(v)) => answer(task, at, len_at, &v.to_le_bytes()),
+        Ok(Err(e)) | Err(e) => e,
     }
-    0
 }
 
 pub fn shutdown(table: &Table, fd: u64, how: u64) -> i64 {
@@ -1881,7 +2124,7 @@ pub fn shutdown(table: &Table, fd: u64, how: u64) -> i64 {
                 Kind::Tcp { conn: Some(c), .. } => c.shutdown(),
                 Kind::Tcp { conn: None, .. } | Kind::Listen(_) | Kind::Unix { .. } | Kind::UnixListen(_) => return ENOTCONN,
                 Kind::Pair { .. } => {
-                    if let Kind::Pair { read, link, .. } = core::mem::replace(&mut s.kind, Kind::Tcp { conn: None, told: true, error: 0, bound: 0 }) {
+                    if let Kind::Pair { read, link, .. } = core::mem::replace(&mut s.kind, Kind::Tcp { conn: None, told: true, error: 0, bound: 0, hold: Hold(0) }) {
                         s.kind = Kind::Pair { write: PipeEnd::closed(), read, link };
                     }
                 }

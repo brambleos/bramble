@@ -10,6 +10,8 @@ use crate::fs::{FileSystem, Ino};
 use crate::sha512::Sha512;
 use crate::vfs::{self, Error};
 use crate::{initrd, println, timer};
+#[cfg(feature = "wyse")]
+use plan::Record;
 use plan::{Phase, Running, Slot, Staged, Start, State};
 
 const COMMIT_AFTER_US: u64 = 20_000_000;
@@ -25,10 +27,44 @@ static TRIAL: AtomicU8 = AtomicU8::new(IDLE);
 static DUE: AtomicU64 = AtomicU64::new(0);
 static TRIES: AtomicU8 = AtomicU8::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// When [`poll`] next asks whether this start is the trial of an update:
+/// `u64::MAX` once the question is settled, which is all a pass looks at. It can
+/// stay open past [`boot`] on the Wyse, where the USB stick may attach later and
+/// "no state file" proves nothing until it has.
+#[cfg(feature = "wyse")]
+static LOOK_AT: AtomicU64 = AtomicU64::new(0);
+/// Between two looks while it is open.
+#[cfg(feature = "wyse")]
+const LOOK_US: u64 = 1_000_000;
+/// How long one step waits for another core to let go of the file system.
+const HELD_US: u64 = 2_000_000;
+const HELD: &str = "the file system is busy; try again";
+
+/// Lets everything else on this core run between two steps of a long job; true
+/// when the user has interrupted the command. A whole release is 27 MB, and
+/// reading and hashing that in one go would stop the desktop for a second.
+pub type Rest<'a> = &'a mut dyn FnMut() -> bool;
+
+/// One step of such a job, asked again while another core has the file system.
+fn step<R>(rest: Rest, mut f: impl FnMut() -> Result<R, String>) -> Result<R, String> {
+    let end = timer::deadline_us(HELD_US);
+    loop {
+        match f() {
+            Err(e) if e == HELD && timer::now() < end => {
+                if rest() {
+                    return Err(String::from("interrupted"));
+                }
+            }
+            r => return r,
+        }
+    }
+}
 
 pub fn board() -> Option<&'static str> {
     if cfg!(feature = "virt") {
         None
+    } else if cfg!(feature = "wyse") {
+        Some(plan::WYSE)
     } else if cfg!(feature = "pi5") {
         Some("pi5")
     } else if cfg!(feature = "pi4") {
@@ -63,23 +99,44 @@ fn text(e: Error) -> String {
     e.text().to_string()
 }
 
-fn card<R>(write: bool, f: impl FnOnce(&mut dyn FileSystem, Ino) -> Result<R, String>) -> Result<R, String> {
+/// Open the boot volume, or the slot folder inside it when `dir` is given.
+/// A missing folder is created on a write, which is how the first update
+/// into a slot makes its folder.
+fn card<R>(write: bool, dir: Option<&str>, f: impl FnOnce(&mut dyn FileSystem, Ino) -> Result<R, String>) -> Result<R, String> {
     match vfs::with(|v| {
         v.boot_files(|fs, root, read_only| {
             if write && read_only {
-                Err(String::from(if cfg!(feature = "wyse") { "the disk is read-only" } else { "the card is read-only" }))
-            } else {
-                f(fs, root)
+                return Err(String::from(if cfg!(feature = "wyse") { "the disk is read-only" } else { "the card is read-only" }));
             }
+            let dir = match dir {
+                None => root,
+                Some(name) => match fs.lookup(root, name) {
+                    Ok(ino) => ino,
+                    Err(Error::NotFound) if write => fs.create(root, name, true).map_err(|e| format!("cannot make {name}/: {}", text(e)))?,
+                    Err(Error::NotFound) => return Err(String::from("the slot folder is missing")),
+                    Err(e) => return Err(format!("{name}/: {}", text(e))),
+                },
+            };
+            f(fs, dir)
         })
     }) {
         Some(Some(r)) => r,
+        Some(None) if vfs::boot_block().is_some() => Err(String::from(HELD)),
         Some(None) => Err(String::from(if cfg!(feature = "wyse") {
             "there is no Bramble disk with a FAT boot partition"
         } else {
             "there is no Bramble card with a FAT boot partition"
         })),
-        None => Err(String::from("the file system is busy; try again")),
+        None => Err(String::from(HELD)),
+    }
+}
+
+/// Split a card or disk file name into its folder and the name inside it.
+/// A name without a slash is at the root of the volume.
+fn parts(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('/') {
+        Some((dir, base)) => (Some(dir), base),
+        None => (None, name),
     }
 }
 
@@ -123,7 +180,19 @@ fn read_in(fs: &mut dyn FileSystem, root: Ino, name: &str, max: usize) -> Result
 
 pub fn read(name: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     guard(name)?;
-    card(false, |fs, root| read_in(fs, root, name, max))
+    let (dir, base) = parts(name);
+    card(false, dir, |fs, dir| read_in(fs, dir, base, max))
+}
+
+/// The wyse slot record on the volume, if it parses; a missing file is no
+/// record, and a damaged one is the same, because the loader would not trust
+/// it either and would start the files at the root of the volume. `Err` is a
+/// disk that did not answer, which is not the same at all: taking it for "no
+/// record" would aim the next download at the set the machine runs from.
+#[cfg(feature = "wyse")]
+pub fn record() -> Result<Option<Record>, String> {
+    let data = read(plan::RECORD, plan::RECORD_MAX)?;
+    Ok(data.and_then(|d| Record::parse(core::str::from_utf8(&d).ok()?)))
 }
 
 pub fn config() -> Result<String, String> {
@@ -136,8 +205,14 @@ pub fn config() -> Result<String, String> {
 }
 
 pub fn state() -> Option<State> {
-    let data = read(plan::STATE, STATE_MAX).ok().flatten()?;
-    plan::parse_state(core::str::from_utf8(&data).ok()?)
+    saved_state().ok().flatten()
+}
+
+/// The state file, or `Err` when the disk could not be asked: the difference
+/// between "no update is waiting" and "nobody knows yet".
+pub fn saved_state() -> Result<Option<State>, String> {
+    let data = read(plan::STATE, STATE_MAX)?;
+    Ok(data.and_then(|d| plan::parse_state(core::str::from_utf8(&d).ok()?)))
 }
 
 fn ensure(fs: &mut dyn FileSystem, root: Ino, name: &str) -> Result<Ino, String> {
@@ -162,9 +237,10 @@ fn settle(fs: &mut dyn FileSystem, root: Ino, name: &str, part: &str) -> Result<
 
 pub fn write(name: &str, data: &[u8]) -> Result<(), String> {
     guard(name)?;
-    let part = format!("{name}{}", plan::PART);
-    card(true, |fs, root| {
-        let ino = ensure(fs, root, &part)?;
+    let (dir, base) = parts(name);
+    let part = format!("{base}{}", plan::PART);
+    card(true, dir, |fs, dir| {
+        let ino = ensure(fs, dir, &part)?;
         fs.truncate(ino, 0).map_err(text)?;
         let mut done = 0;
         while done < data.len() {
@@ -175,13 +251,14 @@ pub fn write(name: &str, data: &[u8]) -> Result<(), String> {
             done += n;
         }
         fs.sync().map_err(text)?;
-        settle(fs, root, name, &part)
+        settle(fs, dir, base, &part)
     })
 }
 
 pub fn remove(name: &str) -> Result<(), String> {
     guard(name)?;
-    card(true, |fs, root| match fs.remove(root, name) {
+    let (dir, base) = parts(name);
+    card(true, dir, |fs, dir| match fs.remove(dir, base) {
         Ok(()) | Err(Error::NotFound) => fs.sync().map_err(text),
         Err(e) => Err(format!("cannot remove {name}: {}", text(e))),
     })
@@ -192,30 +269,40 @@ pub fn save_state(s: &State) -> Result<(), String> {
 }
 
 pub fn free() -> Result<u64, String> {
-    card(false, |fs, _| fs.usage().map(|u| u.1).map_err(text))
+    card(false, None, |fs, _| fs.usage().map(|u| u.1).map_err(text))
 }
 
-fn hash_file(fs: &mut dyn FileSystem, root: Ino, name: &str) -> Result<(u64, [u8; 64]), String> {
-    let ino = fs.lookup(root, name).map_err(|e| format!("{name}: {}", text(e)))?;
-    let size = fs.meta(ino).map_err(text)?.size;
+/// Read a file back off the disk and hash it, [`READ_CHUNK`] at a time with a
+/// rest after each.
+fn hash_file(dir: Option<&str>, name: &str, rest: Rest) -> Result<(u64, [u8; 64]), String> {
+    let (ino, size) = step(rest, || {
+        card(false, dir, |fs, dir| {
+            let ino = fs.lookup(dir, name).map_err(|e| format!("{name}: {}", text(e)))?;
+            Ok((ino, fs.meta(ino).map_err(text)?.size))
+        })
+    })?;
     let mut h = Sha512::new();
     let mut buf = vec![0u8; READ_CHUNK];
     let mut at = 0u64;
     while at < size {
         let want = ((size - at) as usize).min(READ_CHUNK);
-        let got = fs.read(ino, at, &mut buf[..want]).map_err(|e| format!("cannot read {name} back: {}", text(e)))?;
+        let got = step(rest, || card(false, None, |fs, _| fs.read(ino, at, &mut buf[..want]).map_err(|e| format!("cannot read {name} back: {}", text(e)))))?;
         if got == 0 {
             break;
         }
         h.update(&buf[..got]);
         at += got as u64;
+        if rest() {
+            return Err(String::from("interrupted"));
+        }
     }
     Ok((at, h.finish()))
 }
 
-pub fn check_on_card(name: &str, size: u64, digest: &[u8; 64]) -> Result<(), String> {
+pub fn check_on_card(name: &str, size: u64, digest: &[u8; 64], rest: Rest) -> Result<(), String> {
     guard(name)?;
-    let (got, d) = card(false, |fs, root| hash_file(fs, root, name))?;
+    let (dir, base) = parts(name);
+    let (got, d) = hash_file(dir, base, rest)?;
     if got != size || &d != digest {
         return Err(if cfg!(feature = "wyse") {
             format!("{name} on the disk does not match what was checked when it was downloaded")
@@ -237,54 +324,56 @@ pub struct Download {
 impl Download {
     pub fn begin(name: &str) -> Result<Download, String> {
         guard(name)?;
-        let part = format!("{name}{}", plan::PART);
-        let ino = card(true, |fs, root| {
-            let ino = ensure(fs, root, &part)?;
+        let (dir, base) = parts(name);
+        let part = format!("{base}{}", plan::PART);
+        let ino = card(true, dir, |fs, dir| {
+            let ino = ensure(fs, dir, &part)?;
             fs.truncate(ino, 0).map_err(text)?;
             Ok(ino)
         })?;
         Ok(Download { name: name.to_string(), part, ino, hash: Sha512::new(), size: 0 })
     }
 
-    pub fn push(&mut self, data: &[u8]) -> Result<(), String> {
+    pub fn push(&mut self, data: &[u8], rest: Rest) -> Result<(), String> {
         let (ino, at) = (self.ino, self.size);
-        card(true, |fs, _| {
-            let mut done = 0;
-            while done < data.len() {
-                let n = fs.write(ino, at + done as u64, &data[done..]).map_err(|e| format!("cannot write the download: {}", text(e)))?;
-                if n == 0 {
-                    return Err(String::from(if cfg!(feature = "wyse") { "the disk is full" } else { "the card is full" }));
+        step(rest, || {
+            card(true, None, |fs, _| {
+                let mut done = 0;
+                while done < data.len() {
+                    let n = fs.write(ino, at + done as u64, &data[done..]).map_err(|e| format!("cannot write the download: {}", text(e)))?;
+                    if n == 0 {
+                        return Err(String::from(if cfg!(feature = "wyse") { "the disk is full" } else { "the card is full" }));
+                    }
+                    done += n;
                 }
-                done += n;
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
         self.hash.update(data);
         self.size += data.len() as u64;
         Ok(())
     }
 
-    pub fn finish(self, want: &plan::File) -> Result<Staged, String> {
+    pub fn finish(self, want: &plan::File, rest: Rest) -> Result<Staged, String> {
         let streamed = self.hash.finish();
         let (name, part, size) = (self.name, self.part, self.size);
+        let (dir, base) = parts(&name);
         let r = plan::check_file(want, size, &streamed).and_then(|_| {
-            card(true, |fs, root| {
-                fs.sync().map_err(text)?;
-                let (got, digest) = hash_file(fs, root, &part)?;
-                plan::check_file(want, got, &digest).map_err(|e| {
-                    if cfg!(feature = "wyse") {
-                        format!("after writing it to the disk, {e}")
-                    } else {
-                        format!("after writing it to the card, {e}")
-                    }
-                })?;
-                settle(fs, root, &name, &part)
-            })
+            step(rest, || card(true, None, |fs, _| fs.sync().map_err(text)))?;
+            let (got, digest) = hash_file(dir, &part, rest)?;
+            plan::check_file(want, got, &digest).map_err(|e| {
+                if cfg!(feature = "wyse") {
+                    format!("after writing it to the disk, {e}")
+                } else {
+                    format!("after writing it to the card, {e}")
+                }
+            })?;
+            step(rest, || card(true, dir, |fs, dir| settle(fs, dir, base, &part)))
         });
         match r {
             Ok(()) => Ok(Staged { name, size, digest: streamed }),
             Err(e) => {
-                let _ = card(true, |fs, root| fs.remove(root, &part).and_then(|_| fs.sync()).map_err(text));
+                let _ = card(true, dir, |fs, dir| fs.remove(dir, &part).and_then(|_| fs.sync()).map_err(text));
                 Err(e)
             }
         }
@@ -292,31 +381,63 @@ impl Download {
 
     pub fn abandon(self) {
         let part = self.part;
-        let _ = card(true, |fs, root| fs.remove(root, &part).and_then(|_| fs.sync()).map_err(text));
+        let dir = parts(&self.name).0;
+        let _ = card(true, dir, |fs, dir| fs.remove(dir, &part).and_then(|_| fs.sync()).map_err(text));
     }
 }
 
-pub fn staged_ok(s: &State, board: &str) -> Result<(), String> {
-    for role in [plan::Role::Kernel, plan::Role::Initramfs] {
-        let name = s.slot.name(role, board);
-        let f = s.files.iter().find(|f| f.name == name).ok_or_else(|| format!("the update has no record of {name}; run softwareupdate -i again"))?;
-        check_on_card(&f.name, f.size, &f.digest)?;
+pub fn staged_ok(s: &State, board: &str, rest: Rest) -> Result<(), String> {
+    #[cfg(feature = "wyse")]
+    {
+        if s.board != board {
+            return Err(format!("the waiting update is for {}, not {board}", s.board));
+        }
+        if s.files.len() != 2 {
+            return Err(String::from("the update has no record of its two files; run softwareupdate -i again"));
+        }
+        for f in &s.files {
+            check_on_card(&f.name, f.size, &f.digest, rest)?;
+        }
+        // A record armed for another slot would mean another update is
+        // waiting for the next start, and arming this one would take it over.
+        if let Some(r) = record()?
+            && r.armed()
+            && r.trial != s.slot
+        {
+            return Err(String::from("another update is waiting for the next start; install it or let it be tried"));
+        }
+        return Ok(());
     }
-    let tryboot = read(plan::TRYBOOT, plan::CONFIG_MAX)?.ok_or("tryboot.txt is missing; run softwareupdate -i again")?;
-    let tryboot = String::from_utf8(tryboot).map_err(|_| String::from("tryboot.txt is not text"))?;
-    if plan::committed(&tryboot, board)? != s.slot {
-        return Err(String::from("tryboot.txt does not start the downloaded update; run softwareupdate -i again"));
+    #[cfg(not(feature = "wyse"))]
+    {
+        for role in [plan::Role::Kernel, plan::Role::Initramfs] {
+            let name = s.slot.name(role, board);
+            let f = s.files.iter().find(|f| f.name == name).ok_or_else(|| format!("the update has no record of {name}; run softwareupdate -i again"))?;
+            check_on_card(&f.name, f.size, &f.digest, rest)?;
+        }
+        let tryboot = read(plan::TRYBOOT, plan::CONFIG_MAX)?.ok_or("tryboot.txt is missing; run softwareupdate -i again")?;
+        let tryboot = String::from_utf8(tryboot).map_err(|_| String::from("tryboot.txt is not text"))?;
+        if plan::committed(&tryboot, board)? != s.slot {
+            return Err(String::from("tryboot.txt does not start the downloaded update; run softwareupdate -i again"));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-#[cfg(feature = "qemu")]
+#[cfg(feature = "wyse")]
+pub fn tryboot() -> Result<&'static str, String> {
+    // The wyse loader needs no flag: the slot record is the one-shot, and it
+    // was written before the restart was asked for.
+    Ok("armed")
+}
+
+#[cfg(all(feature = "qemu", not(feature = "wyse")))]
 pub fn tryboot() -> Result<&'static str, String> {
     println!("update: tryboot flag set (simulated: QEMU has no Raspberry Pi firmware)");
     Ok("simulated")
 }
 
-#[cfg(all(not(feature = "qemu"), not(feature = "virt")))]
+#[cfg(all(not(feature = "qemu"), not(feature = "virt"), not(feature = "wyse")))]
 pub fn tryboot() -> Result<&'static str, String> {
     if crate::mailbox::set_reboot_flags(1).is_none() {
         return Err(String::from("the firmware did not accept the tryboot flag, so the restart would not try the update; nothing was changed"));
@@ -334,49 +455,140 @@ pub fn tryboot() -> Result<&'static str, String> {
     }
 }
 
-#[cfg(all(not(feature = "qemu"), feature = "virt"))]
+#[cfg(all(not(feature = "qemu"), feature = "virt", not(feature = "wyse")))]
 pub fn tryboot() -> Result<&'static str, String> {
     Err(String::from("this computer has no Raspberry Pi firmware"))
+}
+
+#[cfg(feature = "wyse")]
+fn wyse_slot_word(v: u32) -> &'static str {
+    match v {
+        0 => "the files at the root of the disk",
+        1 => "a",
+        2 => "b",
+        _ => "an unknown folder",
+    }
 }
 
 pub fn boot() {
     let Some(board) = board() else { return };
     let run = running();
-    let flag = initrd::TRYBOOT.load(Ordering::Relaxed);
-    if flag != u64::MAX {
-        println!("update: the firmware says tryboot={flag}");
+    #[cfg(feature = "wyse")]
+    {
+        let slot = initrd::BOOT_SLOT.load(Ordering::Relaxed);
+        let trial = initrd::BOOT_TRIAL.load(Ordering::Relaxed);
+        if slot != u32::MAX {
+            if trial == plan::SLOT_NONE {
+                println!("update: the loader started from {} (the good set, {})", wyse_slot_word(slot), run.version);
+            } else {
+                println!("update: the loader started from {} (the trial it checked, {})", wyse_slot_word(slot), run.version);
+            }
+        }
     }
-    let Some(s) = state() else {
+    #[cfg(not(feature = "wyse"))]
+    {
+        let flag = initrd::TRYBOOT.load(Ordering::Relaxed);
+        if flag != u64::MAX {
+            println!("update: the firmware says tryboot={flag}");
+        }
+    }
+    #[cfg(feature = "wyse")]
+    {
+        let _ = board;
+        look(timer::now());
+    }
+    #[cfg(not(feature = "wyse"))]
+    if let Err(e) = classify(&run, board) {
+        println!("update: {e}");
+    }
+}
+
+/// Is this start the trial of an update, the fall-back after one, or neither?
+/// On the Pi this runs once, from [`boot`], when the card is up; on the Wyse the
+/// disk may still be on its way, so [`look`] asks again. An error that is
+/// [`HELD`] means "not answered yet", and nothing has been decided.
+fn classify(run: &Running, board: &str) -> Result<(), String> {
+    let Some(s) = saved_state()? else {
         if run.marked {
             println!("update: Bramble {} ({board})", run.version);
         }
-        return;
+        return Ok(());
     };
-    match plan::on_boot(Some(&s), &run, board) {
+    #[cfg(not(feature = "wyse"))]
+    let start = plan::on_boot(Some(&s), run, board);
+    #[cfg(feature = "wyse")]
+    let start = plan::on_boot_slot(Some(&s), run, board, tried());
+    match start {
         Start::Trial => {
+            if s.phase != Phase::Trying {
+                save_state(&State { phase: Phase::Trying, ..s.clone() })?;
+            }
             println!("update: trying Bramble {} from slot {}; it is kept once this start is healthy", s.version, s.slot.word());
             DUE.store(0, Ordering::Relaxed);
             TRIAL.store(PENDING, Ordering::Release);
+            Ok(())
         }
         Start::FellBack => {
-            let failed = plan::fell_back(&s, &run);
+            let failed = plan::fell_back(&s, run);
+            let saved = save_state(&failed);
+            #[cfg(not(feature = "wyse"))]
+            let cleared = remove(plan::TRYBOOT);
+            // Disarmed, so the next start takes the good set whatever the loader
+            // last tried. It would do that by the used mark too.
+            #[cfg(feature = "wyse")]
+            let cleared = record().and_then(|r| match r.filter(Record::armed) {
+                Some(r) => write(plan::RECORD, r.disarm().text().as_bytes()),
+                None => Ok(()),
+            });
+            saved.map_err(|e| format!("cannot record the fallback: {e}"))?;
             println!("update: {}", failed.note);
-            if let Err(e) = save_state(&failed) {
-                println!("update: cannot record the fallback: {e}");
-            }
-            if let Err(e) = remove(plan::TRYBOOT) {
-                println!("update: {e}");
-            }
+            cleared
         }
         Start::Normal => {
             println!("update: Bramble {} ({board}, {} {})", run.version, s.phase.word(), s.version);
-            if matches!(s.phase, Phase::Committed | Phase::Failed)
-                && let Err(e) = remove(plan::TRYBOOT)
-            {
-                println!("update: {e}");
+            #[cfg(not(feature = "wyse"))]
+            if matches!(s.phase, Phase::Committed | Phase::Failed) {
+                return remove(plan::TRYBOOT);
             }
+            Ok(())
         }
     }
+}
+
+/// The slot the loader is trying on this start, if it is trying one.
+#[cfg(feature = "wyse")]
+fn tried() -> Slot {
+    match initrd::BOOT_TRIAL.load(Ordering::Relaxed) {
+        1 => Slot::A,
+        2 => Slot::B,
+        _ => Slot::None,
+    }
+}
+
+/// [`classify`], as soon as the disk can answer.
+#[cfg(feature = "wyse")]
+fn look(now: u64) {
+    let r = if vfs::boot_block().is_some() { classify(&running(), plan::WYSE) } else { Err(String::from(HELD)) };
+    let next = match r {
+        Err(e) if e.ends_with(HELD) => now + timer::us_to_ticks(LOOK_US),
+        Err(e) => {
+            println!("update: {e}");
+            u64::MAX
+        }
+        Ok(()) => u64::MAX,
+    };
+    LOOK_AT.store(next, Ordering::Relaxed);
+}
+
+/// Can this disk try an update at all? A stick written before there were slots
+/// has a loader that would never look at them, and an update on it would be
+/// downloaded, armed and silently not started.
+pub fn can_try() -> Result<(), String> {
+    #[cfg(feature = "wyse")]
+    if initrd::BOOT_SLOT.load(Ordering::Relaxed) == u32::MAX {
+        return Err(String::from("this disk was made before system updates existed. Write the Bramble stick again, or install Bramble again, and updates work from then on"));
+    }
+    Ok(())
 }
 
 fn healthy() -> bool {
@@ -390,12 +602,22 @@ pub fn commit() -> Result<String, String> {
         "this computer does not start from a card"
     })?;
     let s = state().filter(|s| s.phase == Phase::Trying && s.board == board).ok_or("no update is being tried")?;
-    let config = config()?;
-    if let Some(text) = plan::commit_config(&config, board, s.slot)? {
-        write(plan::CONFIG, text.as_bytes())?;
+    #[cfg(not(feature = "wyse"))]
+    {
+        let config = config()?;
+        if let Some(text) = plan::commit_config(&config, board, s.slot)? {
+            write(plan::CONFIG, text.as_bytes())?;
+        }
+    }
+    #[cfg(feature = "wyse")]
+    // The trial proved healthy: it becomes the good set, and the record is
+    // written like any other file here, through a .part file.
+    {
+        write(plan::RECORD, record()?.unwrap_or(Record::fresh()).promote(s.slot).text().as_bytes())?;
     }
     let done = State { phase: Phase::Committed, seen: s.seen.max(s.serial), note: format!("kept after a healthy start (was {})", s.from), ..s.clone() };
     save_state(&done)?;
+    #[cfg(not(feature = "wyse"))]
     remove(plan::TRYBOOT)?;
     if cfg!(feature = "wyse") {
         Ok(format!(
@@ -411,6 +633,10 @@ pub fn commit() -> Result<String, String> {
 }
 
 pub fn poll(now: u64) {
+    #[cfg(feature = "wyse")]
+    if now >= LOOK_AT.load(Ordering::Relaxed) {
+        look(now);
+    }
     if TRIAL.load(Ordering::Acquire) != PENDING {
         return;
     }
@@ -454,6 +680,15 @@ pub fn status_text() -> String {
         return t;
     };
     t.push_str(&format!("board\t{board}\n"));
+    #[cfg(feature = "wyse")]
+    // The same tokens the pi status uses, so the settings pane reads it:
+    // a missing record means the files at the root of the volume, which is
+    // the factory set.
+    match record() {
+        Ok(r) => t.push_str(&format!("slot\t{}\n", r.map_or(Slot::Factory, |r| r.good).word())),
+        Err(e) => t.push_str(&format!("card\t{e}\n")),
+    }
+    #[cfg(not(feature = "wyse"))]
     match config().and_then(|c| plan::committed(&c, board)) {
         Ok(slot) => t.push_str(&format!("slot\t{}\n", slot.word())),
         Err(e) => t.push_str(&format!("card\t{e}\n")),
@@ -475,5 +710,6 @@ pub fn slot_word(slot: Slot) -> &'static str {
         Slot::Factory => "the factory set",
         Slot::A => "set A",
         Slot::B => "set B",
+        Slot::None => "no set",
     }
 }

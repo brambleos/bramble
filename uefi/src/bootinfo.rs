@@ -3,6 +3,11 @@
 
 pub const BOOTINFO_MAGIC: u64 = u64::from_le_bytes(*b"BRAMBLE1");
 pub const BOOTINFO_VERSION: u32 = 1;
+/// `flags`: a word in `cmdline.txt` on the boot partition asked for the boot
+/// log on the screen. A loader from before the flags leaves them all zero.
+pub const FLAG_VERBOSE: u32 = 1;
+/// `flags`: stay at the text login until `desktop present`.
+pub const FLAG_CONSOLE: u32 = 2;
 pub const MEM_KERNEL: u32 = 0x8000_0001;
 pub const MEM_INITRD: u32 = 0x8000_0002;
 pub const MEM_BOOTINFO: u32 = 0x8000_0003;
@@ -12,6 +17,29 @@ pub const FB_NONE: u32 = 3;
 pub const PART_NONE: u32 = 0;
 pub const PART_MBR: u32 = 1;
 pub const PART_GPT: u32 = 2;
+
+// The extension region the slot-aware loader appends after the v1 prefix, at
+// fixed offsets past it. The magic, version and size fields stay exactly as
+// v1: a kernel that predates the slots validates only the prefix and ignores
+// the tail, so it starts from the new loader; a kernel with the extension
+// reads the tail only when the marker word is the one the new loader writes,
+// and an old loader never writes the tail at all.
+pub const BI_EXT_LAYOUT: usize = 184;
+pub const BI_EXT_SLOT: usize = 188;
+pub const BI_EXT_TRIAL: usize = 192;
+pub const BI_EXT_TOTAL: usize = 196;
+pub const BI_LAYOUT_EXT: u32 = 2;
+
+// Slot values for the extension region and the on-volume record. The loader
+// itself names them through its own record module; these are the shared
+// values the kernel side compares against.
+#[allow(dead_code)]
+pub const SLOT_ROOT: u32 = 0;
+#[allow(dead_code)]
+pub const SLOT_A: u32 = 1;
+#[allow(dead_code)]
+pub const SLOT_B: u32 = 2;
+pub const SLOT_NONE: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -37,7 +65,7 @@ pub struct BootInfo {
     pub kernel_end: u64,
     pub uefi_system_table: u64,
     pub boot_part_number: u32,
-    pub _pad: u32,
+    pub flags: u32,
     pub boot_part_start_lba: u64,
     pub boot_part_size_lba: u64,
     pub boot_part_signature: [u8; 16],
@@ -49,7 +77,7 @@ pub struct BootInfo {
 // magic 0, version 8, size 12, fb 16..48, mmap 48, mmap_size 56, mmap_desc_size 64,
 // mmap_desc_version 72, boot_part_kind 76, rsdp 80, initrd 88, initrd_size 96,
 // kernel_start 104, kernel_end 112, uefi_system_table 120, boot_part_number 128,
-// _pad 132, boot_part_start_lba 136, boot_part_size_lba 144, boot_part_signature 152,
+// flags 132, boot_part_start_lba 136, boot_part_size_lba 144, boot_part_signature 152,
 // loader_tsc_start 168, loader_tsc 176.
 const _: () = assert!(core::mem::size_of::<BootInfo>() == 184);
 const _: () = assert!(core::mem::offset_of!(BootInfo, fb_base) == 16);
@@ -89,7 +117,7 @@ impl BootInfo {
             kernel_end: 0,
             uefi_system_table: 0,
             boot_part_number: 0,
-            _pad: 0,
+            flags: 0,
             boot_part_start_lba: 0,
             boot_part_size_lba: 0,
             boot_part_signature: [0; 16],

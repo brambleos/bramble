@@ -1,5 +1,5 @@
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const ADDR: u64 = if cfg!(feature = "virt") { 0x5800_0000 } else { 0x2000_0000 };
 const LIMIT: u64 = 1 << 30;
@@ -27,6 +27,13 @@ pub static POWER_RESET: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static MAX_CURRENT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static PM_RSTS: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static TRYBOOT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The slot the UEFI loader started, as `bootinfo::SLOT_ROOT|A|B`. On a Pi the
+/// loader does not say, so this stays `u32::MAX`.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub static BOOT_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// 1 while this start is the loader's trial of the armed slot, 0 otherwise.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub static BOOT_TRIAL: AtomicU32 = AtomicU32::new(0);
 static END: AtomicU64 = AtomicU64::new(0);
 
 fn byte(addr: u64) -> u8 {

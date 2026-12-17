@@ -1,0 +1,59 @@
+.Dd December 17, 2026
+.Dt INSTALL 8
+.Os
+.Sh NAME
+.Nm install
+.Nd put Bramble on this machine's own disk, or erase a disk
+.Sh SYNOPSIS
+.Nm
+.Op Fl l
+.Nm
+.Ar disk
+.Nm
+.Fl r Ar disk
+.Fl y Ar confirm
+.Nm
+.Fl e Ar disk
+.Op Fl y Ar confirm
+.Op Fl n Ar name
+.Nm
+.Cm status | cancel
+.Sh DESCRIPTION
+.Nm
+copies Bramble from the disk it started from to another disk of the machine,
+which then starts by itself.
+It is there on the Dell Wyse 5070 only.
+The Install Bramble OS app does the same in a window.
+.Pp
+Nothing is written before a confirmation is passed back, a word that belongs to
+one disk in the state it was shown in.
+.Bl -tag -width Ds
+.It Fl l
+List the disks, and for each one whether an install may go there or why not.
+Without arguments it does the same.
+.It Ar disk
+Show what is on the disk with this number, what would be erased, and the
+confirmation.
+.It Fl r Ar disk Fl y Ar confirm
+Erase the disk and install onto it.
+.It Fl e Ar disk
+Show what an erase would remove, and the confirmation.
+With
+.Fl y Ar confirm
+the disk becomes one empty FAT32 volume called
+.Ar name ,
+or DATA.
+.It Cm status
+Say how far the work has got, in fields separated by tabs.
+.It Cm cancel
+Stop, while the disk has not been touched yet.
+.El
+.Pp
+The disk Bramble started from, a disk with an open file and a disk that is too
+small are refused.
+Installing and erasing need an administrator.
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr lsblk 8 ,
+.Xr mount 8 ,
+.Xr softwareupdate 8

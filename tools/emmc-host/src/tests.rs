@@ -225,9 +225,9 @@ fn the_emmc_init_sequence_follows_jesd84() {
     bring_up(false);
     // The sequence the task pins, with the argument encodings JESD84-B51
     // prints: CMD1 with the sector-mode OCR (A.6.1 step 4: 0xC0FF8080 for a
-    // device over 2 GB), CMD3 with the host-chosen RCA (A.6.1 step 17), CMD6
-    // SWITCH writing BUS_WIDTH 8-bit (A.6.3 step 35: 0x03B70200) and HS_TIMING
-    // High Speed (A.6.2 step 23: 0x03B90100), in that order.
+    // device over 2 GB), CMD3 with the host-chosen RCA (A.6.1 step 17),
+    // CMD6 SWITCH writing BUS_WIDTH 8-bit (A.6.3 step 35: 0x03B70200) and
+    // HS_TIMING High Speed (A.6.2 step 23: 0x03B90100), in that order.
     let cmds = init_commands();
     let order: Vec<u8> = cmds.iter().map(|&(i, _)| i).collect();
     assert_eq!(order, vec![0, 1, 2, 3, 9, 7, 8, 6, 6]);
@@ -235,6 +235,8 @@ fn the_emmc_init_sequence_follows_jesd84() {
     assert_eq!(cmds[3].1, 0x5070_0000, "CMD3 carries the host-assigned RCA");
     assert_eq!(cmds[7].1, 0x03B7_0200, "CMD6 writes BUS_WIDTH 8-bit");
     assert_eq!(cmds[8].1, 0x03B9_0100, "CMD6 writes HS_TIMING High Speed");
+    let probes = fake::cmds().iter().filter(|&&(i, _)| i == 55).count();
+    assert_eq!(probes, 1, "one silent CMD55 ends the SD probe: core 0 must not wait out the power-up time");
     let dev = crate::block::take().expect("the eMMC registered");
     assert_eq!(dev.blocks(), 100_000, "SEC_COUNT at EXT_CSD 212-215 is the capacity");
     assert_eq!(dev.block_size(), 512);
@@ -296,6 +298,179 @@ fn the_emmc_moves_data_by_adma2_and_through_the_queue() {
     unsafe { std::alloc::dealloc(buf, layout) };
 }
 
+// The queue itself: posted order, the merge of adjacent runs, an error in
+// the middle, and the lost interrupt. The fake here runs deferred: the
+// device takes a transfer and only moves the bytes when `fake::tick` gives
+// it time, the shape of the real block. The contract these checks pin is
+// the one the calling cores depend on: one transfer in flight at a time,
+// requests done in posted order, completion visible from the next service
+// call whether or not the interrupt arrived, and an error failing its
+// request alone, not the queue.
+
+/// A page-aligned region, the shape of the buffer the kernel hands the
+/// card so the ADMA2 descriptors can name it. The backing allocation
+/// outlives the region, so the region is a valid part of a real
+/// allocation.
+struct Paged {
+    backing: Vec<u8>,
+    ptr: usize,
+    len: usize,
+}
+
+impl Paged {
+    fn new(fill: u8, blocks: u64) -> Self {
+        let len = (blocks as usize) * 512;
+        let size = (len + 4095) / 4096 * 4096 + 4096;
+        let backing = vec![fill; size];
+        let base = backing.as_ptr() as usize;
+        let ptr = (base + 4095) & !4095;
+        Self { backing, ptr, len }
+    }
+
+    fn as_ptr(&self) -> usize {
+        self.ptr
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
+    }
+}
+
+/// The card, up and in the queue's shape: the DMA proven by a first write
+/// the way the kernel proves it at boot, then the fake deferred. An
+/// unproven card takes its first queued write by the fallback, which is
+/// not the path these checks mean to run.
+/// The lock comes back with the card: every test uses the same fake one.
+fn queue_env(fire_irq: bool) -> (Box<dyn crate::block::Device>, std::sync::MutexGuard<'static, ()>) {
+    let guard = fake::GUARD.lock().unwrap();
+    fake::install(fake::Fake::new(false));
+    crate::sd::init();
+    let mut dev = crate::block::take().expect("the eMMC card registered");
+    let proof = Paged::new(0xAB, 1);
+    dev.write(100, proof.bytes()).expect("the proof write");
+    fake::with_fake(|f| {
+        f.deferred = true;
+        f.fire_irq = fire_irq;
+    });
+    (dev, guard)
+}
+
+/// Drive the queue until `want` requests have completed in total, or the
+/// bound is spent: a lost request must fail the check, not hang it.
+fn drive(dev: &mut Box<dyn crate::block::Device>, done: &mut Vec<(u64, bool)>, want: usize, bound: usize) {
+    for _ in 0..bound {
+        if done.len() == want {
+            break;
+        }
+        fake::tick();
+        dev.progress(&mut |req, ok| done.push((req, ok)));
+    }
+}
+
+#[test]
+fn the_queue_completes_in_posted_order_one_at_a_time() {
+    let (mut dev, _guard) = queue_env(true);
+    assert!(dev.queues(), "the eMMC queues");
+    let a = Paged::new(1, 4);
+    let b = Paged::new(2, 4);
+    let c = Paged::new(3, 4);
+    assert!(dev.queue(11, &[(1000, 4, a.as_ptr())], true));
+    assert!(fake::with_fake(|f| f.pending.is_some()), "the first transfer is out");
+    assert!(dev.queue(12, &[(2000, 4, b.as_ptr())], true));
+    assert!(dev.queue(13, &[(3000, 4, c.as_ptr())], true));
+    // The device holds one transfer in flight; the rest wait in order.
+    let mut done = Vec::new();
+    drive(&mut dev, &mut done, 3, 64);
+    assert_eq!(done, vec![(11, true), (12, true), (13, true)], "posted order");
+    fake::with_fake(|f| {
+        // One interrupt per finished transfer, the line the driver rides.
+        assert_eq!(f.fired, 3);
+        for (lba, want) in [(1000u32, 1u8), (2000, 2), (3000, 3)] {
+            let bytes = f.store.get(&lba).expect("the write landed");
+            assert_eq!(bytes.len(), 4 * 512);
+            assert!(bytes.iter().all(|&b| b == want), "the bytes are the ones posted");
+        }
+    });
+}
+
+#[test]
+fn the_queue_merges_adjacent_runs_into_one_transfer() {
+    let (mut dev, _guard) = queue_env(false);
+    // Two runs, contiguous on disk and in memory: one four-block transfer.
+    let mut done = Vec::new();
+    let buf = Paged::new(7, 8);
+    assert!(dev.queue(21, &[(100, 2, buf.as_ptr()), (102, 2, buf.as_ptr() + 1024)], true));
+    let d = fake::data();
+    assert_eq!(d.last(), Some(&(25, 100, 4)), "the merge is one transfer");
+    drive(&mut dev, &mut done, 1, 64);
+    assert_eq!(done, vec![(21, true)]);
+    fake::with_fake(|f| {
+        let bytes = f.store.get(&100).expect("the merged write landed");
+        assert_eq!(bytes.len(), 4 * 512);
+        assert!(bytes.iter().all(|&b| b == 7));
+    });
+    // A gap on disk: the second run starts the next transfer.
+    assert!(dev.queue(22, &[(200, 2, buf.as_ptr()), (204, 2, buf.as_ptr() + 1024)], true));
+    let d = fake::data();
+    assert_eq!(d.last(), Some(&(25, 200, 2)), "a disk gap is not a merge");
+    drive(&mut dev, &mut done, 2, 64);
+    // A gap in memory, the runs apart by a page: not a merge either.
+    let split = Paged::new(9, 16);
+    assert!(dev.queue(23, &[(300, 2, split.as_ptr()), (302, 2, split.as_ptr() + 4096)], true));
+    let d = fake::data();
+    assert_eq!(d.last(), Some(&(25, 300, 2)), "a memory gap is not a merge");
+    drive(&mut dev, &mut done, 3, 128);
+    assert_eq!(done, vec![(21, true), (22, true), (23, true)]);
+    let d = fake::data();
+    assert_eq!(d.last(), Some(&(25, 302, 2)), "the second run ran on its own");
+}
+
+#[test]
+fn an_error_in_the_middle_fails_one_request_not_the_queue() {
+    let (mut dev, _guard) = queue_env(false);
+    let a = Paged::new(1, 4);
+    let b = Paged::new(2, 4);
+    let c = Paged::new(3, 4);
+    // Every transfer aimed at the first request's block times out, the
+    // deferred one as late as the device finishes and the synchronous
+    // retries the moment they are issued, so that request spends its
+    // whole retry budget and fails. The requests behind it, at other
+    // blocks, never see the error and go on.
+    fake::with_fake(|f| f.fail_lba = Some(1000));
+    assert!(dev.queue(31, &[(1000, 4, a.as_ptr())], true));
+    assert!(dev.queue(32, &[(2000, 4, b.as_ptr())], false)); // a read in the middle
+    assert!(dev.queue(33, &[(3000, 4, c.as_ptr())], true));
+    let mut done = Vec::new();
+    drive(&mut dev, &mut done, 3, 64);
+    assert_eq!(done, vec![(31, false), (32, true), (33, true)], "one request failed, the queue went on");
+    fake::with_fake(|f| {
+        assert!(f.store.get(&1000).is_none(), "the failed write left no bytes");
+        assert!(f.store.get(&3000).is_some(), "the write behind the error landed");
+    });
+}
+
+#[test]
+fn a_lost_interrupt_does_not_lose_the_transfer() {
+    let (mut dev, _guard) = queue_env(false);
+    let a = Paged::new(5, 4);
+    assert!(dev.queue(41, &[(1000, 4, a.as_ptr())], true));
+    // The device finishes; the line never comes.
+    fake::tick();
+    assert_eq!(fake::with_fake(|f| f.fired), 0, "no interrupt was raised");
+    // The next service call reads the status and the request completes.
+    let mut done = Vec::new();
+    drive(&mut dev, &mut done, 1, 4);
+    assert_eq!(done, vec![(41, true)]);
+    fake::with_fake(|f| {
+        let bytes = f.store.get(&1000).expect("the transfer moved its bytes");
+        assert!(bytes.iter().all(|&b| b == 5));
+    });
+}
+
 // EXT_CSD decoding.
 
 #[test]
@@ -352,6 +527,3 @@ fn runs_split_at_pages_and_reach_above_4gib() {
     assert_eq!(addr, 0x1_4000_0000);
     assert_eq!(u32::from_le_bytes(line[8..12].try_into().unwrap()), 1, "the upper half of the address");
 }
-
-
-

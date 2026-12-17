@@ -539,6 +539,11 @@ impl Stack {
     }
 
     pub(super) fn send6(&mut self, src: Option<Ip6>, dst: &Ip6, scope: u32, next: u8, build: impl FnOnce(&Ip6) -> Vec<u8>, now: u64) -> Result<Ip6, Error> {
+        self.send6_hops(src, dst, scope, (next, None), build, now)
+    }
+
+    /// The same with a hop limit of the sender's own.
+    pub(super) fn send6_hops(&mut self, src: Option<Ip6>, dst: &Ip6, scope: u32, (next, hops): (u8, Option<u8>), build: impl FnOnce(&Ip6) -> Vec<u8>, now: u64) -> Result<Ip6, Error> {
         if self.local(dst) {
             let from = src.unwrap_or(*dst);
             let payload = build(&from);
@@ -548,8 +553,10 @@ impl Stack {
         let (i, hop, from) = self.route6(src, dst, scope)?;
         let payload = build(&from);
         self.fw_out6(i, (&from, dst), next, &payload)?;
-        let hops = if multicast(dst) { 1 } else { self.ifaces[i].v6.hops };
-        self.emit6(i, hop, (&from, dst), next, hops, &payload, now);
+        let hops = hops.unwrap_or(if multicast(dst) { 1 } else { self.ifaces[i].v6.hops });
+        if hops != 0 {
+            self.emit6(i, hop, (&from, dst), next, hops, &payload, now);
+        }
         Ok(from)
     }
 
@@ -558,7 +565,7 @@ impl Stack {
             6 => self.loop_tcp(src, dst, payload, now),
             17 => self.loop_udp((src, dst), payload),
             58 if payload.len() >= 8 && wire::checksum6(&src, &dst, 58, payload) == 0 => {
-                self.raw_in(true, Packet { from: src, port: 0, scope: 0, hops: 64, data: payload.to_vec() }, payload);
+                self.raw_in(true, Packet { from: src, port: 0, scope: 0, hops: 64, data: payload.to_vec(), to: dst, link: 0, tos: 0 }, payload);
                 match payload[0] {
                     128 => {
                         let mut r = payload.to_vec();
@@ -727,8 +734,8 @@ impl Stack {
         if len < 8 || len > u.len() || be16(u, 6) == 0 || wire::checksum6(&src, &dst, 17, &u[..len]) != 0 {
             return;
         }
-        let got = Packet { from: src, port: be16(u, 0), scope: scope_of(&src, i), hops, data: u[8..len].to_vec() };
-        if !self.udp_deliver((dst, be16(u, 2)), got) && !multicast(&dst) {
+        let got = Packet { from: src, port: be16(u, 0), scope: scope_of(&src, i), hops, data: u[8..len].to_vec(), to: dst, link: i as u32 + 1, tos: packet[0] << 4 | packet[1] >> 4 };
+        if !self.udp_deliver((dst, be16(u, 2)), multicast(&dst), got) && !multicast(&dst) {
             self.icmp6_error(i, (1, 4), 0, packet, now);
         }
     }
@@ -750,7 +757,7 @@ impl Stack {
             return;
         }
         let scope = scope_of(&src, i);
-        self.raw_in(true, Packet { from: src, port: 0, scope, hops, data: m.to_vec() }, m);
+        self.raw_in(true, Packet { from: src, port: 0, scope, hops, data: m.to_vec(), to: dst, link: i as u32 + 1, tos: 0 }, m);
         match m[0] {
             128 if m.len() >= 8 => {
                 let mut r = m.to_vec();

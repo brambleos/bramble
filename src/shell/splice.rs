@@ -83,6 +83,9 @@ fn room(table: &Table, fd: u64) -> u64 {
 
 fn file_source(table: &Table, fd: u64) -> Result<(files::File, u64), i64> {
     let file = table.get(fd).ok_or(EINVAL)?;
+    if !file.readable {
+        return Err(EBADF);
+    }
     let node = vfs::with(|fs| fs.node(file.id)).flatten().ok_or(syscall::ENOENT)?;
     if node.kind != Kind::File {
         return Err(EINVAL);

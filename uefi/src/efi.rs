@@ -20,13 +20,15 @@ pub type Status = usize;
 
 pub const EFI_PAGE_SIZE: usize = 0x1000;
 
-// Memory types (UEFI 2.x table 7.1).
+// EFI_MEMORY_TYPE counts from 0 in the order of the UEFI specification's table
+// in 7.2 (AllocatePages). The same numbers as the kernel's memmap.rs.
 pub const MEM_RESERVED: u32 = 0;
 pub const MEM_LOADER_CODE: u32 = 1;
 pub const MEM_LOADER_DATA: u32 = 2;
-pub const MEM_BOOT_SERVICES_CODE: u32 = 4;
-pub const MEM_BOOT_SERVICES_DATA: u32 = 5;
-pub const MEM_RUNTIME_SERVICES_CODE: u32 = 6;
+pub const MEM_BOOT_SERVICES_CODE: u32 = 3;
+pub const MEM_BOOT_SERVICES_DATA: u32 = 4;
+pub const MEM_RUNTIME_SERVICES_CODE: u32 = 5;
+pub const MEM_RUNTIME_SERVICES_DATA: u32 = 6;
 pub const MEM_CONVENTIONAL: u32 = 7;
 // Bramble handoff types, above the spec's 0x70000000 limit.
 pub const MEMTYPE_KERNEL: u32 = bootinfo::MEM_KERNEL;
@@ -38,6 +40,7 @@ pub const ALLOCATE_MAX_ADDRESS: u32 = 1;
 pub const ALLOCATE_ADDRESS: u32 = 2;
 
 pub const EFI_FILE_MODE_READ: u64 = 0x1;
+pub const EFI_FILE_MODE_WRITE: u64 = 0x2;
 pub const EFI_FILE_POSITION_EOF: u64 = u64::MAX;
 
 #[repr(C, align(8))]
@@ -270,7 +273,7 @@ pub struct File {
     pub close: unsafe extern "efiapi" fn(this: *const File) -> Status,
     pub delete: EfiFn,
     pub read: unsafe extern "efiapi" fn(this: *const File, size: *mut usize, buf: *mut u8) -> Status,
-    pub write: EfiFn,
+    pub write: unsafe extern "efiapi" fn(this: *const File, size: *mut usize, buf: *const u8) -> Status,
     pub get_position: unsafe extern "efiapi" fn(this: *const File, pos: *mut u64) -> Status,
     pub set_position: unsafe extern "efiapi" fn(this: *const File, pos: u64) -> Status,
     pub get_info: unsafe extern "efiapi" fn(
@@ -280,7 +283,7 @@ pub struct File {
         info: *mut core::ffi::c_void,
     ) -> Status,
     pub set_info: EfiFn,
-    pub flush: EfiFn,
+    pub flush: unsafe extern "efiapi" fn(this: *const File) -> Status,
     pub open_ex: EfiFn,
     pub read_ex: EfiFn,
     pub write_ex: EfiFn,

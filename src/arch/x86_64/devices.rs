@@ -36,6 +36,7 @@ pub fn init(acpi: &crate::acpi::Acpi) {
     // answers nothing cannot hold the ready line. `usb::report_after_scan` prints
     // what came up, once, from that same pass.
     crate::usb::init_pci();
+    crate::splash::step(crate::splash::Step::Usb);
     // The eMMC behind the SD host controller (8086:31cc on the 5070): one
     // claim, MSI first with an INTx fallback, ADMA2, interrupt-driven.
     // Cost: a bounded boot-time bring-up, once on core 0; the interrupt
@@ -43,6 +44,7 @@ pub fn init(acpi: &crate::acpi::Acpi) {
     // sti;hlt, so core 0 only pays the initial command round-trips.
     crate::sd::init(acpi);
     crate::ahci_pci::init();
+    crate::splash::step(crate::splash::Step::Storage);
     // slot: ahci (agent 15)
     // HD Audio (8086:2668 on the 5070): the boot path claims the function, routes
     // one message to a run core, and puts the controller into reset. Everything
@@ -57,6 +59,7 @@ pub fn init(acpi: &crate::acpi::Acpi) {
     // and program its vectors. Cost: one bring-up per card, once, on core 0; the
     // packets are interrupt work on the core each card's message names.
     crate::net::init_pci();
+    crate::splash::step(crate::splash::Step::Network);
     // slot: rtc/clock (agent 16)
     // The battery-backed clock seeds the wall clock before anything else
     // prints a date; the FADT century register, when the firmware has one,

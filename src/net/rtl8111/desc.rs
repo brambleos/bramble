@@ -17,7 +17,10 @@
 
 /// OWN, bit 31: NIC ownership (all four descriptor forms).
 pub const OWN: u32 = 1 << 31;
-/// EOR, bit 30: end of ring; the internal pointer wraps here (all forms).
+/// EOR, bit 30: end of ring (all forms). After this descriptor the chip's own
+/// pointer goes back to the first one, so it belongs on the last slot of the
+/// ring and nowhere else. It does not mark the end of a batch: the chip stops at
+/// the first descriptor it does not own.
 pub const EOR: u32 = 1 << 30;
 /// FS, bit 29: first segment of a packet. In single-buffer operation every
 /// descriptor is both FS and LS.

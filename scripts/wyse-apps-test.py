@@ -81,9 +81,8 @@ def key_name(ch):
 #  action: list of QEMU key names, the app's startup-line prefix if any)
 #
 # The app list is exactly what Launchpad and the Utilities folder show on the
-# Wyse stick: the nine system apps (Activity and System Information grouped
-# under Utilities, the rest in no group) plus the built-in "Disk Utility"
-# shelf slot.  Test programs are packed with --launchpad no and do not appear.
+# Wyse stick: the ten system apps (Activity, System Information and Disk
+# Utility grouped under Utilities, the rest in no group).  Test programs are packed with --launchpad no and do not appear.
 # The About action opens System Information, which the close sequence handles.
 # (key, spotlight query, display title, app file stem, action keys,
 #  window-evidence prefix)
@@ -109,10 +108,33 @@ APPS = [
      ["down", "down"], "desktop: System Information opened window"),
     ("terminal",  "Terminal",           "Terminal",           "terminal",
      [key_name(c) for c in "echo sweep-ok"] + ["ret"], "desktop: Terminal opened window"),
-    # "disk" resolves to the built-in Disk Utility entry (it opens the Files
-    # app on its disks: view); "files" would pick the plain Files app instead.
-    ("disks",     "Disk Utility",       "Disk Utility",       "disk",
-     ["down"], "desktop: Files opened window"),
+    ("diskutil",  "Disk Utility",       "Disk Utility",       "diskutil",
+     ["down"], "desktop: Disk Utility opened window"),
+    # The everyday programs of the card (make card-apps).
+    ("calculator", "Calculator", "Calculator", "calculator",
+     [key_name(c) for c in "12"] + ["ret"], "desktop: Calculator opened window"),
+    ("characters", "Characters", "Characters", "characters",
+     ["down"], "desktop: Characters opened window"),
+    ("clock", "Clock", "Clock", "clock",
+     ["down"], "desktop: Clock opened window"),
+    ("console", "Console", "Console", "console",
+     ["down"], "desktop: Console opened window"),
+    ("diskmap", "Disk Map", "Disk Map", "diskmap",
+     ["down"], "desktop: Disk Map opened window"),
+    ("grapher", "Grapher", "Grapher", "grapher",
+     ["down"], "desktop: Grapher opened window"),
+    ("mines", "Mines", "Mines", "mines",
+     ["spc"], "desktop: Mines opened window"),
+    ("notes", "Notes", "Notes", "notes",
+     ["down"], "desktop: Notes opened window"),
+    ("player", "Player", "Player", "player",
+     ["down"], "desktop: Player opened window"),
+    ("preview", "Preview", "Preview", "preview",
+     ["down"], "desktop: Preview opened window"),
+    ("sketch", "Sketch", "Sketch", "sketch",
+     ["down"], "desktop: Sketch opened window"),
+    ("textedit", "TextEdit", "TextEdit", "textedit",
+     [key_name(c) for c in "sweep"], "desktop: TextEdit opened window"),
 ]
 
 # The fifteen System Settings panes, in sidebar order.
@@ -535,28 +557,6 @@ class Sweep:
                 m = mb
             else:
                 m = None
-        elif key == "disks":
-            # The built-in Disk Utility opens files.app on its disks: URL,
-            # so the relay start line names files.app and cannot tell it
-            # from a plain Files pick.  The built-in's own "opening disks:
-            # with ..." line is the discriminator; a Files pick of some
-            # other target prints either no opening line at all or one
-            # naming that target, never disks:.
-            r = self.spotlight_retry(
-                query,
-                r"desktop: opening disks: with /System/Applications/files\.app",
-                r"desktop: (opening|started) [^\n]*files\.app",
-                tries=2, wait=10.0)
-            if isinstance(r, tuple):
-                line = r[1]
-                if "disks:" not in line:
-                    self.rows.append([title, "NO", "", action_text(action), "NO",
-                                      "started %s instead" % line.split(" ", 2)[-1].split(" as")[0],
-                                      str(pos)])
-                    print("FAIL %s: %s" % (title, line))
-                    return False
-                r = None
-            m = r if r is not None else None
         else:
             # The overlay prints no pick line of its own, so the gate is the
             # start line itself; a query that resolves to another app shows
@@ -576,10 +576,6 @@ class Sweep:
                     return False
                 r = None  # the "wrong" line was the expected app after all
             m = r if r is not None else None
-        if key == "disks":
-            # The built-in runs inside the Files app, so every relay line
-            # (start, second thread, end) names files.app, not a disks app.
-            stem_app = "files.app"
         if m is None:
             self.rows.append([title, "NO", "", action_text(action), "NO", "no start line", str(pos)])
             print("FAIL %s: no start line" % title)

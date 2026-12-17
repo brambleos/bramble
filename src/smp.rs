@@ -98,8 +98,8 @@ static SLOTS: [Slot; MAX_CORES] = [const {
     }
 }; MAX_CORES];
 
-pub const LAP_NAMES: [&str; LAP_COUNT] = ["usb", "sound", "input", "bluetooth", "net", "fan", "health", "vfs", "session", "services", "winserver", "share", "console", "idle", "irq", "other", "calls", "faults", "slices", "rest", "local", "collect", "pick", "upkeep", "dispatch", "service_tail"];
-const LAP_COUNT: usize = 26;
+pub const LAP_NAMES: [&str; LAP_COUNT] = ["usb", "sound", "input", "bluetooth", "net", "fan", "health", "vfs", "session", "services", "winserver", "share", "console", "idle", "irq", "other", "calls", "faults", "slices", "rest", "local", "collect", "pick", "upkeep", "dispatch", "service_tail", "dl_read", "dl_sink", "dl_write", "dl_name"];
+const LAP_COUNT: usize = 30;
 pub const LAP_USB: usize = 0;
 pub const LAP_SOUND: usize = 1;
 pub const LAP_INPUT: usize = 2;
@@ -127,11 +127,102 @@ pub const LAP_PICK: usize = 22;
 pub const LAP_UPKEEP: usize = 23;
 pub const LAP_DISPATCH: usize = 24;
 pub const LAP_SERVICE_TAIL: usize = 25;
+/// The four inside a downloading built-in, so a long pass says which of them made
+/// it long: the read, the piece given to the sink, the write, the name.
+pub const LAP_DL_READ: usize = 26;
+pub const LAP_DL_SINK: usize = 27;
+pub const LAP_DL_WRITE: usize = 28;
+pub const LAP_DL_NAME: usize = 29;
 
 static LAPS: [AtomicU64; LAP_COUNT] = [const { AtomicU64::new(0) }; LAP_COUNT];
 static LAP_MARK: AtomicU64 = AtomicU64::new(0);
 static LAP_NOW: AtomicUsize = AtomicUsize::new(LAP_OTHER);
 static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The rule the loop works to: no pass may work for longer than this. Everything
+/// answered inside a frame - the desktop, the network, the scheduler - is answered
+/// on this core, and a mean over a window says nothing about a rule like that.
+pub const PASS_BUDGET_US: u64 = 10_000;
+/// `LAPS` at the top of the pass in progress, so a pass costs `LAP_COUNT` loads
+/// here and nothing at all in `section`.
+static PASS_MARK: [AtomicU64; LAP_COUNT] = [const { AtomicU64::new(0) }; LAP_COUNT];
+static PASS_WORST: AtomicU64 = AtomicU64::new(0);
+static PASS_WORK: AtomicU64 = AtomicU64::new(0);
+static PASS_BUCKETS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// What ran in the passes over the budget since the last look, per lap.
+static OVER_LAP: [AtomicU64; LAP_COUNT] = [const { AtomicU64::new(0) }; LAP_COUNT];
+/// The longest one stretch since the last look inside each lap, which says where a
+/// long pass went. A lap that runs another carries the other's time too.
+static LAP_WORST: [AtomicU64; LAP_COUNT] = [const { AtomicU64::new(0) }; LAP_COUNT];
+
+fn pass_bucket(us: u64) -> usize {
+    match us {
+        0..10 => 0,
+        10..100 => 1,
+        100..1_000 => 2,
+        1_000..10_000 => 3,
+        _ => 4,
+    }
+}
+
+/// Measure passes from here: what ran before the main loop, the clock re-armed at
+/// the end of the firmware above all, is not a pass of it.
+pub fn pass_start() {
+    for i in 0..LAP_COUNT {
+        PASS_MARK[i].store(LAPS[i].load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    PASS_WORST.store(0, Ordering::Relaxed);
+    PASS_WORK.store(0, Ordering::Relaxed);
+    for row in [PASS_BUCKETS.as_slice(), OVER_LAP.as_slice(), LAP_WORST.as_slice()] {
+        for v in row {
+            v.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Called at the top of every pass of the main loop: the work charged to a lap since
+/// the last call is the length of the pass that has just finished. Only core 0 writes
+/// the marks, so they are read and written plainly: thirty exchanges a pass would be
+/// thirty locked instructions.
+pub fn note_pass() {
+    let mut part = [0u64; LAP_COUNT];
+    let mut work = 0u64;
+    for i in 0..LAP_COUNT {
+        let now = LAPS[i].load(Ordering::Relaxed);
+        part[i] = now.wrapping_sub(PASS_MARK[i].load(Ordering::Relaxed));
+        if part[i] == 0 {
+            continue;
+        }
+        PASS_MARK[i].store(now, Ordering::Relaxed);
+        if i != LAP_IDLE {
+            work += part[i];
+        }
+    }
+    let us = crate::timer::ticks_to_us(work);
+    PASS_WORK.fetch_add(work, Ordering::Relaxed);
+    PASS_BUCKETS[pass_bucket(us)].fetch_add(1, Ordering::Relaxed);
+    if work > PASS_WORST.load(Ordering::Relaxed) {
+        PASS_WORST.store(work, Ordering::Relaxed);
+    }
+    if us > PASS_BUDGET_US {
+        for i in 0..LAP_COUNT {
+            if part[i] != 0 {
+                OVER_LAP[i].fetch_add(part[i], Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Since the last look: the worst pass, the buckets, the work of all of them, what
+/// ran in the passes over the budget, and the worst stretch of each lap. Clears.
+pub fn pass_report() -> (u64, [u64; 5], u64, [u64; LAP_COUNT], [u64; LAP_COUNT]) {
+    let worst = PASS_WORST.swap(0, Ordering::Relaxed);
+    let hist = core::array::from_fn(|i| PASS_BUCKETS[i].swap(0, Ordering::Relaxed));
+    let work = PASS_WORK.swap(0, Ordering::Relaxed);
+    let over = core::array::from_fn(|i| OVER_LAP[i].swap(0, Ordering::Relaxed));
+    let laps = core::array::from_fn(|i| LAP_WORST[i].swap(0, Ordering::Relaxed));
+    (worst, hist, work, over, laps)
+}
 
 pub fn count_pass(kind: usize) {
     PASSES[kind % PASSES.len()].fetch_add(1, Ordering::Relaxed);
@@ -164,7 +255,12 @@ fn charge() {
     let now = crate::timer::now();
     let last = LAP_MARK.swap(now, Ordering::Relaxed);
     if last != 0 && now > last {
-        LAPS[LAP_NOW.load(Ordering::Relaxed) % LAP_COUNT].fetch_add(now - last, Ordering::Relaxed);
+        let part = LAP_NOW.load(Ordering::Relaxed) % LAP_COUNT;
+        let spent = now - last;
+        LAPS[part].fetch_add(spent, Ordering::Relaxed);
+        if part != LAP_IDLE && spent > LAP_WORST[part].load(Ordering::Relaxed) {
+            LAP_WORST[part].store(spent, Ordering::Relaxed);
+        }
     }
 }
 
@@ -252,6 +348,18 @@ fn take_irqs(core: usize) {
 }
 
 fn idle_wait(core: usize) {
+    #[cfg(feature = "wyse")]
+    if crate::splash::watching() {
+        // The boot picture is up: look at the clock four times a second, in
+        // case core 0 hangs. The tick is taken before interrupts go off again;
+        // one left waiting would end every later MWAIT at once.
+        timer::wake_at(timer::deadline_us(250_000));
+        cpu::wait_event_irqs();
+        timer::disarm();
+        cpu::irq_window();
+        crate::splash::check_step();
+        return;
+    }
     if serving(core) {
         cpu::wait_event_irqs();
         return;
@@ -314,9 +422,18 @@ pub fn free(mask: u64) -> bool {
     (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].state.load(Ordering::Acquire) == IDLE)
 }
 
+/// Whether a thread on one of these cores is waiting there rather than
+/// running: it keeps its place for a while after it blocks.
 pub fn resting(mask: u64) -> bool {
     let mask = runner_mask() & mask;
     (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].resting.load(Ordering::Acquire))
+}
+
+/// Whether the thread on this core waits in a call: it rests there, or it was
+/// just given back to core 0 still waiting. For what `/proc` shows.
+pub fn waits(core: usize) -> bool {
+    let s = &SLOTS[core];
+    s.resting.load(Ordering::Acquire) || (s.state.load(Ordering::Acquire) == FINISHED && s.parked.load(Ordering::Relaxed) != NO_PARK)
 }
 
 fn finished_any(mask: u64) -> bool {

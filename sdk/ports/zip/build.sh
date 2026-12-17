@@ -61,7 +61,7 @@ make -f unix/Makefile -B unzips CC="$CC" LOCAL_UNZIP="-std=gnu89 $unzip_flags" \
 file unzip | grep -q "$PORT_FILE_ARCH" || { echo "!! unzip is not an $PORT_ARCH binary" >&2; exit 1; }
 
 "$pack" "$zip_src/zip" "$out/zip.app" --name zip --version "$zip_version" \
-    --permissions home,drives --launchpad no --stack 2M
+    --permissions home,drives,shell --launchpad no --stack 2M
 "$pack" "$unzip_src/unzip" "$out/unzip.app" --name unzip --version "$unzip_version" \
     --permissions home,drives --launchpad no --stack 4M
 echo "$zip_version" > "$out/zip.version"

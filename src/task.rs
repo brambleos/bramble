@@ -1415,6 +1415,10 @@ impl Vma {
         self.object.is_some() && self.file.is_some()
     }
 
+    fn data(&self) -> bool {
+        (self.object.is_none() || self.private()) && self.prot & PROT_WRITE != 0 && !self.stack()
+    }
+
     fn stack(&self) -> bool {
         self.object.is_none() && self.file.as_deref() == Some("")
     }
@@ -1682,6 +1686,8 @@ struct Mm {
     cursor: u64,
     swept: u64,
     lock_future: bool,
+    /// What RLIMIT_DATA and RLIMIT_AS allow, `u64::MAX` for no limit.
+    limits: (u64, u64),
     jit: bool,
     trampoline: u64,
     args: (u64, u64),
@@ -2044,6 +2050,8 @@ pub struct Task {
     dir: u64,
     mm: Rc<MmCell>,
     tid_address: u64,
+    /// The head of the thread's list of robust mutexes, 0 for none.
+    robust: u64,
     starved: bool,
     deferred: (u64, u64),
     step: bool,
@@ -2169,13 +2177,14 @@ impl Task {
             cursor: 0,
             swept: 0,
             lock_future: false,
+            limits: (u64::MAX, u64::MAX),
             jit: app.permissions & crate::app::PERM_JIT != 0,
             trampoline,
             args,
         };
         let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: 0, affinity: u64::MAX, synced: None, abi_x86 })
+        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, robust: 0, starved: false, deferred: (0, 0), step: false, core: 0, affinity: u64::MAX, synced: None, abi_x86 })
     }
 
     pub fn resume(&mut self) -> Trap {
@@ -2385,7 +2394,7 @@ impl Task {
         regs.spsr &= !SPSR_SS;
         let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 })
+        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, robust: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 })
     }
 
     pub fn thread(&self, stack: u64) -> Task {
@@ -2404,7 +2413,7 @@ impl Task {
             regs.sp = stack;
         }
         regs.spsr &= !SPSR_SS;
-        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 }
+        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, robust: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 }
     }
 
     pub fn set_step(&mut self, on: bool) {
@@ -2631,6 +2640,75 @@ impl Task {
         self.tid_address
     }
 
+    pub fn set_robust(&mut self, head: u64) {
+        self.robust = head;
+    }
+
+    pub fn robust(&self) -> u64 {
+        self.robust
+    }
+
+    /// Marks the robust mutexes that thread `tid` still holds as left by an
+    /// owner that died, and answers the ones with a thread to wake: what
+    /// get_robust_list(2) promises when a thread ends. The list is the
+    /// program's own and can be a ring, so the walk has a limit.
+    pub fn orphan_locks(&self, tid: u32) -> Vec<u64> {
+        const ENTRIES: usize = 2048;
+        const TID: u32 = 0x3fff_ffff;
+        const OWNER_DIED: u32 = 0x4000_0000;
+        const WAITERS: u32 = 0x8000_0000;
+        let mut wake = Vec::new();
+        if self.robust == 0 {
+            return wake;
+        }
+        let word = |at: u64| self.read(at, 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
+        let (Some(first), Some(offset), Some(pending)) = (word(self.robust), word(self.robust + 8), word(self.robust + 16)) else { return wake };
+        // The lowest bit of an entry says something about the mutex and is not
+        // part of the address. A lock about to be taken or given back stands
+        // in `pending`; given back but nobody woken yet, it reads 0.
+        let mut leave = |entry: u64, last: bool| {
+            let lock = (entry & !1).wrapping_add(offset);
+            let was = self.update_u32(lock, |v| (v & TID == tid).then_some(v & WAITERS | OWNER_DIED));
+            if was.is_some_and(|v| if v & TID == tid { v & WAITERS != 0 } else { last && v == 0 }) {
+                wake.push(lock);
+            }
+        };
+        let mut at = first;
+        for _ in 0..ENTRIES {
+            if at & !1 == self.robust || at == 0 {
+                break;
+            }
+            let next = word(at & !1);
+            if at & !1 != pending & !1 {
+                leave(at, false);
+            }
+            let Some(next) = next else { break };
+            at = next;
+        }
+        if pending & !1 != 0 {
+            leave(pending, true);
+        }
+        wake
+    }
+
+    /// Changes a word of the program's memory in one step and answers what it was.
+    fn update_u32(&self, va: u64, change: impl Fn(u32) -> Option<u32>) -> Option<u32> {
+        let mut mm = self.mm.borrow_mut();
+        if !va.is_multiple_of(4) || !mm.populate(va, 4, true) {
+            return None;
+        }
+        let mut out = None;
+        mm.walk(va, 4, true, |addr, _| {
+            let word = unsafe { &*(addr as *const core::sync::atomic::AtomicU32) };
+            out = Some(word.try_update(Ordering::AcqRel, Ordering::Acquire, &change).unwrap_or_else(|v| v));
+        });
+        out
+    }
+
+    pub fn set_limits(&self, data: u64, space: u64) {
+        self.mm.borrow_mut().limits = (data, space);
+    }
+
     pub fn brk(&mut self, want: u64) -> u64 {
         self.mm.borrow_mut().brk(want)
     }
@@ -2713,6 +2791,12 @@ fn scratch_home(owner: u64, mask: usize) -> usize {
     (((owner >> 12) ^ (owner >> 24)) as usize) & mask
 }
 
+/// Where the x86-64 syscall adapter's staging area is, in every program.
+fn staging() -> Option<(u64, u64)> {
+    let at = mmu::USER_BASE.checked_add(mmu::USER_SPAN / 2)?;
+    cfg!(target_arch = "x86_64").then_some((at, at + SCRATCH_SLOTS as u64 * SCRATCH_SLOT_BYTES))
+}
+
 impl Mm {
     /// The x86-64 syscall-adapter staging area, per thread. One fixed
     /// VMA of 1024 two-page slots sits at the middle of the window, far
@@ -2729,15 +2813,15 @@ impl Mm {
     /// not a scan. Exit frees the slot (see `Drop for Task`).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub fn adapter_scratch(&mut self, owner: u64) -> Option<u64> {
-        const SLOTS: usize = SCRATCH_SLOTS;
         const SLOT_BYTES: u64 = SCRATCH_SLOT_BYTES;
-        let base = mmu::USER_BASE.checked_add(mmu::USER_SPAN / 2)?;
-        if self.vma(base).is_none()
-            && self
-                .mmap(base, SLOTS as u64 * SLOT_BYTES, PROT_READ | PROT_WRITE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, None)
-                .is_err()
-        {
-            return None;
+        let (base, end) = staging()?;
+        if self.vma(base).is_none() {
+            // Outside the program's own limits: a call that needs a page here
+            // has to work for a program that allowed itself no more memory.
+            let limits = core::mem::replace(&mut self.limits, (u64::MAX, u64::MAX));
+            let made = self.mmap(base, end - base, PROT_READ | PROT_WRITE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, None);
+            self.limits = limits;
+            made.ok()?;
         }
         if let Some(idx) = self.scratch_probe(owner) {
             return Some(base + idx as u64 * SLOT_BYTES);
@@ -2924,6 +3008,7 @@ impl Mm {
             cursor: 0,
             swept: 0,
             lock_future: self.lock_future,
+            limits: self.limits,
             jit: self.jit,
             trampoline: self.trampoline,
             args: self.args,
@@ -3402,6 +3487,34 @@ impl Mm {
         self.fixed().saturating_add(self.committed()).saturating_add(more) <= self.space.limit.saturating_mul(OVERCOMMIT)
     }
 
+    /// The data and the address space used between two addresses, as
+    /// RLIMIT_DATA (private and writable, the stack apart) and RLIMIT_AS count.
+    fn used_in(&self, from: u64, to: u64) -> (u64, u64) {
+        let i = self.vmas.partition_point(|v| v.end() <= from);
+        let (data, space) = self.vmas[i..].iter().take_while(|v| v.va < to).fold((0, 0), |(data, space), v| {
+            let len = v.end().min(to) - v.va.max(from);
+            (data + if v.data() { len } else { 0 }, space + len)
+        });
+        // The adapter's staging area is the kernel's and not the program's.
+        let ours = match staging() {
+            Some((at, end)) if self.vma(at).is_some() => end.min(to).saturating_sub(at.max(from)),
+            _ => 0,
+        };
+        (data.saturating_sub(ours), space.saturating_sub(ours))
+    }
+
+    /// Whether the limits allow this much more. A program without limits, which
+    /// is nearly every one, pays one comparison.
+    fn within(&self, data: u64, space: u64) -> bool {
+        if self.limits == (u64::MAX, u64::MAX) {
+            return true;
+        }
+        let (has, all) = self.used_in(0, u64::MAX);
+        let fixed: u64 = self.images.iter().filter(|i| i.3 & crate::app::WRITE != 0).map(|i| i.1 - i.0).sum();
+        (data == 0 || has.saturating_add(fixed).saturating_add(data) <= self.limits.0)
+            && (space == 0 || all.saturating_add(self.fixed()).saturating_add(space) <= self.limits.1)
+    }
+
     fn brk(&mut self, want: u64) -> u64 {
         if want < self.brk_start {
             return self.brk;
@@ -3411,7 +3524,7 @@ impl Mm {
             self.remove(end, self.brk_end - end);
         } else if end > self.brk_end {
             let grow = end - self.brk_end;
-            if end > self.stack_bottom - GUARD || !self.range_free(self.brk_end, grow) || !self.afford(grow) {
+            if end > self.stack_bottom - GUARD || !self.range_free(self.brk_end, grow) || !self.afford(grow) || !self.within(grow, grow) {
                 return self.brk;
             }
             let vma = Vma { va: self.brk_end, len: grow, prot: PROT_READ | PROT_WRITE, noreserve: false, writable: true, object: None, offset: 0, file: None, locked: self.lock_future };
@@ -3584,6 +3697,12 @@ impl Mm {
         if vma.charged() && !self.afford(len) {
             return Err(MapError::NoMemory);
         }
+        if self.limits != (u64::MAX, u64::MAX) {
+            let (data, space) = if flags & MAP_FIXED != 0 { self.used_in(at, at.saturating_add(len)) } else { (0, 0) };
+            if !self.within(if vma.data() { len.saturating_sub(data) } else { 0 }, len.saturating_sub(space)) {
+                return Err(MapError::NoMemory);
+            }
+        }
         let base = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
             let (base, len) = self.window(at, len)?;
             if !self.range_free(base, len) {
@@ -3665,7 +3784,7 @@ impl Mm {
         let len = len.checked_next_multiple_of(PAGE).ok_or(MapError::NoMemory)?;
         let end = at.checked_add(len).ok_or(MapError::NoMemory)?;
         let extra = self.covered(at, end, prot)?;
-        if extra > 0 && !self.afford(extra) {
+        if extra > 0 && !(self.afford(extra) && self.within(extra, 0)) {
             return Err(MapError::NoMemory);
         }
         self.split(at)?;
@@ -3716,7 +3835,7 @@ impl Mm {
         };
         let v = self.vmas[i].clone();
         let grow = new.saturating_sub(old);
-        if v.charged() && grow > 0 && !self.afford(grow) {
+        if grow > 0 && ((v.charged() && !self.afford(grow)) || !self.within(if v.data() { grow } else { 0 }, grow)) {
             return Err(MapError::NoMemory);
         }
         if flags & MREMAP_FIXED == 0 {

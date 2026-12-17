@@ -36,6 +36,11 @@ pub(super) fn of(tgid: u32) -> Vec<u32> {
     out
 }
 
+/// How many threads these programs have together.
+pub(super) fn count(programs: &[u32]) -> usize {
+    programs.len() + THREADS.lock().iter().filter(|t| programs.contains(&t.1)).count()
+}
+
 pub(super) fn name(tid: u32) -> Option<String> {
     THREADS.lock().iter().find(|t| t.0 == tid).map(|t| t.2.clone())
 }

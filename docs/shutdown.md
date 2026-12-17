@@ -15,6 +15,8 @@ With a screen attached, the boot is quiet: the kernel paints the screen black as
 | launchd | 88% | launchd started |
 | desktop | 100% | the window server took the screen |
 
+The Wyse starts its USB controller before its disks, so there the bar is at 16% after `usb` and at 28% after `storage`. Its UEFI loader prints nothing on the screen unless it has to stop.
+
 On a first start with packages in the card image the line under the logo says `Installing packages (3 of 40)` and the bar runs from 50% to 78% with them.
 
 Every message still goes to the serial console and the kernel log, so `dmesg`, `/proc/kmsg`, the Console app, `/var/log/system.log` and `boot.log` on the card have the whole boot. Only the screen is quiet.
@@ -34,6 +36,13 @@ When the window server says hello, the bar fills. The kernel's picture stays on 
   The log line `bootsplash: showing the boot messages: WHY` says which.
 
 Test kernels (`qemu-exit` builds, used by `make test`, `make test-input` and the other serial tests) always boot verbose. There is no switch in System Settings: `cmdline.txt` sits outside the `bramble` folder, which is the only place Bramble writes on the boot partition apart from the files `softwareupdate` looks after, so it is edited on another computer.
+
+On the Wyse 5070 the loader reads `cmdline.txt` from the first partition of the stick, or of the disk Bramble was installed on, and passes the words on (`flags` in `uefi/src/bootinfo.rs`). It knows two:
+
+- `verbose`: the messages of the loader and the kernel are on the screen, then the desktop takes it.
+- `console`: the same, and the text login keeps the screen and the keyboard until `desktop present`. The tests that type at the text login use a stick with this word (`text_stick` in the Makefile).
+
+A start that hangs explains itself there too. While the picture is up, every idle core looks at the clock four times a second; when one step has taken more than 10 s, that core shows the log, and the last line names the step. This works when core 0 hangs with its interrupts off. Once the desktop has the screen it costs one load each time a core goes to sleep. Faults and panics show the log through a path that waits for no lock, because the core that stopped may hold it. `scripts/wyse-splash-test.py` checks all of this from pictures of the screen; its `hang` and `panic` cases need the test kernel (`make test-wyse-splash`).
 
 ### Before Bramble starts
 

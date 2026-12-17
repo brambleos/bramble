@@ -45,6 +45,12 @@ pub fn set_pool(start: u64, end: u64) {
     pool.end = end as usize;
 }
 
+/// Whether a driver has given the pool its range yet. For the eMMC's only.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn installed() -> bool {
+    POOL.lock().next != 0
+}
+
 pub fn usage() -> (usize, usize) {
     let (start, end) = pool_range();
     let pool = POOL.lock();

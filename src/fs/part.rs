@@ -54,7 +54,7 @@ const fn guid(s: &[u8; 36]) -> [u8; 16] {
 }
 
 pub const EFI: [u8; 16] = guid(b"C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
-const BASIC: [u8; 16] = guid(b"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
+pub const BASIC: [u8; 16] = guid(b"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
 const LINUX: [[u8; 16]; 4] = [
     guid(b"0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
     guid(b"B921B045-1DF0-41C3-AF44-4C6F280D3FAE"),

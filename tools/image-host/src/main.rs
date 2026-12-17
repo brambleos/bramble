@@ -2,18 +2,8 @@
 
 extern crate alloc;
 
-#[path = "../../../src/gfx/bmp.rs"]
-mod bmp;
-#[path = "../../../src/gfx/gif.rs"]
-mod gif;
-#[path = "../../../src/gfx/image.rs"]
+#[path = "../../../sdk/crates/bramble-gui/src/image.rs"]
 mod image;
-#[path = "../../../src/gfx/inflate.rs"]
-mod inflate;
-#[path = "../../../src/gfx/jpeg.rs"]
-mod jpeg;
-#[path = "../../../src/gfx/png.rs"]
-mod png;
 
 mod smp {
     pub fn online() -> usize {

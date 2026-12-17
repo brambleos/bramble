@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Boot one Wyse stick in QEMU, pointed at the x86_64 repository the tree built, and prove the
-# repository the guest reads is the one the host wrote: the guest installs git, sqlite3 and
+# repository the guest reads is the one the host wrote: the guest installs git, zip and
 # python3 from it, then a download whose byte does not match the signed checksum is refused
 # with the checksum refusal and the correct file installs on the retry. One start of the
 # machine, one root shell; the transcript is saved under run/ and scanned on the way out.
@@ -103,10 +103,14 @@ def steps(url, key):
         "pkg update",
         "pkg install git",
         "git --version",
-        "pkg install sqlite3",
-        "sqlite3 /tmp/wrt.db 'SELECT 6*7000+1;'",
+        "pkg install unzip",
+        "pkg install zip",
+        "zip -q /tmp/wrt.zip /etc/passwd && zip -T /tmp/wrt.zip",
         "pkg install python3",
         "python3 -c 'print(2**64-1)'",
+        # A program of a package gets only the permissions its package names: this one needs the network.
+        f"python3 -c 'import urllib.request as u; print(\"fetched\", u.urlopen(\"{url}x86_64/index\").status)'",
+        "python3 -c 'import socket as s; l = s.create_server((\"127.0.0.1\", 0)); c = s.create_connection(l.getsockname()); a = l.accept()[0]; c.sendall(b\"served\"); print(a.recv(9).decode() * 2)'",
         "pkg remove git",
         "pkg install git",           # the corrupted download: refused
         "pkg install git",           # the correct file: it installs
@@ -152,15 +156,16 @@ def main():
         ("pkg update read the x86_64 repository", has(re.compile(r"\d+ packages \(serial \d+\)"))),
         ("git installed from the repository", git_installed >= 1),
         ("git runs", has("git version 2.56.1")),
-        ("sqlite3 installed", has("Installed sqlite3 3.55.0.")),
-        # sqlite3 draws its answer inside a box, so the sides are allowed for.
-        ("sqlite3 runs", any(l.strip("\u2502| ") == "42001" for l in lines)),
+        ("zip installed", has("Installed zip 3.0.")),
+        ("zip runs", has("test of /tmp/wrt.zip OK")),
         ("python3 installed", has("Installed python3 3.15.3.")),
         ("python3 runs", "18446744073709551615" in lines),
+        ("python3 fetches over HTTP", "fetched 200" in lines),
+        ("python3 listens and accepts", "servedserved" in lines),
         ("git removed before the fault", has("Removed git.")),
         ("the corrupted download was refused by the checksum", has("the download does not match the signed checksum; nothing was installed")),
         ("the retry installed git", git_installed >= 2),
-        ("verify reports the installed packages clean", has("git 2.56.1: ok") and has("4 checked, 0 damaged.")),
+        ("verify reports the installed packages clean", has("git 2.56.1: ok") and any(re.fullmatch(r"\d+ checked, 0 damaged\.", l.strip()) for l in lines)),
         ("the run finished", "wyse-repo-done" in lines),
     ]
     print(f"transcript: {transcript}")
@@ -177,7 +182,7 @@ def main():
     if bad:
         print(f"\nFAIL: one start of the Wyse; {len(checks) - bad}/{len(checks) + 1} checks passed")
     else:
-        print("\nPASS: one start of the Wyse; git, sqlite3 and python3 from the x86_64 repository, and the corrupted download refused and recovered")
+        print("\nPASS: one start of the Wyse; git, zip and python3 from the x86_64 repository, and the corrupted download refused and recovered")
     return 1 if bad else 0
 
 

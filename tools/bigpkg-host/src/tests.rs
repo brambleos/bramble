@@ -25,6 +25,9 @@ fn package(name: &str, size: usize) -> Vec<u8> {
     for (d, b) in data.iter_mut().skip(64).take(1 << 16).zip(name.bytes().cycle()) {
         *d = b;
     }
+    // The header's word for where the manifest starts; its length stays nil,
+    // which is a package of the machine a missing `arch` key means.
+    data[44..48].copy_from_slice(&96u32.to_le_bytes());
     data
 }
 
@@ -118,8 +121,8 @@ fn exactly_64_mib_stays_in_the_index() {
 
 #[test]
 fn without_large_packages_the_index_is_unchanged() {
-    let r = Repo::new("small", &[("tiny", "1.0", SMALL), ("tinier", "0.1", 64)]);
-    assert_eq!(r.signed("index"), format!("bramble-repo 1\nserial 100\n{}\n{}\n", r.line("tiny", "1.0", SMALL), r.line("tinier", "0.1", 64)));
+    let r = Repo::new("small", &[("tiny", "1.0", SMALL), ("tinier", "0.1", 128)]);
+    assert_eq!(r.signed("index"), format!("bramble-repo 1\nserial 100\n{}\n{}\n", r.line("tiny", "1.0", SMALL), r.line("tinier", "0.1", 128)));
     assert_eq!(r.signed("pool/index-large"), "bramble-repo-large 1\nserial 100\n");
     assert_eq!(r.signed("pool/meta"), r.signed("meta"));
 }

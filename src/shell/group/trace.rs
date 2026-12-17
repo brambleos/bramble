@@ -3,12 +3,17 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{bit, cld, files, raise, raise_info, siginfo, touch, word, Ctx, Done, Group, Info, Out, Park, NSIG, SIGCHLD, SIGINFO, SIGKILL, SIGSTOP, SIG_IGN, SI_KERNEL, SI_USER};
+use super::{app, bit, cld, files, raise, raise_info, siginfo, touch, word, Ctx, Done, Group, Info, Out, Park, NSIG, SIGCHLD, SIGINFO, SIGKILL, SIGSTOP, SIG_IGN, SI_KERNEL, SI_USER};
 use crate::process;
+use crate::smp;
 use crate::sync::SpinLock;
 use crate::syscall::{EFAULT, EINVAL, EIO, EPERM, ESRCH};
 #[cfg(target_arch = "x86_64")]
 use crate::user_regs;
+
+mod across;
+pub(in super::super) use across::calls_waiting;
+pub(super) use across::{drop_call, took, tracer_gone, waitable, withdraw};
 
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_PEEKTEXT: u64 = 1;
@@ -82,10 +87,6 @@ const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 const DEBUG_ARCH_V8: u32 = 6;
 #[cfg(target_arch = "aarch64")]
 const HW_DEBUG: usize = 8 + 16 * 16;
-// coredumps name the floating-point regset NT_PRFPREG on x86; both spellings
-// carry the same FXSAVE image. musl's elf.h numbers it NT_FPREGSET 2.
-#[cfg(target_arch = "x86_64")]
-const NT_PRFPREG: u64 = 0x100;
 /// The length, in bytes, of the instruction an entered-syscall stop rewinds
 /// over when it is resumed: 4 for arm64 `svc`, 2 for x86 `syscall`.
 #[cfg(target_arch = "aarch64")]
@@ -187,15 +188,22 @@ pub(super) struct Debug {
     pub(super) trace: Option<Box<Traced>>,
     pub(super) dumpable: bool,
     pub(super) core_limit: u64,
+    /// The call this thread has left with another group (`across`), 0 for none.
+    pub(super) call: u64,
 }
 
 impl Debug {
     pub(super) fn new(session: u32) -> Self {
-        Self { trace: None, dumpable: true, core_limit: session_limit(session) }
+        Self { trace: None, dumpable: true, core_limit: session_limit(session), call: 0 }
+    }
+
+    /// A tracer wants the thread stopped as soon as it is back from its core.
+    pub(super) fn halting(&self) -> bool {
+        self.trace.as_ref().is_some_and(|t| t.halt.is_some())
     }
 
     pub(super) fn inherit(&self) -> Self {
-        Self { trace: None, dumpable: self.dumpable, core_limit: self.core_limit }
+        Self { trace: None, dumpable: self.dumpable, core_limit: self.core_limit, call: 0 }
     }
 }
 
@@ -217,6 +225,8 @@ pub(super) struct Traced {
     in_syscall: bool,
     restart: Option<u64>,
     passed: u32,
+    /// The tracer is in another group and hears of this one through `across`.
+    foreign: bool,
     halt: Option<(i32, u32, bool)>,
     leaving: Option<i32>,
     left: bool,
@@ -242,6 +252,7 @@ impl Traced {
             in_syscall: false,
             restart: None,
             passed: 0,
+            foreign: false,
             halt: None,
             leaving: None,
             left: false,
@@ -270,6 +281,36 @@ fn event(ev: u32, sig: u32) -> i32 {
     stopped(sig | (ev << 8))
 }
 
+/// Who asks to trace.
+#[derive(Clone, Copy)]
+struct Who {
+    uid: u32,
+    gid: u32,
+    permissions: u32,
+}
+
+impl Who {
+    fn of(t: &files::Table) -> Self {
+        Self { uid: t.uid(), gid: t.gid(), permissions: t.permissions }
+    }
+}
+
+/// A tracer can make its tracee do anything, so it has to be allowed everything the tracee is.
+/// A program with `shell` starts others with what their bundles ask for, so it holds all that a
+/// bundle can ask for. What the system grants, and a seal, it has to have itself.
+fn covers(mine: u32, theirs: u32) -> bool {
+    let held = if mine & app::PERM_SHELL != 0 { mine | !(app::PERM_SYSTEM | app::PERM_SERVER) } else { mine };
+    (mine & app::PERM_SEALED == 0 || theirs & app::PERM_SEALED != 0) && theirs & !(held | app::PERM_SEALED) == 0
+}
+
+/// The tracer's end of a request: a member of this group, whose memory is at hand, or one of
+/// another group, which sent the bytes along (`given`), said how much it can take (`want`) and
+/// gets its answer in `out`.
+enum Peer {
+    Member(usize),
+    Across { given: Vec<u8>, want: u64, out: Vec<u8> },
+}
+
 impl Group {
     fn trace_stop(&mut self, k: usize, status: i32, sig: u32, info: Info, signal: bool) {
         let m = &mut self.members[k];
@@ -290,6 +331,10 @@ impl Group {
         if let Some(task) = &m.task {
             publish(tgid, task.auxv());
         }
+        if t.foreign {
+            across::tell(pid, uid, status, false);
+            return;
+        }
         self.signal_info(tracer, SIGCHLD, Info { code: CLD_TRAPPED, pid, uid, status: sig as i32, ..Info::default() });
         files::wake();
     }
@@ -306,8 +351,13 @@ impl Group {
         if m.park == Park::Traced || m.park == Park::Gone {
             return;
         }
-        if m.on_core.is_some() {
+        // A thread whose trap is still to be looked at may go to sleep in it, and that would undo
+        // the stop: it stops when `after` is through with it, like one that is on its core.
+        if m.on_core.is_some() || m.landed {
             t.halt = Some((status, sig, signal));
+            if let Some(core) = m.on_core {
+                smp::kick(core);
+            }
             return;
         }
         let info = Info { code: SI_USER, pid: t.tracer, ..Info::default() };
@@ -455,7 +505,7 @@ impl Group {
 
     pub(super) fn trace_clone(&mut self, i: usize, child: u32, flags: u64) {
         let Some(t) = self.members[i].debug.trace.as_ref() else { return };
-        let (tracer, options, seized) = (t.tracer, t.options, t.seized);
+        let (tracer, options, seized, foreign) = (t.tracer, t.options, t.seized, t.foreign);
         let (ev, want) = if flags & CLONE_VFORK != 0 {
             (EVENT_VFORK, O_TRACEVFORK)
         } else if flags & CLONE_THREAD != 0 || flags & SIGNAL_MASK != SIGCHLD as u64 {
@@ -467,7 +517,12 @@ impl Group {
             return;
         }
         let Some(c) = self.find(child) else { return };
-        self.members[c].debug.trace = Some(Traced::new(tracer, options, seized));
+        let mut inherited = Traced::new(tracer, options, seized);
+        inherited.foreign = foreign;
+        self.members[c].debug.trace = Some(inherited);
+        if foreign {
+            across::hold(child, self.members[c].tgid, tracer);
+        }
         let info = Info { code: SI_USER, pid: tracer, ..Info::default() };
         if seized {
             self.trace_stop(c, event(EVENT_STOP, SIGTRAP), SIGTRAP, info, false);
@@ -486,6 +541,10 @@ impl Group {
             if m.park == Park::Vfork(child) {
                 m.park = Park::Run;
                 touch(m);
+                // The child ran in this memory and may have set limits of its own.
+                if let Some(t) = &m.task {
+                    m.table().limit(t);
+                }
                 if let Some(t) = m.debug.trace.as_mut()
                     && t.options & O_TRACEVFORKDONE != 0
                 {
@@ -516,7 +575,8 @@ impl Group {
     pub(super) fn trace_leaving(&mut self, i: usize, status: i32) -> bool {
         let m = &self.members[i];
         let Some(t) = m.debug.trace.as_ref() else { return false };
-        if t.options & O_TRACEEXIT == 0 || t.left || status & 0x7f == SIGKILL as i32 || m.task.is_none() || !self.find(t.tracer).is_some_and(|k| self.members[k].alive()) {
+        let heard = if t.foreign { across::held(m.pid) } else { self.find(t.tracer).is_some_and(|k| self.members[k].alive()) };
+        if t.options & O_TRACEEXIT == 0 || t.left || status & 0x7f == SIGKILL as i32 || m.task.is_none() || !heard {
             return false;
         }
         let m = &mut self.members[i];
@@ -539,7 +599,10 @@ impl Group {
             t.report = true;
             t.exited = true;
             let tracer = t.tracer;
-            if tracer != ppid {
+            if t.foreign {
+                let uid = process::one(pid).map_or(0, |p| p.uid);
+                across::tell(pid, uid, status, true);
+            } else if tracer != ppid {
                 let (code, value) = cld(status);
                 self.signal_info(tracer, SIGCHLD, Info { code, pid, status: value, ..Info::default() });
             }
@@ -558,6 +621,24 @@ impl Group {
                 self.terminate(victim, SIGKILL as i32);
             }
         }
+        // One that ended before its tracer looked is its parent's now.
+        let dead: Vec<u32> = self.members.iter().filter(|m| !m.alive() && m.debug.trace.as_ref().is_some_and(|t| t.tracer == pid)).map(|m| m.pid).collect();
+        for d in dead {
+            self.give_back(d);
+        }
+        tracer_gone(pid);
+    }
+
+    /// No tracer is left to hear how `pid` ended: the parent may, and where it does not ask the
+    /// entry goes.
+    fn give_back(&mut self, pid: u32) {
+        let Some(k) = self.find(pid) else { return };
+        self.members[k].debug.trace = None;
+        let ppid = self.members[k].ppid;
+        if !self.waits_for_children(ppid) {
+            self.reap(pid);
+        }
+        files::stir(super::super::edge::wait_key(ppid));
     }
 
     pub(super) fn trace_report(&self, me: u32, my_pgid: u32, want: i32) -> Option<(u32, i32)> {
@@ -573,6 +654,11 @@ impl Group {
         let m = &self.members[self.find(pid)?];
         m.debug.trace.as_ref().filter(|t| t.report && !t.exited)?;
         Some(siginfo(SIGCHLD, &Info { code: CLD_TRAPPED, pid, uid, status: status >> 8, ..Info::default() }))
+    }
+
+    /// The same for a stop of a tracee in another group.
+    pub(super) fn trace_info_across(&self, pid: u32, uid: u32, status: i32) -> Option<[u8; SIGINFO]> {
+        (status & 0xff == 0x7f && self.find(pid).is_none()).then(|| siginfo(SIGCHLD, &Info { code: CLD_TRAPPED, pid, uid, status: status >> 8, ..Info::default() }))
     }
 
     pub(super) fn trace_holds(&self, pid: u32) -> bool {
@@ -595,12 +681,16 @@ impl Group {
         if tracer == ppid || !self.waits_for_children(ppid) {
             self.reap(pid);
         }
+        files::stir(super::super::edge::wait_key(ppid));
     }
 
     fn detach(&mut self, k: usize, sig: u32) {
         let m = &mut self.members[k];
         touch(m);
         let Some(t) = m.debug.trace.take() else { return };
+        if t.foreign {
+            across::forget(m.pid);
+        }
         if let Some(status) = t.leaving {
             m.park = Park::Run;
             let pid = m.pid;
@@ -649,6 +739,9 @@ impl Group {
         let Some(task) = m.task.as_mut() else { return ESRCH };
         t.mode = mode;
         t.report = false;
+        if t.foreign {
+            across::hush(m.pid);
+        }
         if let Some(x0) = t.restart.take() {
             *answer_reg(&mut task.regs().x) = x0;
         }
@@ -681,15 +774,15 @@ impl Group {
         0
     }
 
-    fn may_trace(&self, i: usize, k: usize) -> bool {
-        let (Some(a), Some(b)) = (&self.members[i].table, &self.members[k].table) else { return false };
-        let (me, them) = (a.borrow(), b.borrow());
-        if me.uid() == 0 {
-            return true;
-        }
-        let uid = me.uid();
-        let gid = me.gid();
-        [them.uid(), them.suid, them.ruid].iter().all(|&u| u == uid) && [them.gid(), them.sgid, them.rgid].iter().all(|&g| g == gid) && self.members[k].debug.dumpable
+    pub(super) fn may_trace(&self, i: usize, k: usize) -> bool {
+        self.members[i].table.as_ref().is_some_and(|t| self.admits(k, Who::of(&t.borrow())))
+    }
+
+    fn admits(&self, k: usize, who: Who) -> bool {
+        let m = &self.members[k];
+        let Some(them) = m.table.as_ref().map(|t| t.borrow()) else { return false };
+        covers(who.permissions, them.permissions)
+            && (who.uid == 0 || m.debug.dumpable && [them.uid(), them.suid, them.ruid].iter().all(|&u| u == who.uid) && [them.gid(), them.sgid, them.rgid].iter().all(|&g| g == who.gid))
     }
 
     fn attach(&mut self, i: usize, pid: u32, seize: bool, addr: u64, options: u64) -> i64 {
@@ -726,19 +819,41 @@ impl Group {
         if self.members[i].task.as_mut().unwrap().write(at, data) { 0 } else { EFAULT }
     }
 
+    /// The tracer's bytes at `at`.
+    fn take(&self, peer: &Peer, at: u64, n: usize) -> Option<Vec<u8>> {
+        match peer {
+            Peer::Member(i) => self.members[*i].task.as_ref().unwrap().read(at, n as u64),
+            Peer::Across { given, .. } => given.get(..n).map(|b| b.to_vec()),
+        }
+    }
+
+    /// Bytes for the tracer's memory at `at`.
+    fn give(&mut self, peer: &mut Peer, at: u64, data: &[u8]) -> i64 {
+        match peer {
+            Peer::Member(i) => self.put(*i, at, data),
+            Peer::Across { out, .. } => {
+                out.extend_from_slice(data);
+                0
+            }
+        }
+    }
+
     pub(super) fn ptrace(&mut self, i: usize, request: u64, pid: u64, addr: u64, data: u64) -> Done {
         let pid = pid as u32;
         let me = self.members[i].tgid;
         let answer = match request {
             PTRACE_TRACEME => self.traceme(i),
-            PTRACE_ATTACH | PTRACE_SEIZE => self.attach(i, pid, request == PTRACE_SEIZE, addr, data),
+            PTRACE_ATTACH | PTRACE_SEIZE if self.find(pid).is_some() => self.attach(i, pid, request == PTRACE_SEIZE, addr, data),
+            PTRACE_SEIZE if addr != 0 => EIO,
+            PTRACE_SEIZE if data & !O_ALL != 0 => EINVAL,
+            _ if self.find(pid).is_none() => return self.ptrace_across(i, request, pid, addr, data),
             _ => {
                 let any = matches!(request, PTRACE_KILL | PTRACE_INTERRUPT);
                 let found = self.members.iter().position(|m| {
                     m.pid == pid && m.alive() && m.task.is_some() && m.debug.trace.as_ref().is_some_and(|t| t.tracer == me) && (any || m.park == Park::Traced)
                 });
                 match found {
-                    Some(k) => self.request(i, k, request, addr, data),
+                    Some(k) => self.request(&mut Peer::Member(i), k, request, addr, data),
                     None => ESRCH,
                 }
             }
@@ -746,11 +861,11 @@ impl Group {
         Done::Value(answer)
     }
 
-    fn request(&mut self, i: usize, k: usize, request: u64, addr: u64, data: u64) -> i64 {
+    fn request(&mut self, peer: &mut Peer, k: usize, request: u64, addr: u64, data: u64) -> i64 {
         match request {
             PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
                 let Some(raw) = self.members[k].task.as_ref().unwrap().read(addr, 8) else { return EIO };
-                self.put(i, data, &raw)
+                self.give(peer, data, &raw)
             }
             PTRACE_POKETEXT | PTRACE_POKEDATA => {
                 if self.members[k].task.as_mut().unwrap().poke(addr, &data.to_le_bytes()) { 0 } else { EIO }
@@ -779,7 +894,7 @@ impl Group {
             }
             PTRACE_GETEVENTMSG => {
                 let msg = self.members[k].debug.trace.as_ref().unwrap().msg;
-                self.put(i, data, &msg.to_le_bytes())
+                self.give(peer, data, &msg.to_le_bytes())
             }
             PTRACE_GETSIGINFO => {
                 let t = self.members[k].debug.trace.as_ref().unwrap();
@@ -787,10 +902,10 @@ impl Group {
                     return EINVAL;
                 }
                 let b = siginfo(t.sig, &t.info);
-                self.put(i, data, &b)
+                self.give(peer, data, &b)
             }
             PTRACE_SETSIGINFO => {
-                let Some(b) = self.members[i].task.as_ref().unwrap().read(data, SIGINFO as u64) else { return EFAULT };
+                let Some(b) = self.take(peer, data, SIGINFO) else { return EFAULT };
                 let t = self.members[k].debug.trace.as_mut().unwrap();
                 if !t.signal {
                     return EINVAL;
@@ -799,15 +914,15 @@ impl Group {
                 t.info.addr = word(&b, 16);
                 0
             }
-            PTRACE_GETREGSET | PTRACE_SETREGSET => self.regset(i, k, addr, data, request == PTRACE_SETREGSET),
+            PTRACE_GETREGSET | PTRACE_SETREGSET => self.regset(peer, k, addr, data, request == PTRACE_SETREGSET),
             #[cfg(target_arch = "x86_64")]
             PTRACE_GETREGS => {
                 let b = user_regs::user_regs_bytes(self.members[k].task.as_mut().unwrap().regs());
-                self.put(i, data, &b)
+                self.give(peer, data, &b)
             }
             #[cfg(target_arch = "x86_64")]
             PTRACE_SETREGS => {
-                let Some(raw) = self.members[i].task.as_ref().unwrap().read(data, user_regs::REGS_SIZE as u64) else { return EFAULT };
+                let Some(raw) = self.take(peer, data, user_regs::REGS_SIZE) else { return EFAULT };
                 let mut words = [0u64; user_regs::NGREG];
                 for (j, w) in words.iter_mut().enumerate() {
                     *w = word(&raw, j * 8);
@@ -822,11 +937,11 @@ impl Group {
             #[cfg(target_arch = "x86_64")]
             PTRACE_GETFPREGS => {
                 let img = user_regs::fxsave(self.members[k].task.as_mut().unwrap().regs());
-                self.put(i, data, &img)
+                self.give(peer, data, &img)
             }
             #[cfg(target_arch = "x86_64")]
             PTRACE_SETFPREGS => {
-                let Some(raw) = self.members[i].task.as_ref().unwrap().read(data, user_regs::FXSAVE_SIZE as u64) else { return EFAULT };
+                let Some(raw) = self.take(peer, data, user_regs::FXSAVE_SIZE) else { return EFAULT };
                 let mut img = [0u8; user_regs::FXSAVE_SIZE];
                 img.copy_from_slice(&raw);
                 if !user_regs::fxrestore(self.members[k].task.as_mut().unwrap().regs(), &img) {
@@ -845,13 +960,13 @@ impl Group {
                     return EIO;
                 }
                 if addr / 8 >= X86_DEBUGREG / 8 && addr < X86_DEBUGREG + 8 * 8 {
-                    return self.put(i, data, &0u64.to_le_bytes());
+                    return self.give(peer, data, &0u64.to_le_bytes());
                 }
                 if addr / 8 >= user_regs::NGREG as u64 {
                     return EIO;
                 }
                 let words = user_regs::user_regs(self.members[k].task.as_mut().unwrap().regs());
-                self.put(i, data, &words[(addr / 8) as usize].to_le_bytes())
+                self.give(peer, data, &words[(addr / 8) as usize].to_le_bytes())
             }
             #[cfg(target_arch = "x86_64")]
             PTRACE_POKEUSER => {
@@ -883,13 +998,13 @@ impl Group {
                     return EINVAL;
                 }
                 let mask = self.members[k].state.sigmask;
-                self.put(i, data, &mask)
+                self.give(peer, data, &mask)
             }
             PTRACE_SETSIGMASK => {
                 if addr != 8 {
                     return EINVAL;
                 }
-                let Some(b) = self.members[i].task.as_ref().unwrap().read(data, 8) else { return EFAULT };
+                let Some(b) = self.take(peer, data, 8) else { return EFAULT };
                 let mask = word(&b, 0) & !(bit(SIGKILL) | bit(SIGSTOP));
                 self.members[k].state.sigmask = mask.to_le_bytes();
                 touch(&mut self.members[k]);
@@ -899,9 +1014,14 @@ impl Group {
         }
     }
 
-    fn regset(&mut self, i: usize, k: usize, kind: u64, iov: u64, set: bool) -> i64 {
-        let Some(raw) = self.members[i].task.as_ref().unwrap().read(iov, 16) else { return EFAULT };
-        let (base, len) = (word(&raw, 0), word(&raw, 8));
+    fn regset(&mut self, peer: &mut Peer, k: usize, kind: u64, iov: u64, set: bool) -> i64 {
+        let (base, len) = match peer {
+            Peer::Member(i) => {
+                let Some(raw) = self.members[*i].task.as_ref().unwrap().read(iov, 16) else { return EFAULT };
+                (word(&raw, 0), word(&raw, 8))
+            }
+            Peer::Across { want, .. } => (0, *want),
+        };
         let task = self.members[k].task.as_mut().unwrap();
         let mut b = match kind {
             #[cfg(target_arch = "aarch64")]
@@ -911,7 +1031,7 @@ impl Group {
             #[cfg(target_arch = "aarch64")]
             NT_FPREGSET => fpregs(task.regs()),
             #[cfg(target_arch = "x86_64")]
-            NT_FPREGSET | NT_PRFPREG => user_regs::fxsave(task.regs()).to_vec(),
+            NT_FPREGSET => user_regs::fxsave(task.regs()).to_vec(),
             #[cfg(target_arch = "aarch64")]
             NT_ARM_TLS => task.tls().to_le_bytes().to_vec(),
             #[cfg(target_arch = "aarch64")]
@@ -930,7 +1050,7 @@ impl Group {
             if matches!(kind, NT_ARM_HW_BREAK | NT_ARM_HW_WATCH) {
                 return EINVAL;
             }
-            let Some(src) = self.members[i].task.as_ref().unwrap().read(base, n as u64) else { return EFAULT };
+            let Some(src) = self.take(peer, base, n) else { return EFAULT };
             b[..n].copy_from_slice(&src);
             let task = self.members[k].task.as_mut().unwrap();
             match kind {
@@ -970,7 +1090,7 @@ impl Group {
                     r.fpcr = u32::from_le_bytes(b[516..520].try_into().unwrap()) as u64;
                 }
                 #[cfg(target_arch = "x86_64")]
-                NT_FPREGSET | NT_PRFPREG => {
+                NT_FPREGSET => {
                     let mut img = [0u8; user_regs::FXSAVE_SIZE];
                     img[..n].copy_from_slice(&b[..n]);
                     if !user_regs::fxrestore(task.regs(), &img) {
@@ -986,9 +1106,14 @@ impl Group {
             }
             return 0;
         }
-        let tracer = self.members[i].task.as_mut().unwrap();
-        if !tracer.write(base, &b[..n]) || !tracer.write(iov + 8, &(n as u64).to_le_bytes()) {
-            return EFAULT;
+        match peer {
+            Peer::Member(i) => {
+                let tracer = self.members[*i].task.as_mut().unwrap();
+                if !tracer.write(base, &b[..n]) || !tracer.write(iov + 8, &(n as u64).to_le_bytes()) {
+                    return EFAULT;
+                }
+            }
+            Peer::Across { out, .. } => out.extend_from_slice(&b[..n]),
         }
         0
     }
@@ -1036,22 +1161,22 @@ impl Group {
         }
     }
 
-    pub(super) fn vm_rw(&mut self, i: usize, pid: u32, (local, count): (u64, u64), (remote, rcount): (u64, u64), flags: u64, write: bool) -> i64 {
+    pub(super) fn vm_rw(&mut self, i: usize, pid: u32, (local, count): (u64, u64), (remote, rcount): (u64, u64), flags: u64, write: bool) -> Done {
         if flags != 0 || count > 1024 || rcount > 1024 {
-            return EINVAL;
+            return Done::Value(EINVAL);
         }
         let Some(k) = self.members.iter().position(|m| m.pid == pid && m.alive() && m.task.is_some()) else {
-            return if process::exists(pid) { EPERM } else { ESRCH };
+            return self.memory_across(i, pid, (local, count), (remote, rcount), write);
         };
         if k != i && !self.may_trace(i, k) {
-            return EPERM;
+            return Done::Value(EPERM);
         }
         let list = |task: &crate::task::Task, at: u64, n: u64| -> Option<Vec<(u64, u64)>> {
             let raw = task.read(at, n * 16)?;
             Some((0..n as usize).map(|j| (word(&raw, j * 16), word(&raw, j * 16 + 8))).collect())
         };
         let me = self.members[i].task.as_ref().unwrap();
-        let (Some(mine), Some(theirs)) = (list(me, local, count), list(me, remote, rcount)) else { return EFAULT };
+        let (Some(mine), Some(theirs)) = (list(me, local, count), list(me, remote, rcount)) else { return Done::Value(EFAULT) };
         let mut done = 0u64;
         let (mut a, mut a_off, mut b, mut b_off) = (0, 0u64, 0, 0u64);
         while a < mine.len() && b < theirs.len() {
@@ -1076,7 +1201,7 @@ impl Group {
                 b_off = 0;
             }
         }
-        if done == 0 && mine.iter().any(|v| v.1 > 0) && theirs.iter().any(|v| v.1 > 0) { EFAULT } else { done as i64 }
+        Done::Value(if done == 0 && mine.iter().any(|v| v.1 > 0) && theirs.iter().any(|v| v.1 > 0) { EFAULT } else { done as i64 })
     }
 }
 

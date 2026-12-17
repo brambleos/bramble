@@ -79,7 +79,9 @@ Compat (glibc, Debian) threads use the same arm64 call numbers and structures fo
 
 ## Waits core 0 keeps
 
-`rt_sigsuspend` blocks on core 0 with an empty keyed wake set, as `wait4` and `waitid` do: no file or network event makes it due, only a deliverable signal or the 100 ms retry. It used to be retried on every file event and every 10 ms, although only a signal can end it.
+`rt_sigsuspend` blocks on core 0 with an empty keyed wake set: no file or network event makes it due, only a deliverable signal or the 100 ms retry. It used to be retried on every file event and every 10 ms, although only a signal can end it.
+
+`wait4` and `waitid` wait on one key of their own, `edge::wait_key(tgid)`. It is odd, so it is never the address of an object. What can end such a wait stirs it: a child that ends or stops, in this group or another, and a traced one that stops. Before that the wait sat on the 100 ms retry, and `wait` heard of a finished child after 75 ms on average; now it takes under 1 ms.
 
 ## Futexes
 
@@ -113,7 +115,7 @@ One global table of 256 buckets, hashed from the key, each a ticket lock over a 
 
 ## Sockets and inotify on the calling core
 
-A connected TCP socket's mirror entry is a copy of its stack handle (`net::TcpRef`: slot index and generation), a TCP listener's is the listener's id (`net::ListenRef`, numbered from the TCP table's generation), a bound UDP socket's is its port, the port's id and the connected peer (`net::UdpRef`), and a Unix listener's is a shared count of waiting connections (`Backlog::waiting`, an `AtomicUsize` that core 0 stores after every push and pop under the backlog's `RefCell`). A Unix datagram or seqpacket socket's entry is a `PacketView`: its own queue's `Seen` (message count, bytes, closed, as atomics that core 0 stores after every push, pop and hang-up under the queue's `RefCell`), the peer queue's `Seen` (which also says when that queue is gone), whether it may write, its stir keys and an epoch. An inotify descriptor's entry is its registry key (`notify::HandleRef`).
+A connected TCP socket's mirror entry is a copy of its stack handle (`net::TcpRef`: slot index and generation), a TCP listener's is the listener's id (`net::ListenRef`, numbered from the TCP table's generation), a bound UDP socket's is its number and the connected peer (`net::UdpRef`), and a Unix listener's is a shared count of waiting connections (`Backlog::waiting`, an `AtomicUsize` that core 0 stores after every push and pop under the backlog's `RefCell`). A Unix datagram or seqpacket socket's entry is a `PacketView`: its own queue's `Seen` (message count, bytes, closed, as atomics that core 0 stores after every push, pop and hang-up under the queue's `RefCell`), the peer queue's `Seen` (which also says when that queue is gone), whether it may write, its stir keys and an epoch. An inotify descriptor's entry is its registry key (`notify::HandleRef`).
 
 - `read`, `recvfrom` without an address or flags other than `MSG_DONTWAIT`, and `recvmsg` (first `iovec`) on a TCP socket with bytes queued are answered on the calling core: under `NET` it copies at most 64 KiB from the receive queue to user memory with `sttr`, and drains only what landed (`tcp::Table::recv_with`). The window update core 0's `recv` would send is pushed onto the stack's output queue but not sent; the calling core notes core 0, whose network wake time is "now" while that queue is non-empty, and core 0's next poll sends it. An empty queue, end of file, an error, `MSG_PEEK` and every send go to core 0 unchanged.
 - `ppoll` and `epoll_pwait` read TCP readiness under `NET` (`tcp::Table::poll`, the same three answers as `Socket::poll`), listener readiness as "a connection is waiting", UDP readiness under `NET` (a datagram queued, or a refusal from the connected peer, which it clears as core 0's poll does when it names another peer), packet socket readiness from the atomics, and inotify readiness under the registry lock, and report them as core 0 does. A parked wait on any of them is woken by `files::events()`, which counts stirs, network events and notify events. Reads, sends and accepts on these sockets stay on core 0.
@@ -128,6 +130,14 @@ A connected TCP socket's mirror entry is a copy of its stack handle (`net::TcpRe
 - The set is split in two. Core 0's `Epoll` keeps each watch's id, fd number and a `Weak` to its description (`Rc`, core 0 only). The shared `Set` (`Arc` with a ticket lock) keeps the same ids with the wanted events, user data, armed flag, edge state and the watched object's fast entry; the epoll descriptor's mirror entry is this `Set`. `epoll_ctl` changes both, the shared half under the set lock. Core 0 refreshes each watch's fast entry during its own scan, for a socket that became a pair after it was added or whose write end `shutdown` replaced; a pair whose pipes lost their reader or writer is treated as stale and sends the call to core 0, as `ppoll` does.
 - Dropping a description bumps a drop count (`files::drops()`, in `Desc::drop`, for every kind epoll can watch). Core 0 records the count whenever it prunes dead watches; a calling core that sees another count leaves the call to core 0, which prunes, so a closed descriptor is never reported from a stale fast entry.
 - A calling core scans and stores the events with `sttr` while holding the set lock, and commits edge state, one-shot disarming and the move of reported watches to the back only if every store landed. Core 0 reads readiness outside the set lock (it may page in or touch a descriptor with no fast entry), then takes the lock to commit: a level-triggered hit is reported regardless, an edge-triggered or one-shot hit is dropped if a calling core changed that watch's edge state or disarmed it in between, so an edge is never reported twice.
+
+## Socket options
+
+`setsockopt` keeps an option and gives it back, acts on it, or refuses it with ENOPROTOOPT, the same answer `getsockopt` gives. It never says yes to an option it drops, so a program that has another way takes it. `SO_SNDBUF` and `SO_RCVBUF` are the exception: they are wishes everywhere, accepted, and `getsockopt` tells the real size.
+
+- Acted on: the receive and send time limits, `SO_LINGER`, `SO_KEEPALIVE` with its three TCP times, `SO_BROADCAST` (a broadcast without it is EACCES), `IP_PKTINFO` and `IPV6_RECVPKTINFO`.
+- Kept, with nothing to act on here: `SO_PRIORITY`, `SO_OOBINLINE`, `IP_TOS`, `IPV6_TCLASS`.
+- A close with `SO_LINGER` and a time of 0 resets the connection. With a longer time, the `close` waits until the data is out or the time is over; the thread sleeps and holds no core.
 
 ## Waking only the right waiters
 
@@ -243,7 +253,7 @@ Every change core 0 makes that can make another thread ready, and how it reaches
 | `terminate` (exit_group, fatal signals, a tracee leaving) | threads removed, status, the parent's SIGCHLD, orphans' death signals, the vfork parent | rebuild |
 | `exit_thread` | thread removed or gone, `clear_child_tid` wake | rebuild |
 | `recall` (exec, exit) | threads taken off cores without `collect` | rebuild |
-| `remove`, `reap`, `daemons`, `clone_member`, `become_leader` | the member list | rebuild |
+| `remove`, `reap`, `clone_member`, `become_leader` | the member list | rebuild |
 | `collect` | a thread back from a core: a handed `Futex`, `Sleep` or `Retry` park, or a trap to answer | marked |
 | the picked thread's own dispatch: its calls, `prepare`, signal frames, `sigsuspend`, masked waits, futex waits, blocking, its own exec, `become_shell`, `replace_shell` | its own park, mask, stirs and task | checked on the next pick (`last`) |
 | `run_shell` | the shell member | marked after it pauses; shells are checked on every pick |
@@ -255,6 +265,18 @@ Every change core 0 makes that can make another thread ready, and how it reaches
 Clearing pending signals, stopping (`stop`, `trace_stop`, `halt`), a vfork parent starting to wait and `Gone` only make a thread less ready. A thread already in the run queue is checked again when popped. Writes to fields `ready` does not read (`report`, `ppid`, `debug`, usage, timers' own fields, `away`) need no mark.
 
 `CHECK` in `group/queue.rs` is a test switch. With it on, an empty pick gathers once more and then scans every member. Any ready thread the queue missed is counted on the `picks` line of `/proc/bramble/speed` (`pick_missed`, by park) and the first 20 are printed. It is off in normal builds.
+
+## Tracing a process of another group
+
+A debugger started from one shell can attach to a process of another. The tracee's group is the only one that may touch its threads, so the tracer's group asks:
+
+- `Group::ptrace` puts the request, with the bytes it brings along, on a list and parks the caller as a blocking read would. No lock is held and the core is free.
+- The tracee's group takes the requests in its `step`. With none waiting that is one atomic load. It checks the process again by number and start time, checks the permission again, runs the request through the same code as one from its own group, and writes the answer.
+- The caller finds its answer by the number its request was given. An answered request is never run twice.
+- The record of who traces whom is made by the tracee's group, after the check. A refused request leaves nothing behind.
+- Locks: `HANDS`, then `PENDING`.
+
+A tracer can make its tracee do anything, so it must be allowed everything the tracee is (`covers` in `group/trace.rs`): every permission of the tracee's bundle, and the same user and group in all three ids unless it is root. A sealed program can only trace sealed ones.
 
 ## Where core 0's time goes
 

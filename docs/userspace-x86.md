@@ -231,6 +231,21 @@ follow-up):
   works; the four daemons are the remaining gap (launchd starts them, but they
   do not stay up yet; their failures land in launchd's own log, not on serial).
 
+### Where the card's programs are
+
+`make BOARD=wyse usbstick` builds the same everyday programs the Pi's card has (`make card-apps`) and
+`scripts/wyse-card.py` puts each in one of three places:
+
+| programs | place | cost |
+|---|---|---|
+| the small desktop apps and the SSH server (`dropbear.app`, which `sshd` starts) | `apps/` of bramble-firmware.cpio, so /Applications | 9.0 MB the loader reads at every start, about 70 ms in the emulator at the rate measured above |
+| the command-line tools: awk, bc, less, man, vim, nano, lua, sqlite3, jq, make, xz, the toybox commands | /usr/bin of the wyse-usr package, read in place from the disk | none until one runs; the file keeps the app format, so a tool has the permissions it was packed with |
+| Player and Preview, 27 MB | packages of bramble-packages.cpio | copied to the disk once, at the first start |
+
+`scripts/wyse-card-test.py STICK` starts the stick and runs one command of each family;
+`scripts/wyse-apps-test.py` opens the desktop apps (its stick needs `console` in cmdline.txt).
+`scripts/x86-catalog.py` leaves these programs out of the package catalogue, as the Pi's list does.
+
 ### make test-wyse-launchd (new)
 
 New rule plus scripts/wyse-launchd-test.py (no other rule touched): rebuilds

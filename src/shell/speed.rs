@@ -28,11 +28,21 @@ struct Thread {
     slices: u64,
     wait: u64,
     lag: u64,
+    /// The same buckets as the global `wait_hist`, for this thread alone: a
+    /// sum and a count give a mean, and only a histogram says how many of
+    /// the waits were the long ones. `wmax` is the worst single wait.
+    whist: [u64; BUCKETS.len()],
+    wmax: u64,
+    lhist: [u64; BUCKETS.len()],
+    lmax: u64,
     blocked: u64,
     retried: u64,
     wasted: u64,
     faults: u64,
     fault_ticks: u64,
+    last: u64,
+    last_args: [u64; 3],
+    last_blocked: bool,
 }
 
 struct Stats {
@@ -128,15 +138,20 @@ fn slot(number: u64) -> Option<usize> {
 
 pub(super) fn slice(tid: u32, tgid: u32, window: bool, busy: u64, wait: u64, lag: u64) {
     with(|s| {
-        s.waits[bucket(wait)] += 1;
+        let (wb, lb) = (bucket(wait), bucket(lag));
+        s.waits[wb] += 1;
         s.wait_ticks += wait;
-        s.lags[bucket(lag)] += 1;
+        s.lags[lb] += 1;
         s.lag_ticks += lag;
         if let Some(t) = thread(s, tid, tgid, window) {
             t.away += busy;
             t.slices += 1;
             t.wait += wait;
             t.lag += lag;
+            t.whist[wb] += 1;
+            t.wmax = t.wmax.max(wait);
+            t.lhist[lb] += 1;
+            t.lmax = t.lmax.max(lag);
         }
     });
 }
@@ -149,7 +164,7 @@ pub(super) fn local(tid: u32, tgid: u32, window: bool, ran: u64) {
     });
 }
 
-pub(super) fn call(tid: u32, tgid: u32, window: bool, number: u64, ticks: u64, retry: bool, blocked: bool) {
+pub(super) fn call(tid: u32, tgid: u32, window: bool, number: u64, args: [u64; 3], ticks: u64, retry: bool, blocked: bool) {
     with(|s| {
         if let Some(i) = slot(number) {
             s.calls[i].n += 1;
@@ -160,6 +175,12 @@ pub(super) fn call(tid: u32, tgid: u32, window: bool, number: u64, ticks: u64, r
         }
         if let Some(t) = thread(s, tid, tgid, window) {
             t.calls += 1;
+            // The thread's latest system call and whether it is still waiting in
+            // it: what `last` on a /proc/bramble/speed thread line shows when a
+            // program hangs. Cost: four stores while speed is being watched.
+            t.last = number;
+            t.last_args = args;
+            t.last_blocked = blocked;
             t.call_ticks += ticks;
             t.blocked += u64::from(blocked);
             t.retried += u64::from(retry);
@@ -257,6 +278,33 @@ pub fn proc_text() -> String {
     }
     let [loops, services, steps] = crate::smp::passes();
     let _ = writeln!(out, " loops {loops} service_steps {services} group_steps {steps}");
+    // The rule is on the pass, not on the second: the worst pass, what ran in the
+    // passes over the budget (`over10`), and the worst stretch of each lap (`laps`).
+    let (worst, hist, work, over, lap_worst) = crate::smp::pass_report();
+    let _ = write!(
+        out,
+        "core0_worst pass_us {} budget_us {} passes <10us {} <100us {} <1ms {} <10ms {} >=10ms {} work_us {}; over10",
+        us(worst),
+        crate::smp::PASS_BUDGET_US,
+        hist[0],
+        hist[1],
+        hist[2],
+        hist[3],
+        hist[4],
+        us(work)
+    );
+    for (name, t) in crate::smp::LAP_NAMES.iter().zip(over.iter()) {
+        if *t > 0 {
+            let _ = write!(out, " {name} {}", us(*t));
+        }
+    }
+    let _ = write!(out, "; laps");
+    for (name, t) in crate::smp::LAP_NAMES.iter().zip(lap_worst.iter()) {
+        if *t > 0 {
+            let _ = write!(out, " {name} {}", us(*t));
+        }
+    }
+    let _ = writeln!(out);
     let sw = crate::swap::core0_cost();
     let _ = writeln!(
         out,
@@ -387,6 +435,8 @@ pub fn proc_text() -> String {
     let n = crate::net::lap_counts();
     let w = super::unavail::wifi_wakes();
     let _ = writeln!(out, "net_lap turns {} quiet {} full {} touched {} due {} device {} locked {} frames {} full_us {} wifi_woken {} wifi_checks {} wifi_polled {}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], w[0], w[1], w[2]);
+    #[cfg(feature = "wyse")]
+    crate::net::rtl8111::pci::report(&mut out);
     let _ = write!(out, "{}", super::unavail::speed_line());
     let _ = writeln!(out, "reclaims {} waited_out {}", crate::smp::reclaims(), super::group::waited_out());
     // What a removal is waiting on before it can hand its pages back. `lost` is the one
@@ -500,7 +550,7 @@ pub fn proc_text() -> String {
     for (tid, t) in threads.iter() {
         let _ = writeln!(
             out,
-            "thread {} {} {} {} calls {} call_us {} away_us {} local_us {} slices {} wait_us {} lag_us {} blocked {} retried {} wasted {} faults {} fault_us {}",
+            "thread {} {} {} {} calls {} call_us {} away_us {} local_us {} slices {} wait_us {} lag_us {} blocked {} retried {} wasted {} faults {} fault_us {} whist {} {} {} {} {} wmax_us {} lhist {} {} {} {} {} lmax_us {} last {} {} {:#x} {:#x} {:#x}",
             tid,
             t.tgid,
             if t.window { "w" } else { "p" },
@@ -516,7 +566,24 @@ pub fn proc_text() -> String {
             t.retried,
             t.wasted,
             t.faults,
-            us(t.fault_ticks)
+            us(t.fault_ticks),
+            t.whist[0],
+            t.whist[1],
+            t.whist[2],
+            t.whist[3],
+            t.whist[4],
+            us(t.wmax),
+            t.lhist[0],
+            t.lhist[1],
+            t.lhist[2],
+            t.lhist[3],
+            t.lhist[4],
+            us(t.lmax),
+            t.last,
+            if t.last_blocked { "waiting" } else { "done" },
+            t.last_args[0],
+            t.last_args[1],
+            t.last_args[2]
         );
     }
     out

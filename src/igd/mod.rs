@@ -31,6 +31,7 @@ pub mod flip;
 pub mod ggtt;
 pub mod handover;
 pub mod interrupts;
+pub mod plan;
 pub mod probe;
 pub mod regs;
 pub mod ring;
@@ -38,9 +39,11 @@ pub mod ring;
 pub use cursor::Cursor;
 pub use flip::Flip;
 pub use ggtt::Ggtt;
-pub use handover::{Error, Scanout};
+pub use handover::Scanout;
 pub use interrupts::Interrupts;
-pub use regs::{Mmio, Reg};
+pub use plan::{plan, PlanParams, Rec};
+pub use probe::{check_device, gmadr_offset, probe, summary, DeviceCheck, FbGeom, Gmadr};
+pub use regs::Mmio;
 
 /// The adopted display: mode and plane state, plus the live handles.
 pub struct Display<'a> {

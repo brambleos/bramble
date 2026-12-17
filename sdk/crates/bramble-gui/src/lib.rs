@@ -12,6 +12,7 @@ pub mod image;
 pub mod keys;
 pub mod screen;
 pub mod sound;
+pub mod sudo;
 pub mod sys;
 pub mod term;
 mod tone;

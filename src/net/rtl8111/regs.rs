@@ -18,14 +18,11 @@
 //! fixed per register: C+CR is word-only, RDSAR/TNPDS are 64-bit, the rest are byte/word/
 //! dword as marked. Every constant below cites the table that defines it.
 
-/// MAR0..MAR5: multicast filter hash bits. MAR0 is at 0x000F and the registers
-/// count down to MAR7 at 0x0008; only dword access is permitted (8168B Table 1).
-pub const MAC0: u16 = 0x000F;
-pub const MAC1: u16 = 0x000E;
-pub const MAC2: u16 = 0x000D;
-pub const MAC3: u16 = 0x000C;
-pub const MAC4: u16 = 0x000B;
-pub const MAC5: u16 = 0x000A;
+/// MAR0..MAR7: the 64 hash bits of the multicast filter, two dwords (8168B
+/// Table 1). RCR's AM bit accepts a multicast frame only when its hash bit is
+/// set here, and a reset clears them all.
+pub const MAR0: u16 = 0x0008;
+pub const MAR4: u16 = 0x000C;
 
 /// Transmit Normal Priority Descriptor ring start address, 64-bit, 256-byte aligned
 /// (8168B Table 13; 8169 1.21 map). Low dword first.
@@ -42,9 +39,18 @@ pub const CMD_RST: u8 = 0x10;
 /// Both engines running, the value written last in init.
 pub const CMD_RUN: u8 = CMD_TE | CMD_RE;
 
-/// Transmit poll doorbell, write-only dword; bit 0 is FSWINT (8168B Table 13;
-/// 8169 1.21 section 6.6 "TPPoll"). A write of 0 is the plain poll.
+/// Transmit priority polling, one byte (8168B Table 13; 8169 1.21 section 6.6
+/// "TPPoll"; OpenBSD RL_GTXSTART). Only a bit set to 1 does anything: a write of
+/// 0 is no request at all and the chip sends nothing.
 pub const TP_POLL: u16 = 0x0038;
+/// NPQ, bit 6: frames wait in the normal priority ring (OpenBSD RL_TXSTART_START).
+/// Bit 7 is the same for the high priority ring, which this driver does not use.
+pub const TP_POLL_NPQ: u8 = 0x40;
+
+/// Miscellaneous, dword (OpenBSD RL_MISC): bit 19 holds the receiver shut on the
+/// 8168G and later until a driver clears it.
+pub const MISC: u16 = 0x00F0;
+pub const MISC_RXDV_GATE: u32 = 1 << 19;
 
 /// Interrupt mask register, word (8168B Table 13; bit meanings in Table 5).
 pub const IMR: u16 = 0x003C;

@@ -59,12 +59,18 @@ pub fn ppoll_stirs(table: &Table, task: &Task, fds: u64, count: u64, stirs: Opti
     stirs
 }
 
-pub fn blocked(table: &Table, call: Option<Call>, fd: u64) -> Option<Stirs> {
+/// What a process's `wait` waits on: odd, so it is no object's address.
+pub fn wait_key(tgid: u32) -> usize {
+    (tgid as usize) << 1 | 1
+}
+
+pub fn blocked(table: &Table, call: Option<Call>, fd: u64, tgid: u32) -> Option<Stirs> {
     let mut stirs = Some(Stirs::start());
     match call? {
         Call::Read | Call::Readv | Call::Recvmsg | Call::Recvfrom | Call::Write | Call::Writev | Call::Sendmsg | Call::Sendto => add(&mut stirs, &table.desc(fd)?.borrow()),
         Call::EpollPwait | Call::EpollPwait2 => return super::event::wait_stirs(table, fd, stirs),
-        Call::Wait4 | Call::Waitid | Call::RtSigsuspend => {}
+        Call::Wait4 | Call::Waitid => Stirs::add_key(&mut stirs, wait_key(tgid)),
+        Call::RtSigsuspend => {}
         _ => return None,
     }
     stirs

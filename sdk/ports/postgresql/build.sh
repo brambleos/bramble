@@ -31,7 +31,7 @@ if [ ! -x "$zic" ]; then
     (
         cd "$work/pg-host-src/postgresql-$version"
         env -u CC -u CFLAGS -u CPPFLAGS -u LDFLAGS ./configure --without-icu --without-readline --without-zlib --without-openssl
-        make -C src/timezone zic
+        env -u MAKELEVEL -u MAKEFLAGS -u MFLAGS make -C src/timezone zic
     ) >"$work/pg-host.log" 2>&1 || { tail -40 "$work/pg-host.log"; exit 1; }
     cp "$work/pg-host-src/postgresql-$version/src/timezone/zic" "$zic"
     rm -rf "$work/pg-host-src"

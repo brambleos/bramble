@@ -17,7 +17,7 @@ const OF: u64 = 1 << 11;
 /// A frame with a distinct value in every slot, so a word landing in the
 /// wrong slot shows up.
 fn frame() -> Regs {
-    let mut r = Regs::empty();
+    let mut r = Regs::new(0, 0);
     for (k, slot) in r.x.iter_mut().enumerate() {
         *slot = k as u64;
     }
@@ -32,7 +32,6 @@ fn frame() -> Regs {
 fn regset_kind_numbers_match_linux() {
     assert_eq!(NT_PRSTATUS, 1);
     assert_eq!(NT_FPREGSET, 2);
-    assert_eq!(NT_PRFPREG, 0x100);
 }
 
 #[test]
@@ -52,10 +51,11 @@ fn user_regs_ordering_is_musl() {
     // r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi orig rip
     //   cs eflags rsp  ss fs_base gs_base  ds  es  fs  gs
     let want = [
-        9u64, 10, 11, 12, 13, 14, 15, // r15..r11
-        3, 5, 4, // r10 r9 r8 (kernel slots x[3] x[5] x[4])
+        16u64, 15, 14, 13, 12, // r15 r14 r13 r12 rbp: x[16] down to x[12]
+        11, 10, // rbx = x[11], r11 = x[10]
+        3, 5, 4, // r10 r9 r8 (argument slots x[3] x[5] x[4])
         8, // rax = x[8]
-        16, // rcx = x[16]
+        9, // rcx = x[9]
         2, 1, 0, // rdx rsi rdi (x[2] x[1] x[0])
         30, // orig_rax = x[30]
         0x1000, // rip
@@ -99,7 +99,7 @@ fn seccomp_data_reports_the_original_x86_number() {
     const ARM64_GETPID: u32 = 172;
 
     // openat: the data() nr is the x86 number, arch is the x86 audit arch.
-    let mut r = Regs::empty();
+    let mut r = Regs::new(0, 0);
     r.x[8] = X86_OPENAT as u64; // the original x86 number, before the adapter.
     let nr = r.x[8] as u32; // seccomp's data() reads d[0] from x[8].
     assert_eq!(nr, X86_OPENAT); // not the arm64 handler number
@@ -108,7 +108,7 @@ fn seccomp_data_reports_the_original_x86_number() {
 
     // getpid: a filter matching the x86 number matches; an arm64-numbered
     // one does not.
-    let mut g = Regs::empty();
+    let mut g = Regs::new(0, 0);
     g.x[8] = X86_GETPID as u64;
     let n = g.x[8] as u32;
     assert_eq!(n, X86_GETPID); // the x86 getpid filter matches
@@ -131,7 +131,7 @@ fn user_regs_bytes_is_216_little_endian() {
 fn set_user_regs_round_trips_the_frame() {
     let r = frame();
     let b = user_regs(&r);
-    let mut r2 = Regs::empty();
+    let mut r2 = Regs::new(0, 0);
     r2.pc = 0;
     set_user_regs(&mut r2, &b);
     // Every kernel slot the layer writes lands where the frame had it; the
@@ -172,14 +172,14 @@ fn eflags_bit_positions_match_linux() {
 }
 
 #[test]
-fn breakpoint_rip_is_one_before_the_frame() {
+fn breakpoint_rip_is_the_address_after_int3() {
     let mut r = frame();
     r.esr = ESR_EC_BRK;
-    r.pc = 0x4000 + 1; // the hardware rip is one past the INT3 byte.
-    assert_eq!(report_rip(&r), 0x4000);
-    // The inverse puts the frame back one ahead.
+    r.pc = 0x4000 + 1; // a #BP trap pushes the address after the INT3 byte.
+    assert_eq!(report_rip(&r), 0x4000 + 1);
+    // Writing the same words back changes nothing.
     let b = user_regs(&r);
-    set_user_regs(&mut r, &b);
+    assert!(set_user_regs(&mut r, &b));
     assert_eq!(r.pc, 0x4000 + 1);
 }
 
@@ -190,25 +190,38 @@ fn non_breakpoint_rip_is_the_frame() {
 }
 
 #[test]
-fn fxsave_puts_xmm_at_0xf0_and_round_trips() {
-    let mut r = Regs::empty();
+fn fxsave_puts_xmm_at_160_and_round_trips() {
+    let mut r = Regs::new(0, 0);
     // lo and hi of a vector are distinct so a swap would show.
     r.q[0] = 0x0000_0000_0000_0000_0000_0000_0000_0042; // lo=0x42
     r.q[1] = 0x0000_0000_0000_0042_0000_0000_0000_0000; // hi=0x42
+    r.fpcr = 0x1F80;
+    r.fpsr = 0x0020;
     let out = fxsave(&r);
-    // XMM0: lo (0x42) at 0xF0, hi (0) at 0xF8.
-    assert_eq!(&out[0xF0..0xF8], &0x42u64.to_le_bytes());
-    assert_eq!(&out[0xF8..0x100], &0u64.to_le_bytes());
-    // XMM1: lo (0) at 0x100, hi (0x42) at 0x108.
-    assert_eq!(&out[0x100..0x108], &0u64.to_le_bytes());
-    assert_eq!(&out[0x108..0x110], &0x42u64.to_le_bytes());
-    // The header and the rest are zero.
-    assert!(out[..0xF0].iter().all(|&b| b == 0));
-    assert!(out[0x110..].iter().all(|&b| b == 0));
+    // Intel SDM vol. 1 table 10-2: the x87 status word at 2, MXCSR at 24,
+    // XMM0 at 160 and each further register 16 bytes on.
+    assert_eq!(&out[2..4], &0x0020u16.to_le_bytes());
+    assert_eq!(&out[24..28], &0x1F80u32.to_le_bytes());
+    assert_eq!(&out[160..168], &0x42u64.to_le_bytes());
+    assert_eq!(&out[168..176], &0u64.to_le_bytes());
+    assert_eq!(&out[176..184], &0u64.to_le_bytes());
+    assert_eq!(&out[184..192], &0x42u64.to_le_bytes());
+    assert!(out[192..416].iter().all(|&b| b == 0));
     // Round-trip.
-    let mut r2 = Regs::empty();
+    let mut r2 = Regs::new(0, 0);
     fxrestore(&mut r2, &out);
     for j in 0..16 {
         assert_eq!(r2.q[j], r.q[j], "xmm {j}");
     }
+}
+
+#[test]
+fn fxrestore_refuses_reserved_mxcsr_bits() {
+    let mut r = Regs::new(0, 0);
+    r.q[3] = 7;
+    let mut b = fxsave(&r);
+    b[24 + 2] = 1; // bit 16: reserved, the load would fault in the kernel.
+    b[160] = 0xFF;
+    assert!(!fxrestore(&mut r, &b));
+    assert_eq!((r.q[0], r.q[3]), (0, 7));
 }

@@ -318,6 +318,7 @@ pub unsafe extern "C" fn x86_trap(frame: *mut idt::TrapFrame) -> u64 {
 fn stop() -> ! {
     static SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !SHOWN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        crate::splash::stopped(format_args!("a fault in the kernel"));
         crate::console::restore_screen();
         crate::console::flush();
     }

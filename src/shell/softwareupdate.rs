@@ -68,8 +68,14 @@ fn list(ctx: &mut Ctx, out: &mut Out) -> i32 {
     match update::board() {
         None => say(ctx, out, &format!("Bramble {} starts from QEMU here, not from a card, so there is no system update to look for.\n", run.version)),
         Some(board) => {
-            let slot = update::config().and_then(|c| plan::committed(&c, board));
-            let from = slot.as_ref().map_or_else(|e| e.clone(), |s| update::slot_word(*s).to_string());
+            #[cfg(feature = "wyse")]
+            let from = match update::record() {
+                Ok(Some(r)) => update::slot_word(r.good).to_string(),
+                Ok(None) => update::slot_word(plan::Slot::Factory).to_string(),
+                Err(e) => e,
+            };
+            #[cfg(not(feature = "wyse"))]
+            let from = update::config().and_then(|c| plan::committed(&c, board)).map_or_else(|e| e, |s| update::slot_word(s).to_string());
             say(ctx, out, &format!("Bramble {} on {board}, started from {from}.\n", run.version));
             let state = update::state().filter(|s| s.board == board);
             if let Some(s) = state.as_ref().filter(|s| s.phase == Phase::Ready) {
@@ -104,7 +110,7 @@ fn download(ctx: &mut Ctx, out: &mut Out, url: &str, f: &plan::File, name: &str)
     let mut d = Download::begin(name)?;
     let mut shown = 0u64;
     let r = net::fetch_into(ctx, &format!("{}{}", base(url), f.path), f.size, &mut |ctx, data| {
-        d.push(data)?;
+        d.push(data, &mut || ctx.poll())?;
         if d.size - shown >= STEP {
             shown = d.size;
             let _ = ctx.emit(out, b".");
@@ -119,19 +125,29 @@ fn download(ctx: &mut Ctx, out: &mut Out, url: &str, f: &plan::File, name: &str)
             return Err(e);
         }
     }
-    let staged = d.finish(f);
+    let staged = d.finish(f, &mut || ctx.poll());
     say(ctx, out, if staged.is_ok() { " verified.\n" } else { "\n" });
     staged
 }
 
 fn install(ctx: &mut Ctx, out: &mut Out) -> Result<bool, String> {
-    let board = update::board().ok_or("Bramble starts from QEMU here, not from a card, so there is no system update to install")?;
+    let board = update::board().ok_or(if cfg!(feature = "wyse") {
+        "Bramble starts from QEMU here, not from a disk, so there is no system update to install"
+    } else {
+        "Bramble starts from QEMU here, not from a card, so there is no system update to install"
+    })?;
+    update::can_try()?;
     let _lock = update::lock()?;
-    let config = update::config()?;
-    let before = update::state().filter(|s| s.board == board);
+    let before = update::saved_state()?.filter(|s| s.board == board);
     let run = update::running();
     let release = fetch_release(ctx, out, board)?;
-    let slot = match plan::plan_install(&config, before.as_ref(), &release, &run, board) {
+    #[cfg(not(feature = "wyse"))]
+    let config = update::config()?;
+    #[cfg(feature = "wyse")]
+    let planned = plan::plan_install_record(update::record()?.as_ref(), before.as_ref(), &release, &run, board);
+    #[cfg(not(feature = "wyse"))]
+    let planned = plan::plan_install(&config, before.as_ref(), &release, &run, board);
+    let slot = match planned {
         Ok(s) => s,
         Err(e) if e.ends_with("is up to date") => {
             say(ctx, out, &format!("{e}.\n"));
@@ -139,22 +155,29 @@ fn install(ctx: &mut Ctx, out: &mut Out) -> Result<bool, String> {
         }
         Err(e) => return Err(e),
     };
-    let tryboot = plan::retarget(&config, board, slot)?;
     let free = update::free()?;
     if free < release.total() + SPARE {
-        return Err(format!("the card has {} free but the update needs {}", human(free), human(release.total() + SPARE)));
+        return Err(format!("the {} has {} free but the update needs {}", if cfg!(feature = "wyse") { "disk" } else { "card" }, human(free), human(release.total() + SPARE)));
     }
     say(ctx, out, &format!("Installing Bramble {} for {board} into {} ({}).\n", release.version, update::slot_word(slot), human(release.total())));
+    #[cfg(not(feature = "wyse"))]
     if before.as_ref().is_some_and(|s| s.phase == Phase::Ready) {
         update::remove(plan::TRYBOOT)?;
     }
     let (url, _) = super::pkg::repo();
     let mut files = Vec::new();
     for f in &release.files {
+        #[cfg(feature = "wyse")]
+        let name = slot.wyse_name(f.role);
+        #[cfg(not(feature = "wyse"))]
         let name = slot.name(f.role, board);
         files.push(download(ctx, out, &url, f, &name)?);
     }
-    update::write(plan::TRYBOOT, tryboot.as_bytes())?;
+    #[cfg(not(feature = "wyse"))]
+    {
+        let tryboot = plan::retarget(&config, board, slot)?;
+        update::write(plan::TRYBOOT, tryboot.as_bytes())?;
+    }
     let state = State {
         board: board.to_string(),
         phase: Phase::Ready,
@@ -167,20 +190,31 @@ fn install(ctx: &mut Ctx, out: &mut Out) -> Result<bool, String> {
         note: String::new(),
     };
     update::save_state(&state)?;
-    say(ctx, out, &format!("Bramble {} is ready. Restart into it with softwareupdate --restart; if it does not start, the card goes back to Bramble {} by itself.\n", release.version, run.version));
+    say(ctx, out, &format!("Bramble {} is ready. Restart into it with softwareupdate --restart; if it does not start, the {} goes back to Bramble {} by itself.\n", release.version, if cfg!(feature = "wyse") { "disk" } else { "card" }, run.version));
     Ok(true)
 }
 
 fn restart(ctx: &mut Ctx, out: &mut Out) -> Result<(), String> {
     let board = update::board().ok_or("Bramble starts from QEMU here, not from a card")?;
+    update::can_try()?;
     let _lock = update::lock()?;
-    let s = update::state().filter(|s| s.board == board && s.phase == Phase::Ready).ok_or("no update is waiting; run softwareupdate -i first")?;
-    say(ctx, out, &format!("Checking Bramble {} on the card...", s.version));
-    if let Err(e) = update::staged_ok(&s, board) {
+    let s = update::saved_state()?.filter(|s| s.board == board && s.phase == Phase::Ready).ok_or("no update is waiting; run softwareupdate -i first")?;
+    say(ctx, out, &format!("Checking Bramble {} on the {}...", s.version, if cfg!(feature = "wyse") { "disk" } else { "card" }));
+    if let Err(e) = update::staged_ok(&s, board, &mut || ctx.poll()) {
         say(ctx, out, "\n");
         return Err(e);
     }
     say(ctx, out, " ok.\n");
+    #[cfg(feature = "wyse")]
+    // Arm the slot record now: from this write to the restart the record is
+    // the one-shot, and the loader checks the trial against it before it
+    // starts the trial. Written before the state; a power cut in between still
+    // tries the update once, and `on_boot_slot` knows that start for a trial.
+    {
+        let k = s.files.iter().find(|f| f.name.ends_with(plan::WYSE_KERNEL)).ok_or("the update has no record of its kernel")?;
+        let c = s.files.iter().find(|f| f.name.ends_with(plan::WYSE_CPIO)).ok_or("the update has no record of its firmware")?;
+        update::write(plan::RECORD, update::record()?.unwrap_or(plan::Record::fresh()).arm(s.slot, k, c).text().as_bytes())?;
+    }
     let trying = State { phase: Phase::Trying, ..s.clone() };
     update::save_state(&trying)?;
     if let Err(e) = update::tryboot() {

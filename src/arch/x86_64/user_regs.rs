@@ -18,11 +18,9 @@ use alloc::vec::Vec;
 use super::exception::Regs;
 
 /// The regset kinds. musl's elf.h numbers the floating-point set
-/// NT_FPREGSET 2 on every architecture; coredumps also call it NT_PRFPREG
-/// (0x100). The kernel answers both names with the same FXSAVE image.
+/// NT_FPREGSET 2 on every architecture, and NT_PRFPREG is the same number.
 pub const NT_PRSTATUS: u32 = 1;
 pub const NT_FPREGSET: u32 = 2;
-pub const NT_PRFPREG: u32 = 0x100;
 pub const NGREG: usize = 27;
 pub const REGS_SIZE: usize = NGREG * 8;
 /// The x86 `struct elf_prstatus`: the 112-byte header (siginfo words, the

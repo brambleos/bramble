@@ -75,6 +75,12 @@ pub struct Node {
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// The access time, kept apart from the modification time for stat(2) and
+    /// utimensat(2). Reads do not move it: a read that stamped every file would
+    /// put a write on the read path, which the relatime rule exists to avoid
+    /// and which Bramble would not pay for on a RAM file system anyway, so the
+    /// access time only moves when utimensat(2) or a create says so.
+    pub atime: u64,
     pub mtime: u64,
     pub links: u32,
     pub opens: u32,
@@ -125,7 +131,7 @@ pub fn put_etc(name: &str, text: &str) -> bool {
 
 impl Fs {
     pub fn new() -> Self {
-        let root = Node { name: String::new(), parent: ROOT, kind: Kind::Dir(Vec::new()), mode: 0o755, uid: 0, gid: 0, mtime: clock::now(), links: 1, opens: 0, orphan: false };
+        let root = Node { name: String::new(), parent: ROOT, kind: Kind::Dir(Vec::new()), mode: 0o755, uid: 0, gid: 0, atime: clock::now(), mtime: clock::now(), links: 1, opens: 0, orphan: false };
         Self { nodes: alloc::vec![Some(root)], free: Vec::new(), bytes: 0, count: 1 }
     }
 
@@ -238,7 +244,7 @@ impl Fs {
         if self.lookup(parent, name).is_ok() {
             return Err(Error::Exists);
         }
-        let node = Node { name: name.to_string(), parent, kind, mode, uid, gid, mtime: clock::now(), links: 1, opens: 0, orphan: false };
+        let node = Node { name: name.to_string(), parent, kind, mode, uid, gid, atime: clock::now(), mtime: clock::now(), links: 1, opens: 0, orphan: false };
         let id = self.insert(node)?;
         names::forget_dir(id);
         names::forget_name(parent, name);
@@ -467,13 +473,18 @@ impl Fs {
         }
     }
 
-    /// Set the modification time to a moment someone else chose, which is what an archive extractor
-    /// restoring timestamps needs. `touch` is the same thing with the clock read for you.
-    pub fn set_mtime(&mut self, id: usize, when: u64) {
+    /// Set the access and modification times; `None` leaves a time alone, which
+    /// is what utimensat(2) does with UTIME_OMIT.
+    pub fn set_times(&mut self, id: usize, atime: Option<u64>, mtime: Option<u64>) {
         let id = self.real(id);
         names::forget_attrs(id);
         if let Some(n) = self.node_mut(id) {
-            n.mtime = when;
+            if let Some(when) = atime {
+                n.atime = when;
+            }
+            if let Some(when) = mtime {
+                n.mtime = when;
+            }
         }
     }
 
@@ -632,6 +643,7 @@ impl Fs {
             n.mode = old.mode;
             n.uid = old.uid;
             n.gid = old.gid;
+            n.atime = old.atime;
             n.mtime = old.mtime;
             n.links = old.links - 1;
         }

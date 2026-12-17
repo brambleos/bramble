@@ -1,1 +1,15 @@
 firefox-esr
+# Sound: Debian's Firefox talks ALSA, and the only sound device here is the
+# kernel's OSS mixer, so ship ALSA's OSS plug-in and point it at /dev/dsp with
+# sdk/debian/asound.conf. The package also pulls the libraries of its other
+# plug-ins, which the OSS one does not link to; leaving them out keeps about
+# 30 MB of ffmpeg, PulseAudio, JACK, libsamplerate and libspeexdsp out of the
+# tree and out of the program's folder.
+libasound2-plugins
+!libavcodec61
+!libavutil59
+!libswresample5
+!libpulse0
+!libjack-jackd2-0
+!libsamplerate0
+!libspeexdsp1

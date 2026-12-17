@@ -34,6 +34,7 @@ mod extra;
 mod lsblk;
 mod more;
 mod mqueue;
+mod msgq;
 mod net;
 mod netfs;
 mod parse;
@@ -41,7 +42,6 @@ mod pattern;
 mod pfctl;
 mod pkg;
 mod pkgetc;
-#[cfg(not(feature = "wyse"))]
 mod softwareupdate;
 pub mod procfs;
 pub mod proc;
@@ -78,6 +78,12 @@ pub mod unavail;
 // The x86 boot hands off to the console here instead of halting.
 #[cfg(feature = "wyse")]
 pub(crate) mod wyse;
+// The read-only display-engine probe and the Phase-1 dry run; Wyse only.
+#[cfg(feature = "wyse")]
+mod igd;
+// The read-only window on the firmware's ACPI tables; Wyse only.
+#[cfg(feature = "wyse")]
+mod acpi;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};

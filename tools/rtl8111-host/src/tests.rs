@@ -125,7 +125,53 @@ impl Dma for FakeDma {
         self.mem[virt..virt + in_.len()].copy_from_slice(in_);
     }
 
+    fn write32(&mut self, virt: usize, v: u32) {
+        assert_eq!(virt % 4, 0, "a dword the chip reads is aligned");
+        self.write(virt, &v.to_le_bytes());
+    }
+
     fn fence(&mut self) {}
+}
+
+/// The card's transmitter as the datasheet has it, and nothing kinder: it looks
+/// at its ring only when TPPoll is written with NPQ set, sends the descriptors it
+/// owns one after the other from its own pointer, goes back to the first one after
+/// a descriptor with EOR, and stops at the first one it does not own.
+struct Chip {
+    at: usize,
+    polls: usize,
+    pub wire: Vec<Vec<u8>>,
+}
+
+impl Chip {
+    fn new() -> Self {
+        Self { at: 0, polls: 0, wire: Vec::new() }
+    }
+
+    /// Serves the doorbells rung since the last call, at most `limit` frames.
+    fn run(&mut self, f: &FakeRegs, d: &mut FakeDma, ring: usize, limit: usize) {
+        let rung: Vec<u32> = f.writes.iter().filter(|w| w.0 == regs::TP_POLL && w.1 == 1).map(|w| w.2).collect();
+        let heard = rung[self.polls..].iter().any(|v| v & 0x40 != 0);
+        self.polls = rung.len();
+        if heard {
+            self.send(d, ring, limit);
+        }
+    }
+
+    fn send(&mut self, d: &mut FakeDma, ring: usize, limit: usize) {
+        for _ in 0..limit {
+            let at = ring + self.at * 16;
+            let w = get_desc(d, at);
+            if w[0] & desc::OWN == 0 {
+                return;
+            }
+            assert_eq!(w[0] & (desc::FS | desc::LS), desc::FS | desc::LS, "one buffer holds the frame");
+            let (from, len) = (w[2] as usize, (w[0] & 0xFFFF) as usize);
+            self.wire.push(d.mem[from..from + len].to_vec());
+            put_desc(d, at, [w[0] & !desc::OWN, w[1], w[2], w[3]]);
+            self.at = if w[0] & desc::EOR != 0 { 0 } else { self.at + 1 };
+        }
+    }
 }
 
 /// Write a 16-byte descriptor into the fake DMA at `virt`.
@@ -425,18 +471,10 @@ fn tx_batch_costs_one_doorbell() {
         assert!(nic.transmit(&mut d, &frame), "ring has room");
     }
     assert_eq!(f.writes_to(regs::TP_POLL), 0, "no doorbell before flush");
-    assert_eq!(
-        eor_slots(&d, &mut nic.tx),
-        vec![],
-        "a posted frame carries no EOR until its batch is closed - EOR on every descriptor is one transmit and one interrupt per frame"
-    );
-    assert_eq!(nic.flush(&mut d, &mut f), 5, "the flush reports the batch it closed");
+    assert_eq!(nic.flush(&mut f), 5, "the flush reports the batch it closed");
     assert_eq!(f.writes_to(regs::TP_POLL), 1, "one doorbell per batch");
-    assert_eq!(
-        eor_slots(&d, &mut nic.tx),
-        vec![4],
-        "EOR marks the last descriptor of the batch, which is what emits the other four"
-    );
+    assert_eq!(f.writes.last(), Some(&(regs::TP_POLL, 1, 0x40)), "a byte with NPQ set: a zero asks for nothing");
+    assert_eq!(eor_slots(&d, &mut nic.tx), vec![], "EOR is the end of the ring, not of a batch");
 
     // The NIC consumes: clear OWN on the five queued descriptors.
     for i in 0..5 {
@@ -455,44 +493,223 @@ fn eor_slots(d: &FakeDma, tx: &mut TxRing) -> Vec<usize> {
         .collect()
 }
 
-/// The rule this whole driver exists to get right, and the one a boardless
-/// development cycle cannot see: a descriptor in memory is not a transmitted
-/// frame. The chip only looks at its transmit ring when TPPoll is written, so a
-/// driver that posts descriptors and never rings the doorbell accepts every
-/// frame, reclaims every descriptor on the wrap, reports a busy and healthy
-/// transmitter, and puts nothing on the wire. The stack therefore has to say
-/// where a batch ends (`Device::kick`), and the driver has to answer it.
+/// A descriptor in memory is not a transmitted frame: the chip looks at its ring
+/// when TPPoll tells it to. The stack says where a batch ends (`Device::kick`).
 #[test]
 fn a_batch_without_a_doorbell_is_not_a_transmit() {
-    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168E, [0; 6]);
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut chip = Chip::new();
+    let ring = nic.tx.phys as usize;
     let frame = vec![0xAAu8; 60];
     assert!(nic.transmit(&mut d, &frame));
-    assert_eq!(f.writes_to(regs::TP_POLL), 0, "transmit alone must not touch the doorbell");
-    assert_eq!(nic.flush(&mut d, &mut f), 1, "one frame was posted");
-    assert_eq!(f.writes_to(regs::TP_POLL), 1, "and it went out behind one write");
-    assert_eq!(nic.flush(&mut d, &mut f), 0, "an empty batch is not a transmit");
+    chip.run(&f, &mut d, ring, 8);
+    assert!(chip.wire.is_empty(), "nobody told the chip");
+    assert_eq!(nic.flush(&mut f), 1, "one frame was posted");
+    chip.run(&f, &mut d, ring, 8);
+    assert_eq!(chip.wire, vec![frame], "and it went out behind one write");
+    assert_eq!(nic.flush(&mut f), 0, "an empty batch is not a transmit");
     assert_eq!(f.writes_to(regs::TP_POLL), 1, "so it costs no doorbell either");
 }
 
-/// Two batches are two doorbells and two EOR stamps, one per boundary. A batch
-/// closed at the ring's last slot rather than its own is the bug this replaces:
-/// EOR used to be set when the slot index was `count - 1`, which is a wrap and
-/// not an end, so all but one frame in every 1024 waited for the ring to come
-/// around and collect them.
+/// Every frame leaves, once and in order, over eight times round the ring and in
+/// batches of every small size. With EOR on the last frame of each batch the chip
+/// sent the first batch, went back to slot 0 and sent nothing more.
 #[test]
-fn each_batch_closes_at_its_own_end() {
-    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168E, [0; 6]);
-    let frame = vec![0x5Au8; 64];
-    for _ in 0..3 {
-        assert!(nic.transmit(&mut d, &frame));
+fn every_batch_reaches_the_wire() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut chip = Chip::new();
+    let ring = nic.tx.phys as usize;
+    let mut want = Vec::new();
+    let mut n = 0u32;
+    while n < 8 * nic.tx.len() as u32 {
+        for _ in 0..1 + n % 5 {
+            let mut frame = vec![(n % 251) as u8; 60 + (n as usize * 37) % 1455];
+            frame[..4].copy_from_slice(&n.to_le_bytes());
+            assert!(nic.transmit(&mut d, &frame), "frame {n} has room");
+            want.push(frame);
+            n += 1;
+        }
+        nic.flush(&mut f);
+        chip.run(&f, &mut d, ring, 999);
+        nic.poll(&mut f, &mut d, 0);
     }
-    nic.flush(&mut d, &mut f);
-    for _ in 0..2 {
-        assert!(nic.transmit(&mut d, &frame));
+    assert_eq!(chip.wire.len(), want.len(), "as many left as were handed over");
+    assert!(chip.wire == want, "the same frames in the same order");
+    assert_eq!(nic.tx.outstanding(), 0);
+    assert_eq!(eor_slots(&d, &mut nic.tx), vec![nic.tx.len() - 1], "EOR on the last slot of the ring alone");
+}
+
+/// A doorbell rung while the chip is sending may be missed. The frame behind it
+/// goes out with the next turn, which rings again when something came back and
+/// something still waits, and only then.
+#[test]
+fn a_missed_doorbell_is_rung_again() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut chip = Chip::new();
+    let ring = nic.tx.phys as usize;
+    for k in 0..3u8 {
+        assert!(nic.transmit(&mut d, &[k; 64]));
     }
-    nic.flush(&mut d, &mut f);
-    assert_eq!(f.writes_to(regs::TP_POLL), 2, "one doorbell each");
-    assert_eq!(eor_slots(&d, &mut nic.tx), vec![2, 4], "EOR at each boundary, nowhere else");
+    nic.flush(&mut f);
+    chip.run(&f, &mut d, ring, 1);
+    assert_eq!(chip.wire.len(), 1, "one left, two wait");
+    nic.poll(&mut f, &mut d, 0);
+    chip.run(&f, &mut d, ring, 8);
+    assert_eq!(chip.wire.len(), 3, "the turn rang for the others");
+    nic.poll(&mut f, &mut d, 0);
+    let rung = f.writes_to(regs::TP_POLL);
+    nic.poll(&mut f, &mut d, 0);
+    assert_eq!(f.writes_to(regs::TP_POLL), rung, "nothing waits, nothing is rung");
+}
+
+/// A short frame goes out at the least length Ethernet allows, filled with zeros
+/// and not with what the buffer held before.
+#[test]
+fn a_short_frame_is_filled_up() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut chip = Chip::new();
+    let ring = nic.tx.phys as usize;
+    let buf = nic.tx.buf_virt(0);
+    d.mem[buf..buf + 64].fill(0xEE);
+    assert!(nic.transmit(&mut d, &[0x11; 42]));
+    nic.flush(&mut f);
+    chip.run(&f, &mut d, ring, 8);
+    let mut want = vec![0x11u8; 42];
+    want.resize(60, 0);
+    assert_eq!(chip.wire, vec![want]);
+}
+
+/// The card may interrupt again as soon as every frame that came in has been
+/// fetched. Frames that went out do not hold that back: they did, and after each
+/// one the card stayed quiet until something else woke the machine.
+#[test]
+fn a_sent_frame_does_not_leave_the_card_masked() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut chip = Chip::new();
+    let ring = nic.tx.phys as usize;
+    assert!(nic.transmit(&mut d, &[7; 64]));
+    nic.flush(&mut f);
+    chip.run(&f, &mut d, ring, 8);
+    nic.irq(&mut f, regs::INT_TX_OK);
+    assert_eq!(f.get16(regs::IMR), 0);
+    assert!(nic.poll(&mut f, &mut d, 0), "ready, and nothing to fetch");
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR, "listening again in the same turn");
+
+    nic.irq(&mut f, regs::INT_RX_OK);
+    inject(&mut d, &nic, 0, &[9; 64], 0);
+    assert!(!nic.poll(&mut f, &mut d, 0), "a frame waits");
+    assert_eq!(f.get16(regs::IMR), 0, "so the card stays quiet");
+    assert!(nic.receive(&mut d, &mut [0; 1600]).is_some());
+    nic.poll(&mut f, &mut d, 0);
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR);
+}
+
+/// A fault the card reports again and again, with nothing to do each time, kept core 0
+/// awake for good. After a thousand in a row it is not listened to any more; frames are.
+#[test]
+fn a_standing_fault_is_not_listened_to_for_ever() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut now = 0;
+    let mut fault = |nic: &mut Nic, f: &mut FakeRegs, d: &mut FakeDma, n: usize, step: u64| {
+        for _ in 0..n {
+            now += step;
+            nic.irq(f, regs::INT_FIFO_OF);
+            nic.poll(f, d, now);
+        }
+        now
+    };
+    fault(&mut nic, &mut f, &mut d, 999, 10);
+    // One frame, fetched before the driver's turn as the stack does it, and the count starts again.
+    nic.irq(&mut f, regs::INT_RX_OK | regs::INT_FIFO_OF);
+    inject(&mut d, &nic, 0, &[9; 64], 0);
+    assert!(nic.receive(&mut d, &mut [0; 1600]).is_some());
+    nic.poll(&mut f, &mut d, 9_990);
+    fault(&mut nic, &mut f, &mut d, 999, 10);
+    // So it does when they come far apart.
+    fault(&mut nic, &mut f, &mut d, 2_000, 5_000);
+    fault(&mut nic, &mut f, &mut d, 999, 10);
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR, "still listened to");
+    fault(&mut nic, &mut f, &mut d, 1, 10);
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR & !regs::INT_FIFO_OF);
+    assert_eq!(nic.irq.dropped(), regs::INT_FIFO_OF);
+}
+
+/// The same with something that cannot be dropped: the card is heard once a millisecond.
+/// Frames that come in the meantime are found at the next opening, and a quiet card is
+/// listened to as before.
+#[test]
+fn a_card_that_never_stops_is_heard_once_a_millisecond() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let mut taken = 0;
+    for now in (0..1_000_000).step_by(10) {
+        // The interrupt brings the driver's next turn with it.
+        let heard = f.get16(regs::IMR) != 0;
+        if heard {
+            nic.irq(&mut f, regs::INT_LINK);
+            taken += 1;
+        }
+        if heard || nic.irq.opens_at().is_none_or(|t| now >= t) {
+            nic.poll(&mut f, &mut d, now);
+        }
+    }
+    assert!((1_900..2_100).contains(&taken), "a thousand at first, then a thousand a second: {taken}");
+    assert!(nic.irq.held > 900);
+    assert_eq!(nic.irq.dropped(), 0);
+    // It stops: one opening later the card is listened to again, and stays so.
+    nic.poll(&mut f, &mut d, 1_002_000);
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR);
+    assert_eq!(nic.irq.opens_at(), None);
+    nic.irq(&mut f, regs::INT_LINK);
+    nic.poll(&mut f, &mut d, 1_900_000);
+    assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR, "one interrupt after a pause is answered at once");
+}
+
+/// Traffic as fast as it comes is not a storm.
+#[test]
+fn a_busy_line_is_not_held_back() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    let ring = nic.rx.len();
+    for n in 0..5_000u64 {
+        nic.irq(&mut f, regs::INT_RX_OK);
+        inject(&mut d, &nic, n as usize % ring, &[9; 64], 0);
+        assert!(nic.receive(&mut d, &mut [0; 1600]).is_some());
+        nic.poll(&mut f, &mut d, n * 5);
+        assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR);
+    }
+    assert_eq!(nic.irq.held, 0);
+}
+
+/// A link that comes up is taken as it is. Asking for a new negotiation there took
+/// it down again, and with it every address and connection.
+#[test]
+fn a_link_that_comes_up_is_left_alone() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168H, [0; 6]);
+    f.raw(regs::PHY_STATUS, &[0]);
+    nic.poll(&mut f, &mut d, 0);
+    assert!(!nic.link_up && nic.speed().is_none());
+    let before = f.writes_to(regs::PHYAR);
+    f.raw(regs::PHY_STATUS, &[regs::PHY_STATUS_LINK | regs::PHY_STATUS_100]);
+    assert!(nic.poll(&mut f, &mut d, 0), "still ready");
+    assert!(nic.link_up);
+    assert_eq!((nic.link.mbps, nic.link.full), (100, false));
+    assert_eq!(f.writes_to(regs::PHYAR), before, "the PHY was not touched");
+}
+
+/// The gate in front of the receiver is opened where there is one, the other bits
+/// of its register stay, and the multicast filter lets everything through.
+#[test]
+fn the_receiver_is_open() {
+    for (xid, gated) in [(regs::XID_8168H, true), (regs::XID_8168G, true), (regs::XID_8168E, false)] {
+        let mut f = FakeRegs::new(xid);
+        f.raw(regs::MISC, &0x0018_0001u32.to_le_bytes());
+        let mut d = FakeDma::new(1 << 20);
+        let mut nic = Nic::new(&f, &mut d, [0; 6], "rtl8111").unwrap();
+        nic.init(&mut f, &mut d, 0);
+        f.raw(regs::CMD, &[0]);
+        nic.init(&mut f, &mut d, 1);
+        assert_eq!(f.get32(regs::MISC), if gated { 0x0010_0001 } else { 0x0018_0001 }, "{xid:#x}");
+        assert_eq!((f.get32(regs::MAR0), f.get32(regs::MAR4)), (u32::MAX, u32::MAX));
+    }
 }
 
 /// The frame and its descriptor live in different blocks, and a test that only
@@ -511,7 +728,7 @@ fn a_frame_lands_in_its_buffer_and_touches_no_other_descriptor() {
         .collect();
     assert!(words.iter().all(|w| *w == 0), "an unused ring holds no payload");
     assert!(nic.transmit(&mut d, &frame));
-    nic.flush(&mut d, &mut f);
+    nic.flush(&mut f);
     let after: Vec<u32> = (0..nic.tx.len())
         .map(|i| get_desc(&d, nic.tx.desc_virt(i))[0])
         .collect();
@@ -595,9 +812,9 @@ fn irq_mask_in_unmask_out() {
     assert_eq!(ir.pending(), regs::INT_RX_OK);
     assert_eq!(f.get16(regs::ISR), 0, "acknowledged by writing 1 to clear");
     // Not drained yet: the mask stays.
-    ir.exit(&mut f, false);
+    ir.exit(&mut f, false, false, 0);
     assert_eq!(f.get16(regs::IMR), 0);
-    ir.exit(&mut f, true);
+    ir.exit(&mut f, true, true, 0);
     assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR, "unmasked after drain");
     assert_eq!(ir.pending(), 0);
 }

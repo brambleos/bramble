@@ -80,8 +80,10 @@ fn setfragment_is_honoured_within_limits() {
     let g = oss::geometry(48_000, 4, 0x0008_000c);
     assert_eq!(g, Geometry { fragment: 4096, frames: 8192 });
     let g = oss::geometry(48_000, 4, 0x0002_0008);
-    assert_eq!(g.frames, 3000);
+    assert_eq!(g.frames, 960, "what could not play without gaps is raised to 20 ms");
     assert_eq!(g.fragment, 256);
+    let g = oss::geometry(44_100, 4, 0x0004_000b);
+    assert_eq!(g, Geometry { fragment: 2048, frames: 2048 }, "46 ms stay as asked");
     let g = oss::geometry(48_000, 4, 0x7fff_000d);
     assert_eq!(g.frames, 24_000);
     assert_eq!(g.fragment, 8192);

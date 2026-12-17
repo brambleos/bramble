@@ -66,6 +66,21 @@ pub const EOC: u32 = 0x0FFF_FFF8;
 /// Cluster 0 carries the media descriptor.
 pub const FAT0: u32 = 0x0FFF_FFF8;
 pub const VOL_LABEL: &str = "BRAMBLE";
+/// The volume label as its eleven 8.3 bytes: upper case, space-padded. The boot
+/// sector, the GPT entry and the root's label entry all carry this.
+pub fn label_field(label: &str) -> [u8; 11] {
+    let mut out = [b' '; 11];
+    for (i, b) in label.to_ascii_uppercase().bytes().take(11).enumerate() {
+        out[i] = b;
+    }
+    out
+}
+/// A name as a volume label carries it, or `None` when it cannot: one to eleven
+/// letters, digits, dashes or underscores, in upper case.
+pub fn volume_name(name: &str) -> Option<String> {
+    let label = name.trim().to_uppercase();
+    ((1..=11).contains(&label.len()) && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(label)
+}
 /// Bytes a fresh install leaves free, so the first saves have room.
 pub const SPARE_BYTES: u64 = 128 << 20;
 
@@ -79,6 +94,13 @@ pub const META_SECTORS: u64 = 256;
 /// The partition type an installed volume carries: the EFI system partition
 /// (UEFI 2.10 table 5.7), the same as on the stick.
 pub const EFI_TYPE_GUID: [u8; 16] = crate::fs::part::EFI;
+/// The type an erase writes: the basic data partition, the same GUID
+/// `fs::part` sniffs as a data volume, so a freshly erased disk is found again
+/// and mounted as the file system it now holds.
+pub const BASIC_TYPE_GUID: [u8; 16] = crate::fs::part::BASIC;
+/// FAT32's data-area sector count is 32-bit, so a volume this big or bigger
+/// cannot be FAT32 and an erase (FAT32 only) refuses it.
+pub const FAT32_MAX_SECTORS: u64 = 0x1_0000_0000;
 
 /// A file to install: its path on the boot volume and its size. The size is
 /// needed before anything is written, because the directory entries and the
@@ -137,8 +159,15 @@ pub struct Volume {
     pub ftime: u16,
     pub fdate: u16,
     /// The folders and files, in directory order: the four folders first, the
-    /// payload after them.
+    /// payload after them. An erase carries the root folder only.
     pub items: Vec<Item>,
+    /// The volume label: "BRAMBLE" for an install, the caller's name for an erase.
+    pub label: String,
+    /// The GPT entry's type: the EFI system partition for an install, the basic
+    /// data partition for an erase.
+    pub type_guid: [u8; 16],
+    /// True for an erase: one empty data volume, no boot system.
+    pub erase: bool,
 }
 
 /// A folder or file of the volume, with the clusters it was given.
@@ -544,6 +573,65 @@ pub fn build(blocks: u64, content: &[Content], disk_guid: [u8; 16], part_guid: [
         ftime,
         fdate,
         items,
+        label: VOL_LABEL.to_string(),
+        type_guid: EFI_TYPE_GUID,
+        erase: false,
+    })
+}
+
+/// Build the plan for an erase of a `blocks`-sector disk to a FAT32 data volume
+/// named `label`: one GPT table, one basic data partition from PART_LBA to the
+/// last usable sector, a FAT32 volume with that label and an empty root. It
+/// writes no boot system. `None` when the disk is too small to hold a FAT32
+/// volume or is past the FAT32 sector limit.
+pub fn erase_build(blocks: u64, label: &str, disk_guid: [u8; 16], part_guid: [u8; 16], ftime: u16, fdate: u16) -> Option<Volume> {
+    if blocks < PART_LBA + TABLE_SECTORS + 2 {
+        return None;
+    }
+    let part_last = blocks - TABLE_SECTORS - 1;
+    let part_sectors = part_last - PART_LBA + 1;
+    if part_sectors >= FAT32_MAX_SECTORS {
+        return None;
+    }
+    let spc = choose_spc(part_sectors, &[])?;
+    let (fat_sectors, clusters) = resolve(part_sectors, spc)?;
+    if clusters < MIN_CLUSTERS {
+        return None;
+    }
+    // The root folder only: the volume label and nothing else. It owns the first data
+    // cluster, exactly as the install's root does. The label is a single 32-byte entry, so
+    // the folder rounds up to one whole cluster: with a fractional size it would be told
+    // to own zero clusters, cluster 2 would stay free, and the first file saved would be
+    // written over the root directory.
+    let cluster = spc * SECTOR as u64;
+    let bytes = (32u64).div_ceil(cluster) * cluster;
+    let root = Item {
+        name: String::new(),
+        parent: DIR_NONE,
+        dir: true,
+        size: 0,
+        first: ROOT_CLUSTER,
+        clusters: bytes / cluster,
+        bytes,
+        short: label_field(label),
+        lfn: Vec::new(),
+    };
+    let items = vec![root];
+    Some(Volume {
+        blocks,
+        part_lba: PART_LBA,
+        part_last,
+        spc,
+        fat_sectors,
+        clusters,
+        disk_guid,
+        part_guid,
+        ftime,
+        fdate,
+        items,
+        label: label.to_string(),
+        type_guid: BASIC_TYPE_GUID,
+        erase: true,
     })
 }
 
@@ -616,7 +704,7 @@ impl Volume {
         };
         if dir == DIR_ROOT {
             let rest = at.min(out.len().saturating_sub(32));
-            entry_bytes(&mut out[rest..], b"BRAMBLE    ", 0x08, 0, 0, self.ftime, self.fdate);
+            entry_bytes(&mut out[rest..], &label_field(&self.label), 0x08, 0, 0, self.ftime, self.fdate);
             at += 32;
         } else {
             let own = self.items[dir].first;
@@ -715,12 +803,12 @@ impl Volume {
     /// The one partition entry, as its 128 bytes.
     pub fn entry(&self, index: usize) -> [u8; ENTRY_SIZE as usize] {
         let mut e = [0u8; ENTRY_SIZE as usize];
-        e[..16].copy_from_slice(&EFI_TYPE_GUID);
+        e[..16].copy_from_slice(&self.type_guid);
         e[16..32].copy_from_slice(&self.part_guid);
         put64(&mut e, 32, self.part_lba);
         put64(&mut e, 40, self.part_last);
         let _ = index;
-        for (i, u) in VOL_LABEL.encode_utf16().take(36).enumerate() {
+        for (i, u) in self.label.encode_utf16().take(36).enumerate() {
             e[56 + i * 2] = u as u8;
             e[56 + i * 2 + 1] = (u >> 8) as u8;
         }
@@ -745,7 +833,7 @@ impl Volume {
         put16(out, 50, 6); // backup boot sector
         out[66] = 0x29; // extended boot record signature, at mkstick's offset
         put32(out, 67, 0); // volume serial
-        out[71..82].copy_from_slice(b"BRAMBLE    ");
+        out[71..82].copy_from_slice(&label_field(&self.label));
         out[82..90].copy_from_slice(b"FAT32   ");
         out[510] = 0x55;
         out[511] = 0xAA;
@@ -817,8 +905,12 @@ impl Volume {
             Job { lba: self.part_lba + 7, what: What::FsInfo, sectors: 1 },
         ];
         out.extend(self.fat_jobs());
-        for dir in [DIR_BOOT, DIR_EFI, DIR_SAVED, DIR_ROOT] {
-            out.push(self.dir_job(dir, false));
+        if self.erase {
+            out.push(self.dir_job(DIR_ROOT, false));
+        } else {
+            for dir in [DIR_BOOT, DIR_EFI, DIR_SAVED, DIR_ROOT] {
+                out.push(self.dir_job(dir, false));
+            }
         }
         out
     }
@@ -851,7 +943,12 @@ impl Volume {
     /// leaves a disk with no loader to find, which is the same state as one
     /// stopped before them.
     pub fn commit_jobs(&self) -> Vec<Job> {
-        alloc::vec![self.dir_job(DIR_ROOT, true), self.dir_job(DIR_BOOT, true)]
+        if self.erase {
+            // Nothing to commit: an empty volume has no payload and no loader.
+            Vec::new()
+        } else {
+            alloc::vec![self.dir_job(DIR_ROOT, true), self.dir_job(DIR_BOOT, true)]
+        }
     }
 
     /// The target LBA of part of a file's data. `off` must be a whole number
@@ -1008,4 +1105,41 @@ pub fn needed(content: &[Content]) -> u64 {
         }
     }
     hi
+}
+
+/// Whether a `blocks`-sector disk holds a FAT32 volume at all: the partition
+/// fits inside it, and what is left after the file system's own bookkeeping is
+/// a FAT32 volume. The one decision an erase's size refusal is made on.
+pub fn erase_fits(blocks: u64) -> bool {
+    if blocks < PART_LBA + TABLE_SECTORS + 2 {
+        return false;
+    }
+    let part_last = blocks - TABLE_SECTORS - 1;
+    let part_sectors = part_last - PART_LBA + 1;
+    if part_sectors >= FAT32_MAX_SECTORS {
+        return false;
+    }
+    let Some(spc) = choose_spc(part_sectors, &[]) else {
+        return false;
+    };
+    match resolve(part_sectors, spc) {
+        Some((_, clusters)) => clusters >= MIN_CLUSTERS,
+        None => false,
+    }
+}
+
+/// The smallest disk an erase would take, in sectors: the smallest that holds a
+/// FAT32 volume. Searched once for a refusal's number, not per listing.
+pub fn erase_min_blocks() -> u64 {
+    let mut lo = PART_LBA + TABLE_SECTORS + 2;
+    let mut hi = 1 << 20;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if erase_fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
 }

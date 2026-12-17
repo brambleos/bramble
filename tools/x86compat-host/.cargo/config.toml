@@ -1,4 +1,0 @@
-[build]
-# These tests run on the build machine, not in the kernel. The host triple is
-# pinned so `cargo test` works without a --target flag.
-target = "aarch64-apple-darwin"

@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,22 +10,58 @@ use crate::{crypt, print, println, timer};
 
 const WRONG_DELAY_US: u64 = 2_000_000;
 
+/// Where a command that asks for passwords gets them: the terminal, or lines it was given.
 pub(super) struct Input<'a> {
-    pub(super) piped: Option<&'a [u8]>,
+    piped: Option<Cow<'a, [u8]>>,
+    at: usize,
 }
 
-impl Input<'_> {
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        if let Some(Cow::Owned(b)) = self.piped.take() {
+            wipe_bytes(b);
+        }
+    }
+}
+
+impl<'a> Input<'a> {
+    /// What the small shell's own pipe holds, if the command stands behind one.
+    pub(super) fn new(input: Option<&'a [u8]>) -> Self {
+        Self { piped: input.map(Cow::Borrowed), at: 0 }
+    }
+
+    /// The part that no password was taken from, for the command that sudo runs.
+    fn rest(&self) -> Option<&[u8]> {
+        self.piped.as_ref().map(|b| &b[self.at..])
+    }
+
+    /// The same for a command with no other use for its input: a pipe or a file that another shell gives it holds the
+    /// answers too (`printf 'a\na\n' | adduser ann` in zsh). None when the user ended the wait for them.
+    fn answers(ctx: &mut Ctx, input: Option<&'a [u8]>) -> Option<Self> {
+        let piped = match (input, super::app::piped_stdin(ctx.pid)) {
+            (Some(b), _) => Some(Cow::Borrowed(b)),
+            (None, Some(desc)) => Some(Cow::Owned(super::commands::read_piped(ctx, &desc)?)),
+            (None, None) => None,
+        };
+        Some(Self { piped, at: 0 })
+    }
+
     pub(super) fn secret(&mut self, ctx: &mut Ctx, prompt: &str) -> Option<String> {
-        if let Some(data) = self.piped.as_mut() {
+        if let Some(data) = &self.piped {
+            let data = &data[self.at..];
             if data.is_empty() {
                 return None;
             }
             let end = data.iter().position(|b| *b == b'\n').unwrap_or(data.len());
+            self.at += (end + 1).min(data.len());
             let line = &data[..end];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let text = String::from_utf8_lossy(line).into_owned();
-            *data = &data[(end + 1).min(data.len())..];
-            return Some(text);
+            return Some(String::from_utf8_lossy(line).into_owned());
+        }
+        if super::app::piped_stdin(ctx.pid).is_some() {
+            // No key press ever arrives through a pipe: waiting for one would not end.
+            println!("{prompt}\nA password is typed at a terminal, and this command's input is a pipe or a file.");
+            return None;
         }
         print!("{prompt}");
         let mut text = String::new();
@@ -75,7 +112,10 @@ impl Input<'_> {
 }
 
 pub(super) fn wipe(s: String) {
-    let mut bytes = s.into_bytes();
+    wipe_bytes(s.into_bytes());
+}
+
+fn wipe_bytes(mut bytes: Vec<u8>) {
     for b in bytes.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
@@ -136,7 +176,7 @@ pub fn passwd(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) ->
     if !own && !admin(ctx, "passwd") {
         return 1;
     }
-    let mut input = Input { piped: input };
+    let Some(mut input) = Input::answers(ctx, input) else { return ctx.end(1) };
     if own {
         println!("Changing the password for {}.", account.name);
         let Some(current) = input.secret(ctx, "Current password: ") else { return ctx.end(1) };
@@ -185,7 +225,7 @@ pub fn chsh(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i
         return 1;
     }
     if !ctx.user.is_admin() {
-        let mut input = Input { piped: input };
+        let Some(mut input) = Input::answers(ctx, input) else { return ctx.end(1) };
         println!("Changing the login shell for {}.", account.name);
         let Some(current) = input.secret(ctx, &format!("Password for {}: ", account.name)) else { return ctx.end(1) };
         let ok = accounts::login(account.name, current.as_bytes()).is_some();
@@ -221,7 +261,7 @@ pub fn adduser(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -
         println!("adduser: {name} already exists");
         return 1;
     }
-    let mut input = Input { piped: input };
+    let Some(mut input) = Input::answers(ctx, input) else { return ctx.end(1) };
     let Some(new) = input.new_password(ctx, "adduser", &format!("Password for {name}: ")) else { return ctx.end(1) };
     let Some(h) = hash("adduser", new) else { return 1 };
     let mut made = None;
@@ -333,7 +373,7 @@ pub fn sudo(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) ->
         println!("sudo: unknown user {target}");
         return 1;
     };
-    let mut piped = Input { piped: input };
+    let mut piped = Input::new(input);
     if me.uid != 0 && !granted(ctx.pid, me.name) {
         let mut ok = false;
         for attempt in 0..SUDO_TRIES {
@@ -362,9 +402,8 @@ pub fn sudo(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) ->
     for (k, v) in [("USER", as_user.name.into()), ("LOGNAME", as_user.name.into()), ("HOME", as_user.home.into()), ("SUDO_USER", me.name.into()), ("SUDO_UID", format!("{}", me.uid)), ("SUDO_GID", format!("{}", me.gid))] {
         super::commands::set_env(ctx.env, k, &v);
     }
-    let rest = piped.piped;
     ctx.user = as_user;
-    let status = super::commands::dispatch(ctx, cmd, rest, out);
+    let status = super::commands::dispatch(ctx, cmd, piped.rest(), out);
     ctx.user = me;
     for (n, old) in names.iter().zip(saved_env) {
         match old {

@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
+use alloc::sync::{Arc, Weak as Mark};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,14 +39,15 @@ const PROT_WRITE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 
-const IPC_PRIVATE: u64 = 0;
-const IPC_CREAT: u64 = 0o1000;
-const IPC_EXCL: u64 = 0o2000;
+pub(super) const IPC_PRIVATE: u64 = 0;
+pub(super) const IPC_CREAT: u64 = 0o1000;
+pub(super) const IPC_EXCL: u64 = 0o2000;
 const IPC_NOWAIT: u16 = 0o4000;
-const IPC_RMID: u64 = 0;
-const IPC_SET: u64 = 1;
-const IPC_STAT: u64 = 2;
-const IPC_INFO: u64 = 3;
+const SEM_UNDO: u16 = 0o10000;
+pub(super) const IPC_RMID: u64 = 0;
+pub(super) const IPC_SET: u64 = 1;
+pub(super) const IPC_STAT: u64 = 2;
+pub(super) const IPC_INFO: u64 = 3;
 const SHM_RDONLY: u64 = 0o10000;
 const SHM_RND: u64 = 0o20000;
 const SHM_REMAP: u64 = 0o40000;
@@ -69,13 +71,15 @@ const SHMMNI: usize = 4096;
 const SEMMNI: usize = 32000;
 const SEMMSL: u64 = 32000;
 const SEMOPM: u64 = 500;
+/// How many semaphores all processes together may owe something on with SEM_UNDO.
+const SEMMNU: usize = 32000;
 const SEMVMX: i32 = 32767;
 const SEMBUF: u64 = 6;
-const PERM: usize = 48;
+pub(super) const PERM: usize = 48;
 const SHMID_DS: usize = 112;
 const SEMID_DS: usize = 88;
-const EIDRM: i64 = -43;
-const E2BIG: i64 = -7;
+pub(super) const EIDRM: i64 = -43;
+pub(super) const E2BIG: i64 = -7;
 const ENXIO: i64 = -6;
 const ENODEV: i64 = -19;
 
@@ -148,7 +152,7 @@ fn inode() -> u64 {
     INODES.fetch_add(1, Ordering::Relaxed)
 }
 
-fn allows(mode: u32, owner: (u32, u32), table: &Table, want: u32) -> bool {
+pub(super) fn allows(mode: u32, owner: (u32, u32), table: &Table, want: u32) -> bool {
     let uid = table.uid();
     if uid == 0 {
         return true;
@@ -232,6 +236,46 @@ pub fn unlink(table: &Table, path: &str) -> i64 {
         return EPERM;
     }
     let gone = names.0.remove(i);
+    drop(names);
+    drop(gone);
+    0
+}
+
+/// link(2) between two names here. `sem_open` makes a named semaphore this way:
+/// a temporary file, then a link to the real name.
+pub fn link(old: &str, new: &str) -> i64 {
+    let (Some(old), Some(new)) = (name_of(old), name_of(new)) else { return syscall::EXDEV };
+    let mut names = NAMES.lock();
+    let Some(i) = names.0.iter().position(|e| e.name == old) else { return ENOENT };
+    if names.0.iter().any(|e| e.name == new) {
+        return EEXIST;
+    }
+    if names.0.try_reserve(1).is_err() {
+        return syscall::ENOMEM;
+    }
+    let e = &names.0[i];
+    let made = Entry { name: String::from(new), object: e.object.clone(), ino: e.ino, mode: e.mode, uid: e.uid, gid: e.gid };
+    names.0.push(made);
+    0
+}
+
+/// rename(2) between two names here. The folder is sticky, so only the owner of
+/// a file, or root, takes it away or puts another in its place.
+pub fn rename(table: &Table, old: &str, new: &str) -> i64 {
+    let (Some(old), Some(new)) = (name_of(old), name_of(new)) else { return syscall::EXDEV };
+    let mine = |e: &Entry| table.uid() == 0 || table.uid() == e.uid;
+    let mut names = NAMES.lock();
+    let Some(i) = names.0.iter().position(|e| e.name == old) else { return ENOENT };
+    let there = names.0.iter().position(|e| e.name == new);
+    if !mine(&names.0[i]) || there.is_some_and(|j| !mine(&names.0[j])) {
+        return EPERM;
+    }
+    // Two names of one file: POSIX says to do nothing.
+    if there.is_some_and(|j| names.0[j].ino == names.0[i].ino) {
+        return 0;
+    }
+    names.0[i].name = String::from(new);
+    let gone = there.map(|j| names.0.remove(j));
     drop(names);
     drop(gone);
     0
@@ -476,7 +520,7 @@ pub fn map(task: &mut Task, s: &Shm, [at, len, prot, flags, offset]: [u64; 5]) -
     task.map_object(at, len, prot, flags, (s.object.clone(), offset, s.writable && !written(&s.object)))
 }
 
-fn perm_bytes(key: i32, owner: [u32; 4], mode: u32, seq: u32) -> [u8; PERM] {
+pub(super) fn perm_bytes(key: i32, owner: [u32; 4], mode: u32, seq: u32) -> [u8; PERM] {
     let mut b = [0u8; PERM];
     b[0..4].copy_from_slice(&key.to_le_bytes());
     for (k, v) in owner.iter().enumerate() {
@@ -528,17 +572,36 @@ struct SemSet {
     values: Vec<u16>,
     pids: Vec<u32>,
     times: [u64; 2],
+    waiters: Vec<Waiter>,
+}
+
+/// A thread blocked in semop(2): the semaphore it waits on, and whether it waits for zero or for a
+/// rise. The mark goes with the wait, however that ends.
+struct Waiter {
+    on: usize,
+    zero: bool,
+    mark: Mark<()>,
+}
+
+/// What a process has added to a semaphore with SEM_UNDO, to be taken back when it ends. A process
+/// that gives back what it took owes nothing, and has no entry.
+struct Debt {
+    pid: u32,
+    set: i32,
+    on: usize,
+    by: i32,
 }
 
 struct Ipc {
     segments: Vec<Segment>,
     sets: Vec<SemSet>,
+    debts: Vec<Debt>,
     next: i32,
 }
 
 unsafe impl Send for Ipc {}
 
-static IPC: SpinLock<Ipc> = SpinLock::new(Ipc { segments: Vec::new(), sets: Vec::new(), next: 1 });
+static IPC: SpinLock<Ipc> = SpinLock::new(Ipc { segments: Vec::new(), sets: Vec::new(), debts: Vec::new(), next: 1 });
 
 impl Ipc {
     fn id(&mut self) -> i32 {
@@ -552,11 +615,39 @@ impl Ipc {
     }
 }
 
-fn may_change(owner: [u32; 4], table: &Table) -> bool {
+/// Take back what a process that ended owed with SEM_UNDO, as far as the values allow, and wake
+/// who waits for it: a lock whose owner was killed opens again.
+pub fn undo(pid: u32) {
+    let mut ipc = IPC.lock();
+    if ipc.debts.iter().all(|d| d.pid != pid) {
+        return;
+    }
+    let Ipc { sets, debts, .. } = &mut *ipc;
+    let mut touched: Vec<i32> = Vec::new();
+    debts.retain(|d| {
+        if d.pid != pid {
+            return true;
+        }
+        if let Some(set) = sets.iter_mut().find(|s| s.id == d.set) {
+            set.values[d.on] = (set.values[d.on] as i32 - d.by).clamp(0, SEMVMX) as u16;
+            set.pids[d.on] = pid;
+            if !touched.contains(&d.set) {
+                touched.push(d.set);
+            }
+        }
+        false
+    });
+    drop(ipc);
+    for id in touched {
+        files::stir(sem_key(id as u64));
+    }
+}
+
+pub(super) fn may_change(owner: [u32; 4], table: &Table) -> bool {
     table.uid() == 0 || table.uid() == owner[0] || table.uid() == owner[2]
 }
 
-fn owner_of(table: &Table) -> [u32; 4] {
+pub(super) fn owner_of(table: &Table) -> [u32; 4] {
     [table.uid(), table.gid(), table.uid(), table.gid()]
 }
 
@@ -714,6 +805,12 @@ pub fn shmctl(task: &mut Task, table: &Table, id: u64, cmd: u64, buf: u64) -> i6
     }
 }
 
+/// What a thread waits on when a set is not as it needs it. No address looks
+/// like this, which is what the other keys are.
+fn sem_key(id: u64) -> usize {
+    1 << 61 | id as u32 as usize
+}
+
 fn find_set(ipc: &mut Ipc, id: u64) -> Option<&mut SemSet> {
     ipc.sets.iter_mut().find(|s| s.id == id as i32)
 }
@@ -747,7 +844,7 @@ pub fn semget(table: &Table, key: u64, count: u64, flags: u64) -> i64 {
     }
     let id = ipc.id();
     let n = count as usize;
-    ipc.sets.push(SemSet { id, key, mode: (flags & 0o777) as u32, owner: owner_of(table), values: alloc::vec![0; n], pids: alloc::vec![0; n], times: [0, clock::now()] });
+    ipc.sets.push(SemSet { id, key, mode: (flags & 0o777) as u32, owner: owner_of(table), values: alloc::vec![0; n], pids: alloc::vec![0; n], times: [0, clock::now()], waiters: Vec::new() });
     id as i64
 }
 
@@ -763,7 +860,9 @@ pub fn semop(task: &Task, table: &mut Table, id: u64, ops: u64, count: u64, time
         .chunks(SEMBUF as usize)
         .map(|c| (u16::from_le_bytes([c[0], c[1]]) as usize, i16::from_le_bytes([c[2], c[3]]) as i32, u16::from_le_bytes([c[4], c[5]])))
         .collect();
-    let until = match table.retry_until.take() {
+    let before = table.retry_until.take();
+    let again = before.is_some();
+    let until = match before {
         Some(t) => Some(t),
         None => match timeout {
             Some(at) if at != 0 => {
@@ -774,8 +873,9 @@ pub fn semop(task: &Task, table: &mut Table, id: u64, ops: u64, count: u64, time
             _ => None,
         },
     };
+    let mut stirs = Some(files::Stirs::start());
     let mut ipc = IPC.lock();
-    let Some(set) = find_set(&mut ipc, id) else { return EINVAL };
+    let Some(set) = find_set(&mut ipc, id) else { return if again { EIDRM } else { EINVAL } };
     let alters = ops.iter().any(|o| o.1 != 0);
     if !allows(set.mode, (set.owner[0], set.owner[1]), table, if alters { 2 } else { 4 }) {
         return EACCES;
@@ -793,13 +893,13 @@ pub fn semop(task: &Task, table: &mut Table, id: u64, ops: u64, count: u64, time
             }
             values[n] = (v + op) as u16;
         } else if (op == 0 && v != 0) || (op < 0 && v < -op) {
-            blocked = Some(flags);
+            blocked = Some((n, op == 0, flags));
             break;
         } else {
             values[n] = (v + op) as u16;
         }
     }
-    if let Some(flags) = blocked {
+    if let Some((on, zero, flags)) = blocked {
         if flags & IPC_NOWAIT != 0 {
             return syscall::EAGAIN;
         }
@@ -807,17 +907,61 @@ pub fn semop(task: &Task, table: &mut Table, id: u64, ops: u64, count: u64, time
             return syscall::EAGAIN;
         }
         table.retry_until = until.or(Some(u64::MAX));
+        files::Stirs::add_key(&mut stirs, sem_key(id));
+        let mark = Arc::new(());
+        set.waiters.retain(|w| w.mark.strong_count() > 0);
+        set.waiters.push(Waiter { on, zero, mark: Arc::downgrade(&mark) });
+        if let Some(s) = &mut stirs {
+            s.mark = Some(mark);
+        }
+        table.stirs = stirs;
         return BLOCK;
     }
     let pid = process::current();
+    let Ipc { sets, debts, .. } = &mut *ipc;
+    let set = sets.iter_mut().find(|s| s.id == id as i32).unwrap();
+    if ops.iter().any(|o| o.2 & SEM_UNDO != 0)
+        && let Err(e) = owe(debts, pid, set.id, &ops)
+    {
+        return e;
+    }
     for &(n, _, _) in &ops {
         set.pids[n] = pid;
     }
     set.values = values;
     set.times[0] = clock::now();
     drop(ipc);
-    files::wake();
+    files::stir(sem_key(id));
     0
+}
+
+/// Note what the operations with SEM_UNDO add, or none of it when one of them cannot be noted.
+fn owe(debts: &mut Vec<Debt>, pid: u32, set: i32, ops: &[(usize, i32, u16)]) -> Result<(), i64> {
+    let mut sums: Vec<(usize, i32)> = Vec::new();
+    for &(on, by, _) in ops.iter().filter(|o| o.2 & SEM_UNDO != 0) {
+        match sums.iter_mut().find(|s| s.0 == on) {
+            Some(s) => s.1 += by,
+            None => sums.push((on, by)),
+        }
+    }
+    let at = |debts: &[Debt], on: usize| debts.iter().position(|d| d.pid == pid && d.set == set && d.on == on);
+    if sums.iter().any(|&(on, by)| (at(debts, on).map_or(0, |k| debts[k].by) + by).abs() > SEMVMX) {
+        return Err(ERANGE);
+    }
+    if debts.len() + sums.len() > SEMMNU || debts.try_reserve(sums.len()).is_err() {
+        return Err(ENOSPC);
+    }
+    for (on, by) in sums {
+        match at(debts, on) {
+            Some(k) if debts[k].by + by == 0 => {
+                debts.swap_remove(k);
+            }
+            Some(k) => debts[k].by += by,
+            None if by != 0 => debts.push(Debt { pid, set, on, by }),
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn semctl(task: &mut Task, table: &Table, id: u64, num: u64, cmd: u64, arg: u64) -> i64 {
@@ -843,9 +987,10 @@ pub fn semctl(task: &mut Task, table: &Table, id: u64, num: u64, cmd: u64, arg: 
             if !may_change(set.owner, table) {
                 return EPERM;
             }
-            ipc.sets.remove(i);
+            let gone = ipc.sets.remove(i).id;
+            ipc.debts.retain(|d| d.set != gone);
             drop(ipc);
-            files::wake();
+            files::stir(sem_key(id));
             0
         }
         IPC_SET => {
@@ -885,7 +1030,7 @@ pub fn semctl(task: &mut Task, table: &Table, id: u64, num: u64, cmd: u64, arg: 
             match cmd {
                 GETVAL => set.values[index] as i64,
                 GETPID => set.pids[index] as i64,
-                _ => 0,
+                _ => set.waiters.iter().filter(|w| w.on == index && w.zero == (cmd == GETZCNT) && w.mark.strong_count() > 0).count() as i64,
             }
         }
         GETALL => {
@@ -910,8 +1055,10 @@ pub fn semctl(task: &mut Task, table: &Table, id: u64, num: u64, cmd: u64, arg: 
             set.values[index] = v as u16;
             set.pids[index] = process::current();
             set.times[1] = clock::now();
+            // A value set outright ends what was owed on the old one.
+            ipc.debts.retain(|d| (d.set, d.on) != (id as i32, index));
             drop(ipc);
-            files::wake();
+            files::stir(sem_key(id));
             0
         }
         SETALL => {
@@ -931,8 +1078,9 @@ pub fn semctl(task: &mut Task, table: &Table, id: u64, num: u64, cmd: u64, arg: 
             set.values = values;
             set.pids.fill(pid);
             set.times[1] = clock::now();
+            ipc.debts.retain(|d| d.set != id as i32);
             drop(ipc);
-            files::wake();
+            files::stir(sem_key(id));
             0
         }
         _ => EINVAL,

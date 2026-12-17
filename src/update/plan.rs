@@ -11,6 +11,18 @@ pub const MARKER: &str = "bramble-release";
 pub const CONFIG: &str = "config.txt";
 pub const TRYBOOT: &str = "tryboot.txt";
 pub const STATE: &str = "bramble-update.txt";
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const WYSE: &str = "wyse";
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const RECORD: &str = "bramble-boot.txt";
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const RECORD_MAX: usize = 4096;
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const WYSE_KERNEL: &str = "bramble-wyse.img";
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const WYSE_CPIO: &str = "bramble-firmware.cpio";
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const SLOT_DIRS: [&str; 2] = ["bramble-a", "bramble-b"];
 pub const PART: &str = ".part";
 pub const BOARDS: [&str; 3] = ["pi3", "pi4", "pi5"];
 pub const INDEX_MAX: usize = 64 << 10;
@@ -26,6 +38,8 @@ const FORBIDDEN: [&str; 5] = ["os_prefix", "ramfsfile", "ramfsaddr", "auto_initr
 pub enum Role {
     Kernel,
     Initramfs,
+    /// The wyse firmware cpio; the record writes it as `cpio`.
+    Cpio,
 }
 
 impl Role {
@@ -33,13 +47,14 @@ impl Role {
         match self {
             Role::Kernel => "kernel",
             Role::Initramfs => "initramfs",
+            Role::Cpio => "cpio",
         }
     }
 
     pub fn max(self) -> u64 {
         match self {
             Role::Kernel => KERNEL_MAX,
-            Role::Initramfs => INITRAMFS_MAX,
+            Role::Initramfs | Role::Cpio => INITRAMFS_MAX,
         }
     }
 }
@@ -146,6 +161,7 @@ pub fn parse_index(text: &str, board: &str) -> Result<Release, String> {
                 let role = match *role {
                     "kernel" => Role::Kernel,
                     "initramfs" => Role::Initramfs,
+                    "cpio" => Role::Cpio,
                     _ => return Err(format!("the system index lists a file this Bramble does not know: {role}")),
                 };
                 let size = size.parse::<u64>().ok().filter(|&n| n > 0 && n <= role.max()).ok_or_else(|| format!("the {} has a bad size", role.word()))?;
@@ -164,7 +180,10 @@ pub fn parse_index(text: &str, board: &str) -> Result<Release, String> {
     }
     let serial = serial.ok_or("the system index has no serial number")?;
     let version = version.ok_or("the system index has no version")?;
-    for role in [Role::Kernel, Role::Initramfs] {
+    // The wyse archive that boots beside the kernel is a cpio, not an
+    // initramfs; the pi boards keep the older name.
+    let need = if board == WYSE { [Role::Kernel, Role::Cpio] } else { [Role::Kernel, Role::Initramfs] };
+    for role in need {
         if !files.iter().any(|f| f.role == role) {
             return Err(format!("the system index has no {}", role.word()));
         }
@@ -175,7 +194,7 @@ pub fn parse_index(text: &str, board: &str) -> Result<Release, String> {
             return Err(format!("the download path {} is not allowed", f.path));
         }
     }
-    files.sort_by_key(|f| f.role == Role::Initramfs);
+    files.sort_by_key(|f| matches!(f.role, Role::Initramfs | Role::Cpio));
     Ok(Release { board: got_board, serial, version, files, notes: notes.unwrap_or_default() })
 }
 
@@ -201,11 +220,18 @@ pub fn check_file(f: &File, size: u64, digest: &[u8; 64]) -> Result<(), String> 
     Ok(())
 }
 
+/// The value the UEFI loader stores in the handoff's trial word when the
+/// start is not a trial; matches the loader's own constant.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const SLOT_NONE: u32 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Slot {
     Factory,
     A,
     B,
+    /// No slot: an empty trial or used field in the wyse record.
+    None,
 }
 
 impl Slot {
@@ -214,6 +240,7 @@ impl Slot {
             Slot::Factory => format!("bramble-{board}.img"),
             Slot::A => format!("bramble-{board}-a.img"),
             Slot::B => format!("bramble-{board}-b.img"),
+            Slot::None => String::new(),
         }
     }
 
@@ -222,6 +249,7 @@ impl Slot {
             Slot::Factory => String::from(FACTORY_CPIO),
             Slot::A => format!("bramble-{board}-a.cpio"),
             Slot::B => format!("bramble-{board}-b.cpio"),
+            Slot::None => String::new(),
         }
     }
 
@@ -229,6 +257,32 @@ impl Slot {
         match role {
             Role::Kernel => self.kernel(board),
             Role::Initramfs => self.initramfs(board),
+            Role::Cpio => String::new(),
+        }
+    }
+
+    /// The folder the slot's files live in on the wyse boot volume; the
+    /// factory set is the files at the root of the volume, which have no
+    /// folder.
+    #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+    pub fn dir(self) -> Option<&'static str> {
+        match self {
+            Slot::A => Some(SLOT_DIRS[0]),
+            Slot::B => Some(SLOT_DIRS[1]),
+            _ => None,
+        }
+    }
+
+    /// The wyse file name of a role in this slot's folder.
+    #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+    pub fn wyse_name(self, role: Role) -> String {
+        match self {
+            Slot::A | Slot::B => format!(
+                "{}/{}",
+                self.dir().unwrap(),
+                if matches!(role, Role::Cpio | Role::Initramfs) { WYSE_CPIO } else { WYSE_KERNEL }
+            ),
+            _ => String::new(),
         }
     }
 
@@ -237,6 +291,7 @@ impl Slot {
             Slot::Factory => "factory",
             Slot::A => "a",
             Slot::B => "b",
+            Slot::None => "none",
         }
     }
 
@@ -245,13 +300,14 @@ impl Slot {
             "factory" => Some(Slot::Factory),
             "a" => Some(Slot::A),
             "b" => Some(Slot::B),
+            "none" => Some(Slot::None),
             _ => None,
         }
     }
 
     pub fn other(self) -> Slot {
         match self {
-            Slot::Factory | Slot::B => Slot::A,
+            Slot::Factory | Slot::B | Slot::None => Slot::A,
             Slot::A => Slot::B,
         }
     }
@@ -259,6 +315,9 @@ impl Slot {
 
 pub fn owned(name: &str, board: &str) -> bool {
     let base = name.strip_suffix(PART).unwrap_or(name);
+    if board == WYSE {
+        return base == RECORD || base == STATE || base.starts_with("bramble-a/") || base.starts_with("bramble-b/");
+    }
     base == CONFIG || base == TRYBOOT || base == STATE || [Slot::A, Slot::B].iter().any(|s| base == s.kernel(board) || base == s.initramfs(board))
 }
 
@@ -570,7 +629,7 @@ pub fn parse_state(text: &str) -> Option<State> {
     }
     s.phase = phase?;
     s.slot = slot?;
-    (BOARDS.contains(&s.board.as_str()) && version_parts(&s.version).is_some()).then_some(s)
+    ((BOARDS.contains(&s.board.as_str()) || s.board == WYSE) && version_parts(&s.version).is_some()).then_some(s)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -606,13 +665,246 @@ pub enum Start {
     FellBack,
 }
 
+/// The wyse slot record, the kernel side of the format uefi/src/bootfile.rs
+/// parses. The loader reads it to pick the start, and it stamps the used
+/// line in place before a trial starts; the engine is the only thing that
+/// rewrites the file as a whole, and it always does so through a `.part`
+/// file, so a power cut never leaves a half-written record: it leaves the
+/// previous one, or none.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub const RECORD_FORMAT: &str = "bramble-boot 1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub struct RecFile {
+    pub slot: Slot,
+    pub role: Role,
+    pub size: u64,
+    pub sha: [u8; 64],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub struct Record {
+    pub good: Slot,
+    pub trial: Slot,
+    pub used: Slot,
+    pub kernel: RecFile,
+    pub cpio: RecFile,
+}
+
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+impl Record {
+    /// No record on the volume: the system at the root of the volume.
+    pub fn fresh() -> Self {
+        Record {
+            good: Slot::Factory,
+            trial: Slot::None,
+            used: Slot::None,
+            kernel: RecFile { slot: Slot::None, role: Role::Kernel, size: 0, sha: [0; 64] },
+            cpio: RecFile { slot: Slot::None, role: Role::Cpio, size: 0, sha: [0; 64] },
+        }
+    }
+
+    pub fn armed(&self) -> bool {
+        self.trial != Slot::None
+    }
+
+    fn token(s: Slot) -> &'static str {
+        match s {
+            Slot::Factory => "root",
+            Slot::None => "none",
+            Slot::A => "a   ",
+            Slot::B => "b   ",
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut t = String::with_capacity(600);
+        t.push_str(&format!("{RECORD_FORMAT}\ngood {}\ntrial {}\nused {}\n", Self::token(self.good), Self::token(self.trial), Self::token(self.used)));
+        if self.armed() {
+            t.push_str(&format!("file {} kernel {} {}\n", Self::token(self.kernel.slot), self.kernel.size, hex(&self.kernel.sha)));
+            t.push_str(&format!("file {} cpio {} {}\n", Self::token(self.cpio.slot), self.cpio.size, hex(&self.cpio.sha)));
+        }
+        t
+    }
+
+    /// Accepts the file's own four-character tokens and the unpadded words;
+    /// anything else, or a record the loader would not trust, is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let tok = |t: &str| -> Option<Slot> {
+            match t {
+                "root" | "factory" => Some(Slot::Factory),
+                "none" => Some(Slot::None),
+                "a" => Some(Slot::A),
+                "b" => Some(Slot::B),
+                _ => None,
+            }
+        };
+        let mut r = Record::fresh();
+        let mut seen = [false; 3];
+        let (mut nk, mut nc) = (0u8, 0u8);
+        let mut lines = text.lines();
+        if lines.next() != Some(RECORD_FORMAT) {
+            return None;
+        }
+        for line in lines {
+            let mut w = line.split_whitespace();
+            match (w.next(), w.next()) {
+                (Some("good"), Some(v)) if !seen[0] => {
+                    r.good = tok(v)?;
+                    if r.good == Slot::None {
+                        return None;
+                    }
+                    seen[0] = true;
+                }
+                (Some("trial"), Some(v)) if !seen[1] => {
+                    r.trial = tok(v)?;
+                    seen[1] = true;
+                }
+                (Some("used"), Some(v)) if !seen[2] => {
+                    r.used = tok(v)?;
+                    seen[2] = true;
+                }
+                (Some("file"), Some(slot)) => {
+                    let (role, size, sha) = match (w.next(), w.next(), w.next()) {
+                        (Some(a), Some(b), Some(c)) if w.next().is_none() => (a, b, c),
+                        _ => return None,
+                    };
+                    let s = tok(slot)?;
+                    if s != Slot::A && s != Slot::B {
+                        return None;
+                    }
+                    let role = match role {
+                        "kernel" => Role::Kernel,
+                        "cpio" => Role::Cpio,
+                        _ => return None,
+                    };
+                    let size = size.parse().ok()?;
+                    if size == 0 || size > 64 << 20 {
+                        return None;
+                    }
+                    let sha = ed25519::from_hex::<64>(sha)?;
+                    match role {
+                        Role::Kernel => {
+                            if nk == 1 {
+                                return None;
+                            }
+                            nk = 1;
+                            r.kernel = RecFile { slot: s, role, size, sha };
+                        }
+                        Role::Cpio => {
+                            if nc == 1 {
+                                return None;
+                            }
+                            nc = 1;
+                            r.cpio = RecFile { slot: s, role, size, sha };
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !seen[0] || !seen[1] || !seen[2] {
+            return None;
+        }
+        if r.trial == Slot::None {
+            if nk + nc != 0 {
+                return None;
+            }
+        } else if nk != 1 || nc != 1 || r.kernel.slot != r.trial || r.cpio.slot != r.trial {
+            return None;
+        }
+        Some(r)
+    }
+
+    /// Arm the next start on `slot`: both file lines name it, and the used
+    /// stamp is cleared so the loader will check and start it again, even if
+    /// it tried that slot before.
+    pub fn arm(mut self, slot: Slot, kernel: &Staged, cpio: &Staged) -> Self {
+        self.kernel = RecFile { slot, role: Role::Kernel, size: kernel.size, sha: kernel.digest };
+        self.cpio = RecFile { slot, role: Role::Cpio, size: cpio.size, sha: cpio.digest };
+        self.trial = slot;
+        self.used = Slot::None;
+        self
+    }
+
+    /// The trial in `slot` proved healthy: it is the good set and nothing is
+    /// armed.
+    pub fn promote(mut self, slot: Slot) -> Self {
+        self.good = slot;
+        self.trial = Slot::None;
+        self
+    }
+
+    /// Nothing is armed: the next start takes the good set, whatever the
+    /// loader last tried.
+    pub fn disarm(mut self) -> Self {
+        self.trial = Slot::None;
+        self
+    }
+}
+
+/// Which slot a wyse release goes into: the one that is not the good set.
+/// A factory disk (no record, or a record whose good is the root files) is
+/// updated into slot a, as the pi engine does.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn plan_install_record(
+    record: Option<&Record>,
+    before: Option<&State>,
+    release: &Release,
+    running: &Running,
+    board: &str,
+) -> Result<Slot, String> {
+    if board != WYSE {
+        return Err(format!("{board} is not a wyse disk"));
+    }
+    if release.board != WYSE {
+        return Err(String::from("the system index is for another board"));
+    }
+    if let Some(s) = before {
+        // Its files are the ones this start came from, and the record's good set
+        // is still the other one, so a download now would go over them.
+        if s.phase == Phase::Trying && s.board == board {
+            return Err(format!("Bramble {} is being tried; restart before installing another update", s.version));
+        }
+        if release.serial < s.seen {
+            return Err(format!("the repository sent an older system index (serial {}); ignoring it", release.serial));
+        }
+        if s.phase == Phase::Ready && s.version == release.version {
+            return Err(format!("Bramble {} is already waiting; use softwareupdate --restart", release.version));
+        }
+    }
+    if !newer(&release.version, &running.version) {
+        return Err(format!("Bramble {} is up to date", running.version));
+    }
+    Ok(record.map(|r| r.good).unwrap_or(Slot::Factory).other())
+}
+
 pub fn on_boot(state: Option<&State>, running: &Running, board: &str) -> Start {
     let Some(s) = state.filter(|s| s.phase == Phase::Trying && s.board == board) else { return Start::Normal };
     if running.marked && running.version == s.version && running.board.as_deref().is_none_or(|b| b == board) { Start::Trial } else { Start::FellBack }
 }
 
+/// [`on_boot`] for a board whose loader says which slot it is trying: the
+/// version alone cannot tell a trial from the same version copied over by hand.
+/// An update still marked ready counts as well, because the slot record is armed
+/// just before the state says so, and the power can go between the two writes.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn on_boot_slot(state: Option<&State>, running: &Running, board: &str, tried: Slot) -> Start {
+    let Some(s) = state.filter(|s| matches!(s.phase, Phase::Trying | Phase::Ready) && s.board == board) else { return Start::Normal };
+    if tried != Slot::None && tried == s.slot && running.marked && running.version == s.version {
+        Start::Trial
+    } else if s.phase == Phase::Trying {
+        Start::FellBack
+    } else {
+        Start::Normal
+    }
+}
+
 pub fn fell_back(s: &State, running: &Running) -> State {
-    State { phase: Phase::Failed, note: format!("Bramble {} did not start, so this card went back to {}", s.version, running.version), ..s.clone() }
+    State { phase: Phase::Failed, note: format!("Bramble {} did not start, so this {} went back to {}", s.version, if s.board == WYSE { "disk" } else { "card" }, running.version), ..s.clone() }
 }
 
 pub fn commit_config(config: &str, board: &str, slot: Slot) -> Result<Option<String>, String> {

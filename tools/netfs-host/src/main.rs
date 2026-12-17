@@ -23,9 +23,26 @@ mod tcp;
 
 mod gnet;
 
+/// The kernel's clock: a tick is a microsecond here.
 mod timer {
+    pub fn now() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    }
+
     pub fn us_to_ticks(v: u64) -> u64 {
         v
+    }
+
+    pub fn ticks_to_us(v: u64) -> u64 {
+        v
+    }
+}
+
+/// The kernel's cooperative tasks: nothing here has to give the processor back.
+mod fiber {
+    pub fn due() -> bool {
+        false
     }
 }
 

@@ -324,7 +324,7 @@ fn time_via_clock_gettime() {
     put64(&mut ts, 0, 1234);
     put64(&mut ts, 8, 1);
     mem.put(scratch, &ts);
-    assert_eq!(post(Post::Time { tloc: t, scratch }, 0, &mut mem), 0);
+    assert_eq!(post(Post::Time { tloc: t, scratch }, 0, &mut mem), 1234, "the answer is the time with a pointer too");
     let mut v = [0u8; 8];
     mem.get(tloc, &mut v);
     assert_eq!(u64_at(&v, 0), 1234, "the 8-byte time_t at tloc");
@@ -344,112 +344,66 @@ fn time_via_clock_gettime() {
 
 #[test]
 fn utime_semantics() {
-    // The x86_64 utimbuf is 16 bytes: tv_sec i64 @ 0, tv_usec i32 @ 8,
-    // pad. The old -1 sentinels apply to the pair; a zero usec is a
-    // plain zero, never an omit.
-    // (sec, usec) -> (mtime sec, mtime nsec)
-    let cases: [((i64, i32), (u64, u64)); 4] = [
-        ((-1, -1), (0, 0x3fff_ffff)), // both -1: now
-        ((-1, 7), (0, 7_000)),        // -1 sec: seconds zero, keep usec
-        ((5, -1), (5, 0)),            // -1 usec: zero the subsecond
-        ((5, 250_000), (5, 250_000_000)),
-    ];
-    for ((sec, usec), (want_sec, want_nsec)) in cases {
-        let mut mem = Mem::default();
-        let ubuf = mem.alloc(4096);
-        let mut u = [0u8; 16];
-        put64(&mut u, 0, sec as u64);
-        put32(&mut u, 8, usec as u32);
-        u[12] = 0xab; // uninitialised pad: must be ignored
-        mem.put(ubuf, &u);
-        let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem); // utime
-        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-            panic!("expected Run without post");
-        };
-        assert_eq!(f.nr, 88, "x86 utime targets the arm64 utimensat");
-        assert_eq!(f.a[0], AT_FDCWD);
-        assert_eq!(f.a[2], f.scratch + 0x0010);
-        let mut p = [0u8; 32];
-        mem.get(f.scratch + 0x0010, &mut p);
-        assert_eq!(u64_at(&p, 0), 0, "atime half is carried but unused");
-        assert_eq!(u64_at(&p, 8), 0);
-        assert_eq!(u64_at(&p, 16), want_sec, "mtime sec");
-        assert_eq!(u64_at(&p, 24), want_nsec, "mtime nsec");
-    }
-    // An out-of-range usec (and not a sentinel) is EINVAL before dispatch.
+    // struct utimbuf is two 64-bit times in whole seconds: access, then
+    // modification. The second one was once read as microseconds, so every
+    // real pair of times was EINVAL.
     let mut mem = Mem::default();
     let ubuf = mem.alloc(4096);
     let mut u = [0u8; 16];
-    put64(&mut u, 0, 5);
-    put32(&mut u, 8, 1_000_000);
+    put64(&mut u, 0, 1_700_000_000);
+    put64(&mut u, 8, (-1i64) as u64); // a second before 1970 is a time like any other
     mem.put(ubuf, &u);
-    let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem);
-    assert_eq!(pre(&mut f, &mut mem), Pre::Done(-22));
-    // A NULL utimbuf is the handler's "now": a null array pointer.
-    let mut mem = Mem::default();
-    let mut f = frame(132, [4, 0, 0, 0, 0, 0], &mut mem);
+    let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem); // utime
     let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
         panic!("expected Run without post");
     };
-    assert_eq!(f.nr, 88);
-    assert_eq!(f.a[2], 0);
-    // utimes: two 16-byte timevals {sec i64, usec i32, pad}, per-field
-    // sentinels. A zero usec is a plain zero, never an omit.
-    let cases: [((i64, i32, i64, i32), (u64, u64, u64, u64)); 4] = [
-        ((100, 0, 200, 250_000), (100, 0, 200, 250_000_000)),
-        // per-field -1: the -1 sec wins (now), even over a -1 usec
-        ((-1, 0, -1, -1), (0, 0x3fff_ffff, 0, 0x3fff_ffff)),
-        ((5, -1, 6, 1000), (5, 0, 6, 1_000_000)),
-        // -1 sec means now regardless of the usec: this second-granular
-        // clock cannot carry the 3 microseconds anyway
-        ((-1, 3, 0, 0), (0, 0x3fff_ffff, 0, 0)),
+    assert_eq!(f.nr, 88, "x86 utime targets the arm64 utimensat");
+    assert_eq!(f.a, [AT_FDCWD, 4, f.scratch + 0x0010, 0, 0, 0]);
+    let mut p = [0u8; 32];
+    mem.get(f.scratch + 0x0010, &mut p);
+    assert_eq!([u64_at(&p, 0), u64_at(&p, 8), u64_at(&p, 16), u64_at(&p, 24)], [1_700_000_000, 0, u64::MAX, 0]);
+    // utimes: two timevals of two 64-bit numbers.
+    let cases: [([i64; 4], Option<[i64; 4]>); 5] = [
+        ([100, 0, 200, 250_000], Some([100, 0, 200, 250_000_000])),
+        ([-1, 3, -1, 999_999], Some([-1, 3_000, -1, 999_999_000])),
+        ([5, -1, 6, 0], None),
+        ([5, 0, 6, 1_000_000], None),
+        ([5, 0, 6, 1 << 32], None), // not a 32-bit number with padding
     ];
-    for ((a_sec, a_usec, m_sec, m_usec), (wa_s, wa_n, wm_s, wm_n)) in cases {
+    for (tv, want) in cases {
         let mut mem = Mem::default();
-        let tv = mem.alloc(4096);
+        let at = mem.alloc(4096);
         let mut t = [0u8; 32];
-        put64(&mut t, 0, a_sec as u64);
-        put32(&mut t, 8, a_usec as u32);
-        u32_to_u64_pad(&mut t, 12, 0x99); // uninitialised pad
-        put64(&mut t, 16, m_sec as u64);
-        put32(&mut t, 24, m_usec as u32);
-        mem.put(tv, &t);
-        let mut f = frame(235, [4, tv, 0, 0, 0, 0], &mut mem); // utimes
-        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-            panic!("expected Run without post");
+        for (i, v) in tv.iter().enumerate() {
+            put64(&mut t, i * 8, *v as u64);
+        }
+        mem.put(at, &t);
+        let mut f = frame(235, [4, at, 0, 0, 0, 0], &mut mem); // utimes
+        let got = pre(&mut f, &mut mem);
+        let Some(want) = want else {
+            assert_eq!(got, Pre::Done(-22), "{tv:?}");
+            continue;
         };
+        assert_eq!(got, Pre::Run { post: None });
         assert_eq!(f.nr, 88);
         let mut p = [0u8; 32];
         mem.get(f.scratch + 0x0010, &mut p);
-        assert_eq!(u64_at(&p, 0), wa_s, "atime sec");
-        assert_eq!(u64_at(&p, 8), wa_n, "atime nsec");
-        assert_eq!(u64_at(&p, 16), wm_s, "mtime sec");
-        assert_eq!(u64_at(&p, 24), wm_n, "mtime nsec");
+        assert_eq!([0, 8, 16, 24].map(|i| u64_at(&p, i) as i64), want);
     }
-    // A NULL utimes buffer is also "now".
-    let mut mem = Mem::default();
-    let mut f = frame(235, [4, 0, 0, 0, 0, 0], &mut mem);
-    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-        panic!("expected Run without post");
-    };
-    assert_eq!(f.a[2], 0);
+    // No times at all: the handler's "now", a null array pointer.
+    for nr in [132, 235] {
+        let mut mem = Mem::default();
+        let mut f = frame(nr, [4, 0, 0, 0, 0, 0], &mut mem);
+        assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None });
+        assert_eq!((f.nr, f.a[2]), (88, 0));
+    }
     // futimesat carries the user's dirfd, not AT_FDCWD.
     let mut mem = Mem::default();
     let tv = mem.alloc(4096);
-    let mut t = [0u8; 32];
-    put64(&mut t, 16, 7);
-    put32(&mut t, 24, 500);
-    mem.put(tv, &t);
+    mem.put(tv, &[0u8; 32]);
     let mut f = frame(261, [9, 4, tv, 0, 0, 0], &mut mem); // futimesat
-    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-        panic!("expected Run without post");
-    };
-    assert_eq!(f.nr, 88);
-    assert_eq!(f.a[0], 9, "the user's dirfd stays");
-}
-
-fn u32_to_u64_pad(b: &mut [u8], off: usize, v: u32) {
-    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None });
+    assert_eq!((f.nr, f.a[0]), (88, 9), "the user's dirfd stays");
 }
 
 #[test]
@@ -501,6 +455,58 @@ fn alarm_regions_are_disjoint() {
     assert_eq!(u64_at(&newv, 0), 7, "the new it_value stays what alarm() armed");
     // The kernel's EFAULT answer passes straight through.
     assert_eq!(post(Post::Alarm { scratch }, -14, &mut mem), -14);
+    // The nearest second, but never 0 while an alarm is still to come.
+    for (sec, usec, want) in [(0u64, 0u64, 0), (0, 1, 1), (0, 900_000, 1), (29, 999_990, 30), (3, 499_999, 3), (3, 500_000, 4)] {
+        mem.put(scratch + 0x1FA0 + 16, &sec.to_le_bytes());
+        mem.put(scratch + 0x1FA0 + 24, &usec.to_le_bytes());
+        assert_eq!(post(Post::Alarm { scratch }, 0, &mut mem), want, "{sec} s {usec} us");
+    }
+}
+
+/// The int arguments: the upper half of their register is not part of them.
+#[test]
+fn int_arguments_ignore_the_upper_half() {
+    const UP: u64 = 0xdead_beef << 32;
+    let mut mem = Mem::default();
+    let mut f = frame(7, [0x1000, 1, UP | 1500, 0, 0, 0], &mut mem); // poll
+    assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None });
+    let mut ts = [0u8; 16];
+    mem.get(f.a[2], &mut ts);
+    assert_eq!(ts, ms_to_timespec(1500));
+    let mut f = frame(37, [UP | 5, 0, 0, 0, 0, 0], &mut mem); // alarm
+    let _ = pre(&mut f, &mut mem);
+    mem.get(f.a[1] + 16, &mut ts);
+    assert_eq!(u64_at(&ts, 0), 5);
+    for (max, room) in [(UP | 3, 3), (4096, 512), (0, 0), (UP | 0xffff_ffff, 0)] {
+        let mut f = frame(232, [4, 0x1000, max, 0, 0, 0], &mut mem); // epoll_wait
+        let _ = pre(&mut f, &mut mem);
+        assert_eq!(f.a[2], room, "{max:#x}");
+    }
+}
+
+/// select: microseconds past a second are carried over, a negative half is
+/// EINVAL and a pointer to nothing is EFAULT.
+#[test]
+fn select_timeouts() {
+    for (sec, usec, want) in [(1i64, 250_000i64, Some((1, 250_000_000))), (0, 2_500_000, Some((2, 500_000_000))), (-1, 0, None), (0, -1, None)] {
+        let mut mem = Mem::default();
+        let tv = mem.alloc(16);
+        mem.put(tv, &sec.to_le_bytes());
+        mem.put(tv + 8, &usec.to_le_bytes());
+        let mut f = frame(23, [0, 0, 0, 0, tv, 0], &mut mem);
+        let got = pre(&mut f, &mut mem);
+        let Some((s, n)) = want else {
+            assert_eq!(got, Pre::Done(-22));
+            continue;
+        };
+        assert_eq!(got, Pre::Run { post: None });
+        let mut ts = [0u8; 16];
+        mem.get(f.a[4], &mut ts);
+        assert_eq!((u64_at(&ts, 0), u64_at(&ts, 8)), (s, n));
+    }
+    let mut mem = Mem::default();
+    let mut f = frame(23, [0, 0, 0, 0, 0x7000_0000_0000, 0], &mut mem);
+    assert_eq!(pre(&mut f, &mut mem), Pre::Done(-14));
 }
 
 #[test]
@@ -731,24 +737,12 @@ fn scratch_layout_fits() {
 }
 
 #[test]
-fn openat2_flags_patched_in_place() {
+fn openat2_is_not_there() {
+    // It once answered EINVAL for the right structure size, and a program
+    // falls back to openat only when it hears ENOSYS.
     let mut mem = Mem::default();
-    let how = mem.alloc(4096);
-    let mut h = [0u8; 12];
-    put32(&mut h, 0, (O_DIRECTORY | O_NOFOLLOW) as u32);
-    put32(&mut h, 4, 0o755);
-    put32(&mut h, 8, 0);
-    mem.put(how, &h);
-    let mut f = frame(437, [AT_FDCWD, how, 12, 0, 0, 0], &mut mem);
-    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-        panic!("openat2 must run with no post-fixup");
-    };
-    assert_eq!(f.nr, 437); // same number on arm64
-    let mut out = [0u8; 12];
-    mem.get(how, &mut out);
-    assert_eq!(u32_at(&out, 0), oflags_to_arm(O_DIRECTORY | O_NOFOLLOW) as u32);
-    assert_eq!(u32_at(&out, 4), 0o755, "the other words stay put");
-    assert_eq!(u32_at(&out, 8), 0, "resolve stays put");
+    let mut f = frame(437, [AT_FDCWD, 0x1000, 0x2000, 24, 0, 0], &mut mem);
+    assert_eq!(pre(&mut f, &mut mem), Pre::NoSys);
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +775,7 @@ fn legacy_translation_arms() {
         (92, [0x1000, 0, 1, 0, 0, 0], 54, [atfd, 0x1000, 0, 1, 0, 0]), // chown
         (94, [0x1000, 2, 3, 0, 0, 0], 54, [atfd, 0x1000, 2, 3, AT_SYMLINK_NOFOLLOW, 0]), // lchown
         (133, [0x1000, 0o600, 0x103, 0, 0, 0], 33, [atfd, 0x1000, 0o600, 0x103, 0, 0]), // mknod
-        (111, [0; 6], 155, [0; 6]), // getpgrp
+        (111, [0x1234, 5, 6, 7, 8, 9], 155, [0; 6]), // getpgrp: no argument, whatever the registers hold
         (213, [8, 0, 0, 0, 0, 0], 20, [0; 6]), // epoll_create
         (253, [0; 6], 26, [0; 6]), // inotify_init
         (282, [5, 0x4000, 1, 0, 0, 0], 74, [5, 0x4000, 1, 0, 0, 0]), // signalfd
@@ -827,6 +821,12 @@ fn gettimeofday_fixup() {
     assert_eq!(post(Post::Gettimeofday { ts: tv, tz }, 0, &mut mem), 0);
     mem.get(tz, &mut out);
     assert_eq!(&out[0..8], &[0u8; 8], "tz zero-filled on success");
+    // Only the zone.
+    mem.put(tz, &[9u8; 8]);
+    let mut f = frame(96, [0, tz, 0, 0, 0, 0], &mut mem);
+    assert_eq!(pre(&mut f, &mut mem), Pre::Done(0));
+    mem.get(tz, &mut out);
+    assert_eq!(&out[0..8], &[0u8; 8]);
 }
 
 #[test]

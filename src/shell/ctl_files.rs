@@ -335,6 +335,13 @@ pub fn handle(req: &str, user: &Account, table: &Table) -> Option<String> {
             Some(None) => String::from("err\tthe disk is busy"),
             None => String::from("err\tthe disk is gone"),
         },
+        "attach" if shares => match arg.parse::<u32>().ok() {
+            Some(id) => match vfs::attach(id) {
+                Ok(where_) => format!("ok\tdisk {id} is mounted at {where_}"),
+                Err(e) => format!("err\t{e}"),
+            },
+            None => String::from("err\tusage: files attach DISK-ID"),
+        },
         "apps" => apps(arg, user.home),
         // Without the window server there are no associations to remember.
         #[cfg(not(feature = "wyse"))]

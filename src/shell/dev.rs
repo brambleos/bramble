@@ -684,6 +684,26 @@ impl PtyEnd {
         self.stir();
     }
 
+    /// Puts back what a kernel shell took off the terminal and did not use.
+    pub fn unread(&self, left: impl Iterator<Item = u8>) {
+        let left: Vec<u8> = left.collect();
+        if left.is_empty() {
+            return;
+        }
+        self.with(|p, signals| {
+            if p.kernel {
+                for b in left.into_iter().rev() {
+                    p.raw.push_front(b);
+                }
+            } else {
+                for b in left {
+                    p.input(b, signals);
+                }
+            }
+        });
+        self.stir();
+    }
+
     pub fn control(&self) -> (u32, u32) {
         self.with(|p, _| (p.fg, p.sid)).unwrap_or((0, 0))
     }

@@ -37,6 +37,8 @@ const CMD_US: u64 = 100_000;
 const DATA_US: u64 = 1_000_000;
 const BUSY_US: u64 = 5_000_000;
 const POWER_UP_US: u64 = 2_000_000;
+#[cfg(any(feature = "wyse", feature = "virt"))]
+const MMC_SILENT_US: u64 = 50_000;
 const SERVICE_US: u64 = 4_000;
 const DOWN_US: u64 = 10_000_000;
 const TRIES: usize = 3;
@@ -52,15 +54,15 @@ const SWITCH_SET: u32 = 0x80FF_FFF1;
 
 // The eMMC path (JESD84-B51). CMD1 takes the OCR pattern the host wants: bit
 // 30 the access mode, sector for a device over 2 GB (A.6.1 step 4). The card
-// answers R3 with the same pattern once its busy bit clears (A.6.1 step 6).
-// The RCA is host-assigned for eMMC and must be greater than 1 (A.6.1 step
-// 17). SWITCH_ERROR is R1 bit 13 (6.6.1). SEC_COUNT is EXT_CSD bytes 212-215
-// in 512-byte units (7.4.2), and DEVICE_TYPE byte 196 names the fast timings
-// the device has (7.4.59).
+// answers R3 with its own OCR, and bit 31 of it says that the power-up is done
+// (A.6.1 step 6). The RCA is host-assigned for eMMC and must be greater
+// than 1 (A.6.1 step 17). SWITCH_ERROR is R1 bit 13 (6.6.1). SEC_COUNT is
+// EXT_CSD bytes 212-215 in 512-byte units (7.4.2), and DEVICE_TYPE byte 196
+// names the fast timings the device has (7.4.59).
 #[cfg(any(feature = "wyse", feature = "virt"))]
 const MMC_OCR: u32 = 0xC0FF_8080;
 #[cfg(any(feature = "wyse", feature = "virt"))]
-const MMC_READY: u32 = 0x40FF_8080;
+const MMC_READY: u32 = 1 << 31;
 #[cfg(any(feature = "wyse", feature = "virt"))]
 const MMC_RCA: u32 = 0x5070;
 #[cfg(any(feature = "wyse", feature = "virt"))]
@@ -432,6 +434,13 @@ impl Card {
                 self.running = None;
                 self.part_done(part, r);
             }
+            // `usable` may start the card again, so it comes before the borrow
+            // of the job.
+            if self.jobs.is_empty() {
+                return;
+            }
+            let total = self.blocks;
+            let ok_card = self.usable().is_ok();
             let Some(job) = self.jobs.front_mut() else { return };
             let write = job.write;
             let Some(&(lba, blocks, at)) = job.runs.front().filter(|_| job.ok) else {
@@ -440,13 +449,11 @@ impl Card {
                 }
                 continue;
             };
-            if self.usable().is_err() {
-                if let Some(job) = self.jobs.front_mut() {
-                    job.ok = false;
-                }
+            if !ok_card {
+                job.ok = false;
                 continue;
             }
-            let n = self.span(lba, blocks as usize);
+            let n = Card::span_of(total, Some(job), lba, blocks as usize);
             let part = Part { lba, n, at };
             let begun = match (write, n > 1) {
                 (false, multi) => self.host.begin_read(if multi { 18 } else { 17 }, self.addr(lba), at, n * BLOCK),
@@ -492,10 +499,15 @@ impl Card {
         };
         let Some(job) = self.jobs.front_mut() else { return };
         job.ok &= ok;
-        if let Some(run) = job.runs.front_mut() {
-            run.0 += part.n as u64;
-            run.1 -= (part.n as u64).min(run.1);
-            run.2 += part.n * BLOCK;
+        // One transfer may cover several runs, see `span_of`.
+        let mut take = part.n as u64;
+        while take > 0 {
+            let Some(run) = job.runs.front_mut() else { break };
+            let t = take.min(run.1);
+            run.0 += t;
+            run.1 -= t;
+            run.2 += (t * BLOCK as u64) as usize;
+            take -= t;
             if run.1 == 0 {
                 job.runs.pop_front();
             }
@@ -669,10 +681,20 @@ impl Card {
         self.cmd(0, 0, Resp::None)?;
         pause(1000);
         let deadline = timer::deadline_us(POWER_UP_US);
+        // A device that is starting may miss the first CMD1. One that has not
+        // answered after MMC_SILENT_US is not there: core 0 waits here.
+        let silent = timer::deadline_us(MMC_SILENT_US);
+        let mut answered = false;
         loop {
-            let ocr = self.cmd(1, MMC_OCR, Resp::R3).map_err(|f| Failure { cmd: 1, app: false, fault: f.fault })?[0];
-            if ocr & MMC_READY == MMC_READY {
-                break;
+            match self.cmd(1, MMC_OCR, Resp::R3) {
+                Ok(r) if r[0] & MMC_READY != 0 => break,
+                Ok(_) => answered = true,
+                Err(f) if f.fault == Fault::Silent && (answered || timer::now() < silent) => {}
+                Err(f) => {
+                    self.mmc = false;
+                    let fault = if f.fault == Fault::Silent { Fault::NoCard } else { f.fault };
+                    return Err(Failure { cmd: 1, app: false, fault });
+                }
             }
             if timer::now() > deadline {
                 return Err(Failure { cmd: 1, app: false, fault: Fault::Odd("the eMMC did not finish powering up") });
@@ -680,8 +702,10 @@ impl Card {
             pause(10_000);
         }
         self.cid = self.cmd(2, 0, Resp::R2)?;
-        self.rca = MMC_RCA;
-        self.status(3, MMC_RCA << 16, Resp::R1)?;
+        // Kept in the form the commands take it, in the upper half.
+        self.rca = MMC_RCA << 16;
+        self.status(3, self.rca, Resp::R1)?;
+        // CMD9 works in the standby state only, so before CMD7 selects.
         self.cmd(9, self.rca, Resp::R2)?;
         let st = self.status(7, self.rca, Resp::R1b)?;
         if st & R1_LOCKED != 0 {
@@ -696,6 +720,8 @@ impl Card {
         self.blocks = blocks;
         self.read_only = false;
         self.high = true; // the eMMC is block addressed, so addr() passes the LBA
+        // The write-back cache is off after CMD0 (6.6.31) and stays off, so a
+        // finished write is on the flash and `flush` has no command to send.
         let mut bits = 1;
         if self.host.wide8(true) {
             bits = 8;
@@ -970,9 +996,23 @@ impl Card {
         Err(block::Error::Io)
     }
 
-    fn span(&self, at: u64, left: usize) -> usize {
-        let n = left.min(MAX_BLOCKS);
-        if n > 1 && at + n as u64 == self.blocks { n - 1 } else { n }
+    /// The blocks one transfer takes: the front run of the job and the runs
+    /// after it, as long as they follow it on the card and in memory. Never
+    /// the card's last block together with others.
+    fn span_of(blocks: u64, job: Option<&Job>, at: u64, left: usize) -> usize {
+        let mut n = left.min(MAX_BLOCKS);
+        if let Some(job) = job
+            && n == left
+        {
+            let from = job.runs[0].2;
+            for &(lba, more, to) in job.runs.iter().skip(1) {
+                if n == MAX_BLOCKS || lba != at + n as u64 || to != from + n * BLOCK {
+                    break;
+                }
+                n = (n + more as usize).min(MAX_BLOCKS);
+            }
+        }
+        if n > 1 && at + n as u64 == blocks { n - 1 } else { n }
     }
 
     fn check(&self, lba: u64, len: usize) -> Result<(), block::Error> {
@@ -1023,7 +1063,7 @@ impl block::Device for Card {
         let mut at = lba;
         let mut rest = buf;
         while !rest.is_empty() {
-            let n = self.span(at, rest.len() / BLOCK);
+            let n = Card::span_of(self.blocks, None, at, rest.len() / BLOCK);
             let (part, tail) = rest.split_at_mut(n * BLOCK);
             self.retry("read", Some(at), |c| c.read_blocks(at, part))?;
             at += n as u64;
@@ -1042,7 +1082,7 @@ impl block::Device for Card {
         let mut at = lba;
         let mut rest = buf;
         while !rest.is_empty() {
-            let n = self.span(at, rest.len() / BLOCK);
+            let n = Card::span_of(self.blocks, None, at, rest.len() / BLOCK);
             let (part, tail) = rest.split_at(n * BLOCK);
             self.retry("write", Some(at), |c| c.write_blocks(at, part))?;
             at += n as u64;
@@ -1198,7 +1238,7 @@ fn wyse_msi() -> Option<u32> {
 #[cfg(feature = "wyse")]
 fn wyse_intx_gsi() -> Option<u32> {
     let v = WYSE_IRQ.load(Ordering::Relaxed);
-    (v >> 32 != 0).then_some(WYSE_INTX.load(Ordering::Relaxed) as u32)
+    (v >> 32 != 0).then_some((WYSE_INTX.load(Ordering::Relaxed) & 0xFFFF) as u32)
 }
 
 /// The IDT entry the wired interrupt lands in, MSI or legacy. It counts, and
@@ -1231,7 +1271,7 @@ fn try_intx(host: &mut Ctl, rca: u32) -> Option<(u32, &'static str)> {
     {
         use crate::ioapic::{Polarity, Trigger};
         let raw = WYSE_INTX.load(Ordering::Relaxed);
-        let gsi = raw as u32;
+        let gsi = (raw & 0xFFFF) as u32;
         let polarity = if raw >> 16 & 1 != 0 { Polarity::Low } else { Polarity::High };
         let trigger = if raw >> 17 & 1 != 0 { Trigger::Level } else { Trigger::Edge };
         let core = crate::irq::x86::pick_core();
@@ -1292,6 +1332,27 @@ fn self_test(card: &mut Card) {
     }
 }
 
+/// The memory for the ADMA2 descriptors. `crate::dma` hands out a range that
+/// a driver gives it, and the only other giver here, the network driver,
+/// starts later. In `.bss` by name: the linker would put a zero array of this
+/// size among the read-only pages.
+#[cfg(all(feature = "wyse", target_os = "none"))]
+#[repr(align(4096))]
+struct EmmcPool([u8; crate::dma::POOL_SIZE as usize]);
+#[cfg(all(feature = "wyse", target_os = "none"))]
+#[unsafe(link_section = ".bss.emmcpool")]
+static EMMC_POOL: EmmcPool = EmmcPool([0; crate::dma::POOL_SIZE as usize]);
+
+#[cfg(all(feature = "wyse", target_os = "none"))]
+fn install_pool() {
+    if crate::dma::installed() {
+        return;
+    }
+    let base = core::ptr::addr_of!(EMMC_POOL) as *mut u8;
+    unsafe { core::ptr::write_bytes(base, 0, crate::dma::POOL_SIZE as usize) };
+    crate::dma::set_pool(base as u64, base as u64 + crate::dma::POOL_SIZE as u64);
+}
+
 /// The Wyse 5070's eMMC, brought up as the second disk: the SD host function
 /// is found on the PCI bus, claimed and given its interrupt, and the card
 /// that answers in it registers under `emmc`. QEMU's `sdhci-pci` runs the
@@ -1301,10 +1362,11 @@ fn self_test(card: &mut Card) {
 /// when the function has one; one CMD13 probe when it does not; one guarded
 /// sector write when it is the QEMU function. Nothing here runs after boot.
 #[cfg(all(feature = "wyse", target_os = "none"))]
-pub fn init(acpi: &crate::acpi::Acpi) {
+pub fn init(_acpi: &crate::acpi::Acpi) {
     if CLAIM.lock().is_some() {
         return;
     }
+    install_pool();
     let Some(f) = find_host(crate::pci::table()) else {
         println!("{NAME}: no SD host function on the bus");
         return;
@@ -1326,21 +1388,10 @@ pub fn init(acpi: &crate::acpi::Acpi) {
         WYSE_IRQ.store(msg.vector() as u64, Ordering::Relaxed);
         println!("{EMMC}: MSI to core {core}, vector {}", msg.vector());
     } else if let Some(gsi) = crate::pci::intx_gsi(f) {
-        // The fallback until the probe decides: GSI in the low word, and the
-        // polarity and trigger the MADT override table asks for in bits 16
-        // and 17, the PC legacy default when the GSI is not in it.
-        let mut flags = 0u32;
-        for o in acpi.madt.overrides.iter().take(acpi.madt.n_override) {
-            if o.gsi == gsi {
-                if o.flags & 2 != 0 {
-                    flags |= 1 << 16;
-                }
-                if o.flags & 8 != 0 {
-                    flags |= 1 << 17;
-                }
-            }
-        }
-        WYSE_INTX.store(gsi | flags, Ordering::Relaxed);
+        // The fallback until the probe decides: GSI in the low word, active low
+        // in bit 16, level in bit 17. Every PCI INTx pin is both; the MADT's
+        // overrides are about the ISA sources.
+        WYSE_INTX.store(gsi | (1 << 16) | (1 << 17), Ordering::Relaxed);
     }
     let host = match Ctl::open() {
         Ok(host) => host,

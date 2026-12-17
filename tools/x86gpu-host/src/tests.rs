@@ -585,6 +585,24 @@ fn snapshot_1080p(f: &mut Fake) {
     f.preset(regs::MASTER_INT_CTL, regs::MASTER_ENABLE);
 }
 
+/// Point plane 1 (pipe A) at a given graphics address: the value the plane
+/// holds, an offset from the GMADR base or a GGTT index — not a physical
+/// address.  Used by the address-model summary tests.
+fn plane1_at(f: &mut Fake, ggtt: u32) {
+    f.preset(regs::plane_base(0, 1) + regs::PLANE_SURF_REG, ggtt);
+    f.preset(regs::plane_base(0, 1) + regs::PLANE_SURFLIVE_REG, ggtt);
+}
+
+/// Install one 8-byte GGTT PTE in the aperture alias (BAR0 + 8 MB + 8*page)
+/// mapping `phys`.  Both words are set, so a target above 4 GB keeps its high
+/// bits; `read64` reassembles them.
+fn set_ggtt(f: &mut Fake, page: u32, phys: u64) {
+    let pte = regs::ggtt_pte(phys);
+    let off = regs::GGTT_APERTURE_OFF + page * 8;
+    f.preset(off, pte as u32);
+    f.preset(off + 4, (pte >> 32) as u32);
+}
+
 #[test]
 fn probe_prints_the_snapshot_one_line_per_register_and_never_writes() {
     let mut f = Fake::new();
@@ -1143,4 +1161,316 @@ fn commit_is_one_posted_write_and_knobs_match_prm_bitfields() {
     assert_eq!(ring::offset_field(0x24), 0x20);
     assert_eq!(ring::offset_field(4096), 4096);
     assert_eq!(ring::ctl_len(2), 1 << 12);
+}
+
+// ---- the igd probe and plan -----------------------------------------------
+
+use crate::igd::plan as plan_mod;
+use crate::igd::probe as probe_mod;
+use crate::igd::{PlanParams, Rec};
+
+/// A device that reads 0xFFFFFFFF from every register: the classic dead or
+/// powered-down MMIO window.  `probe` and `summary` must read it without a
+/// fault and say so, never spin, never write.
+struct Dead;
+
+impl Regs for Dead {
+    fn read(&mut self, _off: Reg) -> u32 {
+        0xFFFF_FFFF
+    }
+    fn write(&mut self, _off: Reg, _val: u32) {}
+}
+
+#[test]
+fn check_device_takes_only_a_gmk_display_and_rejects_the_rest() {
+    // A GLK 605 display: the only thing we adopt.
+    assert_eq!(
+        probe_mod::check_device(0x8086, 0x3185, 0x03),
+        probe_mod::DeviceCheck::Ok(0x3185)
+    );
+    assert_eq!(
+        probe_mod::check_device(0x8086, 0x3184, 0x03),
+        probe_mod::DeviceCheck::Ok(0x3184)
+    );
+    // Same vendor and class, a different family: must not be taken.
+    assert_eq!(
+        probe_mod::check_device(0x8086, 0x5912, 0x03), // Kaby Lake
+        probe_mod::DeviceCheck::NotGeminiLake(0x5912)
+    );
+    // A different vendor, even with the right class and a GLK device id.
+    assert_eq!(probe_mod::check_device(0x1234, 0x3185, 0x03), probe_mod::DeviceCheck::None);
+    // A GLK device id that is not a display class.
+    assert_eq!(probe_mod::check_device(0x8086, 0x3185, 0x06), probe_mod::DeviceCheck::None);
+    // The helper agrees.
+    assert!(probe_mod::is_gemini_lake(0x3184));
+    assert!(probe_mod::is_gemini_lake(0x3185));
+    assert!(!probe_mod::is_gemini_lake(0x5912));
+}
+
+/// The kernel framebuffer geometry the summary tests compare against, at the
+/// same size the snapshot's plane 1 declares.
+fn fb1080(addr: u64) -> crate::igd::FbGeom {
+    crate::igd::FbGeom { addr, width: 1920, height: 1080, stride: 7680 }
+}
+
+#[test]
+fn summary_inside_bar2_agrees_when_the_plane_holds_the_offset() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    // BAR2 at 0x80000000, 256 MB; the framebuffer is 1 MB in, so the graphics
+    // address the plane should hold is the offset 0x00100000, and the plane
+    // holds exactly that.  The picture's GGTT entries are present.
+    let gmadr = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    plane1_at(&mut f, 0x0010_0000);
+    for page in 0x100..0x104 {
+        set_ggtt(&mut f, page, 0x8010_0000 + (page - 0x100) as u64 * 4096);
+    }
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(0x8010_0000)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    // Read-only: every fake operation is a read.
+    assert!(f.ops().iter().all(|(op, _, _)| *op == Op::R), "summary must never write");
+    let t = text.as_str();
+    assert!(t.contains("8086:3185 rev 04"), "device line: {t}");
+    assert!(t.contains("pipe A running"), "pipe line: {t}");
+    assert!(t.contains("refresh: not known"), "refresh is not invented: {t}");
+    assert!(
+        t.contains("phys 80100000 = BAR2+00100000, the plane holds it"),
+        "the offset agrees: {t}"
+    );
+    assert!(t.contains("size agrees: 1920x1080 stride 7680 B"), "size agrees: {t}");
+    assert!(t.contains("present"), "the picture's ggtt entries are present: {t}");
+}
+
+#[test]
+fn summary_inside_bar2_differs_when_the_plane_holds_another_offset() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    let gmadr = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    // The framebuffer's offset is 0x00100000, but the plane holds 0x00101000.
+    plane1_at(&mut f, 0x0010_1000);
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(0x8010_0000)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    let t = text.as_str();
+    assert!(
+        t.contains("addr differs: plane holds 00101000, phys 80100000 is offset 00100000 into BAR2"),
+        "the mismatch is named with both values: {t}"
+    );
+}
+
+#[test]
+fn summary_outside_bar2_agrees_via_the_ggtt_translation() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    // The framebuffer is outside the window; the plane holds a GGTT index and
+    // that entry maps to the framebuffer's physical address, so they agree.
+    let gmadr = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    let fb_phys = 0x9610_0000u64; // above the window end
+    plane1_at(&mut f, 0x0010_0000); // a low GGTT index
+    set_ggtt(&mut f, 0x100, fb_phys);
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(fb_phys)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    let t = text.as_str();
+    assert!(
+        t.contains("addr agrees: plane ggtt 00100000 maps (via ggtt) to phys 96100000"),
+        "the translation is followed: {t}"
+    );
+}
+
+#[test]
+fn summary_outside_bar2_differs_when_the_translation_leads_elsewhere() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    let gmadr = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    let fb_phys = 0x9610_0000u64;
+    plane1_at(&mut f, 0x0010_0000);
+    set_ggtt(&mut f, 0x100, 0x0020_0000); // the entry leads somewhere else
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(fb_phys)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    let t = text.as_str();
+    assert!(
+        t.contains("addr differs: plane ggtt 00100000 maps to 200000, kernel is 96100000 (outside BAR2)"),
+        "the mismatch names both the translation target and the kernel address: {t}"
+    );
+}
+
+#[test]
+fn summary_bar2_above_4gb_keeps_the_full_address() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    // BAR2 above 4 GB: the framebuffer's physical address is 64-bit and must
+    // not be cut to 32 bits anywhere on the way to the plane's 32-bit offset.
+    let gmadr = crate::igd::Gmadr { base: 0x4000_0000_0000, size: 0x1000_0000 };
+    plane1_at(&mut f, 0x0010_0000);
+    set_ggtt(&mut f, 0x100, 0x4000_0010_0000);
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(0x4000_0010_0000)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    let t = text.as_str();
+    assert!(t.contains("BAR2 400000000000"), "the 64-bit BAR2 base: {t}");
+    assert!(t.contains("phys 400000100000 = BAR2+00100000"), "the 64-bit physical address: {t}");
+}
+
+#[test]
+fn summary_with_no_pipe_says_nothing_to_report() {
+    let mut f = Fake::new();
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, None, None, &mut text).expect("fmt cannot fail");
+    assert!(text.contains("no pipe running; nothing to report"), "{}", text);
+}
+
+#[test]
+fn summary_no_picture_reports_nothing_to_compare() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, None, None, &mut text).expect("fmt cannot fail");
+    assert!(
+        text.contains("no framebuffer attached (nothing to compare against)"),
+        "{}",
+        text
+    );
+}
+
+#[test]
+fn summary_on_a_dead_device_reads_safely_and_refuses() {
+    let mut d = Dead;
+    let mut text = alloc::string::String::new();
+    // Every register reads 0xFFFFFFFF; the DFSM dead check must trip first,
+    // so the summary refuses instead of decoding garbage.  No fault.
+    probe_mod::summary(&mut d, 0x3185, 0x04, None, None, &mut text).expect("no fault");
+    assert!(text.contains("reads 0xFFFFFFFF"), "refusal line: {text}");
+}
+
+#[test]
+fn summary_fits_one_screen() {
+    // The most loaded case: a running pipe and a framebuffer inside the
+    // window with a full picture to list.  It must stay within the 25-line
+    // screen: at most 20 lines, each at most 100 characters.
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    let gmadr = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    plane1_at(&mut f, 0x0010_0000);
+    for page in (0x100..0x104).chain(0x8DD..0x8E1) {
+        set_ggtt(&mut f, page, 0x8010_0000 + (page - 0x100) as u64 * 4096);
+    }
+    let mut text = alloc::string::String::new();
+    probe_mod::summary(&mut f, 0x3185, 0x04, Some(&fb1080(0x8010_0000)), Some(&gmadr), &mut text)
+        .expect("fmt cannot fail");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() <= 20, "{} lines, want at most 20\n{text}", lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        assert!(line.len() <= 100, "line {} is {} chars, want at most 100: {line}", i, line.len());
+    }
+}
+
+#[test]
+fn gmadr_offset_is_the_offset_and_refuses_outside_and_too_large() {
+    use crate::igd::gmadr_offset;
+    // BAR2 at 0x80000000, 256 MB: the offset is the physical minus the base.
+    let g32 = crate::igd::Gmadr { base: 0x8000_0000, size: 0x1000_0000 };
+    assert_eq!(gmadr_offset(&fb1080(0x8000_0000), &g32), Some(0x0000_0000));
+    assert_eq!(gmadr_offset(&fb1080(0x8010_0000), &g32), Some(0x0010_0000), "1 MB into the window");
+    assert_eq!(gmadr_offset(&fb1080(0x80FF_F000), &g32), Some(0x00FF_F000));
+    // Just below the base and just past the end are outside.
+    assert_eq!(gmadr_offset(&fb1080(0x7FFF_F000), &g32), None, "below the base");
+    assert_eq!(gmadr_offset(&fb1080(0x9000_0000), &g32), None, "past the end");
+
+    // BAR2 above 4 GB: the offset still fits 32 bits, and the full physical
+    // address is kept 64-bit end to end.
+    let g64 = crate::igd::Gmadr { base: 0x4000_0000_0000, size: 0x1000_0000 };
+    assert_eq!(gmadr_offset(&fb1080(0x4000_0000_0000), &g64), Some(0x0000_0000));
+    assert_eq!(gmadr_offset(&fb1080(0x4000_0010_0000), &g64), Some(0x0010_0000), "1 MB in, above 4 GB");
+    assert_eq!(gmadr_offset(&fb1080(0x3FFF_F000), &g64), None, "below a 4-GB+ base");
+
+    // A window large enough that the offset would not fit the plane's 32-bit
+    // register is refused, even though the framebuffer is inside it.
+    let gbig = crate::igd::Gmadr { base: 0x4000_0000_0000, size: 0x2_0000_0000 };
+    assert_eq!(
+        gmadr_offset(&fb1080(0x4000_0000_0000 + 0x1_0000_0000), &gbig),
+        None,
+        "an offset of 4 GB does not fit 32 bits"
+    );
+}
+
+#[test]
+fn probe_on_a_dead_device_does_not_fault_and_never_writes() {
+    let mut d = Dead;
+    let mut text = alloc::string::String::new();
+    probe_mod::probe(&mut d, &mut text).expect("no fault on an all-ones window");
+    // A dead device still yields the full dump: it decodes 0xFFFFFFFF fields
+    // rather than aborting.
+    assert!(!text.is_empty(), "the dump must still be produced");
+    assert!(text.contains("TRANS_CONF_A 70008 FFFFFFFF"), "{}", text);
+}
+
+#[test]
+fn plan_replays_the_writes_but_none_reach_the_device() {
+    let mut f = Fake::new();
+    snapshot_1080p(&mut f);
+    // Plane 1 would flip to the kernel framebuffer at 0x0C00_0000, page
+    // aligned; no cursor armed; the scanout's own interrupt events.
+    let params = PlanParams {
+        new_surf: 0x0C00_0000,
+        cursor_base: 0,
+        cursor_pos: (0, 0),
+        events: None,
+    };
+    let mut text = alloc::string::String::new();
+    // Scope `rec` so its mutable borrow of `f` ends before we read `f` back;
+    // the recorded writes are pulled out first.
+    let writes = {
+        let mut rec = Rec::new(&mut f);
+        plan_mod::plan(&mut rec, &params, &mut text).expect("fmt cannot fail");
+        rec.writes.clone()
+    };
+
+    // Nothing reached the wrapped window: the fake's own write log is empty,
+    // because the recording window intercepted every write.
+    assert!(
+        f.ops().iter().all(|(op, _, _)| *op == Op::R),
+        "the dry run must not write through to the device"
+    );
+    assert!(f.writes().is_empty(), "no writes reach the device");
+
+    // The recording window captured the writes the real run would make.
+    assert!(!writes.is_empty(), "the plan must record the writes");
+    let addrs: Vec<Reg> = writes.iter().map(|(a, _, _)| *a).collect();
+    // Plane 1's SURF is flipped to the new address...
+    assert!(
+        addrs.contains(&(crate::igd::regs::plane_base(0, 1) + crate::igd::regs::PLANE_SURF_REG)),
+        "PLANE_SURF is written"
+    );
+    // ...and the master interrupt enable is set (bit 31).
+    assert!(
+        addrs.contains(&crate::igd::regs::MASTER_INT_CTL),
+        "master interrupt is enabled"
+    );
+    // The master enable value has bit 31 set (enable) and keeps the pending
+    // status the fake models below it.
+    let master = writes.iter().find(|(a, _, _)| *a == crate::igd::regs::MASTER_INT_CTL);
+    assert!(master.map(|(_, _, v)| *v & crate::igd::regs::MASTER_ENABLE) != Some(0), "enable bit set");
+
+    // The printed lines carry names, not bare offsets.
+    assert!(text.contains("PLANE_SURF_1_A"), "named plane surf: {text}");
+    assert!(text.contains("MASTER_INT_CTL"), "named master ctl: {text}");
+}
+
+#[test]
+fn plan_with_no_running_pipe_says_nothing_to_adopt() {
+    let mut f = Fake::new();
+    let mut rec = Rec::new(&mut f);
+    let params = PlanParams {
+        new_surf: 0x0C00_0000,
+        cursor_base: 0,
+        cursor_pos: (0, 0),
+        events: None,
+    };
+    let mut text = alloc::string::String::new();
+    plan_mod::plan(&mut rec, &params, &mut text).expect("fmt cannot fail");
+    assert!(text.contains("no pipe running; nothing to adopt"), "{}", text);
+    assert!(rec.writes.is_empty(), "no writes when there is nothing to adopt");
 }

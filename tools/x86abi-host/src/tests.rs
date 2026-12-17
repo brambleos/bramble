@@ -173,11 +173,8 @@ fn fcntl_translates_only_the_fl_commands() {
 }
 
 #[test]
-fn openat2_and_semctl_are_special() {
-    assert_eq!(
-        translate(437, [AT_FDCWD, 0x1000, 144, 0, 0, 0]),
-        Call::Special(Special::Openat2(AT_FDCWD, 0x1000, 144)),
-    );
+fn openat2_is_absent_and_semctl_special() {
+    assert_eq!(translate(437, [AT_FDCWD, 0x1000, 0x2000, 24, 0, 0]), Call::NoSys);
     assert_eq!(
         translate(66, [2, 1, 0, 0x1000, 0, 0]),
         Call::Special(Special::Semctl(2, 1, 0, 0x1000)),
@@ -586,64 +583,28 @@ fn semctl_set_userspace_to_wire() {
 
 #[test]
 fn timeval_and_utimbuf() {
-    let mut tv = [0u8; TIMEVAL_SIZE];
-    tv[0..8].copy_from_slice(&1i64.to_le_bytes());
-    tv[8..12].copy_from_slice(&250_000u32.to_le_bytes());
-    let ts = timeval_to_timespec(&tv).unwrap();
-    assert_eq!(i64::from_le_bytes(ts[8..16].try_into().unwrap()), 250_000_000);
-    let mut bad = tv;
-    bad[8..12].copy_from_slice(&1_000_000u32.to_le_bytes());
-    assert!(timeval_to_timespec(&bad).is_none());
-    // The 4 bytes after the u32 usec are padding: garbage there must not
-    // fail the conversion (the old u64-wide read rejected a real, legal
-    // timeval because of uninitialised pad bytes).
-    let mut pad = tv;
-    pad[12..16].copy_from_slice(&0xff_ff_ff_ffu32.to_le_bytes());
-    assert_eq!(timeval_to_timespec(&pad).unwrap(), ts);
-    // The utimbuf converter: the 16-byte {tv_sec i64, tv_usec i32, pad}
-    // with the old -1 sentinels. (sec, usec) -> (mtime sec, nsec).
-    let mut ub = [0u8; X86_UTIMBUF_SIZE];
-    ub[0..8].copy_from_slice(&(-1i64).to_le_bytes());
-    ub[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-    let p = utimbuf_to_utimensat(&ub).unwrap();
-    assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()), 0);
-    assert_eq!(i64::from_le_bytes(p[24..32].try_into().unwrap()), UTIME_NOW);
-    let mut ub = [0u8; X86_UTIMBUF_SIZE];
-    ub[0..8].copy_from_slice(&5i64.to_le_bytes());
-    ub[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-    ub[12] = 0xab; // the pad is ignored
-    let p = utimbuf_to_utimensat(&ub).unwrap();
-    assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()), 5);
-    assert_eq!(i64::from_le_bytes(p[24..32].try_into().unwrap()), 0);
-    let mut ub = [0u8; X86_UTIMBUF_SIZE];
-    ub[0..8].copy_from_slice(&5i64.to_le_bytes());
-    ub[8..12].copy_from_slice(&1_000_000i32.to_le_bytes());
-    assert!(utimbuf_to_utimensat(&ub).is_none(), "a usec past the range is not a sentinel");
-    // The two-timeval converter: per-field sentinels; the atime half is
-    // carried (the kernel's utimensat never reads it) and the mtime half
-    // is what the handler applies.
+    let two = |a: i64, b: i64| {
+        let mut t = [0u8; 16];
+        t[..8].copy_from_slice(&a.to_le_bytes());
+        t[8..].copy_from_slice(&b.to_le_bytes());
+        t
+    };
+    assert_eq!(timeval_to_timespec(&two(1, 250_000)), Some(two(1, 250_000_000)));
+    assert_eq!(timeval_to_timespec(&two(1, 1_000_000)), Some(two(2, 0)));
+    assert_eq!(timeval_to_timespec(&two(i64::MAX, 1_000_000)), Some(two(i64::MAX, 0)));
+    assert_eq!(timeval_to_timespec(&two(-1, 0)), None);
+    assert_eq!(timeval_to_timespec(&two(0, -1)), None);
+    let pair = utimbuf_to_utimensat(&two(11, 22));
+    assert_eq!((&pair[..16], &pair[16..]), (&two(11, 0)[..], &two(22, 0)[..]));
     let mut t = [0u8; 32];
-    t[0..8].copy_from_slice(&(-1i64).to_le_bytes());
-    t[8..12].copy_from_slice(&3i32.to_le_bytes());
-    t[16..24].copy_from_slice(&(-1i64).to_le_bytes());
-    t[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+    t[..16].copy_from_slice(&two(9, 4));
+    t[16..].copy_from_slice(&two(-1, 999_999));
     let p = timeval_pair_to_utimensat(&t).unwrap();
-    assert_eq!(i64::from_le_bytes(p[0..8].try_into().unwrap()), 0);
-    assert_eq!(i64::from_le_bytes(p[8..16].try_into().unwrap()), UTIME_NOW);
-    assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()), 0);
-    // (-1, -1): the -1 sec wins; UTIME_NOW is the faithful spelling of
-    // "now" for this second-granular kernel clock.
-    assert_eq!(i64::from_le_bytes(p[24..32].try_into().unwrap()), UTIME_NOW);
-    let mut t = [0u8; 32];
-    t[16..24].copy_from_slice(&9i64.to_le_bytes());
-    t[24..28].copy_from_slice(&4i32.to_le_bytes());
-    let p = timeval_pair_to_utimensat(&t).unwrap();
-    assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()), 9);
-    assert_eq!(i64::from_le_bytes(p[24..32].try_into().unwrap()), 4_000);
-    let mut t = [0u8; 32];
-    t[16..24].copy_from_slice(&9i64.to_le_bytes());
-    t[24..28].copy_from_slice(&1_000_000i32.to_le_bytes());
-    assert!(timeval_pair_to_utimensat(&t).is_none());
+    assert_eq!((&p[..16], &p[16..]), (&two(9, 4_000)[..], &two(-1, 999_999_000)[..]));
+    for bad in [-1, 1_000_000] {
+        t[..16].copy_from_slice(&two(9, bad));
+        assert!(timeval_pair_to_utimensat(&t).is_none());
+    }
 }
 
 #[test]
@@ -828,7 +789,6 @@ fn every_target_resolves_to_a_kernel_handler() {
         ("A_SETITIMER", "Setitimer"),
         ("A_UTIMENSAT", "Utimensat"),
         // The kernel has no openat2: deliberate -ENOSYS.
-        ("A_OPENAT2", ""),
     ] {
         expect(name, want, abi_const(ADAPTER_SRC, name));
     }

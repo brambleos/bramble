@@ -110,8 +110,11 @@ impl Ctx<'_> {
                 true
             }
             Out::Console => {
-                for chunk in data.chunks(CHUNK) {
-                    print!("{}", String::from_utf8_lossy(chunk));
+                let mut rest = data;
+                while !rest.is_empty() {
+                    let (chunk, left) = rest.split_at(whole(rest, CHUNK));
+                    rest = left;
+                    console::print_bytes(chunk);
                     if self.poll() {
                         return false;
                     }
@@ -143,6 +146,8 @@ pub type Cmd = fn(&mut Ctx, &[String], Option<&[u8]>, &mut Out) -> i32;
 pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("[", "EXPRESSION ]", "same as test", bracket),
     (":", "", "do nothing, successfully", true_),
+    #[cfg(feature = "wyse")]
+    ("acpi", "save [SIGNATURE] | list | eval \\PATH | temp | report", "read the firmware's ACPI tables (root only)", super::acpi::acpi),
     ("adduser", "NAME", "add a user (root only)", super::users::adduser),
     ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
     ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
@@ -205,6 +210,8 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
     #[cfg(feature = "wyse")]
     ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
+    #[cfg(feature = "wyse")]
+    ("igd", "probe | plan", "read the display engine's registers, or preview the writes the first flip makes (root)", super::igd::igd),
     ("htop", "[-C] [-d TENTHS] [-u USER]", "interactive process viewer", super::top::htop),
     ("id", "[-u] [-g] [-n]", "print the user and group ids", id),
     ("ifconfig", "[DEVICE [dhcp | ADDRESS[/PREFIX] [netmask MASK] [gateway IP] [dns IP,...]]]", "show network devices, or give one a fixed address or DHCP", net::ifconfig),
@@ -217,7 +224,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("ctl", "whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | dhcp DEVICE | manual DEVICE ADDRESS ... | kiosk [apps | set | restart] | packages | eject ID | clock SECONDS | install ...", "ask or change a setting, the same request the settings panes make", ctl),
     ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", super::kioskctl::kioskctl),
     #[cfg(feature = "wyse")]
-    ("install", "[-l] [DISK] | -r DISK -y CONFIRM | status | cancel", "install Bramble from the startup disk onto this machine's own disk", install),
+    ("install", "[-l] [DISK] | -r DISK -y CONFIRM | -e DISK [-y CONFIRM] [-n NAME] | status | cancel", "install Bramble from the startup disk onto this machine's own disk, or erase a disk", install),
     ("logout", "", "log out", exit),
     ("ln", "[-s] [-f] [-n] [-v] TARGET [LINK] | TARGET... DIR", "make links between files", super::extra::ln),
     ("ls", "[-aAdFhlrRStr1] [PATH]...", "list files", ls),
@@ -261,10 +268,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("shift", "[N]", "drop the first N script arguments", super::script::shift),
     ("shuf", "[-n N] [-e] [-i LO-HI] [FILE]", "shuffle lines of input", super::extra::shuf),
     ("sleep", "NUMBER[smhd]...", "wait for a time", sleep),
-    #[cfg(not(feature = "wyse"))]
     ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", super::softwareupdate::softwareupdate),
-    #[cfg(feature = "wyse")]
-    ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", softwareupdate),
     ("smbutil", "view [-N] [-g] //[USER@]SERVER[:PORT] | statshares -a | lookup NAME", "list the shares of an SMB server, or the shares in use", super::netfs::smbutil),
     ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right] | test hdmi [44100|48000]]", "show or change the sound output, volume and alert sound", super::sound::command),
     ("socketfilterfw", "--getglobalstate | --setglobalstate on|off | --getblockall | --setblockall on|off | --getstealthmode | --setstealthmode on|off | --listapps | --add|--remove|--blockapp|--unblockapp|--getappblocked SERVICE", "show or change the firewall settings, as in System Settings", super::pfctl::socketfilterfw),
@@ -429,7 +433,9 @@ pub(super) fn open_redirect(ctx: &Ctx, path: &str, write: bool, append: bool) ->
             }
             Err(e) => return Err(e),
         };
-        Ok(Desc::file(File::new(id, append, write)))
+        let mut file = File::new(id, append, write);
+        file.readable = !write;
+        Ok(Desc::file(file))
     })
     .unwrap_or(Err(Error::NotFound))
 }
@@ -707,7 +713,7 @@ fn erase_char(data: &mut Vec<u8>, start: usize) -> bool {
     true
 }
 
-fn read_piped(ctx: &mut Ctx, desc: &alloc::rc::Rc<core::cell::RefCell<super::files::Desc>>) -> Option<Vec<u8>> {
+pub(super) fn read_piped(ctx: &mut Ctx, desc: &alloc::rc::Rc<core::cell::RefCell<super::files::Desc>>) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     loop {
         match super::files::take_input(desc, super::files::PIPE_SIZE) {
@@ -1952,17 +1958,25 @@ fn printf_once(format: &str, args: &[String], used: &mut usize, text: &mut Vec<u
                         text.push(b'%');
                         continue;
                     }
-                    b's' | b'b' => {
+                    // What %b makes need not be text: its width and precision count bytes.
+                    b'b' => {
+                        let mut stop = false;
+                        let mut s = unescape(next_arg(args, used).unwrap_or("").as_bytes(), true, &mut stop);
+                        s.truncate(precision.unwrap_or(s.len()));
+                        let pad = width.saturating_sub(s.len());
+                        let at = text.len() + if left { s.len() } else { 0 };
+                        text.extend_from_slice(&s);
+                        text.splice(at..at, core::iter::repeat_n(b' ', pad));
+                        if stop {
+                            return true;
+                        }
+                        continue;
+                    }
+                    b's' => {
                         let s = next_arg(args, used).unwrap_or("");
-                        let s = if conv == b'b' {
-                            let mut stop = false;
-                            String::from_utf8_lossy(&unescape(s.as_bytes(), true, &mut stop)).into_owned()
-                        } else {
-                            s.to_string()
-                        };
                         match precision {
                             Some(p) => s.chars().take(p).collect(),
-                            None => s,
+                            None => s.to_string(),
                         }
                     }
                     b'c' => next_arg(args, used).and_then(|s| s.chars().next()).map(String::from).unwrap_or_default(),
@@ -2017,6 +2031,15 @@ fn printf_once(format: &str, args: &[String], used: &mut usize, text: &mut Vec<u
         }
     }
     false
+}
+
+/// How much of `data` to print at once: `most` bytes, less the start of a
+/// character that would be cut in two.
+fn whole(data: &[u8], most: usize) -> usize {
+    if data.len() <= most {
+        return data.len();
+    }
+    (most - 3..=most).rev().find(|&i| data[i] & 0xC0 != 0x80).unwrap_or(most)
 }
 
 fn unescape_len(s: &[u8]) -> usize {
@@ -3830,11 +3853,6 @@ fn ctl(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let (text, code) = super::ctl::command(a, ctx.user, ctx.info, &may_read);
     ctx.emit(out, text.as_bytes());
     ctx.end(code)
-}
-
-#[cfg(feature = "wyse")]
-fn softwareupdate(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "softwareupdate", super::unavail::NO_UPDATE, out)
 }
 
 fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {

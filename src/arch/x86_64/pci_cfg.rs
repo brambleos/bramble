@@ -823,6 +823,23 @@ fn map_windows(table: &Pci) -> (usize, usize) {
     (live_count, missing)
 }
 
+/// Map a device memory window so the CPU can read it: uncached, no-execute,
+/// the identity one (virtual address is the physical).  A no-op when the boot
+/// map already carried the window, because `map_device` refuses to change a
+/// mapping that is already there; `false` when the window is not reachable and
+/// cannot be mapped.
+///
+/// Read-side seam for a command that wants to read a BAR it did not bring up
+/// itself (the `igd` probe reads a display BAR the boot map already mapped).
+pub fn map_window(at: u64, size: u64) -> bool {
+    if !live(at, size) {
+        if super::paging::map_device(at, at, size).is_err() || !live(at, size) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a device window is reachable by the CPU: inside the address space
 /// the kernel can name, and not faulting at either end of it. The first byte is
 /// probed because a window the map never carried faults there, and the last

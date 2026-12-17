@@ -54,7 +54,7 @@ _spec = importlib.util.spec_from_file_location("wit", os.path.join(HERE, "wyse-i
 wit = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wit)
 
-QEMU = "qemu-system-x86_64"
+QEMU = "/opt/homebrew/bin/qemu-system-x86_64"
 CODE_FD = wit.CODE_FD
 VARS_FD = wit.VARS_FD
 STICK = os.path.join(ROOT, "build", "wyse", "stick.img")

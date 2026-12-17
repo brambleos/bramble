@@ -82,6 +82,10 @@ const SCHED_YIELD: u64 = 124;
 const GETCPU: u64 = 168;
 const GETTIMEOFDAY: u64 = 169;
 const GETPID: u64 = 172;
+const PRCTL: u64 = 167;
+const GETRANDOM: u64 = 278;
+const PR_SET_VMA: u64 = 0x5356_4d41;
+const RANDOM_MAX: usize = 256;
 const GETUID: u64 = 174;
 const GETEUID: u64 = 175;
 const GETGID: u64 = 176;
@@ -259,9 +263,9 @@ fn handled(nr: u64) -> bool {
     // The hat call is answered on the calling core where the hat exists;
     // on the Wyse the arm below is out, so it is not handled here.
     #[cfg(feature = "wyse")]
-    { matches!(nr, READ | WRITE | LSEEK | PREAD64 | PWRITE64 | PPOLL | PSELECT6 | EPOLL_PWAIT | SENDTO | RECVFROM | SENDMSG | RECVMSG | MADVISE | MMAP | MUNMAP | MPROTECT | FUTEX | NANOSLEEP | CLOCK_GETTIME | CLOCK_GETRES | CLOCK_NANOSLEEP | SCHED_YIELD | GETCPU | GETTIMEOFDAY | GETPID | GETUID..=GETTID | FACCESSAT | NEWFSTATAT | FACCESSAT2) }
+    { matches!(nr, READ | WRITE | LSEEK | PREAD64 | PWRITE64 | PPOLL | PSELECT6 | EPOLL_PWAIT | SENDTO | RECVFROM | SENDMSG | RECVMSG | MADVISE | MMAP | MUNMAP | MPROTECT | FUTEX | NANOSLEEP | CLOCK_GETTIME | CLOCK_GETRES | CLOCK_NANOSLEEP | SCHED_YIELD | GETCPU | GETTIMEOFDAY | GETPID | GETUID..=GETTID | FACCESSAT | NEWFSTATAT | FACCESSAT2 | PRCTL | GETRANDOM) }
     #[cfg(not(feature = "wyse"))]
-    { nr == crate::hat::NR || matches!(nr, READ | WRITE | LSEEK | PREAD64 | PWRITE64 | PPOLL | PSELECT6 | EPOLL_PWAIT | SENDTO | RECVFROM | SENDMSG | RECVMSG | MADVISE | MMAP | MUNMAP | MPROTECT | FUTEX | NANOSLEEP | CLOCK_GETTIME | CLOCK_GETRES | CLOCK_NANOSLEEP | SCHED_YIELD | GETCPU | GETTIMEOFDAY | GETPID | GETUID..=GETTID | FACCESSAT | NEWFSTATAT | FACCESSAT2) }
+    { nr == crate::hat::NR || matches!(nr, READ | WRITE | LSEEK | PREAD64 | PWRITE64 | PPOLL | PSELECT6 | EPOLL_PWAIT | SENDTO | RECVFROM | SENDMSG | RECVMSG | MADVISE | MMAP | MUNMAP | MPROTECT | FUTEX | NANOSLEEP | CLOCK_GETTIME | CLOCK_GETRES | CLOCK_NANOSLEEP | SCHED_YIELD | GETCPU | GETTIMEOFDAY | GETPID | GETUID..=GETTID | FACCESSAT | NEWFSTATAT | FACCESSAT2 | PRCTL | GETRANDOM) }
 }
 
 /// Store a syscall answer in the result register: x0 on arm64, RAX
@@ -330,6 +334,22 @@ pub fn call(task: &mut Task, fast: &Fast, demand: bool) -> Step {
             }
             0
         }
+        // A name for a piece of memory, which Bramble does not keep. Allocators
+        // ask for every piece they map, and Firefox does so all the time.
+        PRCTL if a0 == PR_SET_VMA => syscall::EINVAL,
+        // The length that getrandom(2) promises to fill in one go.
+        GETRANDOM if a2 & !7 == 0 && a1 <= RANDOM_MAX as u64 && user(a0, a1) => {
+            let mut out = [0u8; RANDOM_MAX];
+            let out = &mut out[..a1 as usize];
+            crate::random::fill(out);
+            let done = exception::copy_to_user(a0, out);
+            crate::random::wipe(out);
+            if !done {
+                return Step::Core0;
+            }
+            a1 as i64
+        }
+        PRCTL | GETRANDOM => return Step::Core0,
         SCHED_YIELD => {
             put_result(task, 0);
             return if demand { Step::Yield } else { Step::Answered };

@@ -111,6 +111,8 @@ pub trait Dma {
     fn alloc(&mut self, bytes: usize, align: usize) -> (usize, usize);
     fn read(&mut self, virt: usize, out: &mut [u8]);
     fn write(&mut self, virt: usize, in_: &[u8]);
+    /// One aligned dword in one store, for what the chip may be reading meanwhile.
+    fn write32(&mut self, virt: usize, v: u32);
     fn fence(&mut self);
 }
 
@@ -166,6 +168,8 @@ pub struct Nic {
     pub tx: TxRing,
     pub rx: RxRing,
     pub irq: irq::Irq,
+    /// A frame was handed out since the last turn.
+    fetched: bool,
     /// The last link the driver resolved, or the 100M default before the
     /// first auto-negotiation completes.
     pub link: mii::Link,
@@ -192,6 +196,7 @@ impl Nic {
             tx,
             rx,
             irq: irq::Irq::new(chip::DEFAULT_IMR),
+            fetched: false,
             link: mii::Link { mbps: 100, full: false },
             link_up: false,
             phase: Phase::Reset(Reset::new()),
@@ -237,6 +242,10 @@ impl Nic {
                         _ => regs.write32(w.off, v),
                     }
                 }
+                if self.rev.rx_gated() {
+                    let misc = regs.read32(regs::MISC);
+                    regs.write32(regs::MISC, misc & !regs::MISC_RXDV_GATE);
+                }
                 dma.fence();
                 self.phase = Phase::Init;
                 false
@@ -276,7 +285,7 @@ impl Nic {
                         *poll = p;
                         *op = None;
                         let done = bmsr & BMSR_AN_COMPLETE != 0 || p >= MAX_AN_POLLS;
-                        self.update_link(regs, bmsr);
+                        self.update_link(regs.read8(regs::PHY_STATUS));
                         if done {
                             self.phase = Phase::Ready;
                             true
@@ -290,19 +299,16 @@ impl Nic {
         }
     }
 
-    /// Resolve the link from the GMediaStat register (0x006C: full duplex,
-    /// link, and speed bits per OpenBSD RL_GMEDIASTAT_*). `_bmsr` is the raw
-    /// BMSR from the auto-negotiation, kept for diagnostics.
-    fn update_link(&mut self, regs: &dyn Regs, _bmsr: u16) {
-        self.link_up = regs.read8(regs::PHY_STATUS) & regs::PHY_STATUS_LINK != 0;
+    /// Resolve the link from what PHY_STATUS says (0x006C: full duplex, link, and
+    /// speed bits per OpenBSD RL_GMEDIASTAT_*). The caller has read it already: a
+    /// register read waits for the card and costs half a microsecond.
+    fn update_link(&mut self, gs: u8) {
+        self.link_up = gs & regs::PHY_STATUS_LINK != 0;
         if !self.link_up {
             return;
         }
-        let gs = regs.read8(regs::PHY_STATUS);
         let mbps = if gs & regs::PHY_STATUS_1000 != 0 {
             1000
-        } else if gs & regs::PHY_STATUS_100 != 0 {
-            100
         } else if gs & regs::PHY_STATUS_10 != 0 {
             10
         } else {
@@ -318,18 +324,15 @@ impl Nic {
         self.tx.transmit(dma, frame)
     }
 
-    /// Close the batch and ring the TPPoll doorbell: one EOR stamp and one write
-    /// for everything queued since the last call. Returns the number of frames
-    /// that just became the chip's problem, zero when nothing was waiting, which
-    /// is the common case and costs no register write.
+    /// Close the batch and ring the TPPoll doorbell: one register write for
+    /// everything queued since the last call. Returns the number of frames that
+    /// just became the chip's problem, zero when nothing was waiting, which is the
+    /// common case and costs no register write.
     ///
-    /// Someone has to call this after posting. A descriptor the chip has been told
-    /// about only by memory, with no doorbell and no EOR, is a frame that never
-    /// leaves: the transmit engine is started at init and then waits for
-    /// TPPoll, so a driver that only writes descriptors looks healthy, accepts
-    /// every frame, reclaims its ring on the wrap, and sends nothing.
-    pub fn flush(&mut self, dma: &mut dyn Dma, regs: &mut dyn Regs) -> usize {
-        let n = self.tx.end_batch(dma);
+    /// Someone has to call this after posting: the chip looks at its ring when it
+    /// is told to, and a descriptor in memory alone is a frame that never leaves.
+    pub fn flush(&mut self, regs: &mut dyn Regs) -> usize {
+        let n = self.tx.end_batch();
         if n != 0 {
             self.tx.flush(regs);
         }
@@ -340,40 +343,41 @@ impl Nic {
     /// included, as the NIC reports it; strip 4 for the payload). Error
     /// descriptors are dropped and counted in `self.rx.errors`.
     pub fn receive(&mut self, dma: &mut dyn Dma, out: &mut [u8]) -> Option<usize> {
-        self.rx.receive(dma, out)
+        let got = self.rx.receive(dma, out);
+        self.fetched |= got.is_some();
+        got
     }
 
     /// The poll entry point: drive the init pipeline if not ready, check the
-    /// link, account for completed descriptors, and release the interrupt
-    /// mask only when nothing is left. Frames are not consumed here; the
+    /// link, take back what was sent, and release the interrupt mask once every
+    /// frame that came in has been fetched. Frames are not consumed here; the
     /// wiring layer takes them with `receive`. Returns true when the NIC is
-    /// ready and the rings are quiescent.
+    /// ready and nothing waits to be fetched.
     pub fn poll(&mut self, regs: &mut dyn Regs, dma: &mut dyn Dma, now: u64) -> bool {
         let ready = match self.phase {
             Phase::Ready => true,
             _ => self.init(regs, dma, now),
         };
-        // Link: one MMIO read; the caller sets the cadence (a second or so).
+        // Link: one register read a turn. A link that comes up has finished its
+        // negotiation; asking for another one here would take it down again.
+        let was_up = self.link_up;
         if ready {
-            let gs = regs.read8(regs::PHY_STATUS);
-            let up = gs & regs::PHY_STATUS_LINK != 0;
-            if up && !self.link_up {
-                // Link came up: restart auto-negotiation once to lock speed.
-                self.phase = Phase::Phy {
-                    op: Some(PhyOp::write(regs, PHY_BMCR, BMCR_AN_ENABLE | BMCR_AN_RESTART)),
-                    poll: 0,
-                };
-            } else if !up {
-                self.link_up = false;
-            } else {
-                self.update_link(regs, 0);
-            }
+            self.update_link(regs.read8(regs::PHY_STATUS));
         }
-        // Quiescence: no completed TX slot and no completed RX descriptor.
-        let reclaimed = self.tx.reclaim(dma);
-        let quiescent = reclaimed == 0 && !self.rx.pending(dma);
-        self.irq.exit(regs, quiescent);
-        ready && quiescent
+        // A doorbell rung while the chip is still sending can be missed (OpenBSD
+        // re_txeof says so of the PCI Express parts). What went out is the moment
+        // to ring again for what is still waiting; the last frame rings for nobody.
+        let sent = self.tx.reclaim(dma) != 0;
+        if sent && self.tx.outstanding() != 0 {
+            self.tx.flush(regs);
+        }
+        // Frames not fetched yet keep the card quiet; sent ones do not, they are
+        // dealt with. Held back for those as well, the mask stayed on after every
+        // frame sent, and nothing that came in was noticed before the next second.
+        let drained = !self.rx.pending(dma);
+        let useful = sent || self.link_up != was_up || core::mem::take(&mut self.fetched);
+        self.irq.exit(regs, drained, useful, now);
+        ready && drained
     }
 
     /// The IRQ entry point: acknowledge the line and mask the device. The

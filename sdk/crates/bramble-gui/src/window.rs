@@ -55,6 +55,10 @@ pub enum Key {
     Delete,
 }
 
+/// The numbers the desktop gives the mouse buttons in `Event::Down` and `Event::Up`.
+pub const LEFT: u8 = 1;
+pub const RIGHT: u8 = 2;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Event {
     Resize { w: i32, h: i32, scale: f32 },

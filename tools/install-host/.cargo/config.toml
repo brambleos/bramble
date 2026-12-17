@@ -1,0 +1,6 @@
+# The kernel itself is built for a bare-metal target by the config at the root of
+# the tree. This crate checks the install layout on the machine it is developed
+# on, so it wants the host triple; a --target on the command line still wins,
+# which is how the x86_64 runs are made.
+[build]
+target = "aarch64-apple-darwin"

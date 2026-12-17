@@ -5,3 +5,6 @@ edition = "2024"
 
 [lib]
 path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("wyse"))'] }

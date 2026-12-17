@@ -310,6 +310,10 @@ impl Inode {
         self.set_time(0x0C, 0x84, ns);
     }
 
+    fn set_atime(&mut self, ns: u64) {
+        self.set_time(0x08, 0x8C, ns);
+    }
+
     fn set_mtime(&mut self, ns: u64) {
         self.set_time(0x10, 0x88, ns);
     }
@@ -2225,6 +2229,17 @@ impl FileSystem for Ext4 {
 
     fn set_mtime(&mut self, ino: Ino, secs: u64) -> Result<(), Error> {
         self.op(|fs| fs.change(ino, |n| n.set_mtime(secs.saturating_mul(1_000_000_000))))
+    }
+
+    fn set_times(&mut self, ino: Ino, atime: Option<u64>, mtime: Option<u64>) -> Result<(), Error> {
+        self.op(|fs| fs.change(ino, |n| {
+            if let Some(when) = atime {
+                n.set_atime(when.saturating_mul(1_000_000_000));
+            }
+            if let Some(when) = mtime {
+                n.set_mtime(when.saturating_mul(1_000_000_000));
+            }
+        }))
     }
 
     fn set_mode(&mut self, ino: Ino, mode: u32) -> Result<(), Error> {

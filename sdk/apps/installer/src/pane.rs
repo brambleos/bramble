@@ -313,10 +313,11 @@ fn disks(s: &mut Surface, m: &M, app: &mut App, b: &Bands) {
         let name = r.person_name();
         draw_centered(s, card.x + card.w / 2, card.y + icon + m.p(30.0), Face::Bold, m.small, &name, if open { t.text } else { t.faint }, card);
         draw_centered(s, card.x + card.w / 2, card.y + icon + m.p(49.0), Face::Regular, m.small, &r.size, if open { t.dim } else { t.faint }, card);
-        // The model, in small grey text, and the padding it arrives with left out of it.
+        // The model, in the same typeface as the size above it, and the padding it arrives with
+        // left out of it. Nothing in this window needs the fixed-width face.
         if !r.model.is_empty() {
-            let model = ellipsize(Face::Mono, m.mono, &r.model, card.w - m.p(16.0));
-            draw_centered(s, card.x + card.w / 2, card.y + icon + m.p(67.0), Face::Mono, m.mono, &model, t.faint, card);
+            let model = ellipsize(Face::Regular, m.small, &r.model, card.w - m.p(16.0));
+            draw_centered(s, card.x + card.w / 2, card.y + icon + m.p(67.0), Face::Regular, m.small, &model, t.faint, card);
         }
         s.rounded_border(card, m.f(10.0), if chosen { m.f(2.0) } else { 1.0 }, if chosen { theme::accent() } else { t.card_border });
         app.hits.push((card, Hit::Disk(i)));
@@ -427,7 +428,10 @@ fn sheet_words(m: &M, app: &App, card_w: i32) -> SheetWords {
     match app.sheet {
         Sheet::Agree => {
             w.head = String::from("Do you agree with these terms?");
-            for l in ui::wrap("The list on the pane behind this one is every licence the project carries, and what it has no text for. Agreeing lets the installer show you a disk; nothing is written until you have named that disk and agreed to erase it.", Face::Regular, m.small, cw).into_iter().take(5) {
+            for l in ui::wrap("To continue, you must agree to the terms of the software licence agreement.", Face::Regular, m.small, cw).into_iter().take(2) {
+                w.body.push((t.dim, l));
+            }
+            for l in ui::wrap("Nothing is written to a disk until you have chosen one and agreed to erase it.", Face::Regular, m.small, cw).into_iter().take(3) {
                 w.body.push((t.dim, l));
             }
         }

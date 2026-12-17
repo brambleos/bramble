@@ -263,6 +263,12 @@ static void shells(void) {
     write(m, "echo after-$USER\r", 17);
     got = 0;
     check(expect(m, "after-root", 5000) && now_ms() - t0 < 4000, "Ctrl-C stops a command");
+    /* What is typed while a command runs is for the shell after it, however long that was before. */
+    write(m, "sleep 1\r", 8);
+    usleep(400000);
+    write(m, "echo ahead-$USER\r", 17);
+    got = 0;
+    check(expect(m, "ahead-root", 5000), "text typed during a command");
     write(m, "\x04", 1);
     check(exited(pid, 0, 5000), "Ctrl-D ends the shell");
     close(m);

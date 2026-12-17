@@ -240,6 +240,12 @@ pub fn take_posted(pid: u32) -> Option<(u64, u32, u32)> {
     Some((bits, p.sender.0, p.sender.1))
 }
 
+pub fn set_uid(pid: u32, uid: u32) {
+    if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.uid = uid;
+    }
+}
+
 pub fn rename(pid: u32, name: &str) {
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.name = String::from(name);
@@ -274,6 +280,14 @@ pub fn list() -> Vec<Process> {
         k.mem = crate::mmu::kernel_size();
     }
     out
+}
+
+pub fn of_user(uid: u32) -> Vec<u32> {
+    TABLE.lock().iter().filter(|p| p.uid == uid && p.kind != Kind::Kernel).map(|p| p.pid).collect()
+}
+
+pub fn one(pid: u32) -> Option<Process> {
+    TABLE.lock().iter().find(|p| p.pid == pid).cloned()
 }
 
 pub fn exists(pid: u32) -> bool {

@@ -297,7 +297,6 @@ impl Damage {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Disks,
     Client,
     Launchpad,
 }
@@ -340,7 +339,6 @@ const BIN_CHECK_US: u64 = 1_500_000;
 
 fn kind_name(k: Kind) -> &'static str {
     match k {
-        Kind::Disks => "Disk Utility",
         Kind::Client => "App",
         Kind::Launchpad => "Launchpad",
     }
@@ -2570,7 +2568,7 @@ impl Desktop {
             }
             Cmd::Settings => self.open_installed("System Settings"),
             Cmd::Monitor => self.open_installed("Activity Monitor"),
-            Cmd::Disks => self.open_app(Kind::Disks),
+            Cmd::Disks => self.open_installed("Disk Utility"),
             Cmd::SystemInfo => self.open_installed("System Information"),
             Cmd::NewTerminal => self.open_terminal(None),
             Cmd::NewTab => self.new_tab(),
@@ -2993,9 +2991,6 @@ impl Desktop {
             return;
         }
         self.close_launchpad();
-        if kind == Kind::Disks {
-            self.open_files("disks:");
-        }
     }
 
     fn raise(&mut self, id: u32) {
@@ -5342,7 +5337,6 @@ impl Desktop {
 
     fn launch_from_pad(&mut self, l: launchpad::Launch) {
         match l {
-            launchpad::Launch::Builtin(k) => self.open_app(k),
             launchpad::Launch::App { path, window: true } => self.open_path(&path),
             launchpad::Launch::App { path, window: false } => {
                 crate::println!("desktop: opening {path} in a terminal");
@@ -5795,7 +5789,6 @@ fn magnified_size(m: &M, p: &prefs::Prefs, base: i32) -> i32 {
 fn slot_icon(s: &Slot, size: i32) -> Option<Surface> {
     match s {
         Slot::Kind(Kind::Launchpad) => Some(art::launchpad_icon(size)),
-        Slot::Kind(Kind::Disks) => Some(art::disks_icon(size)),
         Slot::Kind(_) => Some(art::settings_icon(size)),
         Slot::App { path, title } => Some(art::app_icon_for(size, path, title)),
         Slot::Doc { name, folder: true, .. } => Some(desk_icon(files::EntryKind::Folder, name, size)),

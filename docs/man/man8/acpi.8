@@ -1,0 +1,51 @@
+.Dd December 17, 2026
+.Dt ACPI 8
+.Os
+.Sh NAME
+.Nm acpi
+.Nd read the tables a PC's firmware describes itself with
+.Sh SYNOPSIS
+.Nm
+.Cm save
+.Op Ar signature
+.Nm
+.Cm list
+.Nm
+.Cm eval
+.Ar path
+.Nm
+.Cm temp
+.Nm
+.Cm report
+.Sh DESCRIPTION
+.Nm
+reads the firmware's ACPI tables and runs the small programs in them.
+It is there on the Dell Wyse 5070 only, and only the root user may use it.
+It reads: every attempt of a table to change a device is refused and counted.
+.Bl -tag -width "save signature"
+.It Cm save Op Ar signature
+Write each table, or the ones with the four-letter
+.Ar signature ,
+to the
+.Pa bramble
+folder of the boot volume, as
+.Pa acpi-DSDT.bin
+and so on.
+.It Cm list
+List the devices with what identifies them, the thermal zones and the
+processors.
+.It Cm eval Ar path
+Print the value of one object, such as
+.Li \e_S5 .
+A method is run without arguments.
+.It Cm temp
+Print the temperature of every thermal zone, and the temperatures at which the
+firmware wants the machine cooled, put to sleep and switched off.
+.It Cm report
+Do all of it once and write the result to
+.Pa acpi-report.txt
+in the same folder, with the tables beside it.
+.El
+.Sh SEE ALSO
+.Xr dmesg 8 ,
+.Xr lsblk 8

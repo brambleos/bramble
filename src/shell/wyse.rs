@@ -6,7 +6,10 @@
 //!
 //! The loop mirrors the Pi's in `main.rs` and reuses its shared
 //! `polls`, `idle` and `pump` (the Pi-only laps are cfg'd out inside
-//! them), so the two boards step their devices in one code path.
+//! them), so the two boards step their devices in one code path. The
+//! update engine runs here too: `update::boot` reads the slot record the
+//! loader kept, and the shared `polls` lap commits a healthy trial 20 s
+//! after it starts.
 //! Nothing here polls a device for completion: every wake source is an
 //! interrupt (16550 RX, the USB completion, the timer deadline), the
 //! idle wait is one `wfi` against the minimum of the shared wake times,
@@ -16,7 +19,7 @@
 use alloc::collections::VecDeque;
 
 use crate::shell::{self, Action, Session, Want};
-use crate::{input, println, power, smp, timer, uart, winserver};
+use crate::{input, println, power, smp, splash, timer, uart, winserver};
 
 const BOARD: &str = "Wyse 5070";
 
@@ -24,13 +27,12 @@ const BOARD: &str = "Wyse 5070";
 /// and `devices::after_ready`; does not return.
 pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     let boot = t_entry;
-    // The Pi's kernel_main order with its Pi-only steps out: no splash,
-    // display, gpu, SD, wifi, bluetooth, kiosk, hat, health, update or
-    // window server on this machine. The mixer is built here, because the
-    // OSS device files and the sound calls need it; it has no output to
-    // stand up at boot, only the one the HD Audio driver registers later.
-    // The `initrd::publish` calls are no-ops until the loader wires the boot
-    // partition tree in; the built-in accounts still apply.
+    // The Pi's kernel_main order with its Pi-only steps out: no display, gpu,
+    // SD, wifi, bluetooth, kiosk, hat or health on this machine. The mixer is
+    // built here, because the OSS device files and the sound calls need it; it
+    // has no output to stand up at boot, only the one the HD Audio driver
+    // registers later. The `initrd::publish` calls are no-ops until the loader
+    // wires the boot partition tree in; the built-in accounts still apply.
     crate::random::init();
     crate::process::set_machine(BOARD, ram_total);
     crate::process::init(boot);
@@ -55,10 +57,13 @@ pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     // The salt the install confirmations are drawn with, before any disk can be
     // offered as a target.
     crate::install::boot();
+    crate::update::boot();
     shell::link_programs();
     crate::vfs::poll();
     crate::swap::boot();
+    splash::step(splash::Step::Files);
     shell::restore_packages();
+    splash::step(splash::Step::Services);
     crate::net::load_config();
     crate::tz::init();
     crate::net::pf::load_config();
@@ -66,9 +71,11 @@ pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     crate::save_log();
     let mut session = Session::new(BOARD, ram_total, boot);
     shell::start_at_boot(BOARD, ram_total, boot);
-    // The window server is a launchd service on this board too; init only
-    // records the board facts the WS_HELLO status reply needs.
+    splash::step(splash::Step::Launchd);
     winserver::init(shell::Info { board: BOARD, ram_bytes: ram_total, boot });
+    if !winserver::installed() {
+        splash::reveal("no window server is installed");
+    }
     if !ok {
         println!("bramble: the self-tests failed; the console is running without them");
     }
@@ -92,9 +99,11 @@ fn keyboard() -> Option<u8> {
 /// sleep with a wake deadline until the next wake source fires.
 fn run(session: &mut Session) -> ! {
     let mut ahead = VecDeque::new();
+    smp::pass_start();
     loop {
         smp::count_pass(0);
         let now = timer::now();
+        smp::note_pass();
         crate::polls(now);
         {
             let _part = smp::section(smp::LAP_SESSION);

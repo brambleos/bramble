@@ -510,27 +510,6 @@ fn drawn_bin(size: i32, full: bool) -> Surface {
     s
 }
 
-pub fn disks_icon(size: i32) -> Surface {
-    let (mut s, body) = icon_canvas(size);
-    let r = squircle_radius(body.w as f32);
-    s.rounded_gradient(body, r, rgb(236, 238, 242), rgb(196, 200, 208));
-    s.rounded_border(body, r, 1.0, rgba(0, 0, 0, 30));
-    let bw = body.w as f32;
-    let clip = s.bounds();
-    let d = (bw * 0.78) as i32;
-    let drive = drive_icon(d, false);
-    s.blit(&drive, body.x + (body.w - d) / 2, body.y + (bw * 0.08) as i32, clip);
-    let cx = body.x as f32 + bw * 0.5;
-    let cy = body.y as f32 + bw * 0.74;
-    let arm = bw * 0.13;
-    let thick = bw * 0.075;
-    s.circle(cx, cy, arm * 1.45, rgb(255, 255, 255));
-    s.circle(cx, cy, arm * 1.3, rgb(222, 52, 58));
-    s.fill(Rect::new((cx - thick / 2.0) as i32, (cy - arm) as i32, thick as i32 + 1, (arm * 2.0) as i32), rgb(255, 255, 255));
-    s.fill(Rect::new((cx - arm) as i32, (cy - thick / 2.0) as i32, (arm * 2.0) as i32, thick as i32 + 1), rgb(255, 255, 255));
-    s
-}
-
 /// A chip with pins and an "i" on it, for System Information.
 pub fn sysinfo_icon(size: i32) -> Surface {
     let (mut s, body) = icon_canvas(size);

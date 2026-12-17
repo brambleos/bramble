@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FORMAT = "bramble-system 1"
 MARKER = "bramble-release"
 MARKER_FORMAT = "bramble-release 1"
-BOARDS = ("pi3", "pi4", "pi5")
+BOARDS = ("pi3", "pi4", "pi5", "wyse")
 VERSION = re.compile(r"^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$")
 KERNEL_MAX = 64 << 20
 INITRAMFS_MAX = 256 << 20
@@ -87,7 +87,10 @@ def release(out, secret, version, serial, board, kernel, cpio, notes):
     lines = [FORMAT, f"board {board}", f"serial {serial}", f"version {version}"]
     if notes:
         lines.append(f"notes {notes}")
-    for role, data, name in (("kernel", k, f"bramble-{board}.img"), ("initramfs", c, f"bramble-{board}.cpio")):
+    # The wyse firmware archive boots beside the kernel from its own fixed
+    # name; the pi boards keep the board-named initramfs.
+    archive = ("cpio", "bramble-firmware.cpio") if board == "wyse" else ("initramfs", f"bramble-{board}.cpio")
+    for role, data, name in (("kernel", k, f"bramble-{board}.img"), (archive[0], c, archive[1])):
         rel = f"system/{board}/{version}/{name}"
         put(os.path.join(out, rel), data)
         lines.append(f"file {role} {len(data)} {hashlib.sha512(data).hexdigest()} {rel}")
@@ -100,7 +103,7 @@ def release(out, secret, version, serial, board, kernel, cpio, notes):
             os.fsync(f.fileno())
     os.replace(os.path.join(here, "index.sig.part"), os.path.join(here, "index.sig"))
     os.replace(os.path.join(here, "index.part"), index)
-    print(f"sysrelease: {board} {version} serial {serial}: kernel {len(k)} bytes, initramfs {len(c)} bytes")
+    print(f"sysrelease: {board} {version} serial {serial}: kernel {len(k)} bytes, firmware {len(c)} bytes")
     return serial
 
 
@@ -132,6 +135,8 @@ def main():
         kernel, _, cpio = files.partition(",")
         if board not in BOARDS or not kernel or not cpio:
             sys.exit(f"sysrelease: expected BOARD=KERNEL,CPIO with BOARD one of {', '.join(BOARDS)}: {spec}")
+        if board == "wyse" and (not kernel.endswith("bramble-wyse.img") or not cpio.endswith("bramble-firmware.cpio")):
+            sys.exit("sysrelease: the wyse files must be bramble-wyse.img and bramble-firmware.cpio")
         if board in [b[0] for b in boards]:
             sys.exit(f"sysrelease: {board} is listed twice")
         boards.append((board, kernel, cpio))

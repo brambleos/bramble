@@ -21,6 +21,9 @@ const SERVER: &str = "windowserver";
 const ABSENT_US: u64 = 10_000_000;
 const SILENT_US: u64 = 60_000_000;
 const LOOK_US: u64 = 250_000;
+/// A step that takes longer than this is a start that hangs.
+#[cfg(feature = "wyse")]
+const STEP_US: u64 = 10_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -35,11 +38,16 @@ pub enum Step {
 }
 
 impl Step {
+    #[cfg(feature = "wyse")]
+    const ALL: [Step; 8] =
+        [Step::Memory, Step::Storage, Step::Usb, Step::Network, Step::Files, Step::Services, Step::Launchd, Step::Desktop];
+
     fn at(self) -> f32 {
         match self {
             Step::Memory => 0.06,
-            Step::Storage => 0.16,
-            Step::Usb => 0.28,
+            // The Wyse starts its USB controller first, so the two change places.
+            Step::Storage => if cfg!(feature = "wyse") { 0.28 } else { 0.16 },
+            Step::Usb => if cfg!(feature = "wyse") { 0.16 } else { 0.28 },
             Step::Network => 0.40,
             Step::Files => 0.50,
             Step::Services => 0.78,
@@ -117,21 +125,27 @@ static BOOT: SpinLock<Option<Boot>> = SpinLock::new(None);
 static WATCH: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static LOOKED: AtomicU64 = AtomicU64::new(0);
+/// The step the start is in and when it began, for `check_step`.
+#[cfg(feature = "wyse")]
+static STEP: AtomicU8 = AtomicU8::new(Step::Memory as u8);
+#[cfg(feature = "wyse")]
+static STEP_SINCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(feature = "wyse", allow(dead_code))]
 fn has_word(line: &[u8], word: &[u8]) -> bool {
     line.split(|&c| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0).any(|w| w == word)
 }
 
-#[cfg(not(feature = "virt"))]
+/// On the Wyse `entry` has asked already.
+#[cfg(feature = "wyse")]
+fn asked_verbose() -> bool {
+    false
+}
+
+#[cfg(not(any(feature = "virt", feature = "wyse")))]
 fn asked_verbose() -> bool {
     let mut line = [0u8; 2048];
-    #[cfg(not(feature = "wyse"))]
-    return crate::mailbox::command_line(&mut line).is_some_and(|n| has_word(&line[..n], b"verbose"));
-    #[cfg(feature = "wyse")]
-    {
-        let _ = &mut line;
-        false
-    }
+    crate::mailbox::command_line(&mut line).is_some_and(|n| has_word(&line[..n], b"verbose"))
 }
 
 #[cfg(feature = "virt")]
@@ -163,6 +177,8 @@ pub fn start() {
         b.screen = Some(screen);
         shape
     };
+    #[cfg(feature = "wyse")]
+    STEP_SINCE.store(timer::now(), Ordering::Release);
     let _ = STATE.compare_exchange(HELD, SHOWING, Ordering::AcqRel, Ordering::Acquire);
     println!("bootsplash: the logo is on screen; boot messages go to the log (Esc or Cmd+V shows them)");
     println!("bootsplash: logo at {} {} {}x{}, bar at {} {} {}x{}", logo.x, logo.y, logo.w, logo.h, bar.x, bar.y, bar.w, bar.h);
@@ -195,7 +211,40 @@ pub fn step(step: Step) {
         SEEN.store(now, Ordering::Release);
     }
     println!("bootsplash: {}% {}", (step.at() * 100.0) as u32, step.name());
+    #[cfg(feature = "wyse")]
+    {
+        STEP.store(step as u8, Ordering::Relaxed);
+        STEP_SINCE.store(timer::now(), Ordering::Release);
+    }
+    #[cfg(feature = "wyse-savetest")]
+    test_stop(step.name());
     listen();
+}
+
+/// For the test build only. The file `splash-stop` in the firmware archive says
+/// where the start has to stop, and how: `hang STEP` or `panic STEP`.
+#[cfg(feature = "wyse-savetest")]
+fn test_stop(step: &str) {
+    let mut how = None;
+    crate::initrd::each(|name, data| {
+        if name.ends_with("splash-stop")
+            && let Ok(text) = core::str::from_utf8(data)
+            && let Some((what, at)) = text.trim().split_once(' ')
+            && at == step
+        {
+            how = Some(what == "hang");
+        }
+    });
+    match how {
+        Some(true) => {
+            crate::cpu::irq_disable();
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        Some(false) => panic!("the test asked for a panic at {step}"),
+        None => {}
+    }
 }
 
 fn listen() {
@@ -215,6 +264,8 @@ pub fn installing(done: usize, total: usize) {
         b.status = alloc::format!("Installing packages ({} of {total})", done.min(total));
         draw(b);
     }
+    #[cfg(feature = "wyse")]
+    STEP_SINCE.store(timer::now(), Ordering::Release);
     listen();
 }
 
@@ -254,6 +305,38 @@ fn finish() -> u8 {
         *BOOT.lock() = None;
     }
     was
+}
+
+/// Whether the picture is up, so that an idle core has to look at the clock.
+#[cfg(feature = "wyse")]
+pub fn watching() -> bool {
+    STATE.load(Ordering::Acquire) == SHOWING
+}
+
+/// The other cores come here four times a second while the picture is up. Core 0
+/// draws it, so a step that hangs there can only be reported from another core.
+#[cfg(feature = "wyse")]
+pub fn check_step() {
+    let (since, step) = (STEP_SINCE.load(Ordering::Acquire), STEP.load(Ordering::Relaxed));
+    // From launchd on `watch` waits for the window server, with a limit of its
+    // own. This one is for a core 0 that no longer gets there.
+    let most = if step == Step::Launchd as u8 { SILENT_US + STEP_US } else { STEP_US };
+    if timer::now().saturating_sub(since) < timer::us_to_ticks(most) || !watching() {
+        return;
+    }
+    let name = Step::ALL.iter().find(|s| **s as u8 == step).map_or("?", |s| s.name());
+    stopped(format_args!("{name} has taken more than {} s", most / 1_000_000));
+}
+
+/// The end of the picture when the kernel stops or hangs: the log so far, on the
+/// screen. The core that holds a lock may be the one that stopped, so nothing
+/// here waits for one, and the picture's memory is not given back.
+pub fn stopped(why: core::fmt::Arguments) {
+    if matches!(STATE.swap(DONE, Ordering::AcqRel), HELD | SHOWING | ASKED) {
+        console::show_log();
+        let gap = if console::log_ends_line() { "" } else { "\n" };
+        console::print_unlocked(format_args!("{gap}bootsplash: showing the boot messages: {why}\n"));
+    }
 }
 
 pub fn reveal(why: &str) {

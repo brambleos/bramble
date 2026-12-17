@@ -3,14 +3,20 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::commands::{Ctx, Out, opts, usage_error, write_file};
+use super::commands::{Ctx, Out, here, locate, may_add, may_unlink, opts, usage_error, write_file};
 use crate::net::{self, Error, Info, Ip, Ip6, Tcp, dns, ipv6, show, show_any};
-use crate::{print, println, timer};
+use crate::vfs::{self, Kind, Vfs};
+use crate::{print, println, smp, timer};
 
 const CONNECT_US: u64 = 15_000_000;
 const IO_US: u64 = 30_000_000;
+/// How long a transfer may go without handing the loop back: half the pass budget,
+/// enforced here rather than as a read timeout, which is a deadline for one read.
+const STEP_US: u64 = 5_000;
 const HEADER_MAX: usize = 32 << 10;
 const REDIRECTS: usize = 10;
+/// What a body that stays in memory may grow to. A body written to the volume as it
+/// arrives is bounded by the volume instead.
 const FILE_MAX: usize = 64 << 20;
 const CHUNK: usize = 16 << 10;
 const PING_LINGER_US: u64 = 2_000_000;
@@ -772,6 +778,7 @@ fn body(ctx: &mut Ctx, conn: &Tcp, head: &Head, mut data: Vec<u8>, sink: Sink) -
     let mut chunked = head.chunked.then_some(Chunked { state: Chunk::Size, size: 0, digits: 0, blank: false });
     let mut left = if chunked.is_some() { None } else { head.length };
     let mut total = 0u64;
+    let mut due = timer::deadline_us(STEP_US);
     loop {
         let (piece, done) = match (&mut chunked, &mut left) {
             (Some(c), _) => {
@@ -788,12 +795,25 @@ fn body(ctx: &mut Ctx, conn: &Tcp, head: &Head, mut data: Vec<u8>, sink: Sink) -
         };
         if !piece.is_empty() {
             total += piece.len() as u64;
+            let _sink = smp::section(smp::LAP_DL_SINK);
             sink(ctx, &piece)?;
         }
         if done {
             return Ok(total);
         }
-        data = match conn.read(CHUNK, IO_US, &mut |t| wait(ctx, t)).map_err(io_fail)? {
+        // Hand the loop back every STEP_US, bytes or no bytes: `Tcp::read` waits
+        // only when the socket is dry, which a fast link never lets happen, so the
+        // transfer would run the file in one pass and hear no Ctrl-C.
+        if timer::now() >= due {
+            due = timer::deadline_us(STEP_US);
+            if ctx.poll() {
+                return Err((130, String::new()));
+            }
+        }
+        data = match {
+            let _read = smp::section(smp::LAP_DL_READ);
+            conn.read(CHUNK, IO_US, &mut |t| wait(ctx, t)).map_err(io_fail)?
+        } {
             Some(d) => d,
             None if left.is_none() && chunked.is_none() => return Ok(total),
             None => return Err((18, "the connection closed before the end of the file".to_string())),
@@ -814,6 +834,7 @@ pub fn fetch_seen(ctx: &mut Ctx, url: &str, max: usize, seen: &mut dyn FnMut(usi
         return Err(format!("{} is larger than expected", head.url.text()));
     }
     let mut data = Vec::new();
+    let max = max.min(FILE_MAX);
     let result = body(ctx, &conn, &head, rest, &mut |_, d| {
         if data.len() + d.len() > max || data.try_reserve(d.len()).is_err() {
             return Err((23, String::from("the download is larger than expected")));
@@ -864,12 +885,148 @@ fn file_name(path: &str) -> String {
     }
 }
 
-fn collect(file: &mut Vec<u8>, d: &[u8]) -> Result<(), Fail> {
-    if file.len() + d.len() > FILE_MAX || file.try_reserve(d.len()).is_err() {
-        return Err((23, format!("the file is larger than {} MiB", FILE_MAX >> 20)));
+/// How much of a download one write carries: the size of a read, so one step of
+/// the loop is one write. A smaller piece makes no pass shorter: the long write is the
+/// one that grows the file's buffer on a volume in memory.
+const WRITE_CHUNK: usize = CHUNK;
+/// curl's own status for a body that could not be written; wget calls the same thing 3.
+const WRITE_FAILED: i32 = 23;
+
+/// A body sink that keeps the file on the volume as it arrives: the bytes go to a
+/// `.part` beside the target and become the target in `finish`. A target that is no
+/// plain file, or that this user may write but not replace, is written straight.
+struct ToFile {
+    target: String,
+    /// Where the bytes go: the `.part`, or the target itself.
+    at: String,
+    /// `at` is a file this transfer made, so it may be taken away again.
+    tmp: bool,
+    buf: Vec<u8>,
+    started: bool,
+    keep: bool,
+}
+
+impl ToFile {
+    fn new(ctx: &Ctx, path: &str) -> ToFile {
+        let mut f = ToFile { target: path.to_string(), at: path.to_string(), tmp: false, buf: Vec::with_capacity(WRITE_CHUNK + CHUNK), started: false, keep: false };
+        let (uid, gid) = ctx.ids();
+        let _ = vfs::with(|fs| {
+            let cwd = here(fs, ctx.cwd);
+            let (parent, _) = fs.split(cwd, path).ok()?;
+            may_add(fs, parent, uid, gid).ok()?;
+            let old = match fs.resolve_link(cwd, path) {
+                Ok(id) => {
+                    let n = fs.node(id)?;
+                    // A file that may not be written is refused by the write, as ever,
+                    // and not replaced by way of its folder.
+                    if n.kind != Kind::File || !n.allows(uid, gid, 2) || may_unlink(fs, id, uid, gid).is_err() {
+                        return None;
+                    }
+                    Some((n.uid, n.gid, n.mode & !0o6000))
+                }
+                Err(vfs::Error::NotFound) => None,
+                Err(_) => return None,
+            };
+            // Made now, in the same hold of the volume that found the name free, so two
+            // transfers of one file cannot share it.
+            let at = part_name(fs, cwd, path)?;
+            let name = at.rsplit('/').next()?.to_string();
+            let id = fs.create(parent, &name, false, uid, gid).ok()?;
+            // Owner and mode of the file it will replace, before a byte is in it.
+            if let Some((owner, group, mode)) = old {
+                let _ = fs.set_owner(id, owner, group);
+                let _ = fs.set_mode(id, mode);
+            }
+            (f.at, f.tmp) = (at, true);
+            Some(())
+        });
+        f
     }
-    file.extend_from_slice(d);
-    Ok(())
+
+    fn push(&mut self, ctx: &Ctx, d: &[u8]) -> Result<(), Fail> {
+        self.buf.extend_from_slice(d);
+        if self.buf.len() >= WRITE_CHUNK {
+            self.write(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// One piece to the volume. The first is not an append, so it makes or empties
+    /// the file; after it the file only grows.
+    fn write(&mut self, ctx: &Ctx) -> Result<(), Fail> {
+        if self.buf.is_empty() && self.started {
+            return Ok(());
+        }
+        let _w = smp::section(smp::LAP_DL_WRITE);
+        write_file(ctx, &self.at, &self.buf, self.started).map_err(|e| (WRITE_FAILED, format!("{}: {}", self.at, e.text())))?;
+        self.started = true;
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// The last of the bytes and, for a `.part`, the move onto the target. From here
+    /// the file stays, errors or no errors.
+    fn finish(&mut self, ctx: &Ctx) -> Result<(), Fail> {
+        self.write(ctx)?;
+        if self.tmp {
+            self.place(ctx)?;
+        }
+        self.keep = true;
+        Ok(())
+    }
+
+    fn place(&self, ctx: &Ctx) -> Result<(), Fail> {
+        let (uid, gid) = ctx.ids();
+        let _name = smp::section(smp::LAP_DL_NAME);
+        let last = self.target.rsplit('/').next().unwrap_or(&self.target).to_string();
+        vfs::with(|fs| {
+            let id = locate(fs, ctx.cwd, &self.at)?;
+            // The folder as the file itself knows it: the split of the path names a
+            // bind or an overlay by the id on the other side of it, and the rename
+            // then reads as a cross-device move, as it does for `mv`.
+            let parent = fs.node(id).ok_or(vfs::Error::NotFound)?.parent;
+            may_add(fs, parent, uid, gid)?;
+            if let Some(to) = fs.lookup(parent, &last).ok().filter(|&to| to != id) {
+                may_unlink(fs, to, uid, gid)?;
+            }
+            fs.rename(id, parent, &last)
+        })
+        .unwrap_or(Err(vfs::Error::NotFound))
+        .map_err(|e| (WRITE_FAILED, format!("{}: {}", self.target, e.text())))
+    }
+
+    /// Take away what this command made, for a transfer that did not finish: only
+    /// ever the `.part`, never a target it wrote straight.
+    fn discard(&mut self, ctx: &Ctx) {
+        if self.tmp && !self.keep {
+            erase(ctx, &self.at);
+            self.tmp = false;
+        }
+        self.buf.clear();
+    }
+}
+
+/// Take away a file a download made and had no use for, asking the folder's leave.
+/// Silent when the file is already gone.
+fn erase(ctx: &Ctx, path: &str) {
+    let (uid, gid) = ctx.ids();
+    let _ = vfs::with(|fs| match locate(fs, ctx.cwd, path).and_then(|id| may_unlink(fs, id, uid, gid).map(|()| id)) {
+        Ok(id) => fs.remove(id, false),
+        Err(e) => Err(e),
+    });
+}
+
+/// `NAME.part`, or the next free number after it. A name that is taken is a reason
+/// to write straight into the target instead.
+fn part_name(fs: &Vfs, cwd: usize, path: &str) -> Option<String> {
+    let taken = |p: &str| fs.resolve_link(cwd, p).is_ok();
+    if !taken(&format!("{path}.part")) {
+        return Some(format!("{path}.part"));
+    }
+    (1..20).find_map(|n| {
+        let cand = format!("{path}.part{n}");
+        (!taken(&cand)).then_some(cand)
+    })
 }
 
 fn emit(ctx: &mut Ctx, out: &mut Out, d: &[u8]) -> Result<(), Fail> {
@@ -913,25 +1070,34 @@ pub fn wget(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
         }
         println!("Saving to: '{}'", if to_stdout { "STDOUT" } else { &target });
     }
-    let mut file = Vec::new();
-    let result = body(ctx, &conn, &head, rest, &mut |ctx, d| if to_stdout { emit(ctx, out, d) } else { collect(&mut file, d) });
+    let mut file = (!to_stdout).then(|| ToFile::new(ctx, &target));
+    let result = body(ctx, &conn, &head, rest, &mut |ctx, d| match &mut file {
+        None => emit(ctx, out, d),
+        Some(f) => f.push(ctx, d),
+    });
     drop(conn);
     match result {
         Ok(n) => {
-            if !to_stdout && let Err(e) = write_file(ctx, &target, &file, false) {
-                println!("wget: {target}: {}", e.text());
-                return 3;
+            if let Some(f) = file.as_mut() {
+                if let Err((code, msg)) = f.finish(ctx) {
+                    f.discard(ctx);
+                    println!("wget: {msg}");
+                    return ctx.end(if code == WRITE_FAILED { 3 } else { 4 });
+                }
             }
             if verbose {
                 println!("'{}' saved [{n}] ({})", if to_stdout { "STDOUT" } else { &target }, rate(n, start));
             }
             ctx.end(0)
         }
-        Err((_, msg)) => {
+        Err((code, msg)) => {
+            if let Some(f) = file.as_mut() {
+                f.discard(ctx);
+            }
             if !msg.is_empty() {
                 println!("wget: {msg}");
             }
-            ctx.end(4)
+            ctx.end(if code == WRITE_FAILED { 3 } else { 4 })
         }
     }
 }
@@ -957,16 +1123,27 @@ pub fn curl(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
         return fail(ctx, (22, format!("The requested URL returned error: {}", head.status)));
     }
     let target = o.get('o').filter(|t| *t != "-").map(str::to_string);
-    let mut file = Vec::new();
-    let result = body(ctx, &conn, &head, rest, &mut |ctx, d| if target.is_some() { collect(&mut file, d) } else { emit(ctx, out, d) });
+    let mut file = target.as_deref().map(|t| ToFile::new(ctx, t));
+    let result = body(ctx, &conn, &head, rest, &mut |ctx, d| match &mut file {
+        None => emit(ctx, out, d),
+        Some(f) => f.push(ctx, d),
+    });
     drop(conn);
-    if let Err(f) = result {
-        return fail(ctx, f);
-    }
-    if let Some(t) = target
-        && let Err(e) = write_file(ctx, &t, &file, false)
-    {
-        return fail(ctx, (23, format!("{t}: {}", e.text())));
+    if let Some(f) = file.as_mut() {
+        match result {
+            Ok(_) => {
+                if let Err(e) = f.finish(ctx) {
+                    f.discard(ctx);
+                    return fail(ctx, e);
+                }
+            }
+            Err(e) => {
+                f.discard(ctx);
+                return fail(ctx, e);
+            }
+        }
+    } else if let Err(e) = result {
+        return fail(ctx, e);
     }
     ctx.end(0)
 }

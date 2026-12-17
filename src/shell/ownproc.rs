@@ -58,6 +58,27 @@ fn rollup(task: &Task) -> String {
     )
 }
 
+/// The limits as proc_pid_limits(5) lays them out, in the order of their
+/// numbers. The size of core files is not kept with the files and has no line.
+fn limits(task: &Task, table: &Table) -> String {
+    const NAMES: [(&str, &str); 16] = [
+        ("cpu time", "seconds"), ("file size", "bytes"), ("data size", "bytes"), ("stack size", "bytes"), ("", ""), ("resident set", "bytes"),
+        ("processes", "processes"), ("open files", "files"), ("locked memory", "bytes"), ("address space", "bytes"), ("file locks", "locks"),
+        ("pending signals", "signals"), ("msgqueue size", "bytes"), ("nice priority", ""), ("realtime priority", ""), ("realtime timeout", "us"),
+    ];
+    let text = |v: u64| if v == u64::MAX { String::from("unlimited") } else { v.to_string() };
+    let mut s = format!("{:<25} {:<20} {:<20} {:<10}\n", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (i, (name, unit)) in NAMES.iter().enumerate().filter(|(_, n)| !n.0.is_empty()) {
+        let [soft, hard] = match i {
+            3 => [task.stack_size(); 2],
+            7 => table.nofile,
+            _ => table.limits[i],
+        };
+        let _ = writeln!(s, "{:<25} {:<20} {:<20} {:<10}", format!("Max {name}"), text(soft), text(hard), unit);
+    }
+    s
+}
+
 fn thread_name(pid: u32, tid: u32) -> Option<String> {
     if tid == pid {
         return crate::process::list().into_iter().find(|p| p.pid == pid).map(|p| p.name.chars().take(15).collect());
@@ -77,6 +98,7 @@ pub(super) fn open(task: &Task, table: &mut Table, path: &str, rest: &str, flags
             file(format!("{} {} {} {} {} {} {}\n", m[0], m[1], m[2], m[3], m[4], m[5], m[6]))
         }
         ["status"] => file(status(task, pid)),
+        ["limits"] => file(limits(task, table)),
         ["cmdline"] => Open { path: path.to_string(), data: task.cmdline(), offset: 0, dir: None },
         ["smaps_rollup"] => file(rollup(task)),
         ["fd"] => {

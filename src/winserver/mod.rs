@@ -106,8 +106,8 @@ const FALLBACK_US: u64 = 4_000_000;
 
 static SERVER: AtomicU32 = AtomicU32::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
-/// Whether the desktop owns the screen. The Pi presents at the claim; the
-/// Wyse's text console keeps screen and keyboard until `winserver::present()`.
+/// Whether the window server may take the screen when it claims it. `init` sets
+/// it on the Wyse: the text login can keep the screen until `present()`.
 static PRESENTED: AtomicBool = AtomicBool::new(cfg!(not(feature = "wyse")));
 
 struct Bell {
@@ -181,6 +181,10 @@ pub fn installed() -> bool {
 }
 
 pub fn init(info: Info) {
+    // The desktop takes the screen as soon as the window server is there. With
+    // `console` in `cmdline.txt` the text login keeps it until `desktop present`.
+    #[cfg(feature = "wyse")]
+    PRESENTED.store(!crate::arch::entry::asked(crate::arch::entry::FLAG_CONSOLE), Ordering::Release);
     with(|st| st.relay.info = Some(info));
 }
 
@@ -414,8 +418,8 @@ fn hello(task: &mut Task, caller: u32, permitted: bool, info_at: u64, info_len: 
 }
 
 /// The screen handover: the console gives the framebuffer and the keyboard to
-/// the desktop. On the Pi this runs at the claim; on the Wyse only when the
-/// user asks for the desktop, so the text console keeps both until then.
+/// the desktop. This runs at the claim, or at `desktop present` on a Wyse that
+/// was started with `console`.
 fn take_screen(st: &mut State) {
     if let Some(fb) = gpu::framebuffer() {
         if !st.screen {

@@ -58,7 +58,7 @@ pub fn irq_take() -> bool {
 }
 
 /// Sleep with interrupts on until an event or an interrupt, which is taken;
-/// interrupts are off again afterwards. The caller comes in with them off.
+/// interrupts are off again afterwards.
 ///
 /// `send_event` wakes a core that sleeps in MWAIT with a store and nothing else,
 /// so a core must sleep in MWAIT here wherever the processor has it: a halted
@@ -68,7 +68,10 @@ pub fn irq_take() -> bool {
 ///
 /// Without MWAIT the parked flag asks `send_event` for an interrupt. It goes up
 /// before the last look at the event, so a store that races the halt is either
-/// seen by that look or answered by the interrupt.
+/// seen by that look or answered by the interrupt. Interrupts are off from
+/// before that look: a core that comes out of ring 3 has them on, and one taken
+/// between the look and the HLT is over when the core halts. Its work was then
+/// left until something else woke the core.
 pub fn wait_event_irqs() {
     use core::sync::atomic::Ordering;
     let line = wake_line();
@@ -77,11 +80,18 @@ pub fn wait_event_irqs() {
             return;
         }
     }
+    irq_disable();
     line.parked.store(1, Ordering::SeqCst);
     if line.event.swap(0, Ordering::SeqCst) == 0 {
         unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
     }
     line.parked.store(0, Ordering::Relaxed);
+}
+
+/// Take the interrupts that are waiting; the caller has them off, before and
+/// after. STI holds them back for one instruction, so it needs the NOP.
+pub fn irq_window() {
+    unsafe { asm!("sti", "nop", "cli", options(nomem, nostack)) };
 }
 
 /// Halt until the next interrupt, with ARM's WFI semantics: it wakes on a
@@ -189,8 +199,11 @@ fn mwait<const OPEN: bool>(line: &WakeLine, hint: u32) -> bool {
         asm!("monitor", in("rax") core::ptr::addr_of!(line.event), in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
     }
     // A store after the MONITOR ends the MWAIT, so only one that came before it
-    // has to be looked for. TSO orders them.
-    if line.event.swap(0, Relaxed) != 0 {
+    // has to be looked for. TSO orders them. Looked for, not swapped out: the
+    // line is being watched, and a store of our own into it would end the sleep
+    // before it began.
+    if line.event.load(Relaxed) != 0 {
+        line.event.swap(0, Relaxed);
         return true;
     }
     let refused: u64;
@@ -233,8 +246,17 @@ fn mwait<const OPEN: bool>(line: &WakeLine, hint: u32) -> bool {
     }
     if refused != 0 {
         WAKE_CAP.fetch_and(!(CAP_MWAIT | CAP_INT_BREAK), Relaxed);
+        return false;
     }
-    refused == 0
+    // The event that ended the sleep is answered by it. Left standing it would
+    // end the next one too, and every wake would cost two turns. The caller looks
+    // at its conditions after this, so nothing stored before the event is missed:
+    // that takes the swap, because a plain store could still be on its way out while
+    // the conditions are read, and then land on top of the next event.
+    if line.event.load(Relaxed) != 0 {
+        line.event.swap(0, Relaxed);
+    }
+    true
 }
 
 /// How an idle core sleeps, for the speed report.

@@ -143,7 +143,7 @@ fn transfer_by(size: usize, ab: Path, ba: Path, seed: u64, limit_us: u64, read: 
     let mut turn = 0;
     let data: Vec<u8> = (0..size).map(|i| (i * 7 + i / 251) as u8).collect();
     let (mut a, mut b) = (Table::new(), Table::new());
-    b.listen((None, 80), 8, 5, (true, false)).unwrap();
+    let (_, listener) = b.listen((None, 80), 8, 5, (true, false), 0).unwrap();
     let mut link = Link::new(seed | 1);
     let mut now = 1000;
     let h = a.connect(a_ip(), b_ip(), 80, now, 7).unwrap();
@@ -168,7 +168,7 @@ fn transfer_by(size: usize, ab: Path, ba: Path, seed: u64, limit_us: u64, read: 
         a.tick(now);
         b.tick(now);
         if server.is_none() {
-            server = b.accept(80, false);
+            server = b.accept(listener);
         }
         if sent < size {
             if let Ok(n) = a.send(h, &data[sent..], now) {
@@ -247,7 +247,7 @@ fn heavy_loss_still_completes() {
 }
 
 fn handshake(a: &mut Table, b: &mut Table) -> (Handle, Handle) {
-    b.listen((None, 80), 8, 5, (true, false)).unwrap();
+    let (_, listener) = b.listen((None, 80), 8, 5, (true, false), 0).unwrap();
     let h = a.connect(a_ip(), b_ip(), 80, 1000, 7).unwrap();
     for _ in 0..3 {
         for (_, _, s) in core::mem::take(&mut a.out) {
@@ -257,7 +257,7 @@ fn handshake(a: &mut Table, b: &mut Table) -> (Handle, Handle) {
             a.input(b_ip(), a_ip(), &s, 1000, 13);
         }
     }
-    (h, b.accept(80, false).expect("no connection accepted"))
+    (h, b.accept(listener).expect("no connection accepted"))
 }
 
 fn sack_blocks(seg: &[u8]) -> Vec<(u32, u32)> {

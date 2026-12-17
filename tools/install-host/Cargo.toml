@@ -1,0 +1,13 @@
+[package]
+name = "install-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+# The layout's module comment carries a plain-text sector map, not Rust; the
+# kernel never runs doctests, and this host crate should not try to compile it.
+doctest = false
+
+[workspace]

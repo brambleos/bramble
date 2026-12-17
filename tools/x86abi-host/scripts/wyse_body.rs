@@ -78,7 +78,6 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         232 => Call::Special(Special::EpollWait(a[0], a[1], a[2], a[3])), // epoll_wait
         281 => Call::Special(Special::EpollPwait(a[0], a[1], a[2], a[3], a[4], a[5])), // epoll_pwait
         441 => Call::Special(Special::EpollPwait2(a[0], a[1], a[2], a[3], a[4], a[5])), // epoll_pwait2
-        437 => Call::Special(Special::Openat2(a[0], a[1], a[2])), // openat2
         66 => Call::Special(Special::Semctl(a[0], a[1], a[2], a[3])), // semctl
         // x86_64-only with no arm64 counterpart.
         158 => Call::Special(Special::ArchPrctl(a[0], a[1])), // arch_prctl

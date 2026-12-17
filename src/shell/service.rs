@@ -29,6 +29,24 @@ struct Service {
     program: bool,
 }
 
+impl Service {
+    /// The same surroundings for processes that go on without this one.
+    fn left(&self, bg: Background) -> Self {
+        Service {
+            name: alloc::format!("{} {}", bg.name(), bg.pid()),
+            detail: String::from("daemon"),
+            user: self.user,
+            cwd: self.cwd.clone(),
+            oldpwd: self.oldpwd.clone(),
+            env: self.env.clone(),
+            history: Vec::new(),
+            info: self.info,
+            bg,
+            program: false,
+        }
+    }
+}
+
 struct List(Vec<Service>);
 
 unsafe impl Send for List {}
@@ -59,6 +77,11 @@ pub enum Seat {
     Desktop,
 }
 
+/// Moves when one group has left something for another: a futex wake, a signal, a tracer's call.
+fn posts() -> u64 {
+    super::shm::futex_posts().wrapping_add(crate::process::posts()).wrapping_add(super::group::calls_waiting())
+}
+
 pub fn next_wake() -> Option<u64> {
     let seen = SEEN.load(Ordering::Acquire);
     if seen != u64::MAX && super::files::events() != seen {
@@ -66,7 +89,7 @@ pub fn next_wake() -> Option<u64> {
         return Some(0);
     }
     let at = WAKE.load(Ordering::Acquire).min(RESTART.load(Ordering::Acquire));
-    if at != u64::MAX && super::shm::futex_posts() != POSTS.load(Ordering::Acquire) {
+    if at != u64::MAX && posts() != POSTS.load(Ordering::Acquire) {
         DUE_WHY[1].fetch_add(1, Ordering::Relaxed);
         return Some(0);
     }
@@ -124,7 +147,12 @@ pub fn step() {
         }
         match stepped {
             Some(code) => {
-                let gone = list.0.remove(i);
+                let mut gone = list.0.remove(i);
+                if gone.name != LAUNCHD && !STOPPING.load(Ordering::Acquire) {
+                    for bg in gone.bg.outlive() {
+                        list.0.push(gone.left(bg));
+                    }
+                }
                 if gone.name == LAUNCHD {
                     LAUNCHD_PID.store(0, Ordering::Release);
                     if !STOPPING.load(Ordering::Acquire) {
@@ -143,9 +171,10 @@ pub fn step() {
         }
     }
     let _tail = crate::smp::section(crate::smp::LAP_SERVICE_TAIL);
+    let posts = posts();
     let wake = list.0.iter().map(|s| s.bg.wake()).min().unwrap_or(u64::MAX);
     WAKE.store(wake, Ordering::Release);
-    POSTS.store(super::shm::futex_posts(), Ordering::Release);
+    POSTS.store(posts, Ordering::Release);
     SEEN.store(if list.0.iter().any(|s| s.program || s.name.starts_with("terminal ")) { super::files::events() } else { u64::MAX }, Ordering::Release);
     let mut status = STATUS.lock();
     let same = status.len() == list.0.len() && status.iter().zip(list.0.iter()).all(|(st, s)| st.1 == s.bg.pid() && st.0 == s.name && st.2 == s.detail);

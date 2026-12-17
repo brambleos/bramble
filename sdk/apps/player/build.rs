@@ -11,14 +11,19 @@ fn run(command: &mut Command, what: &str) {
 
 fn main() {
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
-    let usr = env::var_os("BRAMBLE_MEDIA").map_or_else(|| dir.join("../../../build/libs/root/usr"), PathBuf::from);
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets CARGO_CFG_TARGET_ARCH");
+    let (triple, tune, libs) = match arch.as_str() {
+        "x86_64" => ("x86_64-linux-musl", Some("-mcpu=goldmont_plus"), "../../../build/x86_64/libs/root/usr"),
+        _ => ("aarch64-linux-musl", None, "../../../build/libs/root/usr"),
+    };
+    let usr = env::var_os("BRAMBLE_MEDIA").map_or_else(|| dir.join(libs), PathBuf::from);
     let lib = usr.join("lib");
     let missing: Vec<&str> = LIBS.iter().copied().filter(|l| !lib.join(format!("lib{l}.a")).is_file()).collect();
     assert!(missing.is_empty(), "Player links ffmpeg, dav1d and zlib, but {} has no {}; run make player-libs, or set BRAMBLE_MEDIA to a usr folder that has them", lib.display(), missing.join(", "));
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let obj = out.join("media.o");
     let archive = out.join("libplayermedia.a");
-    run(Command::new("zig").args(["cc", "-target", "aarch64-linux-musl", "-O2", "-fPIE", "-Wall", "-c"]).arg(dir.join("src/media.c")).arg("-I").arg(usr.join("include")).arg("-o").arg(&obj), "zig cc");
+    run(Command::new("zig").args(["cc", "-target", triple]).args(tune).args(["-O2", "-fPIE", "-Wall", "-c"]).arg(dir.join("src/media.c")).arg("-I").arg(usr.join("include")).arg("-o").arg(&obj), "zig cc");
     let _ = std::fs::remove_file(&archive);
     run(Command::new("zig").arg("ar").arg("rcs").arg(&archive).arg(&obj), "zig ar");
     println!("cargo:rustc-link-search=native={}", out.display());

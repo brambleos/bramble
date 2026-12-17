@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::sync::{Condvar, Mutex};
 
 use super::launchpad::{self, Launch, Launchpad};
-use super::{Kind, M, art, decoder};
+use super::{M, art, decoder};
 use crate::gfx::Surface;
 
 const SETTLE_MS: u64 = 120;
@@ -22,7 +22,6 @@ const INOTIFY_ADD_WATCH: u64 = 27;
 const INOTIFY_ADD_WATCH: u64 = 254;
 const IN_CLOEXEC: u64 = 0o2_000_000;
 const WATCH_MASK: u64 = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200;
-const BUILTIN: [(&str, Kind, Option<&str>); 1] = [("Disk Utility", Kind::Disks, Some("Utilities"))];
 
 pub struct Card {
     pub name: String,
@@ -38,7 +37,6 @@ pub struct Shelf {
     pub cards: Vec<Arc<Card>>,
     pub hidden: usize,
     pub serial: u64,
-    pub builtin: usize,
     want: Want,
 }
 
@@ -169,7 +167,7 @@ fn stock_loop() {
             continue;
         }
         let us = crate::timer::now().saturating_sub(started);
-        let (apps, hidden) = (shelf.cards.len() - shelf.builtin, shelf.hidden);
+        let (apps, hidden) = (shelf.cards.len(), shelf.hidden);
         let mut st = state();
         if st.want.as_ref() != Some(&want) {
             continue;
@@ -224,20 +222,6 @@ fn today() -> u64 {
 fn stock(old: Option<&Shelf>, want: &Want) -> (Shelf, usize) {
     let mut made = 0;
     let mut cards: Vec<Arc<Card>> = Vec::new();
-    for (i, &(name, k, group)) in BUILTIN.iter().enumerate() {
-        if let Some(c) = old.and_then(|o| o.cards.get(i)).filter(|c| c.launch == Launch::Builtin(k)) {
-            cards.push(c.clone());
-            continue;
-        }
-        let icon = match k {
-            Kind::Disks => art::disks_icon(want.icon),
-            _ => art::settings_icon(want.icon),
-        };
-        let mini = art::scale(&icon, want.mini, want.mini);
-        made += 1;
-        cards.push(Arc::new(Card { name: String::from(name), launch: Launch::Builtin(k), group: group.map(String::from), own: false, icon: Arc::new(icon), mini: Arc::new(mini), key: (0, 0, 0, 0) }));
-    }
-    let builtin = cards.len();
     let mut hidden = 0;
     let day = today();
     for a in launchpad::apps(want.home.as_deref()) {
@@ -247,7 +231,7 @@ fn stock(old: Option<&Shelf>, want: &Want) -> (Shelf, usize) {
         }
         let key = (a.stamp.0, a.stamp.1, a.stamp.2, if a.path == art::CALENDAR_APP { day } else { 0 });
         let launch = Launch::App { path: a.path.clone(), window: a.window };
-        if let Some(c) = old.and_then(|o| o.cards[o.builtin..].iter().find(|c| c.launch == launch && c.key == key && c.name == a.title && c.group == a.group)) {
+        if let Some(c) = old.and_then(|o| o.cards.iter().find(|c| c.launch == launch && c.key == key && c.name == a.title && c.group == a.group)) {
             cards.push(c.clone());
             continue;
         }
@@ -257,5 +241,5 @@ fn stock(old: Option<&Shelf>, want: &Want) -> (Shelf, usize) {
         made += 1;
         cards.push(Arc::new(Card { name: a.title, launch, group: a.group, own, icon: Arc::new(icon), mini: Arc::new(mini), key }));
     }
-    (Shelf { cards, hidden, serial: 0, builtin, want: want.clone() }, made)
+    (Shelf { cards, hidden, serial: 0, want: want.clone() }, made)
 }

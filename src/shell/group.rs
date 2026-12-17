@@ -27,8 +27,10 @@ pub use queue::missed as pick_misses;
 use queue::touch;
 
 use trace::Debug;
+pub(super) use trace::calls_waiting;
 pub(super) use trace::{auxv, ulimit};
 
+const SIGHUP: u32 = 1;
 const SIGINT: u32 = 2;
 const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
@@ -114,6 +116,9 @@ const P_PID: u64 = 1;
 const P_PIDFD: u64 = 4;
 const P_PGID: u64 = 2;
 const RLIMIT_CORE: u64 = 4;
+/// The first signal of those that queue, and how many may wait in one thread.
+pub(super) const SIGRTMIN: u32 = 32;
+pub(super) const QUEUED_MAX: usize = 1024;
 const WAIT_FLAGS: u64 = 1 | 2 | 8 | 0x4000_0000 | 0x8000_0000;
 const RUSAGE: usize = 144;
 
@@ -257,6 +262,8 @@ struct Member {
     suspend: Option<[u8; 8]>,
     info: Vec<(u32, Info)>,
     on_core: Option<usize>,
+    /// Back from its core with a trap that `after` has not looked at yet.
+    landed: bool,
     away: bool,
     usage: Usage,
     shell: Option<Box<Shell>>,
@@ -354,11 +361,16 @@ pub(super) fn child_info(pid: u32, uid: u32, status: i32) -> [u8; SIGINFO] {
 }
 
 impl Member {
+    /// What came with a signal the caller has just taken off `pending`. POSIX
+    /// queues the realtime signals in order, so one that has more behind it is
+    /// pending again.
     fn take_info(&mut self, sig: u32) -> Info {
-        match self.info.iter().position(|(s, _)| *s == sig) {
-            Some(at) => self.info.swap_remove(at).1,
-            None => Info { code: SI_USER, ..Info::default() },
+        let Some(at) = self.info.iter().position(|(s, _)| *s == sig) else { return Info { code: SI_USER, ..Info::default() } };
+        let info = self.info.remove(at).1;
+        if sig >= SIGRTMIN && self.info[at..].iter().any(|(s, _)| *s == sig) {
+            self.pending |= bit(sig);
         }
+        info
     }
 
     fn alive(&self) -> bool {
@@ -414,6 +426,21 @@ impl Member {
 
     fn table(&self) -> RefMut<'_, files::Table> {
         self.table.as_ref().unwrap().borrow_mut()
+    }
+
+    /// Whether a signal may end the call this thread waits in. One that has gone to another group
+    /// can be taken back until that group has begun with it; after that it is done, and doing it
+    /// again would step a debugger's program twice.
+    fn yields(&mut self) -> bool {
+        if self.debug.call != 0 {
+            if self.pending & bit(SIGKILL) != 0 {
+                trace::drop_call(self.debug.call);
+            } else if !trace::withdraw(self.debug.call) {
+                return false;
+            }
+            self.debug.call = 0;
+        }
+        true
     }
 
     fn blocked(&self) -> u64 {
@@ -614,6 +641,7 @@ fn new_group(ctx: &mut Ctx, task: Task, name: &str, permissions: u32, pid: u32) 
         suspend: None,
         info: Vec::new(),
         on_core: None,
+        landed: false,
         away: false,
         usage: Usage::new(),
         shell: None,
@@ -627,7 +655,7 @@ fn new_group(ctx: &mut Ctx, task: Task, name: &str, permissions: u32, pid: u32) 
         touched: false,
     };
     process::set_group(pid, pid, ctx.pid);
-    Group { members: alloc::vec![root], root: pid, fg: pid, next: 0, changed: false, unknown: Vec::new(), poll_at: 0, background: false, stages: alloc::vec![pid], capture: None, seen_posts: 0, timer_due: 0, q: queue::Queue::default() }
+    Group { members: alloc::vec![root], root: pid, fg: pid, next: 0, changed: false, unknown: Vec::new(), poll_at: 0, background: false, stages: alloc::vec![pid], capture: None, seen_posts: 0, seen_calls: 0, timer_due: 0, q: queue::Queue::default() }
 }
 
 pub(super) struct Stage {
@@ -670,6 +698,7 @@ pub(super) fn run_stages(ctx: &mut Ctx, stages: Vec<Stage>, capture: Option<Rc<R
             suspend: None,
             info: Vec::new(),
             on_core: None,
+            landed: false,
             away: false,
             usage: Usage::new(),
             shell: None,
@@ -695,6 +724,7 @@ pub(super) fn run_stages(ctx: &mut Ctx, stages: Vec<Stage>, capture: Option<Rc<R
         stages: pids,
         capture: capture.map(|c| (c, Vec::new())),
         seen_posts: 0,
+        seen_calls: 0,
         timer_due: 0,
         q: queue::Queue::default(),
     };
@@ -702,7 +732,8 @@ pub(super) fn run_stages(ctx: &mut Ctx, stages: Vec<Stage>, capture: Option<Rc<R
     let status = g.drive(ctx, &mut out);
     g.drain();
     let data = g.capture.take().map(|(_, d)| d).unwrap_or_default();
-    for bg in g.daemons(ctx.pid) {
+    // What the command leaves running goes on without it, a daemon or not (yet) one.
+    for bg in g.part(|_| true) {
         super::service::daemon(ctx, bg);
     }
     g.finish();
@@ -759,6 +790,7 @@ impl Background {
             suspend: None,
             info: Vec::new(),
             on_core: None,
+            landed: false,
             away: false,
             usage: Usage::new(),
             shell: Some(Box::new(Shell::new(session, slot, table, pid, None, false, None))),
@@ -784,6 +816,7 @@ impl Background {
             stages: alloc::vec![pid],
             capture: None,
             seen_posts: 0,
+            seen_calls: 0,
             timer_due: 0,
             q: queue::Queue::default(),
         };
@@ -852,6 +885,7 @@ impl Background {
             suspend: None,
             info: Vec::new(),
             on_core: None,
+            landed: false,
             away: false,
             usage: Usage::new(),
             shell: None,
@@ -878,6 +912,7 @@ impl Background {
             stages: alloc::vec![pid],
             capture: None,
             seen_posts: 0,
+            seen_calls: 0,
             timer_due: 0,
             q: queue::Queue::default(),
         };
@@ -898,6 +933,10 @@ impl Background {
 
     pub(super) fn wake(&self) -> u64 {
         let g = &self.group;
+        // A signal or a tracer's call from another group: no member of this one is stirred by it.
+        if g.seen_calls != calls_waiting() || g.seen_posts != process::posts() {
+            return 0;
+        }
         if let Some(due) = g.q.quiet(g.members.len()) {
             return due.min(g.poll_at);
         }
@@ -919,6 +958,13 @@ impl Background {
 
     pub(super) fn pid(&self) -> u32 {
         self.group.root
+    }
+
+    /// What goes on when the process this group began with has ended: the processes of other
+    /// sessions, and those of its own that ignore the hang-up.
+    pub(super) fn outlive(&mut self) -> Vec<Background> {
+        let sid = self.group.members[0].sid;
+        self.group.part(|m| m.sid != sid || word(&m.action(SIGHUP), 0) == SIG_IGN)
     }
 
     pub(super) fn name(&self) -> &str {
@@ -944,6 +990,7 @@ struct Group {
     stages: Vec<u32>,
     capture: Option<(Rc<RefCell<files::Desc>>, Vec<u8>)>,
     seen_posts: u64,
+    seen_calls: u64,
     timer_due: u64,
     q: queue::Queue,
 }
@@ -992,6 +1039,7 @@ impl Group {
         let upkeep = smp::section(smp::LAP_UPKEEP);
         self.drain();
         self.take_posts();
+        self.serve_tracers();
         self.fire_timers();
         if timer::now() >= self.poll_at {
             self.report_usage();
@@ -1004,6 +1052,8 @@ impl Group {
             // parked on runner cores gets its events through the edge stirs.
             let local = self.members.iter().any(|m| m.alive() && matches!(m.park, Park::Shell(_) | Park::Busy));
             self.poll_at = timer::deadline_us(if local { SLICE_US } else { QUIET_PASS_US });
+        } else if !nested && services_wake() <= timer::now() {
+            ctx.poll();
         }
         if ctx.interrupted {
             ctx.interrupted = false;
@@ -1033,7 +1083,7 @@ impl Group {
             if self.q.exact() && self.q.fits(self.members.len()) {
                 let due = self.q.due().min(self.poll_at).min(self.timer_due);
                 if self.q.posted > 0 {
-                    smp::rest(due);
+                    smp::rest(due.min(services_wake()));
                     return false;
                 }
                 let seen = (files::events(), smp::finished(), crate::block::completions());
@@ -1042,13 +1092,13 @@ impl Group {
                     if (files::events(), smp::finished(), crate::block::completions()) != seen {
                         break;
                     }
-                    smp::rest(due.min(timer::deadline_us(IDLE_US)));
+                    smp::rest(due.min(timer::deadline_us(IDLE_US)).min(services_wake()));
                 }
                 return false;
             }
             let wanted = self.members.iter().filter(|m| m.wanted != 0).fold(self.poll_at, |w, m| w.min(m.wanted));
             if self.members.iter().any(|m| m.on_core.is_some()) {
-                smp::rest(wanted);
+                smp::rest(wanted.min(services_wake()));
             } else {
                 let wake = self.members.iter().filter(|m| m.alive() && !m.stopped).filter_map(|m| match m.park {
                     Park::Page(_, seen) if crate::block::completions() != seen => Some(0),
@@ -1063,7 +1113,7 @@ impl Group {
                     if (files::events(), smp::finished(), crate::block::completions()) != seen {
                         break;
                     }
-                    smp::rest(wake.min(timer::deadline_us(IDLE_US)));
+                    smp::rest(wake.min(timer::deadline_us(IDLE_US)).min(services_wake()));
                 }
             }
             return false;
@@ -1079,7 +1129,7 @@ impl Group {
             _ if self.members[i].pending != 0 => 3,
             _ => 2,
         } + if handed { 3 } else { 0 };
-        if !self.prepare(i) {
+        if !self.prepare(ctx, out, i) {
             return true;
         }
         let poll_at = self.poll_at;
@@ -1202,14 +1252,15 @@ impl Group {
         for m in self.members.iter_mut().filter(|m| m.alive()) {
             let Some(t) = &m.task else { continue };
             let (away, local, span) = m.usage.take(now);
+            let on = m.on_core.filter(|&c| !smp::waits(c));
             match sums.iter_mut().find(|s| s.0 == m.tgid) {
                 Some(s) => {
                     s.1 += away;
                     s.2 += local;
                     s.3 = s.3.max(span);
-                    s.5 = s.5.or(m.on_core);
+                    s.5 = s.5.or(on);
                 }
-                None => sums.push((m.tgid, away, local, span, t.memory(), m.on_core)),
+                None => sums.push((m.tgid, away, local, span, t.memory(), on)),
             }
         }
         for (tgid, away, local, span, mem, core) in sums {
@@ -1353,6 +1404,7 @@ impl Group {
             m.usage.report(m.pid, t, None);
         }
         m.task = None;
+        Self::trace_dropped(m);
         m.debug.trace = None;
         let own = m.table().fork();
         m.table = Some(Rc::new(RefCell::new(own)));
@@ -1385,6 +1437,7 @@ impl Group {
         }
         let scan = smp::section(smp::LAP_COLLECT);
         let mut done = Vec::new();
+        let mut halted = Vec::new();
         for (k, m) in self.members.iter_mut().enumerate() {
             let Some(core) = m.on_core else { continue };
             if let Some((trap, busy)) = smp::poll(core) {
@@ -1414,14 +1467,29 @@ impl Group {
                         }
                         m.park = Park::Retry(seen, timer::deadline_us(wait).min(until));
                     }
-                    None => done.push((m.pid, trap)),
+                    None => {
+                        m.landed = true;
+                        done.push((m.pid, trap));
+                    }
+                }
+                if m.debug.halting() {
+                    halted.push(k);
                 }
             }
         }
         drop(scan);
+        // A thread that came back asleep, with a tracer that wants it stopped. The others stop
+        // on their way through `after`.
+        for k in halted {
+            if !matches!(self.members[k].park, Park::Run) {
+                self.trace_settle(k);
+            }
+        }
         let expired = done.iter().any(|(_, t)| matches!(t, Trap::Irq));
         for (pid, trap) in done {
-            if let Some(i) = self.find(pid) {
+            if let Some(i) = self.find(pid)
+                && core::mem::take(&mut self.members[i].landed)
+            {
                 host::ORIGIN.store(7, Relaxed);
                 self.after(ctx, out, i, trap);
                 host::ORIGIN.store(0, Relaxed);
@@ -1464,7 +1532,25 @@ impl Group {
         }
     }
 
-    fn prepare(&mut self, i: usize) -> bool {
+    /// What an interrupted wait for events finds now, as a signal does not take the place of an
+    /// answer that is already there.
+    fn found(&mut self, ctx: &mut Ctx, out: &mut Out, i: usize) -> Option<i64> {
+        let call = syscall::call(self.members[i].task.as_mut()?.regs().x[8])?;
+        if !matches!(call, Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2) {
+            return None;
+        }
+        let leader = self.find(self.members[i].tgid).map_or(0, |k| self.members[k].pending);
+        super::event::set_pending(self.members[i].pending | leader);
+        let m = &mut self.members[i];
+        let shared = m.table.clone()?;
+        let mut table = shared.borrow_mut();
+        table.retry_until = Some(0);
+        let result = host::run_call(ctx, m.task.as_mut()?, out, &mut m.state, &mut table, call);
+        (table.retry_until, table.stirs) = (None, None);
+        result.ok().filter(|&n| n > 0 && n != files::BLOCK)
+    }
+
+    fn prepare(&mut self, ctx: &mut Ctx, out: &mut Out, i: usize) -> bool {
         let reapable = self.members[i].restarting() && self.reapable(i);
         let pid = self.members[i].pid;
         if self.members[i].stopped {
@@ -1492,13 +1578,20 @@ impl Group {
                 return false;
             }
         }
+        let found = if self.members[i].deliverable() && self.members[i].restarting() { self.found(ctx, out, i) } else { None };
         let m = &mut self.members[i];
-        let interrupted = m.deliverable();
+        let interrupted = m.deliverable() && m.yields();
         let next = (m.pending & !m.blocked()).trailing_zeros() + 1;
         let (was, pc) = (m.park, m.task.as_mut().map_or(0, |t| t.regs().pc));
         let restarting = m.restarting();
         let seen = |h: u64| !(h == SIG_IGN || (h == SIG_DFL && ignored_by_default(next)));
         match m.park {
+            _ if interrupted && found.is_some() => {
+                m.retry = None;
+                let t = m.task.as_mut().unwrap();
+                t.regs().pc += SYS_INSN;
+                store_result(t.regs(), found.unwrap() as u64);
+            }
             _ if interrupted && !reapable && seen(word(&m.action(next), 0)) && m.task.as_ref().is_some_and(|t| t.held_write().is_some()) => {
                 m.retry = None;
                 let t = m.task.as_mut().unwrap();
@@ -1508,8 +1601,11 @@ impl Group {
             }
             _ if interrupted && restarting => {
                 m.retry = None;
-                let waiting = matches!(syscall::call(m.task.as_mut().unwrap().regs().x[8]), Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2 | Call::RtSigsuspend));
-                if !reapable && seen(word(&m.action(next), 0)) && (waiting || word(&m.action(next), 8) & SA_RESTART == 0) {
+                let call = syscall::call(m.task.as_mut().unwrap().regs().x[8]);
+                // What no program expects to fail with EINTR.
+                let always = matches!(call, Some(Call::Ptrace | Call::ProcessVmReadv | Call::ProcessVmWritev | Call::Close));
+                let waiting = matches!(call, Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2 | Call::RtSigsuspend | Call::Semop | Call::Semtimedop | Call::Msgsnd | Call::Msgrcv));
+                if !reapable && !always && seen(word(&m.action(next), 0)) && (waiting || word(&m.action(next), 8) & SA_RESTART == 0) {
                     let t = m.task.as_mut().unwrap();
                     t.regs().pc += SYS_INSN;
                     let v = t.drop_sync().unwrap_or(syscall::EINTR) as u64;
@@ -1616,6 +1712,10 @@ impl Group {
     fn signal_info(&mut self, pid: u32, sig: u32, info: Info) {
         let Some(i) = self.find(pid) else { return };
         let tgid = self.members[i].tgid;
+        if sig == SIGCHLD {
+            // A process that ignores the signal waits for its children all the same.
+            files::stir(super::edge::wait_key(tgid));
+        }
         self.sent(tgid, sig);
         let at = self.members.iter().position(|m| m.tgid == tgid && m.running() && m.blocked() & bit(sig) == 0);
         let at = at.or_else(|| self.members.iter().position(|m| m.tgid == tgid && m.running())).unwrap_or(i);
@@ -1904,6 +2004,7 @@ impl Group {
     fn remove(&mut self, k: usize) {
         self.q.reset();
         let m = self.members.remove(k);
+        Self::trace_dropped(&m);
         super::threads::forget(m.pid);
         if let Some(t) = &m.task {
             let mut usage = m.usage;
@@ -1915,8 +2016,20 @@ impl Group {
         }
     }
 
+    /// A robust mutex the thread still holds goes to the next that wants it.
+    fn orphan_locks(m: &Member) {
+        let Some(task) = &m.task else { return };
+        for at in task.orphan_locks(m.pid) {
+            if let Some(key) = task.futex_slot(at) {
+                Self::futex_wake(key, 1, futex::ALL_BITS);
+            }
+        }
+    }
+
+    /// All threads of a program that ends or becomes another one.
     fn drop_threads(&mut self, tgid: u32, keep: u32) {
         self.recall(tgid);
+        self.members.iter().filter(|m| m.tgid == tgid).for_each(Self::orphan_locks);
         let mut k = 0;
         while k < self.members.len() {
             let m = &self.members[k];
@@ -1935,6 +2048,7 @@ impl Group {
             self.terminate(pid, ((code & 0xff) << 8) as i32);
             return;
         }
+        Self::orphan_locks(&self.members[i]);
         let task = self.members[i].task.as_mut().unwrap();
         let at = task.tid_address();
         if at != 0
@@ -1953,6 +2067,7 @@ impl Group {
             m.park = Park::Gone;
             self.changed = true;
         } else {
+            self.members[i].status = Some(((code & 0xff) << 8) as i32);
             self.remove(i);
         }
         files::wake();
@@ -2050,7 +2165,11 @@ impl Group {
             return;
         }
         let status = self.dump_core(i, status);
+        for m in self.members.iter_mut().filter(|m| m.tgid == tgid && !m.leader()) {
+            m.status = Some(status);
+        }
         self.drop_threads(tgid, 0);
+        super::shm::undo(tgid);
         let pid = tgid;
         let Some(i) = self.find(pid) else { return };
         let m = &mut self.members[i];
@@ -2069,6 +2188,7 @@ impl Group {
         }
         futex::finish(m.fast.sleeper());
         m.park = Park::Run;
+        m.stirs = None;
         m.task = None;
         m.table = None;
         m.timers = Timers::default();
@@ -2094,6 +2214,7 @@ impl Group {
                 if !self.trace_holds(pid) {
                     self.reap(pid);
                 }
+                files::stir(super::edge::wait_key(ppid));
             } else {
                 let (code, value) = cld(status);
                 self.signal_info(ppid, SIGCHLD, Info { code, pid, uid, status: value, ..Info::default() });
@@ -2125,8 +2246,9 @@ impl Group {
         }
     }
 
-    fn daemons(&mut self, sid: u32) -> Vec<Background> {
-        let away = |m: &Member| m.alive() && m.leader() && m.sid != sid;
+    /// Make groups of their own of the living processes that `stay` picks, each with its children.
+    fn part(&mut self, stay: impl Fn(&Member) -> bool) -> Vec<Background> {
+        let away = |m: &Member| m.alive() && m.leader() && stay(m);
         let mut out = Vec::new();
         while let Some(top) = self.members.iter().find(|m| away(m) && !self.members.iter().any(|p| p.pid == m.ppid && away(p))).map(|m| m.pid) {
             let mut tree = alloc::vec![top];
@@ -2142,7 +2264,9 @@ impl Group {
             for m in members.iter_mut().filter(|m| m.tgid == top) {
                 m.ppid = 1;
             }
-            let group = Group { members, root: top, fg: top, next: 0, changed: true, unknown: Vec::new(), poll_at: 0, background: true, stages: alloc::vec![top], capture: None, seen_posts: 0, timer_due: 0, q: queue::Queue::default() };
+            let mut group = Group { members, root: top, fg: top, next: 0, changed: true, unknown: Vec::new(), poll_at: 0, background: true, stages: alloc::vec![top], capture: None, seen_posts: 0, seen_calls: 0, timer_due: 0, q: queue::Queue::default() };
+            group.trace_parted();
+            self.trace_parted();
             out.push(Background { group });
         }
         out
@@ -2159,6 +2283,10 @@ impl Group {
             }
         }
         for m in self.members.drain(..) {
+            Self::trace_dropped(&m);
+            if m.leader() {
+                trace::tracer_gone(m.pid);
+            }
             if m.pid != self.root && m.leader() {
                 process::end(m.pid);
             }
@@ -2208,7 +2336,8 @@ impl Group {
                 if self.trace_entry(i) {
                     return;
                 }
-                let number = self.members[i].task.as_mut().unwrap().regs().x[8];
+                let x = &self.members[i].task.as_mut().unwrap().regs().x;
+                let (number, args) = (x[8], [x[0], x[1], x[2]]);
                 let class = if host::RAN_LOCAL.load(Relaxed) {
                     0
                 } else if retry {
@@ -2236,7 +2365,7 @@ impl Group {
                         Done::Value(host::refuse(&name, number, &mut self.unknown))
                     }
                 };
-                super::speed::call(pid, tgid, false, number, timer::now() - began, retry, matches!(done, Done::Block));
+                super::speed::call(pid, tgid, false, number, args, timer::now() - began, retry, matches!(done, Done::Block));
                 drop(part);
                 let Some(i) = self.find(pid) else { return };
                 let m = &mut self.members[i];
@@ -2257,7 +2386,7 @@ impl Group {
                                 let x = m.task.as_mut().unwrap().regs().x;
                                 m.task.as_ref().and_then(|task| super::edge::ppoll_stirs(&table.borrow(), task, x[0], x[1], Some(files::Stirs::start())))
                             } else {
-                                super::edge::blocked(&table.borrow(), syscall::call(number), fd)
+                                super::edge::blocked(&table.borrow(), syscall::call(number), fd, tgid)
                             };
                         }
                         m.handed = m.table.clone().zip(m.task.as_mut()).is_some_and(|(t, task)| super::edge::rewaitable(&t.borrow(), task));
@@ -2326,7 +2455,20 @@ impl Group {
                 Done::Value(v)
             }
             Call::Ptrace => self.ptrace(i, a0, a1, a2, a3),
-            Call::ProcessVmReadv | Call::ProcessVmWritev => Done::Value(self.vm_rw(i, a0 as u32, (a1, a2), (a3, a4), a5, matches!(call, Call::ProcessVmWritev))),
+            Call::ProcessVmReadv | Call::ProcessVmWritev => self.vm_rw(i, a0 as u32, (a1, a2), (a3, a4), a5, matches!(call, Call::ProcessVmWritev)),
+            Call::Prlimit64 if a0 as u32 != 0 && a0 as u32 != tgid => Done::Value(if process::exists(a0 as u32) { syscall::EPERM } else { syscall::ESRCH }),
+            Call::GetRobustList if a0 as u32 != 0 => {
+                let Some(k) = self.members.iter().position(|m| m.pid == a0 as u32 && m.task.is_some()) else {
+                    return Done::Value(if process::exists(a0 as u32) { syscall::EPERM } else { syscall::ESRCH });
+                };
+                if self.members[k].tgid != tgid && !self.may_trace(i, k) {
+                    return Done::Value(syscall::EPERM);
+                }
+                let head = self.members[k].task.as_ref().unwrap().robust();
+                Done::Value(super::app::robust_out(self.members[i].task.as_mut().unwrap(), head, a1, a2))
+            }
+            Call::Getrlimit if a0 == RLIMIT_CORE => Done::Value(self.core_limit(i, 0, 0, a1)),
+            Call::Setrlimit if a0 == RLIMIT_CORE => Done::Value(self.core_limit(i, 0, a1, 0)),
             Call::Prlimit64 if a1 == RLIMIT_CORE => Done::Value(self.core_limit(i, a0 as u32, a2, a3)),
             Call::Prctl if let Some(v) = self.dumpable(i, a0, a1) => Done::Value(v),
             Call::Prctl if a0 == 16 && pid != tgid && super::threads::name(pid).is_some() => {
@@ -2438,7 +2580,13 @@ impl Group {
                 let m = &mut self.members[i];
                 let shared = m.table.clone().unwrap();
                 let mut table = shared.borrow_mut();
-                Done::Value(files::close(&mut table, a0))
+                match files::close_wait(&mut table, a0, &mut m.retry) {
+                    v if v == files::BLOCK => Done::Block,
+                    v => {
+                        m.retry = None;
+                        Done::Value(v)
+                    }
+                }
             }
             Call::Getpriority | Call::Setpriority if a1 != 0 && a1 as u32 != tgid && a0 == 0 => Done::Value(self.priority(i, call, a1 as u32, a2)),
             Call::SchedSetattr | Call::SchedGetattr if a0 as u32 as i32 > 0 && self.find(a0 as u32).is_some_and(|k| self.members[k].tgid == tgid) => {
@@ -2656,7 +2804,10 @@ impl Group {
         };
         let (child, status, dead) = found;
         let uid = process::list().iter().find(|p| p.pid == child).map_or(0, |p| p.uid);
-        let report = self.trace_info(child, uid, status).unwrap_or_else(|| child_info(child, uid, status));
+        let report = self
+            .trace_info(child, uid, status)
+            .or_else(|| self.trace_info_across(child, uid, status))
+            .unwrap_or_else(|| child_info(child, uid, status));
         let task = self.members[i].task.as_mut().unwrap();
         if info != 0 && !task.write(info, &report) {
             return Done::Value(EFAULT);
@@ -2665,7 +2816,7 @@ impl Group {
             return Done::Value(EFAULT);
         }
         if options & WAIT_NOWAIT == 0 {
-            self.waited(child, dead);
+            self.waited(i, child, dead);
         }
         Done::Value(0)
     }
@@ -2691,7 +2842,11 @@ impl Group {
         matches!(self.waitable(i, want, options), Some(Some(_)))
     }
 
-    fn waited(&mut self, child: u32, dead: bool) {
+    fn waited(&mut self, i: usize, child: u32, dead: bool) {
+        if self.find(child).is_none() {
+            trace::took(self.members[i].tgid, child);
+            return;
+        }
         if self.find(child).is_some_and(|k| self.members[k].debug.trace.as_ref().is_some_and(|t| t.report)) {
             self.reap_waited(child);
         } else if dead {
@@ -2718,7 +2873,11 @@ impl Group {
         if let Some((pid, status)) = self.trace_report(me, my_pgid, want) {
             return Some(Some((pid, status, false)));
         }
-        if !self.members.iter().any(matches) && !self.traces(me, my_pgid, want) {
+        let across = trace::waitable(me, my_pgid, want);
+        if let Some(Some((pid, status))) = across {
+            return Some(Some((pid, status, false)));
+        }
+        if !self.members.iter().any(matches) && !self.traces(me, my_pgid, want) && across.is_none() {
             return None;
         }
         let told = |m: &Member| match (m.alive(), m.report) {
@@ -2919,6 +3078,9 @@ impl Group {
         if pid <= 0 || sig == 0 || sig > NSIG as u64 || !self.members.iter().any(|m| m.leader() && m.alive() && m.pid == pid as u32) {
             return self.kill(i, pid, sig);
         }
+        if sig as u32 >= SIGRTMIN && self.members.iter().any(|m| m.tgid == pid as u32 && m.info.len() >= QUEUED_MAX) {
+            return syscall::EAGAIN;
+        }
         let info = Info { code: SI_QUEUE, pid: self.members[i].tgid, uid: self.members[i].table().ruid, value, ..Info::default() };
         self.signal_info(pid as u32, sig as u32, info);
         0
@@ -2953,7 +3115,7 @@ impl Group {
         if !thread && (flags & CLONE_SIGHAND != 0 || (flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0)) {
             return syscall::ENOSYS;
         }
-        if self.members.len() >= MEMBERS_MAX {
+        if self.members.len() >= MEMBERS_MAX || !self.members[i].table().may_fork() {
             return syscall::EAGAIN;
         }
         let began = timer::now();
@@ -3020,6 +3182,7 @@ impl Group {
             suspend: None,
             info: Vec::new(),
             on_core: None,
+            landed: false,
             away: false,
             usage: Usage::new(),
             shell: None,
@@ -3218,6 +3381,7 @@ impl Group {
             m.table().permissions |= app::PERM_SERVER;
         }
         m.table().exe = exe;
+        m.table().limit(m.task.as_ref().unwrap());
         self.changed = true;
         let m = &mut self.members[i];
         m.state.sigactions.retain(|(_, a)| word(a, 0) == SIG_IGN);
@@ -3240,6 +3404,7 @@ impl Group {
         }
         self.q.reset();
         let me = self.members.remove(i);
+        Self::trace_dropped(&me);
         super::threads::forget(me.pid);
         self.changed = true;
         let l = self.find(tgid).unwrap();
@@ -3248,9 +3413,12 @@ impl Group {
         leader.table = me.table;
         leader.state = me.state;
         leader.pending |= me.pending;
+        leader.info.extend(me.info);
         futex::finish(leader.fast.sleeper());
         leader.park = Park::Run;
         leader.retry = None;
+        // A call it came back with belonged to the old program.
+        leader.landed = false;
         l
     }
 
@@ -3269,9 +3437,15 @@ impl Group {
         if rusage != 0 && !task.write(rusage, &[0u8; RUSAGE]) {
             return Done::Value(EFAULT);
         }
-        self.waited(child, dead);
+        self.waited(i, child, dead);
         Done::Value(child as i64)
     }
+}
+
+/// When a background program wants its turn. A command in the foreground of the console runs the
+/// loop that gives it.
+fn services_wake() -> u64 {
+    super::service::next_wake().unwrap_or(NEVER)
 }
 
 fn shell_job(pid: u32, full: &str, argv: &[String]) -> Option<Option<String>> {
@@ -3300,17 +3474,24 @@ fn quote(word: &str) -> String {
 }
 
 fn raise_info(m: &mut Member, sig: u32, info: Info) {
-    let before = m.pending & bit(sig);
-    raise(m, sig);
-    if before == 0 && m.pending & bit(sig) != 0 {
+    let before = m.pending & bit(sig) != 0;
+    if !raise(m, sig) {
+        return;
+    }
+    if !before {
         m.info.retain(|(s, _)| *s != sig);
+    }
+    // A timer has one signal waiting at most; it counts the rest as its overrun.
+    let again = info.code == SI_TIMER && m.info.iter().any(|(s, i)| *s == sig && i.code == SI_TIMER && i.pid == info.pid);
+    if !before || (sig >= SIGRTMIN && !again && m.info.len() < QUEUED_MAX) {
         m.info.push((sig, info));
     }
 }
 
-fn raise(m: &mut Member, sig: u32) {
+/// Make a signal pending; false when the process ignores it.
+fn raise(m: &mut Member, sig: u32) -> bool {
     if !m.alive() {
-        return;
+        return false;
     }
     let handler = word(&m.action(sig), 0);
     let ignored = sig != SIGKILL && m.debug.trace.is_none() && m.blocked() & bit(sig) == 0 && (handler == SIG_IGN || (handler == SIG_DFL && ignored_by_default(sig) && !stops(sig)));
@@ -3328,6 +3509,7 @@ fn raise(m: &mut Member, sig: u32) {
         m.park = Park::Run;
         touch(m);
     }
+    !ignored
 }
 
 fn read_cstr(task: &Task, mut at: u64, max: usize) -> Option<String> {

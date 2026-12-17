@@ -330,6 +330,22 @@ def icon_diskmap():
     write(OUTPUT, px)
 
 
+def icon_diskutil():
+    px = blank()
+    # A storage drive: steel-blue field, white plate, a platter with its spindle and the actuator arm.
+    rounded_rect(px, 0, 0, SIZE, SIZE, 0, (70, 104, 162), (38, 66, 120), 120.0)
+    rounded_rect(px, 54, 54, 202, 202, 26, (255, 255, 255), (234, 236, 244), 90.0)
+    circle(px, 120, 120, 52, (150, 178, 228))
+    circle(px, 120, 120, 40, (116, 150, 210))
+    circle(px, 120, 120, 28, (88, 126, 196))
+    circle(px, 120, 120, 12, (255, 255, 255))
+    circle(px, 120, 120, 5, (58, 92, 158))
+    line(px, 170, 170, 140, 144, 7, (44, 72, 128))
+    circle(px, 172, 172, 9, (44, 72, 128))
+    circle(px, 178, 84, 9, (150, 235, 170))
+    write(OUTPUT, px)
+
+
 def icon_sysinfo():
     px = blank()
     rounded_rect(px, 0, 0, SIZE, SIZE, 0, (70, 76, 92), (34, 38, 48), 90.0)
@@ -370,7 +386,7 @@ def icon_glance():
     write(OUTPUT, px)
 
 
-ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap, "glance": icon_glance}
+ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap, "glance": icon_glance, "diskutil": icon_diskutil}
 
 
 def main():
