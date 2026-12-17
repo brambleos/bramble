@@ -25,7 +25,7 @@ fn now_us() -> u64 {
 impl Login {
     pub fn check(&mut self, name: &str, password: &[u8]) -> Result<Account, i64> {
         let wait = self.throttle.wait(now_us());
-        if wait > 0 {
+        if wait > 0 || !accounts::settled() {
             return Err(EAGAIN);
         }
         match accounts::login(name, password) {

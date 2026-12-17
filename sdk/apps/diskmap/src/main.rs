@@ -17,7 +17,10 @@ use bramble_gui::window::{self as gw, CMD, CTRL, Event, Key, Menu, MenuItem, Win
 
 const FONT_DIR: &str = "/System/Library/Fonts/";
 const FONTS: [&str; 4] = ["UI-Regular.ttf", "UI-Bold.ttf", "Mono-Regular.ttf", "Mono-Bold.ttf"];
+#[cfg(target_arch = "aarch64")]
 const SYS_STATFS: u64 = 43;
+#[cfg(target_arch = "x86_64")]
+const SYS_STATFS: u64 = 137;
 const BIN: &str = ".Bin";
 const BIN_INDEX: &str = ".places";
 const LUMP: u32 = u32::MAX;

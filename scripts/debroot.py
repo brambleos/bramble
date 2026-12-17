@@ -17,6 +17,9 @@ import urllib.request
 MIRROR = "https://deb.debian.org/debian"
 SUITE = "trixie"
 ARCH = "arm64"
+# The docker platform each Debian arch runs under. arm64 runs natively on
+# Apple Silicon; amd64 runs under Rosetta/QEMU emulation.
+PLATFORM = {"arm64": "linux/arm64", "amd64": "linux/amd64", "armhf": "linux/arm/v7", "i386": "linux/i386", "riscv64": "linux/riscv64"}
 ROOT = "usr/compat/debian"
 LINKS = "usr/share/bramble-compat"
 PART_MAX = 60 << 20
@@ -504,7 +507,8 @@ def configure(args):
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debroot-configure.sh")
     tree = os.path.abspath(args.tree)
     env = dict(os.environ)
-    cmd = ["docker", "run", "--rm", "-i", "--platform", "linux/arm64", "-v", f"{tree}:/t", "-v", f"{script}:/configure.sh:ro", args.image, "sh", "/configure.sh"] + args.locales
+    env["DEB_MULTIARCH"] = {"arm64": "aarch64-linux-gnu", "amd64": "x86_64-linux-gnu", "armhf": "arm-linux-gnueabihf", "i386": "i386-linux-gnu", "riscv64": "riscv64-linux-gnu"}.get(ARCH, ARCH + "-linux-gnu")
+    cmd = ["docker", "run", "--rm", "-i", "--platform", PLATFORM.get(ARCH, "linux/" + ARCH), "-e", "DEB_MULTIARCH=" + env["DEB_MULTIARCH"], "-v", f"{tree}:/t", "-v", f"{script}:/configure.sh:ro", args.image, "sh", "/configure.sh"] + args.locales
     r = subprocess.run(cmd, env=env)
     if r.returncode:
         raise SystemExit(f"debroot: the second stage failed ({r.returncode})")
@@ -512,7 +516,7 @@ def configure(args):
 
 def run(args):
     tree, work = os.path.abspath(args.tree), os.path.abspath(args.work)
-    cmd = ["docker", "run", "--rm", "--platform", "linux/arm64", "-v", f"{tree}:/t", "-v", f"{work}:/t/work", args.image, "chroot", "/t", "/bin/sh", "-c", "cd /work && " + " ".join(args.command)]
+    cmd = ["docker", "run", "--rm", "--platform", PLATFORM.get(ARCH, "linux/" + ARCH), "-v", f"{tree}:/t", "-v", f"{work}:/t/work", args.image, "chroot", "/t", "/bin/sh", "-c", "cd /work && " + " ".join(args.command)]
     r = subprocess.run(cmd)
     os.path.isdir(os.path.join(tree, "work")) and not os.listdir(os.path.join(tree, "work")) and os.rmdir(os.path.join(tree, "work"))
     if r.returncode:
@@ -674,11 +678,14 @@ def pack(args):
 
 
 def main():
+    global ARCH
+    default_arch = ARCH
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
     b.add_argument("--mirror", default=MIRROR)
     b.add_argument("--suite", default=SUITE)
+    b.add_argument("--arch", default=default_arch)
     b.add_argument("--cache", required=True)
     b.add_argument("--keyring")
     b.add_argument("--skip", action="append")
@@ -705,6 +712,7 @@ def main():
     o = sub.add_parser("sources")
     o.add_argument("--mirror", default=MIRROR)
     o.add_argument("--suite", default=SUITE)
+    o.add_argument("--arch", default=default_arch)
     o.add_argument("--cache", required=True)
     o.add_argument("--keyring")
     o.add_argument("--out", required=True)
@@ -712,11 +720,13 @@ def main():
     r = sub.add_parser("resolve")
     r.add_argument("--mirror", default=MIRROR)
     r.add_argument("--suite", default=SUITE)
+    r.add_argument("--arch", default=default_arch)
     r.add_argument("--cache", required=True)
     r.add_argument("--keyring")
     r.add_argument("--skip", action="append")
     r.add_argument("packages", nargs="+")
     args = ap.parse_args()
+    ARCH = getattr(args, "arch", default_arch)
     if args.cmd == "build":
         build(args)
     elif args.cmd == "configure":

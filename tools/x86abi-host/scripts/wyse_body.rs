@@ -46,6 +46,9 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         90 => Call::Arm(A_FCHMODAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]), // chmod
         92 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]), // chown
         94 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], AT_SYMLINK_NOFOLLOW, 0]), // lchown
+        // No arm64 gettimeofday; run the kernel's clock_gettime(113) into the
+        // buffer and fix up the nsec->usec shape after (see Special::Gettimeofday).
+        96 => Call::Special(Special::Gettimeofday { ts: a[0], tz: a[1] }), // gettimeofday
         86 => Call::Arm(A_LINKAT, [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0]), // link
         83 => Call::Arm(A_MKDIRAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]), // mkdir
         133 => Call::Arm(A_MKNODAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]), // mknod
@@ -104,3 +107,5 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         },
     }
 }
+// --- Part 2: pure conversion helpers (byte arrays in, byte arrays out) ---
+//

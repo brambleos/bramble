@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::time::Instant;
 
+use bramble_draw::ui::mem_size;
 use bramble_gui::sys::syscall;
 use bramble_gui::ui::{self, Fonts, Rect, circle, line, rounded, text_width};
 use bramble_gui::window::{ALT, CMD, Event, Key, Menu, MenuItem, SEAMLESS, Window};
@@ -16,8 +17,14 @@ const AMBER: u32 = rgb(255, 176, 32);
 const PURPLE: u32 = rgb(175, 82, 222);
 const WHITE: u32 = 0xFFFF_FFFF;
 const SAMPLE_MS: u128 = 1000;
+#[cfg(target_arch = "aarch64")]
 const SYS_KILL: u64 = 129;
+#[cfg(target_arch = "x86_64")]
+const SYS_KILL: u64 = 62;
+#[cfg(target_arch = "aarch64")]
 const SYS_STATFS: u64 = 43;
+#[cfg(target_arch = "x86_64")]
+const SYS_STATFS: u64 = 137;
 const QUIT: u32 = 1000;
 const FORCE: u32 = 1001;
 
@@ -216,6 +223,8 @@ fn human(bytes: u64) -> String {
     if u == 0 { format!("{bytes} bytes") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
+/// Memory, in powers of two, the way macOS writes it ("2 GB", "79.8 MB").
+/// Disks and network counters use `human`, which counts in powers of ten.
 fn rate(bytes: u64) -> String {
     format!("{}/s", human(bytes))
 }
@@ -463,7 +472,7 @@ impl Monitor {
     fn lines(&self) -> Vec<[String; 6]> {
         match self.tab {
             0 => self.visible().into_iter().map(|r| [r.name, per_cent(r.cpu), time_text(r.time), r.kind, r.pid.to_string(), r.user]).collect(),
-            1 => self.visible().into_iter().map(|r| [r.name, human(r.mem), state_text(r.state).to_string(), r.kind, r.pid.to_string(), r.user]).collect(),
+            1 => self.visible().into_iter().map(|r| [r.name, mem_size(r.mem), state_text(r.state).to_string(), r.kind, r.pid.to_string(), r.user]).collect(),
             2 => {
                 let mut v: Vec<&Volume> = self.vols.iter().collect();
                 let (col, desc) = self.sort[2];
@@ -702,11 +711,11 @@ fn panel(s: &mut Screen, fonts: &mut Fonts, mon: &Monitor, l: &Layout, u: f32, s
             stats(s, fonts, (u, small), gx + col + pad, y0, col, &[("Processes:", mon.rows.len().to_string(), None), ("Cores:", cores, None), ("Up for:", uptime(mon.up), None)]);
         }
         1 => {
-            stats(s, fonts, (u, small), p.x + pad, y0, col, &[("Physical Memory:", human(m.total), None), ("Memory Used:", human(m.used), Some(AMBER)), ("Cached Files:", human(m.files), Some(PURPLE)), ("Free:", human(m.free), Some(GREEN))]);
+            stats(s, fonts, (u, small), p.x + pad, y0, col, &[("Physical Memory:", mem_size(m.total), None), ("Memory Used:", mem_size(m.used), Some(AMBER)), ("Cached Files:", mem_size(m.files), Some(PURPLE)), ("Free:", mem_size(m.free), Some(GREEN))]);
             title(s, fonts, "Memory used");
             graph(s, u, gr, &[(&mon.mem_hist, GREEN)], 1000, false);
             let apps: u64 = mon.rows.iter().filter(|r| r.kind != "Kernel").map(|r| r.mem).sum();
-            stats(s, fonts, (u, small), gx + col + pad, y0, col, &[("Kernel:", human(m.kernel), None), ("Kernel Heap:", human(m.heap), None), ("Programs:", human(apps), None)]);
+            stats(s, fonts, (u, small), gx + col + pad, y0, col, &[("Kernel:", mem_size(m.kernel), None), ("Kernel Heap:", mem_size(m.heap), None), ("Programs:", mem_size(apps), None)]);
         }
         2 => {
             let total: u64 = mon.vols.iter().map(|x| x.total).sum();

@@ -9,7 +9,7 @@
 //! both write-1-to-clear) and GSTS.FSTS spec 3.3.10 (write-1-to-clear).
 
 use crate::hda::regs::{
-    INTCTL_CIE, INTCTL_GIE, INTSTS_CIS, INTSTS_GIS, INTSTS_SIS, SD_STS_BCIS, SD_STS_DESE,
+    INTCTL_CIE, INTCTL_GIE, INTCTL_SIE, INTSTS_CIS, INTSTS_GIS, INTSTS_SIS, SD_STS_BCIS, SD_STS_DESE,
     SD_STS_FIFOE, SD_STS_FIFORDY,
 };
 
@@ -20,11 +20,17 @@ pub struct IntSts {
     pub gis: bool,
     /// Controller interrupt status: response, response overrun or wake.
     pub cis: bool,
-    /// Per-stream status bits, already shifted out (bit 0 = first stream).
+    /// Per-stream status bits as they sit in the register: bit n is stream
+    /// descriptor n, and there is nothing to shift.
     pub sis: u32,
 }
 
 /// Decode a raw INTSTS register value (spec 3.3.15).
+/// SIS occupies bits 29:0 - the stream's descriptor index *is* its bit - so the
+/// field comes back as it was read. Shifting it down from 16 reads bits 29:16
+/// as if they were the whole field and reports an empty register whenever the
+/// enabled streams are the low-numbered ones, which is every stream on a
+/// controller with few inputs.
 pub const fn intsts_decode(v: u32) -> IntSts {
     IntSts {
         gis: v & INTSTS_GIS != 0,
@@ -34,8 +40,10 @@ pub const fn intsts_decode(v: u32) -> IntSts {
 }
 
 /// Encode an INTCTL value from the enable bits (spec 3.3.14).
+/// `sie` is the per-stream enable mask, bit n for stream descriptor n, which is
+/// where the register keeps it: bits 29:0, not bits 29:16.
 pub const fn intctl_encode(gie: bool, cie: bool, sie: u32) -> u32 {
-    (gie as u32) * INTCTL_GIE + (cie as u32) * INTCTL_CIE + (sie & INTSTS_SIS)
+    (gie as u32) * INTCTL_GIE + (cie as u32) * INTCTL_CIE + (sie & INTCTL_SIE)
 }
 
 /// Which interrupt source a stream bit belongs to, given the controller's

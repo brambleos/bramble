@@ -57,18 +57,52 @@ pub fn irq_take() -> bool {
     irq_pending()
 }
 
-/// Halt with interrupts on so the next IRQ both wakes us and runs its
-/// handler; on wake interrupts are off again.
-#[inline(always)]
+/// Sleep with interrupts on until an event or an interrupt, which is taken;
+/// interrupts are off again afterwards. The caller comes in with them off.
+///
+/// `send_event` wakes a core that sleeps in MWAIT with a store and nothing else,
+/// so a core must sleep in MWAIT here wherever the processor has it: a halted
+/// core does not see the store and would sleep through the task it was given.
+/// STI holds interrupts back for one more instruction, so one that is already
+/// waiting ends the MWAIT, or the HLT, instead of slipping in before it.
+///
+/// Without MWAIT the parked flag asks `send_event` for an interrupt. It goes up
+/// before the last look at the event, so a store that races the halt is either
+/// seen by that look or answered by the interrupt.
 pub fn wait_event_irqs() {
-    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    use core::sync::atomic::Ordering;
+    let line = wake_line();
+    if wake_caps() & CAP_INT_BREAK != 0 {
+        if line.event.swap(0, Ordering::Relaxed) != 0 || mwait::<true>(line, 0) {
+            return;
+        }
+    }
+    line.parked.store(1, Ordering::SeqCst);
+    if line.event.swap(0, Ordering::SeqCst) == 0 {
+        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    }
+    line.parked.store(0, Ordering::Relaxed);
 }
 
-/// Halt until the next interrupt. Callers hold interrupts enabled where an
-/// interrupt is what they wait for.
+/// Halt until the next interrupt, with ARM's WFI semantics: it wakes on a
+/// pending interrupt even when the caller has interrupts masked, and returns
+/// with the caller's interrupt state unchanged.
+///
+/// Shared code uses the ARM idiom - mask, check for work, arm the wake timer,
+/// wfi, unmask - and a bare HLT with IF clear never wakes for a maskable
+/// interrupt. That froze core 0's run loop after the ready line: `idle` and
+/// `netfs` sleep this way, so the run loop passed once in 40 s, and only a
+/// keystroke on another path woke it; DHCP retries, network timers and the
+/// USB poll never ran. Here the interrupt window opens for exactly the halt.
+/// STI's one-instruction shadow makes it race-free (an interrupt arriving
+/// after STI ends the HLT), the handler runs inside the window, and IF is
+/// put back before returning. A caller with interrupts already on gets the
+/// same plain halt as before.
 #[inline(always)]
 pub fn wfi() {
-    unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+    let flags = irq_save();
+    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    irq_restore(flags);
 }
 
 /// The x86 counterpart of ARM's event register and wake-up path.
@@ -107,10 +141,10 @@ static WAKE: [WakeLine; crate::irq::x86::MAX_CORES] = [const {
 /// core). 0xFF until first probed.
 static WAKE_CAP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 
-const CAP_MWAIT: u8 = 1;
-const CAP_INT_BREAK: u8 = 2;
+pub(super) const CAP_MWAIT: u8 = 1;
+pub(super) const CAP_INT_BREAK: u8 = 2;
 
-fn wake_caps() -> u8 {
+pub(super) fn wake_caps() -> u8 {
     let c = WAKE_CAP.load(core::sync::atomic::Ordering::Relaxed);
     if c != 0xFF {
         return c;
@@ -128,51 +162,102 @@ fn wake_caps() -> u8 {
     cap
 }
 
+fn wake_line() -> &'static WakeLine {
+    &WAKE[core_id().min(crate::irq::x86::MAX_CORES - 1)]
+}
+
+/// Sleep in MWAIT state `hint` until this core's event, an interrupt or a
+/// spurious end. True when the wait is over, also when the event was there
+/// already; false when the processor refuses MWAIT, which is remembered.
+///
+/// An event that arrives before the MWAIT is the answer to the wait. It says
+/// nothing about the processor: until 0.154.0 it was taken for a refusal, and
+/// the first such event put every core on the fallback until the next start,
+/// where a core with interrupts off does not sleep at all.
+///
+/// With `OPEN` interrupts are on during the sleep and off after it; otherwise
+/// they stay as they are, and one that is held back ends the sleep untaken.
+#[inline(always)]
+fn mwait<const OPEN: bool>(line: &WakeLine, hint: u32) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        // MONITOR takes the line's address in RAX (ECX extensions, EDX
+        // hints). With the address in RDI and EAX zero it armed linear
+        // address 0, which real silicon checks like a load: #PF with
+        // CR2 0 on the Wyse's secondaries (14 Dec card). QEMU TCG never
+        // checks, so only hardware showed it.
+        asm!("monitor", in("rax") core::ptr::addr_of!(line.event), in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
+    }
+    // A store after the MONITOR ends the MWAIT, so only one that came before it
+    // has to be looked for. TSO orders them.
+    if line.event.swap(0, Relaxed) != 0 {
+        return true;
+    }
+    let refused: u64;
+    // A hypervisor may advertise the extension and still reject MWAIT (QEMU TCG
+    // raises #GP): the .fixup entry turns the first such trap into a capability
+    // clear, so the probe costs one handled fault per core at most.
+    unsafe {
+        if OPEN {
+            asm!(
+                "sti",
+                "2: mwait",
+                "   mov {v}, 0",
+                "   jmp 3f",
+                "5: mov {v}, 1",
+                "3: cli",
+                ".pushsection .fixup,\"a\"",
+                ".quad 2b, 5b",
+                ".popsection",
+                in("eax") hint,
+                in("ecx") 1u32,
+                v = lateout(reg) refused,
+                options(nostack)
+            );
+        } else {
+            asm!(
+                "2: mwait",
+                "   mov {v}, 0",
+                "   jmp 3f",
+                "5: mov {v}, 1",
+                "3:",
+                ".pushsection .fixup,\"a\"",
+                ".quad 2b, 5b",
+                ".popsection",
+                in("eax") hint,
+                in("ecx") 1u32,
+                v = lateout(reg) refused,
+                options(nostack)
+            );
+        }
+    }
+    if refused != 0 {
+        WAKE_CAP.fetch_and(!(CAP_MWAIT | CAP_INT_BREAK), Relaxed);
+    }
+    refused == 0
+}
+
+/// How an idle core sleeps, for the speed report.
+pub fn sleeps_in() -> &'static str {
+    if wake_caps() & CAP_INT_BREAK != 0 { "mwait" } else { "halt" }
+}
+
 /// ARM's wait-for-event: returns at once if an event landed since the last
 /// call, else sleeps until the next one. Never takes an interrupt the
 /// caller had masked.
 pub fn wfe() {
+    wfe_hint(0);
+}
+
+/// The same in a deeper MWAIT state, see `idle`. What ends it is the same too.
+pub fn wfe_hint(hint: u32) {
     use core::sync::atomic::Ordering::Relaxed;
-    let me = core_id().min(crate::irq::x86::MAX_CORES - 1);
-    let line = &WAKE[me];
+    let line = wake_line();
     if line.event.swap(0, Relaxed) != 0 {
         return;
     }
-    let cap = wake_caps();
-    if cap & CAP_INT_BREAK != 0 {
-        let mut trapped: u64 = 0;
-        unsafe {
-            asm!("monitor", in("rdi") core::ptr::addr_of!(line.event), in("eax") 0u32, in("ecx") 0u32, options(nostack, preserves_flags));
-        }
-        // Re-check between arming the monitor and sleeping: the line
-        // write itself breaks MWAIT, so only stores that land between
-        // the load and the monitor need covering. TSO orders them.
-        if line.event.swap(0, Relaxed) == 0 {
-            unsafe {
-                // A hypervisor may advertise the extension and still
-                // reject MWAIT (QEMU TCG raises #GP): the .fixup entry
-                // turns the first such trap into a capability clear, so
-                // the probe costs one handled fault, ever, per core.
-                asm!(
-                    "2: mwait",
-                    "   mov {v}, 0",
-                    "   jmp 3f",
-                    "5: mov {v}, 1",
-                    "3:",
-                    ".pushsection .fixup,\"a\"",
-                    ".quad 2b, 5b",
-                    ".popsection",
-                    in("eax") 0u32,
-                    in("ecx") 1u32,
-                    v = lateout(reg) trapped,
-                    options(nostack)
-                );
-            }
-            if trapped == 0 {
-                return;
-            }
-        }
-        WAKE_CAP.fetch_and(!(CAP_MWAIT | CAP_INT_BREAK), core::sync::atomic::Ordering::Relaxed);
+    if wake_caps() & CAP_INT_BREAK != 0 && mwait::<false>(line, hint) {
+        return;
     }
     {
         // Fallback park. Save the caller's IF: with interrupts masked the
@@ -302,6 +387,13 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
 /// Highest CPUID leaf this CPU answers.
 pub fn cpuid_max() -> u32 {
     cpuid(0, 0).0
+}
+
+/// RDPID (CPUID.(EAX=7,ECX=0):ECX[22]): the instruction that reads
+/// IA32_TSC_AUX into a register without an MSR round trip. Not every
+/// CPU has it; the IST stub's GS compare needs it (idt.rs).
+pub fn has_rdpid() -> bool {
+    cpuid(7, 0).2 & (1 << 22) != 0
 }
 
 /// True on a hypervisor, whose CPUID leaves QEMU may not fill the way the

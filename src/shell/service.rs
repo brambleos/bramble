@@ -42,6 +42,12 @@ static POSTS: AtomicU64 = AtomicU64::new(0);
 static LAUNCHD_PID: AtomicU32 = AtomicU32::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static RESTART: AtomicU64 = AtomicU64::new(u64::MAX);
+static DUE_WHY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(not(feature = "wyse"))]
+pub fn due_whys() -> [u64; 3] {
+    DUE_WHY.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
 static BOOT: SpinLock<Option<Info>> = SpinLock::new(None);
 static SESSIONS: SpinLock<Vec<(u32, Seat)>> = SpinLock::new(Vec::new());
 static PROGRAMS: SpinLock<Vec<(u32, Option<i32>)>> = SpinLock::new(Vec::new());
@@ -56,11 +62,16 @@ pub enum Seat {
 pub fn next_wake() -> Option<u64> {
     let seen = SEEN.load(Ordering::Acquire);
     if seen != u64::MAX && super::files::events() != seen {
+        DUE_WHY[0].fetch_add(1, Ordering::Relaxed);
         return Some(0);
     }
     let at = WAKE.load(Ordering::Acquire).min(RESTART.load(Ordering::Acquire));
     if at != u64::MAX && super::shm::futex_posts() != POSTS.load(Ordering::Acquire) {
+        DUE_WHY[1].fetch_add(1, Ordering::Relaxed);
         return Some(0);
+    }
+    if at <= timer::now() {
+        DUE_WHY[2].fetch_add(1, Ordering::Relaxed);
     }
     (at != u64::MAX).then_some(at)
 }

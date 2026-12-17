@@ -60,6 +60,14 @@ pub struct Kernel;
 #[cfg(feature = "wyse")]
 static DMA_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Whether this machine's rings must stay below 4 GiB, for the one line the
+/// front end prints. The ceiling is the narrowest controller's, which is why it
+/// is a fact about the machine rather than about one controller.
+#[cfg(feature = "wyse")]
+pub fn dma_narrow() -> bool {
+    DMA_LIMIT.load(Ordering::Relaxed) != u64::MAX
+}
+
 /// Interrupters with an interrupt the bus layer has not served yet, one bit per
 /// interrupter, shared by every controller: two controllers that happen to number
 /// an interrupter alike make each other's poll run, which costs a pass and loses
@@ -88,6 +96,21 @@ pub fn note_work(n: u8) {
 #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
 pub fn take_work() -> u64 {
     WORK.swap(0, Ordering::Relaxed)
+}
+
+/// RAM for a USB master's data buffers, in one call and from wherever the
+/// controller in this build takes its rings: the kernel heap on a board whose
+/// controllers are PCI devices, the DMA pool on the Pi.
+///
+/// Why this is not just `dma::alloc`: on the Wyse the pool is 2 MiB that the
+/// network driver has already carved for its own rings, and a USB mass storage
+/// bounce buffer of 128 KiB aligned to 64 KiB does not belong in an argument with
+/// it. The heap is identity-mapped and the RAM is coherent, so what the allocator
+/// returns is what the host controller must be given - and `Kernel`'s own refusal
+/// above the master's DMA limit applies here too, which the pool cannot say.
+#[cfg(feature = "wyse")]
+pub(crate) fn buffer(size: usize, align: usize) -> Option<usize> {
+    Kernel.alloc(size, align)
 }
 
 impl Dma for Kernel {
@@ -192,7 +215,9 @@ pub mod ir {
 /// USBSR: port-change and host-error status, operational offset 0x20 (xHCI 1.2
 /// section 5.4.3). Bit 0 is the port-status-change bit that stays set while an
 /// interrupter is enabled and nobody has taken the change events yet.
+#[cfg(feature = "wyse")]
 pub const OP_USBSR: usize = 0x20;
+#[cfg(feature = "wyse")]
 pub const STS_PORT_CHANGE: u32 = 1 << 0;
 
 /// Interrupter n's block in the runtime register space: RTSOFF + 0x20 + 32 * n
@@ -213,6 +238,7 @@ pub const IMAN_INTERRUPT: u32 = 1 << 1;
 /// Acknowledge, leaving the interrupter enabled.
 pub const IMAN_ACK: u32 = IMAN_PENDING | IMAN_INTERRUPT;
 /// Acknowledge a masked interrupter: the pending bit goes, and it stays masked.
+#[cfg(feature = "wyse")]
 pub const IMAN_ACK_MASKED: u32 = IMAN_PENDING;
 
 /// USBCMD bit 2, Interrupt Event Enable (xHCI 1.2 section 5.4.1). With this and
@@ -291,17 +317,21 @@ pub const fn interrupter_count(max_intrs: u8, table: usize, cores: usize) -> u8 
     if n == 0 { 1 } else { n as u8 }
 }
 
-/// A slot's transfer events land on `interrupter` when the TRBs that carry the
-/// slot's transfers name it: the Interrupter Target field, bits 23:22 of a TRB's
-/// control dword (xHCI 1.2 section 6.4.1, table 6-9), and bits 23:16 of dword 2
-/// of the slot context (section 6.2.2, table 6-3), which is the default a TRB
-/// with a zero target falls back to.
-pub const fn trb_interrupter(control: u32, target: u8) -> u32 {
-    control & !(3 << 22) | (target as u32 & 3) << 22
+/// The Interrupter Field of a Transfer or Command TRB, which is the third dword's
+/// bits 31:22 - the same field, at the same place, in the slot context's third
+/// dword (xHCI 1.2 section 6.4.1 and tables 6-11 through 6-14; table 6-3). Note
+/// which dword: it is the one that carries the transfer buffer length, not the one
+/// that carries the type and the flags. The controller takes the target for the
+/// completion event from here, and a device's transfers on a controller with more
+/// than one interrupter follow it.
+pub const fn trb_interrupter(status: u32, target: u8) -> u32 {
+    status & !(0x3FF << 22) | (target as u32 & 0x3FF) << 22
 }
 
+/// The same field in the slot context's dword 2, where bits 15:0 hold the hub's
+/// transaction translator address and port, and bits 27:16 the hub's think time.
 pub const fn slot_context_interrupter(d2: u32, target: u8) -> u32 {
-    d2 & !(0xFF << 16) | (target as u32 & 0xFF) << 16
+    d2 & !(0x3FF << 22) | (target as u32 & 0x3FF) << 22
 }
 
 // In the kernel `super` is the `usb` module. The host tests mount this file as a
@@ -315,6 +345,8 @@ use core::sync::atomic::Ordering;
 
 use crate::timer;
 use alloc::collections::VecDeque;
+#[cfg(feature = "wyse")]
+use alloc::string::String;
 
 const PIPES: usize = 16;
 const EVENT_TRBS: usize = 256;
@@ -348,6 +380,12 @@ const OP_DCBAAP: usize = 0x30;
 const OP_CONFIG: usize = 0x38;
 const OP_PORTSC: usize = 0x400;
 
+// xHCI 1.2 section 5.4.1, Linux's `USBCMD_RUNSTOP`/`USBCMD_HCRST` and QEMU's
+// model all agree: bit 0 is Run/Stop, bit 1 the reset request, bit 2 the global
+// interrupt enable. Swapping the first two is a quiet failure in both
+// directions - the "reset" below then starts the controller, and the "start" at
+// the end of open resets one that was just configured, so the ports still
+// answer doorbells and the event rings never get a message.
 const CMD_RUN: u32 = 1 << 0;
 const CMD_RESET: u32 = 1 << 1;
 const STS_HALTED: u32 = 1 << 0;
@@ -425,6 +463,19 @@ const EP_BULK_IN: u32 = 6;
 const EP_INTERRUPT_IN: u32 = 7;
 
 const COMMAND_TIMEOUT_US: u64 = 2_000_000;
+/// A control transfer's deadline. On a board whose controller interrupts, the
+/// completion is already on the ring by the time this is reached and the wait
+/// finds it on the first pass, so what this really bounds is how long a device
+/// that answers nothing can hold the core that is enumerating it - which during
+/// the boot scan is the boot core. A hundred milliseconds is twenty times the
+/// command timeout the USB spec allows a device (USB 2.0 section 9.2.6) and a
+/// third of what the scan is given; anything slower than that is not answering,
+/// and `Bus` frees it and tries the port again from the run loop. The Pi keeps the
+/// second it has always had: its class requests go to audio devices that answer
+/// them slowly, and none of them sits on a boot path.
+#[cfg(feature = "wyse")]
+const CONTROL_TIMEOUT_US: u64 = 100_000;
+#[cfg(not(feature = "wyse"))]
 const CONTROL_TIMEOUT_US: u64 = 1_000_000;
 const POLL_INTERVAL_US: u64 = 4_000;
 
@@ -531,7 +582,39 @@ struct Pipe {
     ends: [u32; TD_TRBS],
     trbs: u8,
     state: PipeState,
+    /// Report taken out of the DMA buffer by the completion, and how much of it
+    /// is report. An endpoint that polls has to be back on the bus the moment its
+    /// report is safe, because the device keeps one report only and the next one -
+    /// the key release - overwrites nothing if the driver has not asked for it.
+    /// One transfer buffer and one outstanding descriptor, which is what an
+    /// endpoint that polls gets: measured against the emulator's keyboard, a
+    /// second token on the ring brings back a second copy of the state the device
+    /// is in - it reports its state on every token, not an event queue - and the
+    /// pair can come back the wrong way round, which the input layer reads as a
+    /// key pressed, let go and pressed again. The window a second token was to
+    /// close is closed at the completion instead, which re-arms the endpoint as it
+    /// copies the report out. See `complete_input`.
+    stash: [u8; STASH * STASH_DEPTH],
+    /// Report waiting in each stash slot, `NOTHING` when the slot is empty.
+    stashed: [u32; STASH_DEPTH],
+    /// Stash slot the next report goes into, and how many hold a report. Two
+    /// because a key press and its release arrive tens of microseconds apart and
+    /// a one-place stash lets the release overwrite the press unread, which leaves
+    /// the key held down in the input layer and repeating.
+    stash_head: u8,
+    stash_count: u8,
 }
+
+/// Longest report the completion copies out itself. Keyboard, mouse and hub
+/// status are 8 bytes or less; anything longer keeps the old path.
+const STASH: usize = 64;
+/// Reports a polled endpoint holds ready for the reader. Four, because a device
+/// that is being typed on answers a press and a release forty microseconds
+/// apart and a full stash means the endpoint stays off the bus until the reader
+/// comes back, which is how a key gets thrown away.
+const STASH_DEPTH: usize = 4;
+/// `stashed` with nothing in the stash.
+const NOTHING: u32 = u32::MAX;
 
 impl Pipe {
     fn finish(&mut self, event: &Event) {
@@ -669,6 +752,14 @@ pub struct Xhci {
     /// when a controller accepts a driver and then answers nothing.
     #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
     hccparams1: u32,
+    /// Reports that arrived with the queue full, and so pushed the oldest one out.
+    /// A number that only grows under load or under a fast typist.
+    stash_full: u64,
+    /// The MSI-X table as the controller has it, handed over by the front end at
+    /// bring-up. See `set_vector_table`, which says why it is kept rather than
+    /// printed.
+    #[cfg(feature = "wyse")]
+    vectors: alloc::string::String,
     /// Transfer events taken for endpoints that poll (HID, hub status). The
     /// interrupt handler compares this before and after it drains a ring, which
     /// is how it knows the event is something the bus layer must act on now
@@ -676,6 +767,30 @@ pub struct Xhci {
     input_events: u64,
     usb3: u32,
     watch: [rootwatch::Port; 32],
+    /// Root ports with an asynchronous reset in flight. While the bit stands,
+    /// the port's change bits are left for the pass that finishes the reset:
+    /// a scan read in between would otherwise clear PRC and lose the
+    /// completion to the timeout.
+    reset_pending: u32,
+    /// Asynchronous set-up completions, by device index: whether a control
+    /// transfer or a command is in flight for the device, the bus addresses
+    /// the answer's TRBs carry, and the recorded answer itself.
+    ctl_wait: [bool; MAX_DEVICES],
+    ctl_status: [u64; MAX_DEVICES],
+    ctl_data: [u64; MAX_DEVICES],
+    ctl_setup: [u64; MAX_DEVICES],
+    ctl_len: [usize; MAX_DEVICES],
+    ctl_actual: [usize; MAX_DEVICES],
+    ctl_code: [u8; MAX_DEVICES],
+    ctl_done: [bool; MAX_DEVICES],
+    /// DMA buffer of device `i`'s own set-up control answers: setup_bufs +
+    /// i * CONTROL_BUF.
+    setup_bufs: usize,
+    cmd_wait: [bool; MAX_DEVICES],
+    cmd_param: [u64; MAX_DEVICES],
+    cmd_code: [u8; MAX_DEVICES],
+    cmd_slot: [u8; MAX_DEVICES],
+    cmd_done: [bool; MAX_DEVICES],
     iso: Option<Iso>,
     iso_mem: Option<(Ring, usize)>,
     feedback: Option<Feedback>,
@@ -701,6 +816,20 @@ fn speed_id(speed: Speed) -> u32 {
         Speed::Low => 2,
         Speed::High => 3,
         Speed::Super => 4,
+    }
+}
+
+/// The port's own idea of its speed, from the Port Speed field of PORTSC
+/// (xHCI 1.2 section 7.4.4). One reading for the synchronous reset and the
+/// asynchronous one, so the two cannot drift apart. A speed the spec does
+/// not name is the protocol error the synchronous reset always gave.
+fn speed_from_portsc(sc: u32) -> Result<Speed, Error> {
+    match (sc >> 10) & 0xF {
+        1 => Ok(Speed::Full),
+        2 => Ok(Speed::Low),
+        3 => Ok(Speed::High),
+        4 | 5 => Ok(Speed::Super),
+        _ => Err(Error::Protocol),
     }
 }
 
@@ -764,10 +893,11 @@ impl Xhci {
                     Err(seen) => current = seen,
                 }
             }
-            if limit != u64::MAX {
-                crate::println!("usb: xHCI at {base:#x} reads 32-bit addresses only (HCCPARAMS1 {hcc1:#x}), its rings stay below 4 GiB");
-            }
         }
+        // The width is said in the front end's one summary line and in `usb io`,
+        // not on a line of its own: 102 characters of serial at 86.8 us each is
+        // 9 ms of boot, and a controller that is 32-bit only has not yet done
+        // anything worth a line.
         let op = base + caplength;
         let rt = base + (io.read32(base + CAP_RTSOFF) & !0x1F) as usize;
         let db = base + (io.read32(base + CAP_DBOFF) & !0x3) as usize;
@@ -820,6 +950,11 @@ impl Xhci {
             let erst = io.alloc(64, 64).ok_or(nomem)?;
             io.write64(erst, bus.at(ring));
             io.write32(erst + 8, INTERRUPTER_TRBS as u32);
+            // One segment, and `ERSTSZ` counts segments, not transfer
+            // descriptors: the depth lives in the ERST entry at `erst + 8`. A
+            // bigger number here makes the controller walk off the end of the
+            // table into whatever the allocator handed out next, and its next
+            // No-Op command stops coming back.
             io.write32(rt + interrupter(n) + ir::ERSTSZ, 1);
             io.write64(rt + interrupter(n) + ir::ERDP, bus.at(ring));
             io.write64(rt + interrupter(n) + ir::ERSTBA, bus.at(erst));
@@ -828,6 +963,12 @@ impl Xhci {
         }
         let input = io.alloc(ctx * 33, 4096).ok_or(nomem)?;
         let control_buf = io.alloc(CONTROL_BUF, CONTROL_BUF).ok_or(nomem)?;
+        // One control buffer per device slot for the asynchronous set-up: two
+        // devices' descriptor answers in flight at once must not land in the
+        // same memory, or the second clobbers the first before the bus layer
+        // copies it out. The synchronous path keeps the shared one it always
+        // had.
+        let setup_bufs = io.alloc(CONTROL_BUF * MAX_DEVICES, CONTROL_BUF).ok_or(nomem)?;
         let mut slots = [Slot { id: 0, context: 0, ep0: Ring::EMPTY, entries: 1, hub: None, interrupter: 0 }; MAX_DEVICES];
         for s in slots.iter_mut() {
             s.context = io.alloc(ctx * 32, 2048).ok_or(nomem)?;
@@ -846,6 +987,10 @@ impl Xhci {
             ends: [0; TD_TRBS],
             trbs: 0,
             state: PipeState::Idle,
+            stash: [0; STASH * STASH_DEPTH],
+            stashed: [NOTHING; STASH_DEPTH],
+            stash_head: 0,
+            stash_count: 0,
         }; PIPES];
         for p in pipes.iter_mut() {
             p.ring = Ring::alloc(PIPE_TRBS, bus, &mut io).ok_or(nomem)?;
@@ -880,9 +1025,27 @@ impl Xhci {
             port_event: false,
             interrupt_live: false,
             hccparams1: hcc1,
+            #[cfg(feature = "wyse")]
+            vectors: alloc::string::String::new(),
+            stash_full: 0,
             input_events: 0,
             usb3,
             watch: [rootwatch::Port::default(); 32],
+            reset_pending: 0,
+            setup_bufs,
+            ctl_wait: [false; MAX_DEVICES],
+            ctl_status: [0; MAX_DEVICES],
+            ctl_data: [0; MAX_DEVICES],
+            ctl_setup: [0; MAX_DEVICES],
+            ctl_len: [0; MAX_DEVICES],
+            ctl_actual: [0; MAX_DEVICES],
+            ctl_code: [0; MAX_DEVICES],
+            ctl_done: [false; MAX_DEVICES],
+            cmd_wait: [false; MAX_DEVICES],
+            cmd_param: [0; MAX_DEVICES],
+            cmd_code: [0; MAX_DEVICES],
+            cmd_slot: [0; MAX_DEVICES],
+            cmd_done: [false; MAX_DEVICES],
             iso: None,
             iso_mem: None,
             feedback: None,
@@ -924,7 +1087,20 @@ impl Xhci {
                 hc.dma.read32(base + DWC3_GUSB3PIPECTL)
             );
         }
-        crate::println!("{line}");
+        // The same arithmetic as above: this line is 113 characters, and on the
+        // Wyse the whole of it is a fact about the machine rather than about this
+        // boot, so it goes where the reader of `usb` will find it and the two
+        // numbers that decide whether the controller can work at all - how many
+        // ports, how wide an address - go in the front end's one line. The Pi's
+        // boot log keeps it exactly as it was, because nothing there pays for a
+        // 16550 at 115200.
+        if cfg!(not(feature = "wyse")) {
+            crate::println!("{line}");
+        }
+        #[cfg(feature = "wyse")]
+        {
+            let _ = &line;
+        }
         Ok(hc)
     }
 
@@ -932,6 +1108,15 @@ impl Xhci {
     /// interrupter. The front ends that want more interrupters call `open`.
     pub fn new(base: usize, offset: u64) -> Result<Self, &'static str> {
         Self::open(base, Bus(offset), Kernel, 1)
+    }
+
+    /// The MSI-X table as the controller has it, for `usb`. Bring-up reads the
+    /// table back to tell "the message was never written" from "it was written and
+    /// nothing delivered it", and that distinction is worth the read; five lines
+    /// of boot log it is not, at 86.8 us a character on the box.
+    #[cfg(feature = "wyse")]
+    pub fn set_vector_table(&mut self, table: alloc::string::String) {
+        self.vectors = table;
     }
 
     /// Interrupters in use.
@@ -953,17 +1138,32 @@ impl Xhci {
         }
     }
 
-    /// Set IMOD on every interrupter (xHCI 1.2 section 5.5.2.2): interrupter 0
-    /// carries command completions and port status and stays at zero, because
-    /// both are rare and a command completion gates the next command. The rest
-    /// carry the slots' transfer events, bulk most of them, so they moderate.
-    /// A front end that knows which interrupter carries a HID device can call
-    /// `set_moderation` afterwards with zero.
+    /// Clear IMOD on every interrupter (xHCI 1.2 section 5.5.2.2), so each event
+    /// answers with a message.
+    ///
+    /// Batching looked free here and was not. Every ring that can carry a polled
+    /// endpoint has to answer at once, and which ring that is is not known when
+    /// the rings are set up: the slots hash across them, and a device that polls
+    /// can land on any of them. The per-device override that tried to fix it up
+    /// afterwards left the other rings batched, and on QEMU's xHCI a batched ring
+    /// lost keyboard reports often enough that a typed command came back with
+    /// characters missing and the last key held down; with IMOD zero on all four
+    /// rings the same command came back exact. The cost of the unbatched rings is
+    /// one message per event - on this controller an event is a transfer
+    /// completion, so a bulk read of a megabyte is 128 messages, each handled on
+    /// the core its vector names. A ring later proved to carry nothing but bulk
+    /// can still be batched with `set_moderation`, and that is the way to win the
+    /// traffic back.
     #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
     pub fn program_interrupters(&mut self) {
+        // Every ring the front end took a message for gets its own moderation,
+        // because the slots hash across them: a ring that is never programmed
+        // still receives its slots' events, and moderates them at whatever the
+        // reset left there. Wyse only: `xhci_pci` is the Wyse's PCI front end and
+        // does not exist in the Pi builds (the ungated reference broke
+        // `make BOARD=pi5`).
         for n in 0..self.intr_count as usize {
-            let value = if n == 0 { 0 } else { MODERATE_BULK };
-            self.set_moderation(n as u8, value);
+            self.set_moderation(n as u8, 0);
         }
     }
 
@@ -993,7 +1193,7 @@ impl Xhci {
         // interrupter with no ring behind it is a controller waiting for an
         // event handler that will never come.
         let cmd = self.dma.read32(self.op + OP_USBCMD);
-        self.dma.write32(self.op + OP_USBCMD, cmd | CMD_RUN | CMD_INTERRUPT);
+        self.dma.write32(self.op + OP_USBCMD, (cmd & !CMD_RESET) | CMD_RUN | CMD_INTERRUPT);
         self.interrupt_live = true;
     }
 
@@ -1045,6 +1245,18 @@ impl Xhci {
         if (control & TRB_CYCLE != 0) != intr.cycle {
             return None;
         }
+        if control >> 10 & 0x3F == TRB_LINK {
+            // The last TRB of the ring is the link the driver wrote there, and it
+            // is not an event: taking it for one hands the dispatcher a "transfer
+            // event" made of an address and a length. What the controller does at a
+            // link is stop writing there and invert the bit it stamps from the next
+            // slot on, so that is what the consumer does too - and it only counts
+            // as a link when the type field says so, because a controller that
+            // filled the last slot with a real event must have that event.
+            intr.index = 0;
+            intr.cycle = !intr.cycle;
+            return self.next_event(n);
+        }
         self.dma.publish();
         let event = Event { param: self.dma.read64(at), status: self.dma.read32(at + 8), control };
         intr.index += 1;
@@ -1055,9 +1267,30 @@ impl Xhci {
         Some(event)
     }
 
-    /// Hand the consumer pointer back to the controller for interrupter `n`,
-    /// with the Event Handler Busy bit (xHCI 1.2 section 5.5.2.3.3) so the
-    /// controller re-raises the interrupt if it added events meanwhile.
+    /// What sits at an interrupter's dequeue pointer, without taking it. For the
+    /// timeout diagnostic only: past a wrap it reads an event the driver has
+    /// already consumed, which is why it is not the way transfers are read.
+    #[cfg(feature = "wyse")]
+    fn peek_event(&self, n: usize) -> Option<Event> {
+        let intr = &self.interrupters[n];
+        let at = intr.ring + intr.index * TRB;
+        let control = self.dma.read32(at + 12);
+        ((control & TRB_CYCLE != 0) == intr.cycle).then(|| Event {
+            param: self.dma.read64(at),
+            status: self.dma.read32(at + 8),
+            control,
+        })
+    }
+
+    /// Hand the consumer pointer back to the controller for interrupter `n`.
+    ///
+    /// Event Handler Busy (xHCI 1.2 section 5.5.2.3.3) is read/one-write-to-
+    /// clear: the controller sets it when it raises the interrupt, and software
+    /// clears it by writing a 1 alongside the dequeue pointer. Every pointer
+    /// write therefore carries the bit. Leaving the latch set is the one thing
+    /// that must not happen - while it stands the controller raises no further
+    /// interrupt for this interrupter, so a driver that writes the pointer
+    /// without the bit hears about its first event and never about another.
     fn ack_events(&mut self, n: usize) {
         let intr = self.interrupters[n];
         let at = intr.ring + intr.index * TRB;
@@ -1075,16 +1308,40 @@ impl Xhci {
     }
 
     /// Take everything off interrupter `n` and say how many events came off.
+    ///
+    /// The consumer pointer and the pending bit are given back whether or not
+    /// anything came off, because the Event Handler Busy latch has to be cleared
+    /// every time the interrupter is visited: an event posted between the ring
+    /// read and the pointer write is held back by that latch, and with it every
+    /// event behind it. A pass that skipped the write on an empty-looking ring
+    /// therefore left the controller holding a keyboard report it had already
+    /// written to memory - which is what this driver did until the boot finished
+    /// and the console went quiet.
     fn service_ring(&mut self, n: usize) -> u64 {
+        // The pending bit goes *first*. Clearing it is what lets the interrupter
+        // raise again, and the dequeue-pointer write at the end can itself raise -
+        // a controller with events still on the ring answers an ERDP write with a
+        // fresh interrupt (xHCI 1.2 Table 133, and QEMU's ERDP write path does
+        // exactly that). Acknowledge after that write and the bit the controller
+        // just set for the events still waiting is cleared again, the message is
+        // swallowed, and the latch behind it stays up: the ring then answers only
+        // whatever else happens to look at it, which for a keyboard means every
+        // report after the first arrives late enough to be merged with the next.
+        self.ack_interrupt(n as u8);
         let mut events = 0u64;
-        while let Some(event) = self.next_event(n) {
+        // Bounded by the ring's own depth, which is all a single drain can hold:
+        // the controller cannot post more events than there are segments without
+        // wrapping over the ones not yet read, and a driver that kept going on a
+        // ring like that would be spinning on its own tail. This loop runs on the
+        // core the message named and, for the pass, on the core the run loop is
+        // on, so a bound here is also the guarantee that neither of them can be
+        // held by a controller that has lost its head.
+        while events < INTERRUPTER_TRBS as u64 {
+            let Some(event) = self.next_event(n) else { break };
             events += 1;
             self.dispatch(event);
         }
-        if events > 0 {
-            self.ack_events(n);
-            self.dma.write32(self.rt + interrupter(n) + ir::IMAN, IMAN_ACK);
-        }
+        self.ack_events(n);
         events
     }
 
@@ -1105,7 +1362,6 @@ impl Xhci {
         }
         let before = self.input_events;
         let events = self.service_ring(n as usize);
-        self.ack_interrupt(n);
         (events, self.input_events != before)
     }
 
@@ -1125,18 +1381,121 @@ impl Xhci {
                     && self.pipes[fb.pipe].dci == dci
                 {
                     self.feedback_event(&event);
-                } else if let Some(p) = self.pipes.iter_mut().find(|p| p.used && p.slot == slot && p.dci == dci) {
-                    if p.kind == EpKind::Interrupt {
-                        p.state = PipeState::Done(event.code(), event.residual());
-                        self.input_events += 1;
-                    } else if p.state == PipeState::Pending {
-                        p.finish(&event);
+                } else if let Some(i) = self.pipes.iter().position(|p| p.used && p.slot == slot && p.dci == dci) {
+                    let (kind, state) = (self.pipes[i].kind, self.pipes[i].state);
+                    if kind == EpKind::Interrupt {
+                        self.complete_input(i, &event);
+                    } else if state == PipeState::Pending {
+                        self.pipes[i].finish(&event);
+                    }
+                } else if dci == 1
+                    && let Some(i) = self.slots.iter().position(|st| st.id != 0 && st.id == slot)
+                    && self.ctl_wait[i]
+                {
+                    // A set-up control transfer's ep0 events: the data stage
+                    // says how much arrived, the status stage ends it. An
+                    // error on any stage ends it too: the endpoint halts on a
+                    // stall, babble or transaction error (xHCI 1.2 section
+                    // 4.10.2), so no status event follows, and waiting for one
+                    // turns every such answer into a timeout. Only this
+                    // transfer's own TRBs count: a Stopped event left by the
+                    // recovery of an earlier, abandoned transfer must not end
+                    // the one now in flight.
+                    let ours = event.param == self.ctl_setup[i] || event.param == self.ctl_data[i] || event.param == self.ctl_status[i];
+                    let failed = ours && !matches!(event.code(), CODE_SUCCESS | CODE_SHORT);
+                    if event.param == self.ctl_data[i] && !failed {
+                        self.ctl_actual[i] = self.ctl_len[i].saturating_sub(event.residual());
+                    } else if event.param == self.ctl_status[i] || failed {
+                        self.ctl_wait[i] = false;
+                        self.ctl_code[i] = event.code();
+                        self.ctl_done[i] = true;
                     }
                 }
             }
             EVENT_PORT => self.port_event = true,
+            EVENT_COMMAND => {
+                // A set-up command's completion, matched by the TRB address
+                // the waiter registered, the way the synchronous wait matched
+                // it. Commands that nobody awaited fall through, as before.
+                for i in 0..MAX_DEVICES {
+                    if self.cmd_wait[i] && event.param == self.cmd_param[i] {
+                        self.cmd_wait[i] = false;
+                        self.cmd_code[i] = event.code();
+                        self.cmd_slot[i] = event.slot();
+                        self.cmd_done[i] = true;
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    /// A report came in on an endpoint that polls. Copy it out of the DMA buffer
+    /// and put the endpoint straight back on the bus, here, on the core that took
+    /// the event.
+    ///
+    /// The order is the whole point. A HID device holds one report and the next
+    /// key state replaces it, so a driver that leaves the endpoint unarmed while
+    /// the bytes wait for somebody else to read them loses whatever the device
+    /// sends in that gap - typically the release of the last key typed, which
+    /// leaves that key held down and the input layer repeating it forever. Taking
+    /// the copy here costs one 8-byte read from memory that is already in cache,
+    /// and the endpoint is back on the bus before this event is even finished
+    /// with, so the gap closes to the copy.
+    ///
+    /// A failed transfer is left as it was: the recovery resets the ring, and
+    /// that is not something to do from an interrupt.
+    fn complete_input(&mut self, i: usize, event: &Event) {
+        let (code, residual) = (event.code(), event.residual());
+        self.pipes[i].state = PipeState::Done(code, residual);
+        if code != CODE_SUCCESS && code != CODE_SHORT {
+            return;
+        }
+        let asked = self.pipes[i].len;
+        let got = asked.saturating_sub(residual).min(STASH);
+        let at = self.pipes[i].buf;
+        let room = self.pipes[i].stash_count < STASH_DEPTH as u8;
+        // Oldest first: `stash_head` is the oldest report in the queue and
+        // `stash_count` how many are in it, so the next one written goes in after
+        // the newest. Reading the newest instead would hand the reader the key
+        // release before the key press, and the input layer would see a key let go
+        // that it was never told about and then keep the one it is still holding.
+        let slot = if room {
+            (self.pipes[i].stash_head as usize + self.pipes[i].stash_count as usize) % STASH_DEPTH
+        } else {
+            // Nowhere to put it without taking something out. What goes is the
+            // oldest report, not this one: a queue this deep means the reader is
+            // behind, and the reports at the front of it are the ones the person
+            // has already moved on from. The alternative - holding the endpoint off
+            // the bus until the reader catches up - was what this driver did, and it
+            // is worse than it sounds, because an HID keyboard's data endpoint holds
+            // one report, not a queue: with no token in front of it, the next change
+            // overwrites the one waiting, and what is lost is a press the host was
+            // never told about. That is a dropped key with the driver's own signature
+            // on it, and it is the reason the endpoint is never left waiting.
+            self.stash_full += 1;
+            self.pipes[i].stash_head as usize
+        };
+        let base = slot * STASH;
+        self.dma.copy_out(at, &mut self.pipes[i].stash[base..base + got]);
+        self.pipes[i].stashed[slot] = got as u32;
+        if room {
+            self.pipes[i].stash_count += 1;
+        } else {
+            // The oldest slot just became the newest, so the queue starts one on.
+            self.pipes[i].stash_head = self.pipes[i].stash_head.wrapping_add(1);
+        }
+        self.input_events += 1;
+        // The endpoint goes back on the bus here, not when the reader shows up, and
+        // whatever the queue looks like. Queueing sets the pipe pending again, which
+        // is the truth about the hardware but would hide the report from the reader,
+        // so the completed state is put back afterwards.
+        // `queue` leaves the pipe pending, which is now the truth in both directions:
+        // a token is in front of the endpoint, and what the last one brought back is
+        // in the queue, not in the state. The state used to carry the report's
+        // presence, and that is what made the endpoint unarmed while a report waited
+        // to be read.
+        self.queue(i);
     }
 
     /// Wait for an event on interrupter 0 that `wanted` accepts, dispatching
@@ -1151,6 +1510,10 @@ impl Xhci {
     /// their MSI-X entry names.
     fn wait_event(&mut self, timeout_us: u64, mut wanted: impl FnMut(&Event) -> bool) -> Option<Event> {
         let deadline = timer::deadline_us(timeout_us);
+        #[cfg(feature = "wyse")]
+        let mut seen = 0usize;
+        #[cfg(feature = "wyse")]
+        let mut last: Option<Event> = None;
         loop {
             let mut consumed = false;
             while let Some(event) = self.next_event(0) {
@@ -1159,12 +1522,28 @@ impl Xhci {
                     self.ack_events(0);
                     return Some(event);
                 }
+                #[cfg(feature = "wyse")]
+                {
+                    seen += 1;
+                    last = Some(event);
+                }
                 self.dispatch(event);
             }
             if consumed {
                 self.ack_events(0);
             }
             if timer::now() > deadline {
+                #[cfg(feature = "wyse")]
+                crate::println!(
+                    "usb: command wait timed out after {} us: {seen} other event(s), last kind {} param {:#x} code {:#x}, ring index {}, USBCMD {:#x}, CRR {}",
+                    timeout_us,
+                    last.map_or(-1, |e| e.kind() as i32),
+                    last.map_or(0, |e| e.param),
+                    last.map_or(0, |e| e.code()),
+                    self.interrupters[0].index,
+                    self.dma.read32(self.op + OP_USBCMD),
+                    self.dma.read64(self.op + OP_CRCR) & 8 != 0
+                );
                 return None;
             }
             core::hint::spin_loop();
@@ -1183,6 +1562,10 @@ impl Xhci {
     fn wait_transfer(&mut self, timeout_us: u64, target: u8, slot: u8, dci: u8) -> Option<Event> {
         let n = target.min(self.intr_count - 1) as usize;
         let deadline = timer::deadline_us(timeout_us);
+        #[cfg(feature = "wyse")]
+        let mut seen = 0usize;
+        #[cfg(feature = "wyse")]
+        let mut last: Option<Event> = None;
         loop {
             let mut consumed = false;
             while let Some(event) = self.next_event(n) {
@@ -1191,12 +1574,49 @@ impl Xhci {
                     self.ack_events(n);
                     return Some(event);
                 }
+                #[cfg(feature = "wyse")]
+                {
+                    seen += 1;
+                    last = Some(event);
+                }
                 self.dispatch(event);
             }
             if consumed {
                 self.ack_events(n);
             }
             if timer::now() > deadline {
+                // Nothing matched on the ring this transfer was routed to. Before
+                // giving the transfer up, look at the other rings: an event that
+                // arrived on an interrupter the driver did not name is the one
+                // failure mode of this path that a reboot can actually see, and it
+                // is worth one pass over four rings to say so out loud.
+                #[cfg(feature = "wyse")]
+                {
+                    // Nothing matched on the ring this transfer was routed to.
+                    // Say what every other ring holds at its dequeue pointer, so a
+                    // reboot answers the only question that matters here: was the
+                    // event posted somewhere else, or not posted at all.
+                    let mut where_ = String::from(" | rings:");
+                    for m in 0..self.intr_count as usize {
+                        let ev = self.peek_event(m);
+                        let mine = ev.is_some_and(|e| e.kind() == EVENT_TRANSFER && e.slot() == slot && e.endpoint() == dci);
+                        where_ += &alloc::format!(
+                            " {m}: deq {} kind {} slot {} ep {}{}",
+                            self.interrupters[m].index,
+                            ev.map_or(-1, |e| e.kind() as i32),
+                            ev.map_or(0, |e| e.slot()),
+                            ev.map_or(0, |e| e.endpoint()),
+                            if mine { " <= HERE" } else if ev.is_some() { " <something>" } else { "" }
+                        );
+                    }
+                    crate::println!(
+                        "usb: wait for slot {slot} ep {dci} on interrupter {n} timed out after {} us, {seen} other event(s), last kind {} param {:#x} code {:#x}{where_}",
+                        timeout_us,
+                        last.map_or(-1, |e| e.kind() as i32),
+                        last.map_or(0, |e| e.param),
+                        last.map_or(0, |e| e.code())
+                    );
+                }
                 return None;
             }
             core::hint::spin_loop();
@@ -1221,15 +1641,27 @@ impl Xhci {
 
     fn recover(&mut self, slot: u8, dci: u8, ring: Ring) {
         let ep = (slot as u32) << 24 | (dci as u32) << 16;
-        let _ = self.command(0, TRB_RESET_ENDPOINT << 10 | ep);
+        // Stop, clear the halt, then move the dequeue pointer. Set TR Dequeue is
+        // only taken on a stopped (or errored) endpoint (xHCI 1.2 section
+        // 4.6.10), and the endpoint may be in either of two states here: running
+        // (a transfer that never finished), which Stop answers and Reset then
+        // refuses, or halted (a stall), which Stop refuses and Reset answers.
+        // Either way it is stopped by the third command, and the doorbell starts
+        // it at the new pointer. With the pointer moved before the reset, a
+        // halted endpoint kept its old one: the next transfer ran the stalled
+        // one again and never got its own answer.
         let _ = self.command(0, TRB_STOP_ENDPOINT << 10 | ep);
+        let _ = self.command(0, TRB_RESET_ENDPOINT << 10 | ep);
         let _ = self.command(ring.dequeue(self.bus), TRB_SET_DEQUEUE << 10 | ep);
     }
 
     /// Slot context, dword 0 to 3 (xHCI 1.2 section 6.2.2). Dword 2 carries the
-    /// hub/transaction-translator fields in bits 15:0 and the Interrupter Target
-    /// in bits 23:16 (table 6-3), so the slot's own transfers report to the
-    /// interrupter its slot number hashed to.
+    /// hub/transaction-translator fields in bits 15:0 and the Interrupter Target in
+    /// bits 31:22 (table 6-3), so the slot's own transfers report to the interrupter
+    /// its slot number hashed to. This is the field the controller uses for the
+    /// default control endpoint, so getting it wrong is not visible: the device is
+    /// addressed, its answers arrive on interrupter 0, and the transfer the driver
+    /// waits for on the target's ring never turns up.
     fn write_slot_context(&mut self, at: usize, dev: &DeviceInfo, entries: u8, hub: Option<HubParams>, target: u8) {
         let mut d0 = (dev.route & 0xF_FFFF) | speed_id(dev.speed) << 20 | (entries as u32) << 27;
         let mut d1 = (dev.root_port as u32) << 16;
@@ -1331,12 +1763,25 @@ impl Host for Xhci {
     fn root_port(&mut self, port: u8) -> RootPort {
         let reg = self.portsc(port);
         let sc = self.dma.read32(reg);
-        if sc & PORT_CHANGES != 0 {
+        let resetting = self.reset_pending & 1 << port.min(31) != 0;
+        // A port with a reset in flight keeps its change bits: the pass that
+        // finishes the reset clears the bits it consumes, and a scan read in
+        // between would otherwise swallow PRC and lose the completion to the
+        // timeout.
+        if sc & PORT_CHANGES != 0 && !resetting {
             self.dma.write32(reg, (sc & PORT_KEEP) | (sc & PORT_CHANGES));
         }
         let usb3 = self.usb3 & (1u32 << port.min(31)) != 0;
         let now = timer::ticks_to_us(timer::now());
-        let (notes, action) = self.watch[port.min(31) as usize].step(sc, usb3, now);
+        // The warm-reset watchdog also stands down while a reset is in flight:
+        // its own warm reset is what the bit is tracking, and a second write
+        // under the first would restart the wait from nothing. Notes an
+        // in-flight reset would have raised are dropped with it.
+        let (notes, action) = if resetting {
+            (rootwatch::Notes::default(), rootwatch::Action::None)
+        } else {
+            self.watch[port.min(31) as usize].step(sc, usb3, now)
+        };
         match action {
             Action::WarmReset => self.dma.write32(reg, (sc & PORT_KEEP) | PORT_WPR),
             Action::PowerOn => self.dma.write32(reg, (sc & PORT_KEEP) | PORT_PP),
@@ -1372,13 +1817,385 @@ impl Host for Xhci {
             crate::println!("usb: port {port}: not enabled after reset (portsc {sc:08x}, link {})", rootwatch::link(sc));
             return Err(Error::Protocol);
         }
-        match (sc >> 10) & 0xF {
-            1 => Ok(Speed::Full),
-            2 => Ok(Speed::Low),
-            3 => Ok(Speed::High),
-            4 | 5 => Ok(Speed::Super),
-            _ => Err(Error::Protocol),
+        speed_from_portsc(sc)
+    }
+
+    fn async_reset(&self) -> bool {
+        // The asynchronous path is the Wyse's: the Pis keep the reset they
+        // have always had, one port at a time on the calling core.
+        cfg!(feature = "wyse")
+    }
+
+    fn reset_root_port_start(&mut self, port: u8) -> Result<Option<Speed>, Error> {
+        let reg = self.portsc(port);
+        let sc = self.dma.read32(reg);
+        if sc & PORT_CCS == 0 {
+            return Err(Error::Gone);
         }
+        let usb3 = self.usb3 & 1 << port.min(31) != 0;
+        // A USB 3 port a warm reset has already enabled needs no reset: the
+        // speed comes straight off the port and nothing is written.
+        if usb3 && sc & PORT_PED != 0 {
+            return Ok(Some(speed_from_portsc(sc)?));
+        }
+        let go = if usb3 { PORT_WPR } else { PORT_PR };
+        self.dma.write32(reg, (sc & PORT_KEEP) | go);
+        self.reset_pending |= 1 << port.min(31);
+        Ok(None)
+    }
+
+    fn reset_root_port_poll(&mut self, port: u8) -> Option<Result<Speed, Error>> {
+        let reg = self.portsc(port);
+        let sc = self.dma.read32(reg);
+        let usb3 = self.usb3 & 1 << port.min(31) != 0;
+        let done = if usb3 { PORT_PRC | PORT_WRC } else { PORT_PRC };
+        if sc & done == 0 {
+            return None;
+        }
+        self.reset_pending &= !(1 << port.min(31));
+        self.dma.write32(reg, (sc & PORT_KEEP) | (sc & done));
+        if sc & PORT_PED == 0 {
+            crate::println!("usb: port {port}: not enabled after reset (portsc {sc:08x}, link {})", rootwatch::link(sc));
+            return Some(Err(Error::Protocol));
+        }
+        Some(speed_from_portsc(sc))
+    }
+
+    // ---- asynchronous device set-up --------------------------------------
+    //
+    // The submit halves of `address`, `control` and `configure`, and the
+    // answers the dispatch loop records for them. One command in flight per
+    // device (the bus layer serialises the input-context commands anyway),
+    // one ep0 control transfer per device, several devices at once.
+
+    fn async_setup(&self) -> bool {
+        // The asynchronous path is the Wyse's, as with the resets: the Pis
+        // keep the set-up they have always had, one device at a time on the
+        // calling core.
+        cfg!(feature = "wyse")
+    }
+
+    fn slot_start(&mut self, dev: &mut DeviceInfo) -> Result<(), Error> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] {
+            return Err(Error::NoResources);
+        }
+        let trb = self.commands.push(0, 0, TRB_ENABLE_SLOT << 10, &mut self.dma);
+        self.take_command(index, self.bus.at(trb));
+        self.ring_doorbell(0, 0);
+        Ok(())
+    }
+
+    fn slot_result(&mut self, dev: &mut DeviceInfo) -> Option<Result<(), Error>> {
+        let index = dev.index as usize;
+        let (code, id) = self.command_answer(index)?;
+        if code != CODE_SUCCESS {
+            return Some(Err(Error::Transfer(code)));
+        }
+        if id == 0 || id > self.max_slots {
+            return Some(Err(Error::NoResources));
+        }
+        dev.address = id;
+        let mut slot = self.slots[index];
+        slot.id = id;
+        slot.entries = 1;
+        slot.hub = None;
+        slot.interrupter = slot_interrupter(id, self.intr_count);
+        self.dma.zero(slot.context, self.ctx * 32);
+        slot.ep0.reset(self.bus, &mut self.dma);
+        self.slots[index] = slot;
+        self.dma.write64(self.dcbaa + 8 * id as usize, self.bus.at(slot.context));
+        Some(Ok(()))
+    }
+
+    fn slot_abort(&mut self, dev: &DeviceInfo) {
+        self.cmd_wait[dev.index as usize] = false;
+    }
+
+    fn address_start(&mut self, dev: &mut DeviceInfo) -> Result<(), Error> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] {
+            return Err(Error::NoResources);
+        }
+        let id = dev.address;
+        let slot = self.slots[index];
+        self.dma.zero(self.input, self.ctx * 33);
+        self.dma.write32(self.input + 4, 0b11);
+        self.write_slot_context(self.input + self.ctx, dev, 1, None, slot.interrupter);
+        self.write_ep0_context(self.input + 2 * self.ctx, dev.mps0, &slot.ep0);
+        let trb = self.commands.push(self.bus.at(self.input), 0, TRB_ADDRESS_DEVICE << 10 | (id as u32) << 24, &mut self.dma);
+        self.take_command(index, self.bus.at(trb));
+        self.ring_doorbell(0, 0);
+        Ok(())
+    }
+
+    fn address_result(&mut self, dev: &mut DeviceInfo) -> Option<Result<(), Error>> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] {
+            return None;
+        }
+        if !self.cmd_done[index] {
+            return None;
+        }
+        self.cmd_done[index] = false;
+        match self.cmd_code[index] {
+            CODE_SUCCESS => Some(Ok(())),
+            code => Some(Err(Error::Transfer(code))),
+        }
+    }
+
+    fn address_abort(&mut self, dev: &DeviceInfo) {
+        self.cmd_wait[dev.index as usize] = false;
+    }
+
+    fn setup_control_start(&mut self, dev: &DeviceInfo, setup: Setup, in_len: usize) -> Result<(), Error> {
+        let index = dev.index as usize;
+        let slot = self.slot_of(dev)?;
+        if self.ctl_wait[index] {
+            return Err(Error::NoResources);
+        }
+        let len = in_len;
+        let transfer_type = if len == 0 { 0 } else { 3 };
+        let target = slot_interrupter(slot.id, self.intr_count);
+        let mut ring = slot.ep0;
+        let setup_trb = ring.push(u64::from_le_bytes(setup.bytes()), trb_interrupter(8, target), TRB_SETUP << 10 | TRB_IDT | transfer_type << 16, &mut self.dma);
+        let data_trb = (len > 0).then(|| {
+            ring.push(self.bus.at(self.setup_bufs + index * CONTROL_BUF), trb_interrupter(len as u32, target), TRB_DATA << 10 | TRB_IN | TRB_ISP | TRB_IOC, &mut self.dma)
+        });
+        let status_dir = if len == 0 { TRB_IN } else { 0 };
+        let status_trb = ring.push(0, trb_interrupter(0, target), TRB_STATUS << 10 | status_dir | TRB_IOC, &mut self.dma);
+        self.slots[index].ep0 = ring;
+        self.ctl_wait[index] = true;
+        self.ctl_done[index] = false;
+        self.ctl_len[index] = len;
+        self.ctl_actual[index] = len;
+        self.ctl_data[index] = data_trb.map(|t| self.bus.at(t)).unwrap_or(0);
+        self.ctl_setup[index] = self.bus.at(setup_trb);
+        self.ctl_status[index] = self.bus.at(status_trb);
+        self.ring_doorbell(slot.id, 1);
+        Ok(())
+    }
+
+    fn setup_control_result(&mut self, dev: &DeviceInfo, buf: &mut [u8]) -> Option<Result<usize, Error>> {
+        let index = dev.index as usize;
+        if !self.ctl_done[index] {
+            return None;
+        }
+        self.ctl_done[index] = false;
+        let actual = self.ctl_actual[index].min(buf.len());
+        match self.ctl_code[index] {
+            CODE_SUCCESS | CODE_SHORT => {
+                if actual > 0 {
+                    self.dma.copy_out(self.setup_bufs + index * CONTROL_BUF, &mut buf[..actual]);
+                }
+                Some(Ok(actual))
+            }
+            CODE_STALL => {
+                let slot = self.slots[index];
+                self.recover(slot.id, 1, slot.ep0);
+                Some(Err(Error::Stall))
+            }
+            code => {
+                let slot = self.slots[index];
+                self.recover(slot.id, 1, slot.ep0);
+                Some(Err(Error::Transfer(code)))
+            }
+        }
+    }
+
+    fn setup_control_abort(&mut self, dev: &DeviceInfo) {
+        let index = dev.index as usize;
+        if self.ctl_wait[index] {
+            let slot = self.slots[index];
+            self.recover(slot.id, 1, slot.ep0);
+            self.ctl_wait[index] = false;
+        }
+    }
+
+    fn config_ep_start(&mut self, dev: &DeviceInfo, endpoints: &[Endpoint]) -> Result<[u8; MAX_ENDPOINTS], Error> {
+        let index = dev.index as usize;
+        let mut slot = self.slot_of(dev)?;
+        if self.cmd_wait[index] {
+            return Err(Error::NoResources);
+        }
+        let mut pipes = [super::NONE; MAX_ENDPOINTS];
+        self.dma.zero(self.input, self.ctx * 33);
+        let mut add = 1u32;
+        for (i, ep) in endpoints.iter().enumerate().take(MAX_ENDPOINTS) {
+            let Some(p) = self.pipes.iter().position(|p| !p.used) else {
+                self.free_pipes(slot.id);
+                return Err(Error::NoResources);
+            };
+            let (ep_type, dci) = match ep.kind {
+                EpKind::Interrupt => (EP_INTERRUPT_IN, ep.number * 2 + 1),
+                EpKind::BulkIn => (EP_BULK_IN, ep.number * 2 + 1),
+                EpKind::BulkOut => (EP_BULK_OUT, ep.number * 2),
+                EpKind::IsochOut => (EP_ISOCH_OUT, ep.number * 2),
+                EpKind::IsochIn => (EP_ISOCH_IN, ep.number * 2 + 1),
+            };
+            let mps = ep.mps.clamp(1, PIPE_BUF as u16) as u32;
+            let ctx = match ep.kind {
+                EpKind::Interrupt => [interval(dev.speed, ep.interval) << 16, 3 << 1 | ep_type << 3 | mps << 16, mps | mps << 16],
+                EpKind::IsochOut | EpKind::IsochIn => [iso_interval(dev.speed, ep.interval) << 16, ep_type << 3 | mps << 16, mps | mps << 16],
+                _ => [0, 3 << 1 | ep_type << 3 | (ep.burst as u32) << 8 | mps << 16, BULK_AVG_TRB],
+            };
+            let mut ring = self.pipes[p].ring;
+            ring.reset(self.bus, &mut self.dma);
+            if ep.kind == EpKind::IsochOut {
+                if self.iso_mem.is_none() {
+                    let (Some(r), Some(b)) = (Ring::alloc(ISO_TRBS, self.bus, &mut self.dma), self.dma.alloc(ISO_BUF, 4096)) else {
+                        self.free_pipes(slot.id);
+                        return Err(Error::NoResources);
+                    };
+                    self.iso_mem = Some((r, b));
+                }
+                let Some((mut r, b)) = self.iso_mem else { return Err(Error::NoResources) };
+                r.reset(self.bus, &mut self.dma);
+                let ioc_every = match dev.speed {
+                    Speed::High | Speed::Super => (8usize >> (ep.interval.clamp(1, 4) - 1)).max(1),
+                    _ => 1,
+                };
+                self.iso = Some(Iso { pipe: p, ring: r, buf: b, head: 0, flight: VecDeque::new(), underruns: 0, missed: 0, errors: 0, ioc_every, sent: 0 });
+                self.write_ep_context(dci, ctx, &r);
+            }
+            self.pipes[p] = Pipe {
+                used: true,
+                kind: ep.kind,
+                slot: slot.id,
+                dci,
+                ring,
+                buf: self.pipes[p].buf,
+                len: mps as usize,
+                ctx,
+                td: [0; TD_TRBS],
+                ends: [0; TD_TRBS],
+                trbs: 0,
+                state: PipeState::Idle,
+                stash: [0; STASH * STASH_DEPTH],
+                stashed: [NOTHING; STASH_DEPTH],
+                stash_head: 0,
+                stash_count: 0,
+            };
+            if ep.kind == EpKind::IsochIn {
+                self.feedback = Some(Feedback { pipe: p, value: [0; 4], len: 0, count: 0, done: 0, running: false });
+            }
+            pipes[i] = p as u8;
+            add |= 1 << dci;
+            slot.entries = slot.entries.max(dci);
+            if ep.kind != EpKind::IsochOut {
+                self.write_ep_context(dci, ctx, &ring);
+            }
+        }
+        self.dma.write32(self.input + 4, add);
+        // A device with an endpoint that polls answers a person, so its
+        // interrupter must not sit on the bulk moderation interval: IMOD 0
+        // there (xHCI 1.2 section 5.5.2.2), which costs one interrupt per
+        // report - a keyboard at 8 ms reports is 125 interrupts a second on a
+        // core that has nothing else to do, against a 40 us delay on every
+        // keystroke. Bulk-only devices keep the moderation
+        // `program_interrupters` wrote. Only when there is more than one
+        // interrupter: with one, moderating it would delay command
+        // completions, which is what the Pi has always done by leaving IMOD
+        // at zero.
+        if self.intr_count > 1 && endpoints.iter().any(|e| e.kind == EpKind::Interrupt) {
+            self.set_moderation(slot.interrupter, 0);
+        }
+        self.write_slot_context(self.input + self.ctx, dev, slot.entries, slot.hub, slot.interrupter);
+        let trb = self.commands.push(self.bus.at(self.input), 0, TRB_CONFIGURE_ENDPOINT << 10 | (slot.id as u32) << 24, &mut self.dma);
+        self.take_command(index, self.bus.at(trb));
+        self.ring_doorbell(0, 0);
+        self.slots[index] = slot;
+        Ok(pipes)
+    }
+
+    fn config_ep_result(&mut self, dev: &DeviceInfo) -> Option<Result<(), Error>> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] || !self.cmd_done[index] {
+            return None;
+        }
+        self.cmd_done[index] = false;
+        match self.cmd_code[index] {
+            CODE_SUCCESS => Some(Ok(())),
+            code => {
+                // The failure path of the synchronous configure freed the
+                // pipes it had opened; so does this, and a later release
+                // finding them free costs nothing.
+                self.free_pipes(self.slots[index].id);
+                Some(Err(Error::Transfer(code)))
+            }
+        }
+    }
+
+    fn config_ep_abort(&mut self, dev: &DeviceInfo) {
+        let index = dev.index as usize;
+        self.cmd_wait[index] = false;
+        self.free_pipes(self.slots[index].id);
+    }
+
+    fn set_hub_start(&mut self, dev: &DeviceInfo, hub: HubParams) -> Result<(), Error> {
+        let index = dev.index as usize;
+        let slot = self.slot_of(dev)?;
+        if self.cmd_wait[index] {
+            return Err(Error::NoResources);
+        }
+        self.dma.zero(self.input, self.ctx * 33);
+        self.dma.write32(self.input + 4, 1);
+        self.write_slot_context(self.input + self.ctx, dev, slot.entries, Some(hub), slot.interrupter);
+        let trb = self.commands.push(self.bus.at(self.input), 0, TRB_CONFIGURE_ENDPOINT << 10 | (slot.id as u32) << 24, &mut self.dma);
+        self.take_command(index, self.bus.at(trb));
+        self.ring_doorbell(0, 0);
+        self.slots[index].hub = Some(hub);
+        Ok(())
+    }
+
+    fn set_hub_result(&mut self, dev: &DeviceInfo) -> Option<Result<(), Error>> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] || !self.cmd_done[index] {
+            return None;
+        }
+        self.cmd_done[index] = false;
+        match self.cmd_code[index] {
+            CODE_SUCCESS => Some(Ok(())),
+            code => Some(Err(Error::Transfer(code))),
+        }
+    }
+
+    fn set_hub_abort(&mut self, dev: &DeviceInfo) {
+        self.cmd_wait[dev.index as usize] = false;
+    }
+
+    fn mps0_start(&mut self, dev: &DeviceInfo, mps: u16) -> Result<(), Error> {
+        let index = dev.index as usize;
+        let slot = self.slot_of(dev)?;
+        if self.cmd_wait[index] {
+            return Err(Error::NoResources);
+        }
+        // The same input context the synchronous `address` builds: only ep0's
+        // context is flagged, and of it the controller evaluates the maximum
+        // packet size (xHCI 1.2 section 6.2.3.3).
+        self.dma.zero(self.input, self.ctx * 33);
+        self.dma.write32(self.input + 4, 0b10);
+        self.write_ep0_context(self.input + 2 * self.ctx, mps, &slot.ep0);
+        let trb = self.commands.push(self.bus.at(self.input), 0, TRB_EVALUATE_CONTEXT << 10 | (slot.id as u32) << 24, &mut self.dma);
+        self.take_command(index, self.bus.at(trb));
+        self.ring_doorbell(0, 0);
+        Ok(())
+    }
+
+    fn mps0_result(&mut self, dev: &DeviceInfo) -> Option<Result<(), Error>> {
+        let index = dev.index as usize;
+        if self.cmd_wait[index] || !self.cmd_done[index] {
+            return None;
+        }
+        self.cmd_done[index] = false;
+        match self.cmd_code[index] {
+            CODE_SUCCESS => Some(Ok(())),
+            code => Some(Err(Error::Transfer(code))),
+        }
+    }
+
+    fn mps0_abort(&mut self, dev: &DeviceInfo) {
+        self.cmd_wait[dev.index as usize] = false;
     }
 
     fn address(&mut self, dev: &mut DeviceInfo) -> Result<(), Error> {
@@ -1448,14 +2265,13 @@ impl Host for Xhci {
         // 1.2 section 6.4.1), and the wait below reads that ring.
         let target = slot_interrupter(slot.id, self.intr_count);
         let mut ring = slot.ep0;
-        ring.push(u64::from_le_bytes(setup.bytes()), 8, trb_interrupter(TRB_SETUP << 10 | TRB_IDT | transfer_type << 16, target), &mut self.dma);
+        ring.push(u64::from_le_bytes(setup.bytes()), trb_interrupter(8, target), TRB_SETUP << 10 | TRB_IDT | transfer_type << 16, &mut self.dma);
         let data_trb = (len > 0).then(|| {
             let dir = if is_in { TRB_IN } else { 0 };
-            let control = trb_interrupter(TRB_DATA << 10 | dir | TRB_ISP | TRB_IOC, target);
-            ring.push(self.bus.at(self.control_buf), len as u32, control, &mut self.dma)
+            ring.push(self.bus.at(self.control_buf), trb_interrupter(len as u32, target), TRB_DATA << 10 | dir | TRB_ISP | TRB_IOC, &mut self.dma)
         });
         let status_dir = if len == 0 || !is_in { TRB_IN } else { 0 };
-        let status_trb = ring.push(0, 0, trb_interrupter(TRB_STATUS << 10 | status_dir | TRB_IOC, target), &mut self.dma);
+        let status_trb = ring.push(0, trb_interrupter(0, target), TRB_STATUS << 10 | status_dir | TRB_IOC, &mut self.dma);
         self.slots[index].ep0 = ring;
         let (data_bus, status_bus) = (data_trb.map(|t| self.bus.at(t)), self.bus.at(status_trb));
         self.ring_doorbell(slot.id, 1);
@@ -1546,6 +2362,10 @@ impl Host for Xhci {
                 ends: [0; TD_TRBS],
                 trbs: 0,
                 state: PipeState::Idle,
+                stash: [0; STASH * STASH_DEPTH],
+                stashed: [NOTHING; STASH_DEPTH],
+                stash_head: 0,
+                stash_count: 0,
             };
             if ep.kind == EpKind::IsochIn {
                 self.feedback = Some(Feedback { pipe: p, value: [0; 4], len: 0, count: 0, done: 0, running: false });
@@ -1595,23 +2415,45 @@ impl Host for Xhci {
         if !p.used || p.kind != EpKind::Interrupt {
             return Poll::Failed(Error::Gone);
         }
+        // The state of an interrupt pipe says whether a token is in front of the
+        // endpoint; the reports it has brought back are in the queue, and a report
+        // is read from there whether or not the state changed since last time. That
+        // is the whole handover, and it is why nothing here queues on the way out:
+        // a second token on a ring with room for one overwrites the first, and the
+        // endpoint is only ever unarmed by a failure.
+        if p.stash_count > 0 {
+            let slot = (p.stash_head as usize) % STASH_DEPTH;
+            let base = slot * STASH;
+            // The length is the one the completion recorded for THIS report.
+            // Truncating it by the residual of whichever completion last set the
+            // pipe's state would cut an older report down to a newer one's size,
+            // and a keyboard report cut short is a key missed.
+            let n = (p.stashed[slot] as usize).min(buf.len()).min(STASH);
+            buf[..n].copy_from_slice(&p.stash[base..base + n]);
+            let p = &mut self.pipes[pipe as usize];
+            p.stashed[slot] = NOTHING;
+            p.stash_head = p.stash_head.wrapping_add(1);
+            p.stash_count -= 1;
+            return Poll::Data(n);
+        }
         match p.state {
             PipeState::Pending => Poll::Pending,
             PipeState::Idle => {
+                // Nothing outstanding and nothing waiting: the endpoint goes back on
+                // the bus here. One descriptor, not two - a second token in front of
+                // an endpoint that reports state rather than events brings back a
+                // duplicate of a state already seen, out of order with the first, and
+                // that reads to the input layer as a key pressed twice. Measured: with
+                // two the repeated-character floods got longer, not shorter.
                 self.queue(pipe as usize);
                 Poll::Pending
             }
-            PipeState::Done(code, residual) => {
-                if code == CODE_SUCCESS || code == CODE_SHORT {
-                    let n = p.len.saturating_sub(residual).min(buf.len());
-                    self.dma.copy_out(p.buf, &mut buf[..n]);
-                    self.queue(pipe as usize);
-                    Poll::Data(n)
-                } else {
-                    self.recover(p.slot, p.dci, p.ring);
-                    self.pipes[pipe as usize].state = PipeState::Idle;
-                    Poll::Failed(if code == CODE_STALL { Error::Stall } else { Error::Transfer(code) })
-                }
+            // What is left is a completion that came back with an error, the only
+            // way an interrupt pipe ends up with nothing in front of it.
+            PipeState::Done(code, _) => {
+                self.recover(p.slot, p.dci, p.ring);
+                self.pipes[pipe as usize].state = PipeState::Idle;
+                Poll::Failed(if code == CODE_STALL { Error::Stall } else { Error::Transfer(code) })
             }
         }
     }
@@ -1642,8 +2484,9 @@ impl Host for Xhci {
             end += take;
             let last = k + 1 == n;
             let td_size = if last { 0 } else { (len - end).div_ceil(mps).min(31) as u32 };
-            let control = trb_interrupter(TRB_NORMAL << 10 | TRB_ISP | if last { TRB_IOC } else { TRB_CHAIN }, slot_interrupter(p.slot, self.intr_count));
-            let trb = p.ring.push(self.bus.at(a), take as u32 | td_size << 17, control, &mut self.dma);
+            let control = TRB_NORMAL << 10 | TRB_ISP | if last { TRB_IOC } else { TRB_CHAIN };
+            let status = trb_interrupter(take as u32 | td_size << 17, slot_interrupter(p.slot, self.intr_count));
+            let trb = p.ring.push(self.bus.at(a), status, control, &mut self.dma);
             p.td[k] = self.bus.at(trb);
             p.ends[k] = end as u32;
         }
@@ -1736,6 +2579,10 @@ impl Host for Xhci {
         Some(self.service_from_irq(n))
     }
 
+    fn interrupts_live(&self) -> bool {
+        self.interrupts_enabled()
+    }
+
     /// The interrupt path's registers, as a boot report: which interrupters are
     /// enabled, which the controller says are pending, where each event ring's
     /// dequeue pointer stands. The shortest way to tell "the controller never
@@ -1745,43 +2592,72 @@ impl Host for Xhci {
         use alloc::string::String;
         use core::fmt::Write;
         let mut out = String::new();
+        // What the caps line used to say at boot, in the one place a reader goes
+        // to ask about a controller: the port split is recomputed from the masks
+        // the driver keeps, so nothing had to be stored to say it again.
+        let hcc1 = self.hccparams1;
+        let mut usb2 = 0u32;
+        for port in 1..=self.ports.min(32) {
+            if self.usb3 & (1 << port.min(31)) == 0 {
+                usb2 |= 1 << port.min(31);
+            }
+        }
+        let _ = write!(
+            out,
+            "  {} ports, USB 2 on {}, USB 3 on {}, port power switching {}, HCCPARAMS1 {hcc1:#x}, rings {}",
+            self.ports,
+            port_list(usb2),
+            port_list(self.usb3),
+            if hcc1 & (1 << 3) != 0 { "yes" } else { "no" },
+            if dma_limit(hcc1) == u64::MAX { "anywhere in memory" } else { "below 4 GiB" }
+        );
+        out.push('\n');
         for n in 0..self.interrupters() as usize {
             let at = self.rt + interrupter(n);
             let iman = self.dma.read32(at + ir::IMAN);
             let imod = self.dma.read32(at + ir::IMOD);
             let erstsz = self.dma.read32(at + ir::ERSTSZ);
             let erdp = self.dma.read64(at + ir::ERDP);
-            let frames = ((imod & 0xFFFF) as u32 * 32) / 1000;
-            let _ = write!(
+            let frames = (imod & 0xFFFF) * 32 / 1000;
+            let _ = writeln!(
                 out,
-                "  interrupter {n}: MAN {iman:08x} enabled {} pending {} IMOD {imod:08x} (~{frames} ms) ERSTSZ {erstsz} ERDP {erdp:x}\n",
+                "  interrupter {n}: MAN {iman:08x} enabled {} pending {} IMOD {imod:08x} (~{frames} ms) ERSTSZ {erstsz} ERDP {erdp:x}",
                 iman & 2 != 0,
                 iman & 1 != 0
             );
         }
         let _ = write!(
             out,
-            "  USBCMD {:08x} USBSTS {:08x} CRCR {:x} DCBAAP {:x} CONFIG {:08x} live {} port 1 {:08x}",
+            "  USBCMD {:08x} USBSTS {:08x} CRCR {:x} DCBAAP {:x} CONFIG {:08x} {} report(s) taken, {} pushed the oldest out, live {} port 1 {:08x}",
             self.dma.read32(self.op + OP_USBCMD),
             self.dma.read32(self.op + OP_USBSTS),
             self.dma.read64(self.op + OP_CRCR) & !0xF,
             self.dma.read64(self.op + OP_DCBAAP),
             self.dma.read32(self.op + OP_CONFIG),
+            self.input_events,
+            self.stash_full,
             self.interrupt_live,
             self.dma.read32(self.op + OP_PORTSC)
         );
+        if !self.vectors.is_empty() {
+            // The register dump's last line carries no newline of its own.
+            out.push('\n');
+            out.push_str(&self.vectors);
+        }
         out
     }
 
     fn next_wake(&self, now: u64) -> Option<u64> {
         let polled = self.pipes.iter().any(|p| p.used && p.kind == EpKind::Interrupt);
         match (polled, self.interrupts_enabled()) {
-            // Interrupts live: the event is the wake, so an endpoint that polls
-            // the device needs no timed pass on top of it. What is left is the
-            // net under a lost interrupt - a masked entry, a message swallowed
-            // while a core was not ready for it - which costs one pass a quarter
-            // second and turns a stall that would be permanent into one that is
-            // at least visible.
+            // Interrupts live: the event is the wake, including the report this
+            // driver has asked for and not yet got. Polling an armed endpoint at
+            // its own cadence was measured at every single idle wake of the
+            // bootstrap core, which is the work the interrupt path exists to
+            // remove. What is left is the net under a lost interrupt - a masked
+            // entry, a message swallowed while a core was not ready for it -
+            // which costs one pass a quarter second and turns a stall that would
+            // be permanent into one that is at least visible.
             (true, true) => Some(now + timer::us_to_ticks(SAFETY_POLL_US)),
             // Polled: the cadence this driver has always used.
             (true, false) => Some(now + timer::us_to_ticks(POLL_INTERVAL_US)),
@@ -1868,6 +2744,26 @@ impl Host for Xhci {
 }
 
 impl Xhci {
+    /// Register an async command for device `index`: the dispatch loop
+    /// matches its completion by the TRB address recorded here.
+    fn take_command(&mut self, index: usize, trb_param: u64) {
+        self.cmd_wait[index] = true;
+        self.cmd_param[index] = trb_param;
+        self.cmd_code[index] = 0;
+        self.cmd_slot[index] = 0;
+        self.cmd_done[index] = false;
+    }
+
+    /// The command registered for this device: `Some` is its answer, code and
+    /// slot.
+    fn command_answer(&mut self, index: usize) -> Option<(u8, u8)> {
+        if !self.cmd_done[index] {
+            return None;
+        }
+        self.cmd_done[index] = false;
+        Some((self.cmd_code[index], self.cmd_slot[index]))
+    }
+
     /// Take everything waiting, without waiting for it. Interrupter 0 carries
     /// the command completions and port changes of whoever is holding the
     /// controller, so it is always drained here. The other interrupters belong
@@ -1894,8 +2790,7 @@ impl Xhci {
     fn queue(&mut self, pipe: usize) {
         let mut p = self.pipes[pipe];
         let target = slot_interrupter(p.slot, self.intr_count);
-        let control = trb_interrupter(TRB_NORMAL << 10 | TRB_ISP | TRB_IOC, target);
-        p.ring.push(self.bus.at(p.buf), p.len as u32, control, &mut self.dma);
+        p.ring.push(self.bus.at(p.buf), trb_interrupter(p.len as u32, target), TRB_NORMAL << 10 | TRB_ISP | TRB_IOC, &mut self.dma);
         p.state = PipeState::Pending;
         self.pipes[pipe] = p;
         self.ring_doorbell(p.slot, p.dci);

@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -313,10 +315,91 @@ static int hog(uint64_t mib) {
     return 1;
 }
 
+// Memory pressure while a second process writes the card and flushes it: the file
+// system's own traffic on the disk the swap area lives on, in the middle of the
+// swap writes. The writer checks every file it writes, back from the card.
+static int card_writer(void) {
+    static char buf[1 << 20];
+    for (unsigned long round = 1;; round++) {
+        int fd = open("/root/mix.bin", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0) {
+            printf("BAD mix: open for writing (errno %d)\n", errno);
+            return 3;
+        }
+        for (int k = 0; k < 6; k++) {
+            memset(buf, (int)(round + (unsigned long)k), sizeof buf);
+            for (size_t done = 0; done < sizeof buf;) {
+                ssize_t n = write(fd, buf + done, sizeof buf - done);
+                if (n <= 0) {
+                    printf("BAD mix: write (errno %d)\n", errno);
+                    return 3;
+                }
+                done += (size_t)n;
+            }
+        }
+        if (fsync(fd) != 0) {
+            printf("BAD mix: fsync (errno %d)\n", errno);
+            return 3;
+        }
+        close(fd);
+        sync();
+        fd = open("/root/mix.bin", O_RDONLY);
+        for (int k = 0; fd >= 0 && k < 6; k++) {
+            size_t got = 0;
+            while (got < sizeof buf) {
+                ssize_t n = read(fd, buf + got, sizeof buf - got);
+                if (n <= 0) {
+                    break;
+                }
+                got += (size_t)n;
+            }
+            if (got != sizeof buf || buf[0] != (char)(round + (unsigned long)k) || buf[sizeof buf - 1] != (char)(round + (unsigned long)k)) {
+                printf("BAD mix: round %lu read back wrong\n", round);
+                return 3;
+            }
+        }
+        if (fd < 0) {
+            printf("BAD mix: open for reading (errno %d)\n", errno);
+            return 3;
+        }
+        close(fd);
+        if (round % 25 == 0) {
+            printf("mix: card writer round %lu ok\n", round);
+        }
+    }
+}
+
+static int mix(uint64_t mib) {
+    pid_t kid = fork();
+    if (kid < 0) {
+        printf("BAD fork (errno %d)\n", errno);
+        return 1;
+    }
+    if (kid == 0) {
+        _exit(card_writer());
+    }
+    int rc = touch(mib, 0x4d58);
+    int status = 0;
+    pid_t done = waitpid(kid, &status, WNOHANG);
+    if (done == kid) {
+        printf("BAD mix: the card writer ended by itself, status %#x\n", status);
+        return 1;
+    }
+    kill(kid, SIGKILL);
+    waitpid(kid, &status, 0);
+    if (rc == 0) {
+        printf("mix: all ok\n");
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 3 && strcmp(argv[1], "touch") == 0) {
         return touch(strtoull(argv[2], 0, 10), argc > 3 ? strtoull(argv[3], 0, 10) : 0x5354);
+    }
+    if (argc >= 3 && strcmp(argv[1], "mix") == 0) {
+        return mix(strtoull(argv[2], 0, 10));
     }
     if (argc >= 3 && strcmp(argv[1], "fork") == 0) {
         return fork_test(strtoull(argv[2], 0, 10));
@@ -327,6 +410,6 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "hog") == 0) {
         return hog(strtoull(argv[2], 0, 10));
     }
-    printf("usage: swappress touch MIB [TAG] | fork MIB | jit CODE_MIB PRESSURE_MIB | hog MIB\n");
+    printf("usage: swappress touch MIB [TAG] | fork MIB | mix MIB | jit CODE_MIB PRESSURE_MIB | hog MIB\n");
     return 2;
 }

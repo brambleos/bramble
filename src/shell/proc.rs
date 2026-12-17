@@ -627,16 +627,17 @@ impl Proc {
                 Wait::Until(_) if held.is_some() => {
                     self.task.drop_sync();
                     self.poll_until = None;
-                    self.task.regs().pc += 4;
-                    self.task.regs().x[0] = held.unwrap_or(0) as u64;
+                    self.task.regs().pc += super::group::SYS_INSN;
+                    super::fast::put_result(&mut self.task, held.unwrap_or(0) as u64);
                 }
                 Wait::Child(..) | Wait::Until(_) if resume => {}
                 Wait::Child(..) | Wait::Until(_) => {
                     self.poll_until = None;
-                    self.task.regs().pc += 4;
-                    self.task.regs().x[0] = self.task.drop_sync().unwrap_or(syscall::EINTR) as u64;
+                    self.task.regs().pc += super::group::SYS_INSN;
+                    let value = self.task.drop_sync().unwrap_or(syscall::EINTR) as u64;
+                    super::fast::put_result(&mut self.task, value);
                 }
-                Wait::Sleep(_) | Wait::Futex(..) | Wait::Suspend => self.task.regs().x[0] = syscall::EINTR as u64,
+                Wait::Sleep(_) | Wait::Futex(..) | Wait::Suspend => super::fast::put_result(&mut self.task, syscall::EINTR as u64),
                 _ => {}
             }
             self.wait = Wait::None;
@@ -945,7 +946,7 @@ impl Proc {
             return Some(syscall::ECHILD);
         }
         self.wait = Wait::Child(want);
-        self.task.regs().pc -= 4;
+        self.task.regs().pc -= super::group::SYS_INSN;
         None
     }
 
@@ -968,7 +969,7 @@ impl Proc {
             }
             None => {
                 self.wait = Wait::Child(want);
-                self.task.regs().pc -= 4;
+                self.task.regs().pc -= super::group::SYS_INSN;
                 return None;
             }
         };
@@ -995,7 +996,7 @@ impl Proc {
             self.suspend = Some(self.state.sigmask);
         }
         self.state.sigmask = mask.to_le_bytes();
-        self.task.regs().x[0] = syscall::EINTR as u64;
+        super::fast::put_result(&mut self.task, syscall::EINTR as u64);
         self.wait = Wait::Suspend;
         None
     }
@@ -1076,7 +1077,7 @@ impl Proc {
             }
             if !t.gone && matches!(t.wait, Wait::Futex(a, ..) if a == key) && (key & crate::task::SHARED_KEY != 0 || t.task.shares_memory(&self.task)) {
                 t.wait = Wait::None;
-                t.task.regs().x[0] = 0;
+                super::fast::put_result(&mut t.task, 0);
                 woke += 1;
             }
         }
@@ -1115,7 +1116,7 @@ impl Proc {
                         timer::deadline_us(us)
                     })
                 };
-                self.task.regs().x[0] = 0;
+                super::fast::put_result(&mut self.task, 0);
                 self.wait = Wait::Futex(key, deadline, super::shm::futex_seen(key));
                 None
             }
@@ -1165,11 +1166,11 @@ impl Proc {
             Wait::Event(ptr, deadline) => {
                 if let Some(e) = self.events.pop_front() {
                     let ok = self.task.write(ptr, &e.bytes());
-                    self.task.regs().x[0] = if ok { 1 } else { EFAULT as u64 };
+                    super::fast::put_result(&mut self.task, if ok { 1 } else { EFAULT as u64 });
                 } else if self.watched_ready() {
-                    self.task.regs().x[0] = 2;
+                    super::fast::put_result(&mut self.task, 2);
                 } else if deadline.is_some_and(|d| now >= d) {
-                    self.task.regs().x[0] = 0;
+                    super::fast::put_result(&mut self.task, 0);
                 } else {
                     return false;
                 }
@@ -1180,15 +1181,15 @@ impl Proc {
                     return false;
                 }
                 let n = self.hand_job(ptr, cap);
-                self.task.regs().x[0] = n as u64;
+                super::fast::put_result(&mut self.task, n as u64);
                 self.wait = Wait::None;
             }
             Wait::Futex(key, _, seen) if super::shm::futex_moved(key, seen) => {
-                self.task.regs().x[0] = 0;
+                super::fast::put_result(&mut self.task, 0);
                 self.wait = Wait::None;
             }
             Wait::Futex(_, Some(deadline), _) if now >= deadline => {
-                self.task.regs().x[0] = ETIMEDOUT as u64;
+                super::fast::put_result(&mut self.task, ETIMEDOUT as u64);
                 self.wait = Wait::None;
             }
             Wait::Futex(..) => return false,
@@ -1273,7 +1274,7 @@ impl Proc {
                     self.hold = Some((b, timer::deadline_us(HOLD_US)));
                 }
                 match result {
-                    Some(value) => self.task.regs().x[0] = value as u64,
+                    Some(value) => super::fast::put_result(&mut self.task, value as u64),
                     None => {
                         self.flush_log();
                         return false;
@@ -1288,7 +1289,8 @@ impl Proc {
             Trap::Fault(kind) if { crate::swap::asking(if self.forked { self.tid } else { self.pid }); self.task.resolve(kind) } => self.task.deferred().is_none() && timer::now() < self.slice_end,
             Trap::Fault(kind) => {
                 let (what, signal) = host::fault(&mut self.task, kind);
-                println!("{} crashed: {what} at pc {:#x}", self.name, self.task.regs().pc);
+                let r = self.task.regs();
+                println!("{} crashed: {what} at pc {:#x}", self.name, r.pc);
                 self.end_slot(signal & 0x7f, 128 + signal);
                 false
             }
@@ -1415,7 +1417,7 @@ impl Proc {
             WIN_SWAP => {
                 let next = super::surface::swap(&self.task, host, self.id, a0 as u32, a1, (a2, a3), a4);
                 let Some(seq) = host.barrier().filter(|_| next >= 0) else { return Some(next) };
-                self.task.regs().x[0] = next as u64;
+                super::fast::put_result(&mut self.task, next as u64);
                 self.wait = Wait::Shown(seq, timer::deadline_us(SHOWN_US));
                 return None;
             }
@@ -1601,7 +1603,7 @@ impl Proc {
         }
         match result {
             Ok(v) if v == files::BLOCK => {
-                self.task.regs().pc -= 4;
+                self.task.regs().pc -= super::group::SYS_INSN;
                 self.wait = Wait::Until(self.task.deferred().map_or_else(|| timer::deadline_us(RETRY_US), |(t, _)| t));
                 None
             }
@@ -1616,7 +1618,7 @@ impl Proc {
     fn sleep(&mut self, req: u64, since: u64) -> Option<i64> {
         let Some(spec) = self.task.read(req, TIMESPEC) else { return Some(EFAULT) };
         let Some(us) = syscall::duration_us(&spec) else { return Some(EINVAL) };
-        self.task.regs().x[0] = 0;
+        super::fast::put_result(&mut self.task, 0);
         self.wait = Wait::Sleep(timer::deadline_us(us.saturating_sub(since)));
         None
     }
@@ -1673,7 +1675,7 @@ impl Proc {
             return Some(0);
         }
         self.poll_until = Some(until);
-        self.task.regs().pc -= 4;
+        self.task.regs().pc -= super::group::SYS_INSN;
         self.wait = Wait::Until(until.min(timer::deadline_us(RETRY_US)));
         None
     }

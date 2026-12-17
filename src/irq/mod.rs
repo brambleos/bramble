@@ -73,17 +73,27 @@ pub fn disable(source: Source) {
 // driver wants them and none of them is board-specific in shape: a device
 // asks for a vector or a message and says which core it wants to answer.
 #[cfg(feature = "wyse")]
-pub use x86::{alloc, free, free_msi, msi, msi_any, pick_core, route_gsi, wake};
+pub use x86::free_msi;
 #[cfg(feature = "wyse")]
-pub use x86::{Handler, Hardware, Lapic, set_hardware};
+pub use x86::Handler;
 
 #[cfg(not(feature = "pi3"))]
+#[allow(unused_imports)] // used by the aarch64 (pi4/pi5/virt) SD-line routing; not referenced on the wyse LAPIC path
 pub use controller::{LINES, pending, set_sd_line};
 #[cfg(feature = "pi5")]
 pub use controller::{route_audio, set_wifi_line};
 
 #[cfg(not(feature = "wyse"))]
+static HANDLED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(feature = "wyse"))]
+pub fn handled() -> u64 {
+    HANDLED.load(Ordering::Acquire)
+}
+
+#[cfg(not(feature = "wyse"))]
 pub fn handle() {
+    HANDLED.fetch_add(1, Ordering::Release);
     controller::handle(|source| match source {
         Some(Source::Timer) => timer::on_irq(),
         Some(Source::Uart) => uart::on_irq(),

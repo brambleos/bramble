@@ -288,7 +288,13 @@ fn the_stub_pushes_the_frame_in_the_order_the_struct_lays_it_out() {
     // again at the same place after the pops: both agree with the table.
     assert_eq!(FRAME_FIELDS[18].1 - FRAME_FIELDS[16].1, 16, "cs is 24 bytes above the vector");
     let guard = "    testq $3, 24(%rsp)";
-    assert_eq!(text.matches(guard).count(), 2, "one swapgs guard on the way in, one on the way out");
+    // Two in the common stub (in and out); the IST stub's fallback reads CS
+    // at 144(%rsp) because all fifteen registers are saved by then. The IST
+    // stub's own discipline compares GS_BASE with the interrupted core's
+    // recorded area instead, because a task may run with its own GS base
+    // live (CR4.FSGSBASE) and CS cannot tell a swapgs window from ring 0.
+    assert_eq!(text.matches(guard).count(), 2, "one guard in the common stub in and out");
+    assert_eq!(text.matches("    testq $3, 144(%rsp)").count(), 1, "one guard in the IST fallback");
     assert!(text.contains("    swapgs"));
     assert!(text.contains("    addq $16, %rsp\n    iretq"), "vector and error are dropped for iretq");
     assert!(text.contains("    andq $-16, %rsp\n    call x86_trap"), "the call is 16-byte aligned");
@@ -323,7 +329,82 @@ fn the_stub_text_skips_the_dummy_push_for_exactly_the_ten_error_vectors() {
     assert!(macro_body.contains("x86_stub_\\vec:"));
     assert!(macro_body.contains("    pushq $0"));
     assert!(macro_body.contains("    pushq $\\vec"));
-    assert!(macro_body.contains("    jmp x86_trap_common"));
+    // One of the two entries, chosen by the vector: the IST set (#DB, NMI,
+    // #DF, #MC) enters the GS-comparing stub, everything else the
+    // plain RPL-testing one.
+    assert!(macro_body.contains("jmp x86_ist_trap_common"));
+    assert!(macro_body.contains("jmp x86_trap_common"));
+}
+
+/// The IST set is exactly #DB, NMI, #DF and #MC: the vectors that can land
+/// in a swapgs window. Every other stub must keep the plain RPL test.
+#[test]
+fn the_ist_stub_serves_exactly_the_generated_vectors_that_need_it() {
+    let text = idt::TRAP_ASM;
+    let cond = text.lines().find(|l| l.trim_start().starts_with(".if (\\vec ==")).expect("the IST .if line");
+    let set: Vec<u32> = cond
+        .split("\\vec ==")
+        .skip(1)
+        .map(|n| n.trim_start().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u32>().unwrap())
+        .collect();
+    assert_eq!(set, [1, 2, 8, 18]);
+    assert_eq!(set, [idt::EXC_DB, idt::EXC_NMI, idt::EXC_DF, idt::EXC_MC].map(|v| v as u32));
+    assert!(text.contains("    jmp x86_ist_trap_common"));
+    assert!(text.contains("    jmp x86_trap_common"));
+}
+
+/// The IST stub saves all fifteen registers before it touches any of them
+/// (the frame must carry the interrupted values back), compares GS_BASE
+/// with the interrupted core's recorded area without touching %gs, and
+/// pairs its exit swapgs with a flag word it pushes above the frame: a
+/// nested vector of the set on another stack carries its own word, so the
+/// outer one's record cannot be clobbered the way a per-core word could.
+#[test]
+fn the_ist_stub_compares_gs_base_with_the_core_base_and_flags_below_the_frame() {
+    let text = idt::TRAP_ASM;
+    let start = text.find("x86_ist_trap_common:").expect("no IST common entry");
+    let end = text[start..].find(".macro STUB").map(|o| start + o).expect("no end of the IST stub");
+    let ist = &text[start..end];
+    // Nothing is clobbered before it is saved: the 15 pushes precede the
+    // first clobbering instruction.
+    let first_push = ist.find("    pushq %r15").expect("no frame save");
+    let first_clobber = ist.find("    xorl %eax, %eax").expect("no flag init");
+    assert!(first_push < first_clobber, "the compare runs only after all fifteen registers are saved");
+    assert_eq!(ist[..first_push].matches("    pushq").count(), 0, "nothing is pushed above the frame save");
+    assert_eq!(ist[first_push..first_clobber].matches("    pushq").count(), 15, "all fifteen registers");
+    assert!(ist.contains("movl $0xC0000101, %ecx"), "the compare reads IA32_GS_BASE");
+    assert!(ist.contains("rdmsr"), "through rdmsr");
+    assert!(ist.contains("X86_PERCORE_BASES(%rip)"), "against the per-core base table");
+    assert!(ist.contains(".byte 0xF3, 0x0F, 0xC7, 0xF8"), "with RDPID EMITTED BY HAND: F3 0F C7 /7, reg field 111 (rdpid rax)");
+    assert!(ist.contains("cmpq %rax, %r10"), "the GS base (R10) is compared with the core's entry");
+    assert!(ist.contains("    xorl %eax, %eax"), "the flag starts at zero (no entry swap)");
+    assert!(ist.contains("    movl $1, %eax"), "and is one when the entry swapped");
+    assert!(!ist.contains("jmp x86_trap_common"), "the IST stub never falls into the RPL-only path");
+    // The flag word is pushed below the frame after the compare; RBX keeps
+    // the frame base across the call (callee-saved) and the epilogue reads
+    // the flag at -8(%rsp) before the pops restore the interrupted values.
+    let flag_push = ist[first_clobber..].find("    pushq %rax\n    leaq  8(%rsp), %rbx").expect("no flag word below the frame");
+    assert!(flag_push + first_clobber > first_push + 15 * 8, "the flag goes below the saved frame");
+    assert!(ist.contains("    movq  %rbx, %rsp\n    cmpq  $0, -8(%rsp)\n    je 4f\n    swapgs\n4:  popq  %rax"), "the pop-back tests the word, swaps when set, then pops the frame");
+    assert!(ist.contains("    addq  $16, %rsp\n    iretq"), "vector and error dropped for iretq");
+    assert!(ist.contains("    leaq  8(%rsp), %rbx"), "RBX names the frame base (one word past the flag) for x86_user_trap_exit and the pop-back");
+}
+
+/// The no-RDPID fallback: without RDPID the stub tests CS's RPL exactly as
+/// the common stub does, swapping in on RPL 3 and recording the flag the same
+/// way so the exit is shared.
+#[test]
+fn the_ist_fallback_tests_the_rpl_only_when_rdpid_is_absent() {
+    let text = idt::TRAP_ASM;
+    let start = text.find("x86_ist_trap_common:").unwrap();
+    let ist = &text[start..start + text[start..].find(".macro STUB").unwrap()];
+    let disc = ist.find("cmpb $0, X86_IST_DISC(%rip)").expect("no discipline gate");
+    let rpl = ist.find("    testq $3, 144(%rsp)").expect("no RPL fallback");
+    assert!(disc < rpl, "the RPL test runs only on the no-RDPID branch");
+    assert!(ist[disc..rpl].contains("je 5f"), "the gate enters the compare when armed");
+    // 144(%rsp) is CS: at the guard point rsp is the frame base (the fifteen
+    // registers are saved, rax first), and TrapFrame puts cs at 144.
+    assert_eq!(FRAME_FIELDS[18].1, 144, "cs at frame+144");
 }
 
 #[test]

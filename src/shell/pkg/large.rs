@@ -6,7 +6,10 @@ use super::{Ctx, INDEX_MAX, Index, Package, net, parse_index, read, remove, writ
 use crate::{ed25519, println};
 
 const FILE: &str = "pool/index-large";
-const FORMAT: &str = "bramble-repo-large 1";
+// The line that starts the second list: like the list it carries, it is signed
+// and serialled, and it names the machine it belongs to, so a list signed for
+// the other machine can never pass for it.
+const FORMAT: &str = if cfg!(target_arch = "x86_64") { "bramble-repo-large-x86_64 1" } else { "bramble-repo-large 1" };
 const KEPT: &str = ".index-large";
 const SIG_MAX: usize = 1024;
 

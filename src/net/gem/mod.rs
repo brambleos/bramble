@@ -7,6 +7,9 @@ use crate::mmio::Mmio;
 use crate::{dma, pcie, println, timer};
 
 mod desc;
+#[allow(dead_code)]
+#[path = "../../sound/fdt.rs"]
+mod fdt;
 
 use desc::{Ring, Rx};
 
@@ -93,6 +96,26 @@ const CHECK_AFTER_US: u64 = 5_000_000;
 const MDIO_TIMEOUT_US: u64 = 10_000;
 const PHY_RESET_US: u64 = 500_000;
 const FAST_POLL_US: u64 = 1_000;
+const PHY_ASSERT_US: u64 = 10_000;
+const PHY_SETTLE_US: u64 = 50_000;
+const PHY_WAKE_US: u64 = 500_000;
+
+const RP1_IO: usize = 0x1F_000D_0000;
+const RP1_RIO: usize = 0x1F_000E_0000;
+const RP1_PADS: usize = 0x1F_000F_0000;
+const RP1_BANK: usize = 0x4000;
+const RIO_OUT: usize = 0x00;
+const RIO_OE: usize = 0x04;
+const RIO_SET: usize = 0x2000;
+const RIO_CLR: usize = 0x3000;
+const FUNC_RIO: u32 = 5;
+const PAD_IE: u32 = 1 << 6;
+const PAD_OD: u32 = 1 << 7;
+
+struct ResetLine {
+    pin: u32,
+    active_low: bool,
+}
 
 struct Memory {
     rx_ring: usize,
@@ -169,6 +192,78 @@ fn find_phy() -> Option<(u8, u32)> {
         let id = mii::id(read(a, mii::ID1)?, read(a, mii::ID2)?)?;
         Some((a, id))
     })
+}
+
+fn reset_line() -> Result<ResetLine, &'static str> {
+    let t = crate::dtb::raw().and_then(fdt::Tree::parse).ok_or("the firmware's device tree is not readable")?;
+    let mac = (0..t.len())
+        .find(|&n| t.node(n).name.starts_with(b"ethernet@") && t.enabled(n) && (t.prop(n, "phy-handle").is_some() || t.prop(n, "phy-reset-gpios").is_some()))
+        .ok_or("the device tree has no Ethernet node")?;
+    let phy = t.u32_of(mac, "phy-handle").and_then(|p| t.by_phandle(p));
+    let cells = Some(t.u32s(mac, "phy-reset-gpios"))
+        .filter(|c| c.len() >= 3)
+        .or_else(|| phy.map(|p| t.u32s(p, "reset-gpios")).filter(|c| c.len() >= 3))
+        .ok_or("the device tree names no reset line for the Ethernet PHY")?;
+    let ctl = t.by_phandle(cells[0]).ok_or("the PHY reset line names no GPIO controller")?;
+    let rp1 = t.strings(ctl, "compatible").iter().any(|s| s.windows(3).any(|w| w == b"rp1"));
+    if !rp1 || t.prop(ctl, "gpio-controller").is_none() || t.u32_of(ctl, "#gpio-cells") != Some(2) {
+        return Err("the PHY reset line is not on RP1's GPIO");
+    }
+    Ok(ResetLine { pin: cells[1], active_low: cells[2] & 1 != 0 })
+}
+
+fn rp1_out(pin: u32, high: bool) -> bool {
+    let (bank, bit) = match pin {
+        0..=27 => (0, pin),
+        28..=33 => (1, pin - 28),
+        34..=53 => (2, pin - 34),
+        _ => return false,
+    };
+    let io = unsafe { Mmio::new(RP1_IO + bank * RP1_BANK) };
+    let rio = unsafe { Mmio::new(RP1_RIO + bank * RP1_BANK) };
+    let pads = unsafe { Mmio::new(RP1_PADS + bank * RP1_BANK) };
+    rio.write(if high { RIO_SET } else { RIO_CLR } + RIO_OUT, 1 << bit);
+    rio.write(RIO_SET + RIO_OE, 1 << bit);
+    let ctrl = bit as usize * 8 + 4;
+    io.write(ctrl, (io.read(ctrl) & !0x1F) | FUNC_RIO);
+    let pad = 4 + bit as usize * 4;
+    pads.write(pad, (pads.read(pad) & !PAD_OD) | PAD_IE);
+    true
+}
+
+fn wake_phy(name: &str) -> Option<(u8, u32)> {
+    let line = match reset_line() {
+        Ok(l) => l,
+        Err(e) => {
+            println!("{name}: no PHY answered and {e}");
+            return None;
+        }
+    };
+    if !rp1_out(line.pin, !line.active_low) {
+        println!("{name}: the PHY reset line is GPIO {}, which RP1 does not have", line.pin);
+        return None;
+    }
+    timer::delay_us(PHY_ASSERT_US);
+    rp1_out(line.pin, line.active_low);
+    timer::delay_us(PHY_SETTLE_US);
+    let end = timer::deadline_us(PHY_WAKE_US);
+    loop {
+        if let Some(found) = find_phy() {
+            println!("{name}: released the PHY from reset on RP1 GPIO {} (active {})", line.pin, if line.active_low { "low" } else { "high" });
+            return Some(found);
+        }
+        if timer::now() > end {
+            println!(
+                "{name}: released RP1 GPIO {} (active {}) but still no PHY answers; MDIO 1 reads {:04x} {:04x}",
+                line.pin,
+                if line.active_low { "low" } else { "high" },
+                read(1, mii::ID1).unwrap_or(0xDEAD),
+                read(1, mii::ID2).unwrap_or(0xDEAD)
+            );
+            return None;
+        }
+        timer::delay_us(10_000);
+    }
 }
 
 fn broadcom_delays(phy: u8) -> Option<(bool, bool)> {
@@ -278,9 +373,9 @@ impl Gem {
             }
         }
 
-        let Some((phy, phy_id)) = find_phy() else {
+        let Some((phy, phy_id)) = find_phy().or_else(|| wake_phy(name)) else {
             MAC.write(NCR, 0);
-            return Err("no PHY answers on MDIO (is it held in reset?)");
+            return Err("no PHY answers on MDIO");
         };
         g.phy = phy;
         println!(

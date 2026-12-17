@@ -16,6 +16,20 @@ pub const FILE: &str = "accounts";
 pub const MIN_PASSWORD: usize = 8;
 const MAX_ACCOUNTS: usize = 64;
 const FIRST_UID: u32 = 1000;
+
+/// The user the kernel decoders run as. It has no entry in the account store,
+/// so it never appears in Users and Groups; this is the one uid that every
+/// place that shows a user name maps back to the word instead of the number.
+pub const NOBODY_UID: u32 = 65534;
+
+/// The name to show for a uid: the account's name, `nobody` for the decoder
+/// uid, and the number for anything else.
+pub fn name_for(uid: u32) -> String {
+    if uid == NOBODY_UID {
+        return String::from("nobody");
+    }
+    list().iter().find(|a| a.uid == uid).map_or_else(|| uid.to_string(), |a| a.name.to_string())
+}
 pub const SHELL: &str = "/bin/zsh";
 const HEADER: &str = "# Bramble accounts: name:hash:uid:gid:comment:home:shell, the shell as set with chsh. Delete this file to go back to the accounts built into the kernel.\n";
 
@@ -171,7 +185,32 @@ fn hash_of(name: &str) -> Option<String> {
     with(|s| s.entries.iter().find(|e| e.account.name == name).map(|e| e.hash.clone()))
 }
 
+// The Wyse starts its loop before its disk has answered: the volume with the
+// saved accounts arrives over USB or SATA seconds later. Until then only the
+// accounts built into the kernel are known, with their default passwords, so
+// nobody may log in on them. The Pi's card is attached before its first prompt.
+#[cfg(feature = "wyse")]
+static SETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The accounts in force are the ones to use: the startup volume has been read,
+/// or has been given up on.
+pub fn settle() {
+    #[cfg(feature = "wyse")]
+    SETTLED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether a password may be checked yet (see [`settle`]).
+pub fn settled() -> bool {
+    #[cfg(feature = "wyse")]
+    return SETTLED.load(core::sync::atomic::Ordering::Acquire);
+    #[cfg(not(feature = "wyse"))]
+    true
+}
+
 pub fn login(name: &str, password: &[u8]) -> Option<Account> {
+    if !settled() {
+        return None;
+    }
     let found = with(|s| s.entries.iter().find(|e| e.account.name == name).map(|e| (e.account, e.hash.clone())));
     let ok = crypt::verify(password, found.as_ref().map_or(DUMMY, |f| f.1.as_str()));
     let (account, hash) = found.filter(|_| ok)?;
@@ -222,7 +261,7 @@ pub fn set_sudoer(name: &str, on: bool) -> Result<Saved, String> {
         let result = crate::vfs::with(|v| v.save(SUDOERS, text.as_bytes())).unwrap_or(Err(crate::vfs::Error::Busy));
         if let Err(e) = result {
             *ADMINS.lock() = before;
-            return Err(format!("the SD card could not be written ({}), so nothing was changed", e.text()));
+            return Err(crate::shell::unavail::write_refused(e.text()));
         }
     }
     changed();
@@ -334,7 +373,7 @@ pub fn change(f: impl FnOnce() -> Result<(), String>) -> Result<Saved, String> {
         let result = crate::vfs::with(|v| v.save(FILE, text.as_bytes())).unwrap_or(Err(crate::vfs::Error::Busy));
         if let Err(e) = result {
             restore(&before);
-            return Err(format!("the SD card could not be written ({}), so nothing was changed", e.text()));
+            return Err(crate::shell::unavail::write_refused(e.text()));
         }
     }
     crate::ramfs::refresh_accounts();

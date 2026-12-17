@@ -223,11 +223,14 @@ pub fn rest(wake: u64) {
         return;
     }
     timer::wake_at(wake);
+    #[cfg(not(feature = "wyse"))]
     cpu::wfe();
+    #[cfg(feature = "wyse")]
+    crate::idle::park(core_id(), start, Some(wake));
     timer::add_idle(timer::now().saturating_sub(start));
 }
 
-#[cfg_attr(not(feature = "pi5"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "pi5", feature = "wyse")), allow(dead_code))]
 pub fn serve_irqs(core: usize) {
     SERVE.fetch_or(1 << core, Ordering::AcqRel);
     signal();
@@ -251,9 +254,12 @@ fn take_irqs(core: usize) {
 fn idle_wait(core: usize) {
     if serving(core) {
         cpu::wait_event_irqs();
-    } else {
-        cpu::wfe();
+        return;
     }
+    #[cfg(not(feature = "wyse"))]
+    cpu::wfe();
+    #[cfg(feature = "wyse")]
+    crate::idle::park(core, timer::now(), None);
 }
 
 pub fn finished() -> u64 {
@@ -332,8 +338,37 @@ pub fn run_local(task: &mut Task, deadline: u64, mine: u64) -> (Trap, bool) {
     (trap, cut)
 }
 
+static WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(feature = "wyse"))]
+static RESTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub fn signal() {
+    WAKE_SEQ.fetch_add(1, Ordering::Release);
     cpu::send_event();
+}
+
+#[cfg(not(feature = "wyse"))]
+pub fn core0_rest(wake: u64) {
+    RESTS[0].fetch_add(1, Ordering::Relaxed);
+    let seq = WAKE_SEQ.load(Ordering::Acquire);
+    let irqs = crate::irq::handled();
+    let states: [u32; MAX_CORES] = core::array::from_fn(|c| SLOTS[c].state.load(Ordering::Acquire));
+    let mut spins = 0u64;
+    cpu::clear_event();
+    loop {
+        let changed = (0..MAX_CORES).any(|c| SLOTS[c].state.load(Ordering::Acquire) != states[c]);
+        if changed || timer::now() >= wake || WAKE_SEQ.load(Ordering::Acquire) != seq || crate::irq::handled() != irqs {
+            break;
+        }
+        cpu::wfe();
+        spins += 1;
+    }
+    RESTS[1].fetch_add(spins.saturating_sub(1), Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "wyse"))]
+pub fn rest_counts() -> [u64; 2] {
+    RESTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
 pub fn quick_calls() -> u64 {
@@ -445,23 +480,95 @@ pub fn waited(core: usize) -> (u64, u64) {
     SLOTS.get(core).map_or((0, 0), |s| (s.waited.load(Ordering::Relaxed), s.lag.load(Ordering::Relaxed)))
 }
 
-pub fn release(l2: u64) -> bool {
-    for (core, slot) in SLOTS.iter().enumerate().skip(1) {
-        if crate::task::window(core) != l2 {
+/// Ask every core still running `l2` to let it go, and answer only
+/// whether the directory can be freed right now. Never wait.
+///
+/// The contract with the paging side is ownership, and it is exact:
+/// `Space::drop` frees the tables below the directory and the directory
+/// page; `ctx::teardown` frees only the root and writes the directory's
+/// own words. So no core may still hold the directory - in its CR3, in
+/// its row's claim, or parked for a later teardown - when the space
+/// drops, and every core that does hold it must let go on its own
+/// core: a CR3 write lands where it is issued.
+///
+/// [`release_prepare`] does what the calling core can do itself: it
+/// takes the window claims of the other cores, parks the directory on
+/// every paging row that still runs it, steps this core's row off and
+/// drains it. What it returns is the set of other cores that still hold
+/// the directory, core 0 included - core 0 runs programs too, and a
+/// mask built from the runner slots alone once freed a directory that
+/// core 0's row still had parked, whose later teardown then read a root
+/// out of a page somebody else owned. An empty set means the space can
+/// drop now. Otherwise the caller lists the space with that mask and
+/// only then calls [`release_ask`]: a core asked before the space is
+/// listed could answer first and leave its bit set for ever.
+/// No spinning anywhere, least of all on core 0 (CLAUDE.md).
+pub fn release_prepare(l2: u64) -> u16 {
+    let me = core_id();
+    let mut mask: u16 = 0;
+    for core in 1..SLOTS.len() {
+        if core == me || crate::task::window(core) != l2 {
             continue;
         }
-        slot.release.store(l2, Ordering::Release);
-        signal();
-        let end = timer::deadline_us(100_000);
-        while crate::task::window(core) == l2 {
-            if timer::now() >= end {
-                println!("smp: core {core} did not let go of an app's memory; keeping it");
-                return false;
-            }
-            core::hint::spin_loop();
+        // The window slot is only a claim, so it can stop claiming now:
+        // the core's next resume sees a stale slot and reloads.
+        crate::task::clear_window(core);
+        mask |= 1 << core;
+    }
+    // Our own row is ours to step off right here, and the parked
+    // teardown it leaves behind must drain in this same call.
+    if crate::mmu::eject(l2) {
+        crate::mmu::drain_parked_here();
+    }
+    mask | (crate::mmu::held_by(l2) as u16 & !(1u16 << me))
+}
+
+/// Ask every core in `mask` to let go of `l2`, after the caller has
+/// listed the space. A runner core answers from its slot loop; core 0
+/// from its main loop, woken for it.
+pub fn release_ask(l2: u64, mask: u16) {
+    for (core, slot) in SLOTS.iter().enumerate().skip(1) {
+        if mask & (1 << core) != 0 {
+            slot.release.store(l2, Ordering::Release);
         }
     }
-    true
+    if mask & !1 != 0 {
+        signal();
+    }
+    #[cfg(feature = "wyse")]
+    if mask & 1 != 0 {
+        CORE0_RELEASE.store(l2, Ordering::Release);
+        crate::irq::wake_main();
+    }
+}
+
+/// Core 0's release request. Core 0 has no slot loop, so its main loop
+/// reads this word once a pass - one load when nothing is asked.
+#[cfg(feature = "wyse")]
+static CORE0_RELEASE: AtomicU64 = AtomicU64::new(0);
+
+/// Core 0's answer to a release request, from the main loop.
+#[cfg(feature = "wyse")]
+pub fn take_release_core0() {
+    if CORE0_RELEASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let gone = CORE0_RELEASE.swap(0, Ordering::AcqRel);
+    if gone != 0 {
+        answer_release(0, gone);
+    }
+}
+
+/// Let go of `gone` on this core and clear this core's bit on every
+/// listed space its row no longer holds. The request word holds one
+/// directory, so a second request can overwrite the first; the sweep
+/// in `free_deferred` reads the row itself, so nothing is lost by that.
+fn answer_release(core: usize, gone: u64) {
+    crate::task::release_window(gone);
+    // Drain before the space drops: the parked teardown writes into
+    // the directory page, and dropping the space frees that page.
+    crate::mmu::drain_parked_here();
+    crate::task::free_deferred(core);
 }
 
 fn run(slot: &Slot) {
@@ -563,6 +670,19 @@ fn park(slot: &Slot, task: &mut Task, fast: &Fast, (kind, mut seen): (u32, u64),
     let demand = DEMAND.load(Ordering::Acquire);
     let sleeper = fast.sleeper();
     PARKS.fetch_add(1, Ordering::Relaxed);
+    // On the Arm ports the event stream ends every wfe nap in a few
+    // microseconds, so a core with no timer armed still reaches its deadline.
+    // x86 has no event stream: a parked core halts until an interrupt or an
+    // event store, and with the timer disarmed nothing came, so a timed sleep
+    // or poll whose process had no other live process to kick the core
+    // never ended (every sleep under a waiting parent hung). Arm the wake for
+    // whichever of the sleep's end or the hold time is first. Cost: two
+    // local-APIC deadline writes per park, on the parking core only, and
+    // no core 0 work; a parked core wakes once at the deadline instead of
+    // never.
+    #[cfg(target_arch = "x86_64")]
+    timer::arm_deadline(until.min(hold));
+    #[cfg(not(target_arch = "x86_64"))]
     timer::disarm();
     slot.resting.store(true, Ordering::Release);
     timer::event_stream(true);
@@ -587,7 +707,7 @@ fn park(slot: &Slot, task: &mut Task, fast: &Fast, (kind, mut seen): (u32, u64),
         let now = timer::now();
         if now >= until {
             if kind == PARK_FUTEX && !futex::finish(sleeper) {
-                task.regs().x[0] = syscall::ETIMEDOUT as u64;
+                fast::put_result(task, syscall::ETIMEDOUT as u64);
             }
             if kind == PARK_POLL {
                 if !fast::expire(task) {
@@ -596,7 +716,7 @@ fn park(slot: &Slot, task: &mut Task, fast: &Fast, (kind, mut seen): (u32, u64),
                     HANDED.fetch_add(1, Ordering::Relaxed);
                     break kind;
                 }
-                task.regs().x[0] = 0;
+                fast::put_result(task, 0);
             }
             break NO_PARK;
         }
@@ -639,7 +759,7 @@ fn clock_here(task: &mut Task) -> bool {
     if !crate::exception::store_user(tp, word(secs)) || !crate::exception::store_user(tp + 8, word(nanos)) {
         return false;
     }
-    regs.x[0] = 0;
+    fast::put_result(task, 0);
     true
 }
 
@@ -667,7 +787,7 @@ extern "C" fn secondary_main(core: u64) -> ! {
         }
         let gone = slot.release.swap(0, Ordering::AcqRel);
         if gone != 0 {
-            crate::task::release_window(gone);
+            answer_release(core, gone);
         }
         if slot.state.load(Ordering::Acquire) == POSTED {
             run(slot);

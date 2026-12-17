@@ -160,7 +160,11 @@ fn escape(ctx: &mut Ctx) -> Wait {
 }
 
 fn names() -> Vec<(u32, &'static str)> {
-    accounts::list().iter().map(|a| (a.uid, a.name)).collect()
+    let mut v: Vec<(u32, &'static str)> = accounts::list().iter().map(|a| (a.uid, a.name)).collect();
+    if !v.iter().any(|(u, _)| *u == accounts::NOBODY_UID) {
+        v.push((accounts::NOBODY_UID, "nobody"));
+    }
+    v
 }
 
 fn user_of(uid: u32, names: &[(u32, &'static str)]) -> String {

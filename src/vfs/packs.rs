@@ -19,7 +19,12 @@ static OPENED: SpinLock<Option<(Cpio, Option<Span>)>> = SpinLock::new(None);
 pub(super) fn open(fat: &mut dyn FileSystem, root: Ino, dev: &block::Handle, device: &str) {
     *OPENED.lock() = None;
     let Ok(ino) = fat.lookup(root, PACKS) else {
-        println!("mount: {device}: no {PACKS} on the card, so it brings no packages to install");
+        // A whole sentence per board: the Pi prints the line it always has.
+        if cfg!(feature = "wyse") {
+            println!("mount: {device}: no {PACKS} on the disk, so it brings no packages to install");
+        } else {
+            println!("mount: {device}: no {PACKS} on the card, so it brings no packages to install");
+        }
         return;
     };
     let size = fat.meta(ino).map(|m| m.size).unwrap_or(0);
@@ -29,7 +34,11 @@ pub(super) fn open(fat: &mut dyn FileSystem, root: Ino, dev: &block::Handle, dev
     let mut packs = match opened {
         Ok(p) => p,
         Err(e) => {
-            println!("mount: {device}: {PACKS} could not be read ({}), so the card brings no packages to install", e.text());
+            if cfg!(feature = "wyse") {
+                println!("mount: {device}: {PACKS} could not be read ({}), so the disk brings no packages to install", e.text());
+            } else {
+                println!("mount: {device}: {PACKS} could not be read ({}), so the card brings no packages to install", e.text());
+            }
             return;
         }
     };

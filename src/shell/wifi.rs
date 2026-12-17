@@ -30,7 +30,7 @@ pub fn wifi(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> 
             Err(e) => Err(e),
         }),
         _ => {
-            usage_error("wifi", "expected status, scan, connect SSID [PASSWORD], disconnect, known, forget SSID, or tune [dma on|off | guess on|off | reset]");
+            usage_error("wifi", "expected status, scan, connect SSID [PASSWORD], disconnect, known, forget SSID, or tune [dma on|off | guess on|off | reset | log]");
             return 2;
         }
     };

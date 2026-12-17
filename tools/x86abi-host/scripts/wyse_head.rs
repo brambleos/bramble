@@ -111,13 +111,25 @@ pub enum Special {
     Time(u64),
     /// alarm(seconds): no arm64 alarm call; the helper uses setitimer.
     Alarm(u64),
-    /// utime(path, utimbuf): 2 x 8-byte seconds, 16 bytes total.
+    /// utime(path, utimbuf): the 16-byte {tv_sec i64, tv_usec i32} with
+    /// the old -1 sentinels; becomes the kernel's utimensat pair.
     Utime(u64, u64),
-    /// utimes(path, 2 x 16-byte timevals, i64 sec / i64 usec).
+    /// utimes(path, 2 x 16-byte timevals {sec i64, usec i32}): per-field
+    /// sec == -1 means now, usec == -1 means zero subseconds.
     Utimes(u64, u64),
     /// futimesat(dfd, path, 2 x 16-byte timevals): the arm64 utimensat
     /// wants timespecs with tv_nsec = usec * 1000; a NULL stays NULL.
     Futimesat(u64, u64, u64),
+    /// gettimeofday(tv, tz): the x86_64 answer is a 12-byte struct timeval
+    /// ({time_t sec, suseconds_t usec} + 4 pad) while the arm64
+    /// clock_gettime(CLOCK_REALTIME) writes a 16-byte timespec
+    /// ({time_t sec, long nsec}). The pre-rewrite runs the clock_gettime
+    /// (arm 113) directly into the user buffer with the tz argument
+    /// dropped (both kernels ignore it); the post-fixup rewrites the
+    /// 8-byte nsec at tv+8 as the 32-bit usec (nsec / 1000) with a zeroed
+    /// pad, and zero-fills the 8-byte timezone (tz_minuteswest, tz_dstflag)
+    /// when tz is non-null.
+    Gettimeofday { ts: u64, tz: u64 },
 }
 
 /// Bramble's private system calls (window server, clipboard, desktop, decoder): same numbers on every arch.

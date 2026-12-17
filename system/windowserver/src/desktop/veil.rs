@@ -391,9 +391,92 @@ pub fn spans(s: &Surface) -> Vec<(i32, i32)> {
         .collect()
 }
 
+/// Where a pixel centre falls in the source, 16.16 fixed: the first of its two
+/// samples and the weight of the second, of 64. Held at the edges by leaning
+/// wholly on one sample, so the second is always inside (`n` is at least 2).
+#[inline(always)]
+fn tap(at: i64, n: i32) -> (u32, u32) {
+    let last = n as i64 - 1;
+    let i = at >> 16;
+    if i < 0 {
+        (0, 0)
+    } else if i >= last {
+        (last as u32 - 1, 64)
+    } else {
+        (i as u32, ((at >> 10) & 0x3F) as u32)
+    }
+}
+
+/// One row of [`zoom_into`]: each output pixel from two samples of each of two
+/// source rows. `down` is the weights of the rows times the opacity, 16384 in
+/// all at full strength. The reference for the vector row below.
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "sse4.1"), allow(dead_code))]
+pub fn zoom_row_plain(out: &mut [u32], cols: &[(u32, u32)], r0: &[u32], r1: &[u32], down: (u32, u32)) {
+    for (o, &(sx, wx)) in out.iter_mut().zip(cols) {
+        let sx = sx as usize;
+        let (a, b, c, d) = (r0[sx], r0[sx + 1], r1[sx], r1[sx + 1]);
+        if (a | b | c | d) >> 24 == 0 {
+            continue;
+        }
+        let mut p = 0u32;
+        for sh in [0, 8, 16, 24] {
+            let ch = |v: u32| (v >> sh) & 0xFF;
+            let up = ch(a) * (64 - wx) + ch(b) * wx;
+            let lo = ch(c) * (64 - wx) + ch(d) * wx;
+            p |= ((up * down.0 + lo * down.1) >> 20) << sh;
+        }
+        *o = blend(*o, p);
+    }
+}
+
+/// The same row, four channels at a time, bit for bit.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+pub fn zoom_row(out: &mut [u32], cols: &[(u32, u32)], r0: &[u32], r1: &[u32], down: (u32, u32)) {
+    use core::arch::x86_64::*;
+    let n = r0.len().min(r1.len());
+    // Safety: SSE4.1 is in the build target, and every load is of the two
+    // samples `sx` and `sx + 1`, checked against the shorter row.
+    unsafe {
+        let pairs = _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);
+        let down = _mm_set1_epi32((down.0 | down.1 << 16) as i32);
+        let alphas = _mm_set1_epi32(0xFF00_0000u32 as i32);
+        let (zero, full, half) = (_mm_setzero_si128(), _mm_set1_epi16(255), _mm_set1_epi16(128));
+        for (o, &(sx, wx)) in out.iter_mut().zip(cols) {
+            let sx = sx as usize;
+            assert!(sx + 1 < n);
+            let up = _mm_loadl_epi64(r0.as_ptr().add(sx).cast());
+            let lo = _mm_loadl_epi64(r1.as_ptr().add(sx).cast());
+            let four = _mm_unpacklo_epi64(up, lo);
+            if _mm_testz_si128(four, alphas) != 0 {
+                continue;
+            }
+            // Along the rows: upper row in the low half, lower row in the high.
+            let across = _mm_set1_epi16((64 - wx | wx << 8) as i16);
+            let rows = _mm_maddubs_epi16(_mm_shuffle_epi8(four, pairs), across);
+            // Between the rows, opacity included.
+            let sum = _mm_madd_epi16(_mm_unpacklo_epi16(rows, _mm_srli_si128::<8>(rows)), down);
+            let p = _mm_packs_epi32(_mm_srli_epi32::<20>(sum), zero);
+            // blend(): p + dst * (255 - alpha) / 255, with its rounding.
+            let keep = _mm_sub_epi16(full, _mm_shufflelo_epi16::<0xFF>(p));
+            let dst = _mm_unpacklo_epi8(_mm_cvtsi32_si128(*o as i32), zero);
+            let m = _mm_add_epi16(_mm_mullo_epi16(dst, keep), half);
+            let m = _mm_srli_epi16::<8>(_mm_add_epi16(m, _mm_srli_epi16::<8>(m)));
+            *o = _mm_cvtsi128_si32(_mm_packus_epi16(_mm_add_epi16(p, m), zero)) as u32;
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+pub use zoom_row_plain as zoom_row;
+
+/// `src` scaled into the rectangle, blended between its pixels. Nearest-pixel
+/// sampling made the Launchpad's icons and labels crawl a whole pixel at a
+/// time as they settled. Where nothing is drawn (most of the grid) the cost is
+/// one test per pixel; at scale 1 the weights are zero and the source comes
+/// out exact, so the last frame meets the still one.
 pub fn zoom_into(back: &mut Surface, src: &Surface, spans: &[(i32, i32)], (l, t, rr, b): (f32, f32, f32, f32), alpha: u32, clip: Rect) {
     let (w, h) = (rr - l, b - t);
-    if w < 1.0 || h < 1.0 || src.w <= 0 || src.h <= 0 || alpha == 0 {
+    if w < 1.0 || h < 1.0 || src.w < 2 || src.h < 2 || alpha == 0 {
         return;
     }
     let clip = clip.intersect(&back.bounds());
@@ -402,29 +485,37 @@ pub fn zoom_into(back: &mut Surface, src: &Surface, spans: &[(i32, i32)], (l, t,
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let kx = src.w as f32 / w;
-    let step = (kx * 65536.0) as i64;
-    let first = ((x0 as f32 + 0.5 - l) * kx * 65536.0) as i64;
-    let cols: Vec<usize> = (0..(x1 - x0) as i64).map(|i| ((first + i * step) >> 16).clamp(0, src.w as i64 - 1) as usize).collect();
-    let ky = src.h as f32 / h;
+    let one = 65536.0f64;
+    let kx = src.w as f64 / w as f64;
+    let step = (kx * one) as i64;
+    let first = (((x0 as f64 + 0.5 - l as f64) * kx - 0.5) * one) as i64;
+    let cols: Vec<(u32, u32)> = (0..(x1 - x0) as i64).map(|i| tap(first + i * step, src.w)).collect();
+    let ky = src.h as f64 / h as f64;
+    // Of 256, so that full strength leaves a pixel as it is.
     let a = alpha.min(255);
+    let a = a + (a >> 7);
+    let sw = src.w as usize;
     for y in y0..y1 {
-        let sy = (((y as f32 + 0.5 - t) * ky) as i32).clamp(0, src.h - 1);
-        let (s0, s1) = spans.get(sy as usize).copied().unwrap_or((0, src.w));
-        if s0 >= s1 {
-            continue;
-        }
-        let from = ((l + s0 as f32 / kx) as i32 - 1).clamp(x0, x1);
-        let to = ((l + s1 as f32 / kx) as i32 + 2).clamp(x0, x1);
-        let srow = &src.px[(sy * src.w) as usize..((sy + 1) * src.w) as usize];
+        let (sy, wy) = tap((((y as f64 + 0.5 - t as f64) * ky - 0.5) * one) as i64, src.h);
+        let sy = sy as usize;
+        let span = |r: usize| spans.get(r).copied().unwrap_or((0, src.w));
+        let (p, q) = (span(sy), span(sy + 1));
+        let (s0, s1) = match (p.0 < p.1, q.0 < q.1) {
+            (true, true) => (p.0.min(q.0), p.1.max(q.1)),
+            (true, false) => p,
+            (false, true) => q,
+            (false, false) => continue,
+        };
+        let from = ((l as f64 + s0 as f64 / kx) as i32 - 2).clamp(x0, x1);
+        let to = ((l as f64 + s1 as f64 / kx) as i32 + 3).clamp(x0, x1);
         let d = (y * back.w) as usize;
-        for x in from..to {
-            let p = srow[cols[(x - x0) as usize]];
-            if p >> 24 != 0 {
-                let o = &mut back.px[d + x as usize];
-                *o = blend(*o, if a == 255 { p } else { with_alpha(p, a) });
-            }
-        }
+        zoom_row(
+            &mut back.px[d + from as usize..d + to as usize],
+            &cols[(from - x0) as usize..(to - x0) as usize],
+            &src.px[sy * sw..(sy + 1) * sw],
+            &src.px[(sy + 1) * sw..(sy + 2) * sw],
+            ((64 - wy) * a, wy * a),
+        );
     }
 }
 

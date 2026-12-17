@@ -237,6 +237,24 @@ pub fn human(bytes: u64) -> String {
     if n == 0 { format!("{bytes} bytes") } else { format!("{v:.1} {}", UNITS[n]) }
 }
 
+/// A size of memory, in powers of two, written the way macOS writes it:
+/// whole GB above a gigabyte ("2 GB"), one decimal below ("79.8 MB").
+/// Disks and files use `human`, which counts in powers of ten.
+/// Integer arithmetic only: the kernel target has no float rounding.
+pub fn mem_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let (whole, part, bits) = if bytes < 1 << 20 { (bytes >> 10, bytes & 1023, 10) }
+        else if bytes < 1 << 30 { (bytes >> 20, bytes & ((1 << 20) - 1), 20) }
+        else { (bytes >> 30, bytes & ((1 << 30) - 1), 30) };
+    let unit = if bytes < 1 << 20 { "KB" } else if bytes < 1 << 30 { "MB" } else { "GB" };
+    let mut frac = (part * 10 + (1 << (bits - 1))) >> bits;
+    let mut whole = whole;
+    if frac == 10 { frac = 0; whole += 1; }
+    if frac == 0 { format!("{whole} {unit}") } else { format!("{whole}.{frac} {unit}") }
+}
+
 pub fn mac(m: [u8; 6]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
 }

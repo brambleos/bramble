@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use core::fmt;
@@ -8,6 +9,7 @@ use super::{
     BUSES, Bus, Controller, Data, Error, Host, MAX_DEVICES, NONE, PC_CONNECTION, PS_CONNECTION, PS_ENABLE, Poll, Setup,
     Speed, StorageEps,
 };
+use crate::sync::SpinLock;
 use crate::{block, dma, power, println, timer};
 
 pub const MAX_LUNS: usize = 8;
@@ -31,10 +33,19 @@ const IO_TIMEOUT_US: u64 = 10_000_000;
 const ROOT_CHECK_US: u64 = 1_000;
 const HUB_CHECK_US: u64 = 100_000;
 const INPUT_US: u64 = 4_000;
-const SETTLE_US: u64 = 200_000;
 const RETRY_US: u64 = 100_000;
 const RESET_PAUSE_US: u64 = 100_000;
 const MEDIA_POLL_US: u64 = 2_000_000;
+/// How long a medium that is IN waits before it is asked again. `MEDIA_POLL_US` is
+/// for the case that needs watching, a card that is not in yet; asking a device that
+/// already answered is what made an idle machine with a stick in its socket take a
+/// SCSI command, two transfer events and a core 0 wake every other second, forever -
+/// measured at 1.5 interrupts a second with nothing else happening, and it is a race
+/// window on the bus lock opened twice a second for nobody. A stick pulled is
+/// reported by its port at once, and a card swapped is reported by the next command
+/// as a unit attention, so this timer is a backstop for the case where neither
+/// happens, and a minute is enough for a backstop.
+const IN_PLACE_POLL_US: u64 = 60_000_000;
 const READY_WAIT_US: u64 = 10_000_000;
 const RETRY_WINDOW_US: u64 = 15_000_000;
 const RESTART_GAP_US: u64 = 30_000_000;
@@ -68,12 +79,12 @@ static GENERATION: AtomicU32 = AtomicU32::new(1);
 fn buffers() -> Option<(usize, usize)> {
     let mut bounce = BOUNCE_AT.load(Ordering::Relaxed);
     if bounce == 0 {
-        bounce = dma::alloc(BOUNCE, BOUNCE_ALIGN)?;
+        bounce = super::dma_buffer(BOUNCE, BOUNCE_ALIGN)?;
         BOUNCE_AT.store(bounce, Ordering::Relaxed);
     }
     let mut small = SMALL_AT.load(Ordering::Relaxed);
     if small == 0 {
-        small = dma::alloc(SMALL, SMALL)?;
+        small = super::dma_buffer(SMALL, SMALL)?;
         SMALL_AT.store(small, Ordering::Relaxed);
     }
     Some((bounce, small))
@@ -197,9 +208,17 @@ impl<H: Host> Bus<H> {
         let mut lun = [Lun::OFF; MAX_LUNS];
         for l in lun.iter_mut().take(luns) {
             l.state = State::Probe;
-            l.next = now + ticks(SETTLE_US);
+            // Ask the disk what it is now, rather than two hundred milliseconds
+            // from now. Nothing has been reset here - the device was enumerated a
+            // moment ago and its pipes were just opened - so there is nothing to
+            // settle, and on a board where this scan runs on the boot core the
+            // precaution costs the whole of itself in boot latency. A disk that is
+            // not ready answers with a fault, and `again` gives it the settle and
+            // the retries the protocol actually calls for.
+            l.next = now;
         }
         let chunk = if self.devices[index].info.speed == Speed::Full { SLOW_CHUNK } else { BOUNCE };
+        self.lane_open(index);
         self.devices[index].storage = Some(Storage {
             interface: eps.interface,
             pipe_in,
@@ -214,6 +233,12 @@ impl<H: Host> Bus<H> {
     }
 
     pub(super) fn poll_storage(&mut self, index: usize, now: u64) {
+        // A command in flight on the lane is proof the medium is there, and the
+        // probe and the presence test below are commands of their own: the
+        // transport takes one at a time, so they wait for the lane to go quiet.
+        if self.lane_busy(index) {
+            return;
+        }
         for lun in 0..MAX_LUNS as u8 {
             let Some(l) = self.lun(index, lun) else { return };
             if now < l.next {
@@ -341,7 +366,7 @@ impl<H: Host> Bus<H> {
             Err(Fault::Gone | Fault::Dead) => return,
             _ => {}
         }
-        let next = timer::now() + ticks(MEDIA_POLL_US);
+        let next = timer::now() + ticks(IN_PLACE_POLL_US);
         self.set(index, lun, |l| l.next = next);
     }
 
@@ -543,6 +568,9 @@ impl<H: Host> Bus<H> {
         timeout_us: u64,
     ) -> Result<(bool, usize), Fault> {
         let (_, small) = buffers().ok_or(Fault::Dead)?;
+        // One command at a time on the transport: whatever the lane has in
+        // flight finishes before this command's first byte goes out.
+        self.lane_settle(index);
         let used = self.devices[index].used;
         let Some(s) = self.devices[index].storage.as_mut().filter(|_| used) else { return Err(Fault::Gone) };
         s.tag = s.tag.wrapping_add(1);
@@ -680,7 +708,7 @@ impl<H: Host> Bus<H> {
         self.detach(index);
         if d.parent == NONE {
             self.root_pending |= 1 << d.port;
-            self.root_ready = now;
+            self.root_ready_at[d.port as usize] = now;
         } else if let Some(mut hub) = self.devices[d.parent as usize].hub {
             hub.pending |= 1 << d.port;
             hub.ready_at = now;
@@ -724,6 +752,366 @@ impl<H: Host> Bus<H> {
             timer::delay_us(timer::ticks_to_us(end - now).clamp(1, INPUT_US));
         }
     }
+}
+
+// ---- Asynchronous bulk-only transport: one lane per device --------------------
+//
+// The synchronous `bot` blocks its caller for the whole command; on the Wyse the
+// boot stick is a USB disk, so a swap write or a page-in on core 0 held the run
+// loop for the life of the transfer. A lane splits the same command into its three
+// bulk phases (command block out, data, status block in) and advances them from
+// `block::poll` as the host controller's completions land: core 0 pays for the
+// descriptors and the copy through the lane's buffer, never for the transfer.
+//
+// The rules that keep it correct:
+//   - One owner. The transport takes one command at a time, so a lane runs one
+//     job at a time, and everything else queues behind it. The lane owns the
+//     device's bulk pipes while a job runs.
+//   - Each job has its own command block, status block and tag. The tag is drawn
+//     from the device's counter, so it never repeats one the synchronous path used,
+//     and the status block is checked against this job's tag and no other.
+//   - A drain before anything synchronous. `bot` (every synchronous command, the
+//     probe and the medium test included) first runs the lane until it is idle.
+//   - The data goes through the lane's own buffer, never the synchronous one, so a
+//     second disk or a synchronous command cannot overwrite a transfer in flight.
+//     A write is copied in when its command starts and a read is copied out when
+//     its status block says it passed. Cost: one memory copy of at most 128 KiB per
+//     command on core 0 (about 10 to 20 microseconds), against a transfer of
+//     milliseconds that no longer holds the loop.
+//
+// Errors (a stall, a timeout, a failed status) run the same reset recovery the
+// synchronous path runs, which does wait, on core 0, for a device that has already
+// stopped answering. That is the error path only, bounded by the recovery's own
+// pauses, and it ends in a retry or a failed request.
+
+/// Requests a lane takes at once: room for the two write batches the swap layer can
+/// have out, and two page-in reads beside them.
+const LANE_DEPTH: usize = 4;
+const LANE_TRIES: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Command,
+    Data,
+    Status,
+}
+
+/// One command of the transport.
+struct Job {
+    req: u64,
+    lun: u8,
+    write: bool,
+    cdb: [u8; 16],
+    cdb_len: usize,
+    /// The caller's buffer for this piece, and its length.
+    at: usize,
+    bytes: usize,
+    /// This attempt's command block and tag; the status block is checked against it.
+    tag: u32,
+    phase: Phase,
+    deadline: u64,
+    got: usize,
+    tries: u8,
+}
+
+struct Lane {
+    bounce: usize,
+    small: usize,
+    running: Option<Job>,
+    queued: VecDeque<Job>,
+    /// Requests with pieces outstanding: pieces left and whether all passed.
+    left: BTreeMap<u64, (usize, bool)>,
+    /// Finished requests the block layer has not been told about yet.
+    done: alloc::vec::Vec<(u64, bool)>,
+}
+
+static LANES: SpinLock<BTreeMap<u64, Lane>> = SpinLock::new(BTreeMap::new());
+
+fn lane_key(bus: u8, index: usize) -> u64 {
+    (u64::from(bus) << 8) | index as u64
+}
+
+enum Step {
+    Pending,
+    Over(bool),
+}
+
+impl Lane {
+    fn idle(&self) -> bool {
+        self.running.is_none() && self.queued.is_empty()
+    }
+
+    fn piece_done(&mut self, req: u64, ok: bool) {
+        let Some(e) = self.left.get_mut(&req) else { return };
+        e.0 -= 1;
+        e.1 &= ok;
+        if e.0 == 0 {
+            let ok = e.1;
+            self.left.remove(&req);
+            self.done.push((req, ok));
+        }
+    }
+}
+
+impl<H: Host> Bus<H> {
+    /// Give the device a lane, once: its buffers come from the same DMA-safe
+    /// memory the synchronous path uses and are kept across a replug. Only the
+    /// Wyse has one: the Pi boards keep the synchronous path until the lane is
+    /// proven there.
+    fn lane_open(&mut self, index: usize) {
+        if !cfg!(feature = "wyse") {
+            return;
+        }
+        let key = lane_key(self.number, index);
+        if let Some(l) = LANES.lock().get_mut(&key) {
+            l.running = None;
+            l.queued.clear();
+            l.left.clear();
+            return;
+        }
+        let (Some(bounce), Some(small)) = (super::dma_buffer(BOUNCE, BOUNCE_ALIGN), super::dma_buffer(SMALL, SMALL)) else { return };
+        LANES.lock().insert(key, Lane { bounce, small, running: None, queued: VecDeque::new(), left: BTreeMap::new(), done: alloc::vec::Vec::new() });
+    }
+
+    fn lane_busy(&self, index: usize) -> bool {
+        LANES.lock().get(&lane_key(self.number, index)).is_some_and(|l| !l.idle())
+    }
+
+    /// Run the lane until it has nothing left, for a caller that is about to use
+    /// the transport itself. Each job carries its own deadline, so this ends.
+    fn lane_settle(&mut self, index: usize) {
+        while self.lane_busy(index) {
+            self.lane_pump(index);
+            power::watchdog_pet(crate::WATCHDOG_SECONDS);
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn lane_queue(&mut self, index: usize, lun: u8, req: u64, runs: &[(u64, u64, usize)], write: bool) -> bool {
+        let Some(s) = self.devices[index].storage.filter(|_| self.devices[index].used) else { return false };
+        let Some(l) = s.lun.get(lun as usize).filter(|l| l.state == State::Ready) else { return false };
+        let key = lane_key(self.number, index);
+        let size = l.block_size as usize;
+        let piece = (s.chunk / size).max(1) * size;
+        let mut jobs: alloc::vec::Vec<Job> = alloc::vec::Vec::new();
+        for &(lba, n, at) in runs {
+            let (mut lba, mut at, mut left) = (lba, at, n as usize * size);
+            while left > 0 {
+                let bytes = left.min(piece);
+                let (cdb, cdb_len) = rw_cdb(write, lba, (bytes / size) as u32);
+                jobs.push(Job { req, lun, write, cdb, cdb_len, at, bytes, tag: 0, phase: Phase::Command, deadline: 0, got: 0, tries: 0 });
+                lba += (bytes / size) as u64;
+                at += bytes;
+                left -= bytes;
+            }
+        }
+        if jobs.is_empty() {
+            return false;
+        }
+        {
+            let mut lanes = LANES.lock();
+            let Some(lane) = lanes.get_mut(&key) else { return false };
+            if lane.left.len() >= LANE_DEPTH {
+                return false;
+            }
+            lane.left.insert(req, (jobs.len(), true));
+            if write {
+                lane.queued.extend(jobs);
+            } else {
+                // A read is something a thread is waiting for; a write is housekeeping.
+                // It goes ahead of the writes still queued (not the one running). It can
+                // never be a read of a page whose write is queued: that page is still in
+                // memory, and is read from there.
+                for j in jobs.into_iter().rev() {
+                    lane.queued.push_front(j);
+                }
+            }
+        }
+        self.lane_pump(index);
+        true
+    }
+
+    /// Advance the lane: finish the running job if its phase is over, start the
+    /// next. Never waits for the device; a phase that has not completed returns.
+    pub(super) fn lane_pump(&mut self, index: usize) {
+        let key = lane_key(self.number, index);
+        loop {
+            let running = LANES.lock().get_mut(&key).and_then(|l| l.running.take());
+            let Some(mut job) = running else {
+                let next = LANES.lock().get_mut(&key).and_then(|l| l.queued.pop_front());
+                let Some(mut job) = next else { return };
+                if self.lane_start(index, &mut job) {
+                    if let Some(l) = LANES.lock().get_mut(&key) {
+                        l.running = Some(job);
+                    }
+                    return;
+                }
+                if let Some(l) = LANES.lock().get_mut(&key) {
+                    l.piece_done(job.req, false);
+                }
+                continue;
+            };
+            match self.lane_step(index, &mut job) {
+                Step::Pending => {
+                    if let Some(l) = LANES.lock().get_mut(&key) {
+                        l.running = Some(job);
+                    }
+                    return;
+                }
+                Step::Over(ok) => {
+                    if ok && !job.write {
+                        let bounce = LANES.lock().get(&key).map_or(0, |l| l.bounce);
+                        if bounce != 0 {
+                            let out = unsafe { core::slice::from_raw_parts_mut(job.at as *mut u8, job.bytes) };
+                            dma::copy_out(bounce, out);
+                        }
+                    }
+                    if let Some(l) = LANES.lock().get_mut(&key) {
+                        l.piece_done(job.req, ok);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The command block goes out. A write's data is copied into the lane's
+    /// buffer here, once per attempt.
+    fn lane_start(&mut self, index: usize, job: &mut Job) -> bool {
+        let used = self.devices[index].used;
+        let Some(s) = self.devices[index].storage.as_mut().filter(|_| used) else { return false };
+        s.tag = s.tag.wrapping_add(1);
+        job.tag = s.tag;
+        let s = *s;
+        let Some((bounce, small)) = LANES.lock().get(&lane_key(self.number, index)).map(|l| (l.bounce, l.small)) else { return false };
+        if job.write {
+            let data = unsafe { core::slice::from_raw_parts(job.at as *const u8, job.bytes) };
+            dma::copy_in(bounce, data);
+        }
+        let mut cbw = [0u8; CBW_LEN];
+        cbw[..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
+        cbw[4..8].copy_from_slice(&job.tag.to_le_bytes());
+        cbw[8..12].copy_from_slice(&(job.bytes as u32).to_le_bytes());
+        cbw[12] = if job.write { 0 } else { 0x80 };
+        cbw[13] = job.lun;
+        cbw[14] = job.cdb_len as u8;
+        cbw[15..15 + job.cdb_len].copy_from_slice(&job.cdb[..job.cdb_len]);
+        dma::copy_in(small, &cbw);
+        job.phase = Phase::Command;
+        job.got = 0;
+        job.deadline = timer::now() + ticks(CBW_TIMEOUT_US);
+        self.host.bulk_start(s.pipe_out, small, CBW_LEN).is_ok()
+    }
+
+    fn lane_step(&mut self, index: usize, job: &mut Job) -> Step {
+        let used = self.devices[index].used;
+        let Some(s) = self.devices[index].storage.filter(|_| used) else { return Step::Over(false) };
+        let key = lane_key(self.number, index);
+        let Some((bounce, small)) = LANES.lock().get(&key).map(|l| (l.bounce, l.small)) else { return Step::Over(false) };
+        let pipe = match job.phase {
+            Phase::Command => s.pipe_out,
+            Phase::Data if job.write => s.pipe_out,
+            Phase::Data | Phase::Status => s.pipe_in,
+        };
+        let polled = self.host.bulk_poll(pipe);
+        let fault = match polled {
+            Poll::Pending if timer::now() < job.deadline => return Step::Pending,
+            Poll::Pending => {
+                self.host.bulk_cancel(pipe);
+                true
+            }
+            Poll::Failed(Error::Gone) => return Step::Over(false),
+            Poll::Failed(Error::Stall) if job.phase == Phase::Data => {
+                // The device ended the data phase early: clear the halt and read
+                // the status block, which says what happened.
+                let ep = if job.write { s.ep_out } else { s.ep_in };
+                if !self.clear_halt(index, pipe, ep) {
+                    return self.lane_recover(index, job);
+                }
+                job.phase = Phase::Status;
+                return self.lane_next(index, job, s, bounce, small);
+            }
+            Poll::Failed(_) => true,
+            Poll::Data(n) => {
+                match job.phase {
+                    Phase::Command if n != CBW_LEN => true,
+                    Phase::Status if n != CSW_LEN => true,
+                    Phase::Command => {
+                        job.phase = if job.bytes > 0 { Phase::Data } else { Phase::Status };
+                        return self.lane_next(index, job, s, bounce, small);
+                    }
+                    Phase::Data => {
+                        job.got = n;
+                        job.phase = Phase::Status;
+                        return self.lane_next(index, job, s, bounce, small);
+                    }
+                    Phase::Status => return self.lane_verify(index, job, small),
+                }
+            }
+        };
+        if fault { self.lane_recover(index, job) } else { Step::Pending }
+    }
+
+    /// Start the transfer for the phase the job has just moved into.
+    fn lane_next(&mut self, index: usize, job: &mut Job, s: Storage, bounce: usize, small: usize) -> Step {
+        let (pipe, at, len, us) = match job.phase {
+            Phase::Command => (s.pipe_out, small, CBW_LEN, CBW_TIMEOUT_US),
+            Phase::Data => (if job.write { s.pipe_out } else { s.pipe_in }, bounce, job.bytes, IO_TIMEOUT_US),
+            Phase::Status => (s.pipe_in, small + CSW_AT, CSW_LEN, IO_TIMEOUT_US),
+        };
+        job.deadline = timer::now() + ticks(us);
+        if self.host.bulk_start(pipe, at, len).is_ok() { Step::Pending } else { self.lane_recover(index, job) }
+    }
+
+    fn lane_verify(&mut self, index: usize, job: &mut Job, small: usize) -> Step {
+        let mut csw = [0u8; CSW_LEN];
+        dma::copy_out(small + CSW_AT, &mut csw);
+        let signature = u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]);
+        let tag = u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]);
+        let residue = u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]) as usize;
+        if signature != CSW_SIGNATURE || tag != job.tag || csw[12] > 1 {
+            return self.lane_recover(index, job);
+        }
+        if job.write {
+            job.got = job.bytes.saturating_sub(residue);
+        }
+        if csw[12] == 0 && job.got == job.bytes {
+            return Step::Over(true);
+        }
+        // A failed status, or fewer bytes than asked for: try the command again,
+        // as the synchronous path does for a unit attention, a few times.
+        self.lane_again(index, job)
+    }
+
+    fn lane_again(&mut self, index: usize, job: &mut Job) -> Step {
+        job.tries += 1;
+        if job.tries >= LANE_TRIES {
+            let name = self.disk_name(index, job.lun);
+            println!("{name}: asynchronous {} failed", if job.write { "write" } else { "read" });
+            return Step::Over(false);
+        }
+        if self.lane_start(index, job) { Step::Pending } else { Step::Over(false) }
+    }
+
+    /// A transport fault: reset recovery, then the command again if the device
+    /// came back, a failed request if it did not.
+    fn lane_recover(&mut self, index: usize, job: &mut Job) -> Step {
+        match self.reset_recovery(index) {
+            Fault::Reset => self.lane_again(index, job),
+            _ => Step::Over(false),
+        }
+    }
+}
+
+/// The device went away: fail everything its lane holds, so no request waits for
+/// a completion that cannot come.
+fn lane_fail(key: u64) {
+    let mut lanes = LANES.lock();
+    let Some(l) = lanes.get_mut(&key) else { return };
+    l.running = None;
+    l.queued.clear();
+    let reqs: alloc::vec::Vec<u64> = l.left.keys().copied().collect();
+    l.left.clear();
+    l.done.extend(reqs.into_iter().map(|r| (r, false)));
 }
 
 fn rw_cdb(write: bool, lba: u64, n: u32) -> ([u8; 16], usize) {
@@ -774,6 +1162,10 @@ impl Disk {
         Ok(())
     }
 
+    fn key(&self) -> u64 {
+        lane_key(self.bus, self.index as usize)
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Bus<Controller>, usize, u8) -> Result<R, block::Error>) -> Result<R, block::Error> {
         let mut buses = BUSES.take().ok_or(block::Error::Busy)?;
         let bus = buses.get_mut(self.bus as usize).and_then(Option::as_mut).ok_or(block::Error::Gone)?;
@@ -816,5 +1208,39 @@ impl block::Device for Disk {
             return Ok(());
         }
         self.with(|bus, index, lun| bus.disk_flush(index, lun))
+    }
+
+    fn queues(&self) -> bool {
+        LANES.lock().contains_key(&self.key())
+    }
+
+    fn room(&self) -> usize {
+        LANES.lock().get(&self.key()).map_or(0, |l| LANE_DEPTH.saturating_sub(l.left.len()))
+    }
+
+    fn depth(&self) -> usize {
+        LANE_DEPTH
+    }
+
+    fn queue(&mut self, req: u64, runs: &[(u64, u64, usize)], write: bool) -> bool {
+        if self.read_only && write {
+            return false;
+        }
+        self.with(|bus, index, lun| Ok(bus.lane_queue(index, lun, req, runs, write))).unwrap_or(false)
+    }
+
+    fn progress(&mut self, done: &mut dyn FnMut(u64, bool)) {
+        let key = self.key();
+        match self.with(|bus, index, _| {
+            bus.lane_pump(index);
+            Ok(())
+        }) {
+            Err(block::Error::Gone) => lane_fail(key),
+            _ => {}
+        }
+        let finished: alloc::vec::Vec<(u64, bool)> = LANES.lock().get_mut(&key).map(|l| core::mem::take(&mut l.done)).unwrap_or_default();
+        for (req, ok) in finished {
+            done(req, ok);
+        }
     }
 }

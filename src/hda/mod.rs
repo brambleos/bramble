@@ -42,6 +42,14 @@ pub mod irq;
 pub mod regs;
 pub mod reset;
 pub mod stream;
+/// The output stream the mixer feeds, on the machine with an HD Audio
+/// controller. Nothing else on the bus or in the tree knows it exists.
+#[cfg(all(target_os = "none", feature = "wyse"))]
+pub mod out;
+#[cfg(target_os = "none")]
+pub mod pci;
+#[cfg(target_os = "none")]
+pub mod kern;
 
 /// Memory-mapped access to the controller register block (PCI BAR0).
 ///
@@ -83,7 +91,18 @@ pub trait Dma {
     fn read32(&mut self, virt: usize, off: usize) -> u32;
 }
 
-/// Number of verbs a power-up sequence may need; generous for any realistic
-/// path (spec 7.3.3 controls). Kept small and fixed so the core never needs
-/// a heap.
-pub const MAX_POWER_VERBS: usize = 24;
+/// Number of verbs the codec enumeration log holds: enough for the whole walk
+/// of a codec filling the node space - the function group and root queries, two
+/// or three parameters per widget, and the responses a long connection list
+/// needs - with room to spare, so the enumeration of any codec the spec allows
+/// is replayable from the journal and the driver can say which node it stopped
+/// at when a codec does fail. Sized against the host test that walks a full
+/// desktop codec (`walk_survives_a_full_desktop_codec`).
+pub const VERB_JOURNAL: usize = 256;
+
+/// Number of verbs a power-up sequence may need: the function group, every
+/// widget of a chain `MAX_CHAIN` deep, the converter's format and binding, an
+/// amplifier word for each end of the chain, one connection choice, the pin
+/// control, EAPD, the unsolicited-response arm and its tag. Generous for any
+/// legal path and small enough that the core never needs a heap for one.
+pub const MAX_POWER_VERBS: usize = 40;

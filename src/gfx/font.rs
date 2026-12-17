@@ -1,3 +1,4 @@
+#[allow(unused_imports)] // re-exports the bramble_draw font API for `gfx::font::*` consumers
 pub use bramble_draw::font::*;
 
 static UI_REGULAR: &[u8] = include_bytes!("../../assets/fonts/ui-regular.ttf");

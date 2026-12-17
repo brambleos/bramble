@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{DIRTY, PAGE, PENDING_MOST, SWAPPED, frame_of, free_frame, page_bytes, raw_frame};
+use super::{DIRTY, PAGE, PENDING_MOST, SWAPPED, frame_of, free_frame, live_page, raw_frame};
 use crate::sync::{SpinGuard, SpinLock};
 
 const QUICK_MOST: usize = 64 << 10;
@@ -80,7 +80,8 @@ impl Pages {
             let at = offset + done as u64;
             let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
             let k = (PAGE as usize - off).min(n - done);
-            if !copy(&page_bytes(frame_of(st.slots[i]))[off..off + k]) {
+            let p = live_page(frame_of(st.slots[i]))?;
+            if !copy(&p[off..off + k]) {
                 return None;
             }
             done += k;
@@ -152,7 +153,7 @@ impl Pages {
                 return Err(8);
             };
             if offset > j * PAGE || end < (j + 1) * PAGE {
-                page_bytes(f).fill(0);
+                super::page_bytes(f).fill(0);
             }
             st.slots[j as usize] = f;
             made[count] = (j as usize, f);
@@ -170,14 +171,22 @@ impl Pages {
         if tail {
             let at = st.size / PAGE * PAGE;
             let to = offset.min(at + PAGE);
-            page_bytes(frame_of(st.slots[(at / PAGE) as usize]))[(st.size - at) as usize..(to - at) as usize].fill(0);
+            let tail_off = (st.size - at) as usize;
+            let tail_to = (to - at) as usize;
+            match live_page(frame_of(st.slots[(at / PAGE) as usize])) {
+                Some(p) => p[tail_off..tail_to].fill(0),
+                None => return Err(8),
+            }
         }
         for j in first..=last {
             let s = &mut st.slots[j as usize];
             *s |= DIRTY;
             let at = j * PAGE;
             let (from, to) = (at.max(offset), (at + PAGE).min(end));
-            page_bytes(frame_of(*s))[(from - at) as usize..(to - at) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+            match live_page(frame_of(*s)) {
+                Some(p) => p[(from - at) as usize..(to - at) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]),
+                None => return Err(8),
+            }
         }
         st.pending += newly;
         st.stamp += 1;

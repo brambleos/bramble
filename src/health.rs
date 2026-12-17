@@ -63,7 +63,11 @@ pub fn start() {
         if let Some(ma) = current.filter(|&ma| ma < 5000) {
             text += &format!(" The power supply offers only {ma} mA; a Raspberry Pi 5 needs 5 A.");
         }
-        text += " Details are in boot.log on the SD card.";
+        if cfg!(feature = "wyse") {
+            text += " Details are in boot.log on the disk.";
+        } else {
+            text += " Details are in boot.log on the SD card.";
+        }
         println!("power: the last session ended unexpectedly");
         *NOTICE.lock() = Some((String::from("Unexpected restart"), text));
     }
@@ -103,6 +107,7 @@ pub fn poll(now: u64) {
         NEXT_CHECK.store(now + timer::us_to_ticks(CHECK_EVERY_US), Ordering::Relaxed);
         check_supply();
     }
+    #[cfg(not(feature = "wyse"))]
     crate::update::poll(now);
     let due = SOON.load(Ordering::Relaxed) || now >= NEXT_LOG.load(Ordering::Relaxed);
     if due && STARTED.load(Ordering::Relaxed) {
@@ -121,11 +126,18 @@ fn supply_flags() -> Option<u32> {
     crate::mailbox::throttled()
 }
 
-#[cfg(not(any(feature = "virt", feature = "pi5")))]
+#[cfg(not(any(feature = "virt", feature = "pi5", feature = "wyse")))]
 fn supply_flags() -> Option<u32> {
     let (bits, temp) = crate::mailbox::throttled_and_temperature();
     TEMP.store(temp.unwrap_or(0), Ordering::Relaxed);
     bits
+}
+
+#[cfg(feature = "wyse")]
+fn supply_flags() -> Option<u32> {
+    // No firmware mailbox on this machine, so no throttle or temperature
+    // reading; health polls without it.
+    None
 }
 
 #[cfg(not(feature = "virt"))]

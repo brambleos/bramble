@@ -34,7 +34,7 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use super::{apic, cpu, cr, gdt, memmap, msr, paging, smpboot};
+use super::{apic, cpu, cr, gdt, idt, memmap, msr, paging, smpboot};
 
 /// Kernel cores: the 5070 has four, and the shared smp.rs agrees.
 pub const MAX_CORES: usize = 4;
@@ -44,6 +44,7 @@ const STACK_STRIDE: u64 = 0x1_1000;
 
 unsafe extern "C" {
     static __core_stacks: u8;
+    static __entry_stacks: u8;
     static __ist_area: u8;
     static __core0_guard: u8;
     static __core0_main_guard: u8;
@@ -92,6 +93,7 @@ static ARRIVED: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 /// 0 not yet started, 1 started (whatever came up).
 static DONE: AtomicUsize = AtomicUsize::new(0);
+static STRAGGLERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Highest 4 KiB page of conventional memory in [0x1000, 0x9F000); pure,
 /// host-tested in tools/x86paging-host.
@@ -116,10 +118,35 @@ pub fn set_targets(ids: &[u32]) {
     N_TARGETS.store(n, Ordering::Release);
 }
 
+/// The entry stack: what a trap or SYSCALL from ring 3 switches to, and
+/// what the TSS carries in rsp0 for the same purpose. It cannot be the
+/// core's running kernel stack: a ring-3 entry happens with the
+/// scheduler parked on that stack above the point that entered user
+/// mode, and pushing the entry frame at the stack top would overwrite
+/// exactly those frames. 8 KiB per core, guard page below, in `.stacks`.
+pub fn entry_stack_top(core: usize) -> u64 {
+    core::ptr::addr_of!(__entry_stacks) as u64 + core as u64 * ENTRY_STRIDE + ENTRY_STRIDE
+}
+
+/// The guard page below entry stack `core`.
+fn entry_stack_guard(core: usize) -> u64 {
+    core::ptr::addr_of!(__entry_stacks) as u64 + core as u64 * ENTRY_STRIDE
+}
+
+/// One entry stack slot: a 4 KiB guard page and 8 KiB of stack. It must
+/// be a whole number of pages: KernelMap.holes unmaps every page a guard
+/// range touches, so a guard that does not start on a page boundary takes
+/// out the first page of the stack above it (the old 0x2100 stride left
+/// cores 1..3 with a stack whose live page was unmapped, and the first
+/// SYSCALL on core 1 double-faulted as "stack overflow on core 1").
+/// Must match `4 * 0x3000` in link-wyse.ld.
+const ENTRY_STRIDE: u64 = 0x3000;
+const _: () = assert!(ENTRY_STRIDE.is_multiple_of(GUARD) && ENTRY_STRIDE > GUARD);
+
 /// The stack top of kernel core `core` (1..MAX_CORES): `.stacks` packs
 /// guard + 64 KiB per secondary in claim order.
 pub fn stack_top(core: usize) -> u64 {
-    unsafe { core::ptr::addr_of!(__core_stacks) as u64 + (core as u64 - 1) * STACK_STRIDE + STACK_STRIDE }
+    core::ptr::addr_of!(__core_stacks) as u64 + (core as u64 - 1) * STACK_STRIDE + STACK_STRIDE
 }
 
 /// The guard page below kernel core `core`'s stack: unmapped in the kernel
@@ -128,41 +155,40 @@ pub fn stack_top(core: usize) -> u64 {
 /// alignment the trap code identifies it by.
 pub fn stack_guard(core: usize) -> u64 {
     match core {
-        0 => unsafe { core::ptr::addr_of!(__core0_main_guard) as u64 },
-        1.. => unsafe { core::ptr::addr_of!(__core_stacks) as u64 + (core as u64 - 1) * STACK_STRIDE },
+        0 => core::ptr::addr_of!(__core0_main_guard) as u64,
+        1.. => core::ptr::addr_of!(__core_stacks) as u64 + (core as u64 - 1) * STACK_STRIDE,
     }
 }
 
 /// Top of IST stack `slot` (0 = DF, 1 = NMI, 2 = MC) of core `core`.
 pub fn ist_top(core: usize, slot: usize) -> u64 {
-    unsafe {
-        core::ptr::addr_of!(__ist_area) as u64
-            + ((core - 1) * 3 + slot) as u64 * STACK_STRIDE
-            + STACK_STRIDE
-    }
+    core::ptr::addr_of!(__ist_area) as u64
+        + ((core - 1) * 3 + slot) as u64 * STACK_STRIDE
+        + STACK_STRIDE
 }
 
 /// Every guard page the `.stacks` region holds, as (start, end) ranges:
 /// the four core stacks, the emergency stack, and all fifteen IST stacks.
 /// Entry hands these to KernelMap.holes; the linker script owns the order.
-pub fn guard_holes() -> [(u64, u64); 17] {
-    unsafe {
-        let g = |s: *const u8| s as u64;
-        let mut out = [(0u64, 0u64); 17];
-        out[0] = (g(&raw const __core0_main_guard), g(&raw const __core0_main_guard) + GUARD);
-        out[1] = (g(&raw const __core0_guard), g(&raw const __core0_guard) + GUARD);
-        out[2] = (g(&raw const __ist2_core0_guard), g(&raw const __ist2_core0_guard) + GUARD);
-        out[3] = (g(&raw const __ist3_core0_guard), g(&raw const __ist3_core0_guard) + GUARD);
-        for core in 1..MAX_CORES {
-            out[4 + core - 1] = (stack_guard(core), stack_guard(core) + GUARD);
-        }
-        out[7] = (g(&raw const __emergency_guard), g(&raw const __emergency_guard) + GUARD);
-        let ist = g(&raw const __ist_area);
-        for i in 0..9 {
-            out[8 + i] = (ist + i as u64 * STACK_STRIDE, ist + i as u64 * STACK_STRIDE + GUARD);
-        }
-        out
+pub fn guard_holes() -> [(u64, u64); 21] {
+    let g = |s: *const u8| s as u64;
+    let mut out = [(0u64, 0u64); 21];
+    out[0] = (g(&raw const __core0_main_guard), g(&raw const __core0_main_guard) + GUARD);
+    out[1] = (g(&raw const __core0_guard), g(&raw const __core0_guard) + GUARD);
+    out[2] = (g(&raw const __ist2_core0_guard), g(&raw const __ist2_core0_guard) + GUARD);
+    out[3] = (g(&raw const __ist3_core0_guard), g(&raw const __ist3_core0_guard) + GUARD);
+    for core in 1..MAX_CORES {
+        out[4 + core - 1] = (stack_guard(core), stack_guard(core) + GUARD);
     }
+    out[7] = (g(&raw const __emergency_guard), g(&raw const __emergency_guard) + GUARD);
+    let ist = g(&raw const __ist_area);
+    for i in 0..9 {
+        out[8 + i] = (ist + i as u64 * STACK_STRIDE, ist + i as u64 * STACK_STRIDE + GUARD);
+    }
+    for i in 0..4 {
+        out[17 + i] = (entry_stack_guard(i), entry_stack_guard(i) + GUARD);
+    }
+    out
 }
 
 const GUARD: u64 = 0x1000;
@@ -173,7 +199,7 @@ const GUARD: u64 = 0x1000;
 /// Core 0 only, after its GDT is loaded (the segment reload zeroes the GS
 /// bases this then sets).
 pub unsafe fn init_boot_core() {
-    unsafe { init_core(0, core::ptr::addr_of!(__stack_top) as u64) };
+    unsafe { init_core(0, entry_stack_top(0)) };
 }
 
 /// GS bases on this core's [`gdt::PerCore`], and IA32_TSC_AUX = `core` so
@@ -187,8 +213,14 @@ pub unsafe fn init_core(core: usize, stack_top: u64) {
         (*area).self_ptr = area as u64;
         (*area).core = core as u64;
         (*area).stack_top = stack_top;
+        // The IST stub's GS compare finds this address without GS (idt.rs).
+        // Written before the GS bases so no IST vector can arrive with the
+        // table not yet holding this core's entry.
+        idt::X86_PERCORE_BASES[core].store(area as u64, Ordering::Relaxed);
+        // The IST stub's base table is as wide as the core count.
+        const _IST_TABLE: () = assert!(idt::X86_PERCORE_BASES.len() == MAX_CORES);
         gdt::set_kernel_gs(area as u64);
-        if cpu::cpuid(0x8000_0001, 0).3 & (1 << 27) != 0 {
+        if cpu::cpuid(0x8000_0001, 0).3 & (1 << 27) != 0 || cpu::has_rdpid() {
             msr::wrmsr(msr::IA32_TSC_AUX, core as u64);
         }
     }
@@ -199,31 +231,71 @@ pub unsafe fn init_core(core: usize, stack_top: u64) {
 /// image is identity-mapped, so a static's address is its physical address.
 #[repr(C, align(4096))]
 struct Frame([u64; 512]);
-static mut FRAMES: [Frame; 2] = [const { Frame([0; 512]) }; 2];
+const FRAME_COUNT: usize = 2;
+static mut FRAMES: [Frame; FRAME_COUNT] = [const { Frame([0; 512]) }; FRAME_COUNT];
+/// One bit per static table, set while it is part of the walk. A bit and not the
+/// counter this used to be: a table that came back was thrown away, so the third
+/// split of a boot had no table left and `protect` failed with nothing to say.
+/// Two is enough because `protect` never has two splits live at once, and a
+/// table stays in the tree only while the split it made does.
 static FRAMES_USED: AtomicUsize = AtomicUsize::new(0);
 
 struct Pool;
 
 impl paging::Backend for Pool {
     fn take(&mut self) -> Option<u64> {
-        let i = FRAMES_USED.fetch_add(1, Ordering::Relaxed);
-        if i >= 2 {
-            return None;
+        for i in 0..FRAME_COUNT {
+            let bit = 1usize << i;
+            // A set bit we did not set is somebody else's table; the OR leaves it
+            // set, so this neither claims it nor clears it.
+            if FRAMES_USED.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+                continue;
+            }
+            return Some(unsafe { core::ptr::addr_of!(FRAMES[i]) } as u64);
         }
-        Some(unsafe { core::ptr::addr_of!(FRAMES[i]) } as u64)
+        None
     }
-    fn give(&mut self, _frame: u64) {}
+    fn give(&mut self, _frame: u64) {
+        // Frames are never recycled. The mapper calls `give` for any table it
+        // decides has emptied, and it cannot know that this pool's frames are
+        // statics that a split in the kernel's own root still links: clearing the
+        // bit let the next `take` hand back a live table, `protect` zeroed it, and
+        // the 2 MiB region holding BOOT_SLAB - the kernel root's own page - went
+        // not-present in every table that cloned it. That is the 12-second triple
+        // fault of 14 Dec, seen as `#PF IP=Task::resume CR2=entry::BOOT_SLAB+0x7f8`.
+        // Two splits are never live at once (see `FRAME_COUNT`), so the pool does
+        // not need the frames back; a `protect` that really does need a third gets
+        // `NoFrames` and says so.
+    }
     fn page(&self, frame: u64) -> *mut u64 {
         frame as *mut u64
     }
 }
 
 /// Change the rights of the trampoline page in the kernel map on this core.
+///
+/// The root is the kernel's own table, read by name, and never `cr3()`: a core
+/// can be running a program when a rights change is asked for, and a mapper on
+/// that CR3 would change the rights in the program's *clone* of the kernel half.
+/// The boot entry would stay read-only where the cores must execute, and the
+/// program would gain an executable mapping onto firmware memory it never asked
+/// for. Both are wrong in a way no later check catches.
 fn protect(page: u64, prot: paging::Prot) -> bool {
     let gigabyte = cpu::cpuid(0x8000_0001, 0).3 & (1 << 26) != 0;
+    let root = super::entry::KERNEL_CR3.load(Ordering::Relaxed) & !0xFFF;
+    if root == 0 {
+        crate::println!("ap: no kernel root yet, trampoline at {page:#x} stays as it is");
+        return false;
+    }
     let mut pool = Pool;
-    let mut m = paging::Mapper::new(&mut pool, cr::cr3() & !0xFFF, gigabyte);
-    m.protect(page, prot).is_ok()
+    let mut m = paging::Mapper::new(&mut pool, root, gigabyte);
+    if let Err(e) = m.protect(page, prot) {
+        // NoFrames here means both static tables are live in a split, which is
+        // the failure the old code hid by returning a bare false.
+        crate::println!("ap: trampoline at {page:#x} not writable: {e:?}");
+        return false;
+    }
+    true
 }
 
 /// Read-write-execute for the few milliseconds the cores run from the page:
@@ -269,7 +341,14 @@ pub fn prepare() -> bool {
     }
     unsafe {
         BSP_CR0.store(cr::cr0(), Ordering::Relaxed);
-        BSP_CR4.store(cr::cr4(), Ordering::Relaxed);
+        {
+            // APs boot through a trampoline that loads CR3 untagged, so
+            // they must not run with PCIDE; the per-core probe in the mm
+            // layer reads the live bit and keeps each core consistent.
+            let mut v = cr::cr4();
+            v &= !cr::CR4_PCIDE;
+            BSP_CR4.store(v, Ordering::Relaxed);
+        }
         BSP_EFER.store(msr::rdmsr(msr::IA32_EFER), Ordering::Relaxed);
         BSP_APIC_BASE.store(msr::rdmsr(msr::IA32_APIC_BASE), Ordering::Relaxed);
         if cr::cr4() & cr::CR4_OSXSAVE != 0 {
@@ -332,8 +411,30 @@ fn start_all() {
     while ARRIVED.load(Ordering::Acquire) < up && super::timer::now() < deadline {
         core::hint::spin_loop();
     }
-    STARTED.store(ARRIVED.load(Ordering::Acquire).min(up), Ordering::Release);
-    protect(page, paging::Prot::RAM);
+    let arrived = ARRIVED.load(Ordering::Acquire);
+    STARTED.store(arrived.min(up), Ordering::Release);
+    // Execute comes off the page only once every core that was sent the
+    // start-up signal has left it. A core whose thread the host stalls past
+    // the bounds above (seen under heavy emulator load) can still be running
+    // the trampoline, and with paging on and the page no-execute its next
+    // fetch faults before it has an IDT: a triple fault, which takes the
+    // whole machine down. Such a core is left to arrive late instead (it
+    // joins the scheduler when it does), and the page stays as it is for this
+    // boot. The targeted start knows how many it signalled; the broadcast
+    // fallback only knows the ready flags. Cost: none on the normal path.
+    let signalled = if n > 0 { n } else { up };
+    if arrived >= signalled {
+        protect(page, paging::Prot::RAM);
+    } else {
+        STRAGGLERS.store(signalled - arrived, Ordering::Relaxed);
+    }
+}
+
+/// Cores sent the start-up signal that had not reached the kernel when
+/// [`start_all`] finished waiting; non-zero means the start-up page was
+/// left executable for this boot (see there).
+pub fn stragglers() -> usize {
+    STRAGGLERS.load(Ordering::Relaxed)
 }
 
 /// The SDM sequence with the "all excluding self" shorthand, for a boot
@@ -404,7 +505,7 @@ extern "C" fn x86_secondary_entry(claim: u64) -> ! {
         let ist = [ist_top(core, 0), ist_top(core, 1), ist_top(core, 2)];
         (*slot).write(gdt::GdtTss::new(
             slot as u64,
-            stack_top(core),
+            entry_stack_top(core),
             [ist[0], ist[1], ist[2]],
         ));
         (*slot).assume_init_ref().load();
@@ -413,14 +514,32 @@ extern "C" fn x86_secondary_entry(claim: u64) -> ! {
             base: BSP_IDT_BASE.load(Ordering::Relaxed),
         };
         core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack, preserves_flags));
-        init_core(core, stack_top(core));
+        init_core(core, entry_stack_top(core));
         super::user::init_user();
+        super::pstate::begin(core);
         // This core never touches the page again: drop its translation
         // before the BSP takes execute away, so no stale one survives here.
         cr::invlpg(PAGE.load(Ordering::Relaxed));
     }
+    // Publish this core's own APIC id under its kernel index before it
+    // counts as arrived: the index is arrival order, which need not be the
+    // MADT order the boot core assumed (see `entry::record_apic_id`).
+    super::entry::record_apic_id(core, own_apic_id());
     ARRIVED.fetch_add(1, Ordering::AcqRel);
     unsafe { secondary_main(core as u64) }
+}
+
+/// This core's APIC id from CPUID, which needs no enabled local APIC: leaf
+/// 0Bh's x2APIC id where the leaf answers, else leaf 1's initial APIC id. The
+/// MADT lists the same ids, and the interrupt tables keep the low eight bits.
+fn own_apic_id() -> u8 {
+    if cpu::cpuid(0, 0).0 >= 0xB {
+        let (_, ebx, _, edx) = cpu::cpuid(0xB, 0);
+        if ebx & 0xffff != 0 {
+            return edx as u8;
+        }
+    }
+    (cpu::cpuid(1, 0).1 >> 24) as u8
 }
 
 /// A core with no kernel slot: masked, halted for good.

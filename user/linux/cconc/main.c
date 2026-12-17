@@ -149,12 +149,36 @@ static void shell_on(struct sess *x, int split) {
     }
 }
 
+/* Whether a session has a shell answering it. This used to wait for "Type help", which only
+   the kernel shell prints: on the stage 3 stick /bin/sh is zsh, so no banner ever arrives and
+   the row failed while every step after it passed. The banner still counts, so a Pi run with
+   the kernel shell means what it meant. Any output means something is listening on the pty, so
+   once anything appears the question gets asked, and the answer is the proof. */
+static int session_started(struct sess *x, long t0) {
+    char want[32], line[32];
+    snprintf(want, sizeof want, "\nstart-%c\r\n", x->tag);
+    snprintf(line, sizeof line, "echo start-%c", x->tag);
+    long end = now_ms() + 15000, asked = 0;
+    while (now_ms() < end && !x->closed) {
+        if (wait_for(x, "Type help", t0, 0) >= 0) return 1;
+        if (wait_for(x, want, t0, 0) >= 0) return 1;
+        if (x->got > 0 && (asked == 0 || now_ms() - asked > 1000)) {
+            say(x, line);
+            asked = now_ms();
+        }
+        pump(50);
+    }
+    return wait_for(x, want, t0, 0) >= 0 || wait_for(x, "Type help", t0, 0) >= 0;
+}
+
 static void scenario(const char *mode) {
     struct sess *a = &s[0], *b = &s[1];
     for (int i = 0; i < 2; i++) {
         long t0 = now_ms();
-        check(wait_for(&s[i], "Type help", t0, 15000) >= 0, "%s: session %c starts", mode, s[i].tag);
+        check(session_started(&s[i], t0), "%s: session %c starts", mode, s[i].tag);
     }
+    clear(a);
+    clear(b);
     pump(300);
 
     clear(a);

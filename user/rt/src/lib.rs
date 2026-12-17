@@ -488,6 +488,10 @@ core::arch::global_asm!(
     "    xor ebp, ebp",
     "    mov [rip + INIT_SP], rsp",
     "    call main",
+    // SysV returns main's answer in eax; rt_exit takes its first argument
+    // (the exit status) in edi. Pass it on: without the move the answer
+    // was whatever edi happened to hold, so `hello` exited 1 on the Wyse.
+    "    mov edi, eax",
     "    call rt_exit",
 );
 

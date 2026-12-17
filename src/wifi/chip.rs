@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sdio::Host;
 use crate::{power, println, timer};
@@ -12,7 +13,13 @@ pub const CHIP_4345: u16 = 0x4345;
 const F1: u8 = 1;
 const F2: u8 = 2;
 const F1_BLOCK: usize = 64;
-pub const F2_BLOCK: usize = 512;
+const F2_BLOCK: usize = 512;
+const F2_BLOCK_43430: usize = 64;
+static F2_SIZE: AtomicUsize = AtomicUsize::new(F2_BLOCK);
+
+pub fn f2_block() -> usize {
+    F2_SIZE.load(Ordering::Relaxed)
+}
 #[cfg(feature = "pi5")]
 const HS_TEST: usize = 8192;
 const WINDOW: u32 = 0x8000;
@@ -106,6 +113,11 @@ impl Bus {
         if id >> 28 & 0xF != 1 {
             return Err(format!("chip id {id:#010x} is not an AXI backplane"));
         }
+        let f2 = if bus.chip == CHIP_43430 { F2_BLOCK_43430 } else { F2_BLOCK };
+        if f2 != F2_BLOCK {
+            io(bus.sd.set_block_size(F2, f2))?;
+        }
+        F2_SIZE.store(f2, Ordering::Relaxed);
         bus.scan_cores()?;
         bus.sdio = bus.core(CORE_SDIO).ok_or("no SDIO device core")?.base;
         let cc = bus.core(CORE_CC).ok_or("no ChipCommon core")?;
@@ -117,7 +129,7 @@ impl Bus {
         bus.set_passive()?;
         bus.ram_info()?;
         println!(
-            "wifi: chip {:x} rev {}, {} cores, RAM {} KiB at {:#x}",
+            "wifi: chip {:x} rev {}, {} cores, RAM {} KiB at {:#x}, F2 blocks of {f2}",
             bus.chip,
             bus.rev,
             bus.cores.len(),
@@ -161,6 +173,47 @@ impl Bus {
     pub fn write32(&mut self, addr: u32, v: u32) -> Result<()> {
         self.set_window(addr)?;
         io(self.sd.write(F1, (addr & (WINDOW - 1)) | ACCESS_32, true, &v.to_le_bytes()))
+    }
+
+    fn ram_top(&self) -> u32 {
+        let save_restore = if self.chip == CHIP_43430 { 64 << 10 } else { 0 };
+        self.ram_base + self.ram_size - save_restore
+    }
+
+    pub fn console(&mut self) -> Result<(u32, String)> {
+        let (base, end) = (self.ram_base, self.ram_base + self.ram_size);
+        let inside = |a: u32| (base..end).contains(&a);
+        let shared = self.read32(self.ram_top() - 4)?;
+        if !inside(shared) {
+            let mut seen = Vec::new();
+            for top in (end.saturating_sub(0x20000).max(base + 0x2000)..end).step_by(0x2000).rev() {
+                let v = self.read32(top - 4)?;
+                if inside(v) && v & 3 == 0 && v != 0 {
+                    let flags = self.read32(v)?;
+                    seen.push(format!("{:#x}->{v:#x} (flags {flags:#x})", top - 4));
+                }
+            }
+            return Err(format!("no shared area at the top ({shared:#x}); pointers lower down: {}", if seen.is_empty() { String::from("none") } else { seen.join(", ") }));
+        }
+        let flags = self.read32(shared)?;
+        let cons = self.read32(shared + 20)?;
+        if !inside(cons) {
+            return Err(format!("no console (flags {flags:#x}, console {cons:#x})"));
+        }
+        let buf = self.read32(cons + 8)?;
+        let size = self.read32(cons + 12)?.min(8192) & !3;
+        let idx = self.read32(cons + 16)?;
+        if size == 0 || !inside(buf) || !inside(buf + size - 1) {
+            return Err(format!("console buffer {buf:#x} size {size} is not in RAM (flags {flags:#x})"));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        for off in (0..size).step_by(4) {
+            bytes.extend_from_slice(&self.read32(buf + off)?.to_le_bytes());
+        }
+        let at = (idx as usize).min(bytes.len());
+        bytes.rotate_left(at);
+        let text = bytes.iter().filter(|&&b| b == b'\n' || (0x20..0x7F).contains(&b)).map(|&b| b as char).collect();
+        Ok((flags, text))
     }
 
     pub fn ram_write(&mut self, mut addr: u32, data: &[u8]) -> Result<()> {
@@ -491,10 +544,14 @@ impl Bus {
                 }
             } else {
                 let nb = if mem.rev >= 23 { info >> 4 & 0x1F } else { info >> 4 & 0xF };
+                let mut raw = Vec::new();
                 for i in 0..nb {
                     self.write32(mem.base + 0x10, i)?;
-                    self.ram_size += ((self.read32(mem.base + 0x40)? & 0x7F) + 1) * 8192;
+                    let bank = self.read32(mem.base + 0x40)?;
+                    raw.push(format!("{bank:#x}"));
+                    self.ram_size += ((bank & 0x7F) + 1) * 8192;
                 }
+                println!("wifi: SOCRAM rev {}, core info {info:#x}, banks {}", mem.rev, raw.join(" "));
             }
         }
         if self.ram_size == 0 || self.ram_size > 4 << 20 {

@@ -297,11 +297,11 @@ static VECTOR: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicBool = AtomicBool::new(false);
 /// The handler the controller's MSI raises, installed on the core the message
 /// names (`irq::x86::Handler::Entry`). It does the only work that has to happen
-/// on the interrupt: read each port's status, clear it, and hand every finished
-/// NCQ command to the block layer. The caller that issued the request is parked
-/// on `block::completions()` and wakes when this bumps it, so no core spins.
-/// Cost per interrupt: one `PxIS`/`PxSACT`/`PxCI` read per live port, one status
-/// write, and a list walk over the slots that are actually in flight.
+/// on the interrupt: clear the port status, count what the HBA finished, and
+/// wake the caller that issued the request. It never completes a slot itself:
+/// the slot bookkeeping is drained exactly once, by the block layer's poll on
+/// the waking core, so a completion cannot be consumed twice. Cost per
+/// interrupt: one `PxIS`/`PxSACT`/`PxCI` read per live port, one status write.
 #[cfg(target_os = "none")]
 pub fn on_irq(_cookie: usize) {
     IRQS.fetch_add(1, Ordering::Relaxed);
@@ -310,26 +310,26 @@ pub fn on_irq(_cookie: usize) {
     }
     let sata = SATA.lock();
     let Some(ctl) = sata.ctl.as_ref().map(Arc::clone) else { return };
+    let serviced;
     let mut done = 0usize;
     {
         let mut a = ctl.ctl.lock();
-        a.ack();
-        let n = a.active_ports().len();
+        serviced = a.ack();
         let mut ports = [0usize; 8];
+        let n = a.active_ports().len();
         ports[..n].copy_from_slice(&a.active_ports()[..n]);
         for p in ports[..n].iter().copied() {
-            a.progress(p, &ctl.dma, &mut |_, ok| {
-                if ok {
-                    done += 1;
-                }
-            });
+            done += a.port_done(p);
         }
     }
     drop(sata);
-    if done > 0 {
-        COMPLETIONS.fetch_add(done as u64, Ordering::AcqRel);
+    if serviced > 0 {
+        if done > 0 {
+            COMPLETIONS.fetch_add(done as u64, Ordering::AcqRel);
+        }
         // The parked caller watches `block::completions()`; one bump is enough
-        // whatever the count, because it re-reads its own requests afterwards.
+        // whatever the count, because it re-reads its own requests afterwards
+        // and drains the finished slots through its own poll.
         block::nudge();
         crate::cpu::sevl();
     }
@@ -411,7 +411,9 @@ pub fn init() {
     };
     for (k, &p) in ports[..n].iter().enumerate() {
         let Some(id) = ctl.ctl.lock().identify(p).copied() else { continue };
-        let model = String::from_utf8_lossy(&id.model_str()).into_owned();
+        // model_str() is a 40-byte buffer NUL-padded; from_utf8_lossy would keep
+        // the padding and make the measured name far wider than it looks.
+        let model = String::from(String::from_utf8_lossy(&id.model_str()).trim_end_matches(['\0', ' ']));
         let ncq = ctl.ctl.lock().port(p).is_some_and(|port| port.ncq());
         let bytes = id.sectors * id.sector_size as u64;
         println!(
@@ -423,10 +425,14 @@ pub fn init() {
         );
         let name = alloc::format!("sata{k}");
         let dev: Box<dyn block::Device> = Box::new(crate::ahci::PortDev::new(Arc::clone(&ctl), p));
-        block::add_system(&name, &model, dev);
+        block::add(&name, &model, false, dev);
     }
     LIVE.store(true, Ordering::Release);
-    SATA.lock().ctl = Some(ctl);
+    {
+        let mut s = SATA.lock();
+        s.ctl = Some(ctl);
+        s.core = core;
+    }
     // The claim stays held for the boot: the function is ours while the disks
     // are, and nothing releases a controller that is still serving I/O. The
     // handle is a copy, so letting it drop keeps the claim registered.

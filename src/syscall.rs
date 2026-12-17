@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::sync::SpinLock;
-use crate::{clock, timer};
+use crate::timer;
 
 pub const EPERM: i64 = -1;
 pub const EBADF: i64 = -9;
@@ -273,6 +273,11 @@ pub enum Call {
     CloseRange,
     Swapon,
     Swapoff,
+    /// `pidfd_open(pid, flags)` and `pidfd_send_signal(pidfd, sig, info, flags)`:
+    /// a process as a descriptor, so that a reference to one cannot be tricked
+    /// by the number coming round to a later process. See `shell/pidfd.rs`.
+    PidfdOpen,
+    PidfdSendSignal,
     SchedSetattr,
     SchedGetattr,
     IoUring,
@@ -280,7 +285,7 @@ pub enum Call {
     Seccomp,
 }
 
-const CALLS: [(u64, Call); 253] = [
+const CALLS: [(u64, Call); 255] = [
     (64, Call::Write),
     (93, Call::Exit),
     (94, Call::ExitGroup),
@@ -511,6 +516,8 @@ const CALLS: [(u64, Call); 253] = [
     (117, Call::Ptrace),
     (270, Call::ProcessVmReadv),
     (271, Call::ProcessVmWritev),
+    (424, Call::PidfdSendSignal),
+    (434, Call::PidfdOpen),
     (1049, Call::BrambleOpenApp),
     (224, Call::Swapon),
     (225, Call::Swapoff),
@@ -623,10 +630,20 @@ pub fn resolution(id: u64) -> Option<[u8; TIMESPEC as usize]> {
 }
 
 pub fn clock(id: u64) -> Option<[u8; TIMESPEC as usize]> {
+    // One source for both paths a program can take: the trap answers from the
+    // same counter and the same published base as the vDSO does, and the coarse
+    // clocks are truncated the same way in both. Checked on the way through,
+    // because a guest whose virtual counter moved is the one case where the page
+    // can be quietly wrong and this is a path it still takes.
+    crate::vdso::reconcile();
     let ns = match id {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => clock::now_ns(),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => (timer::now() as u128 * NANOS as u128 / timer::freq().max(1) as u128) as u64,
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::vdso::realtime_ns(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => crate::vdso::clock(id)?,
         _ => return None,
+    };
+    let ns = match id {
+        CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => ns & !crate::vdso::page::COARSE_MASK,
+        _ => ns,
     };
     let mut out = [0; TIMESPEC as usize];
     out[..8].copy_from_slice(&(ns / NANOS).to_le_bytes());

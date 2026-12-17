@@ -10,11 +10,18 @@ use core::fmt::Write;
 //
 // All offsets and endianness per the ACPI 5.0/6.x specification.
 
-/// How many tables the RSDT/XSDT address list keeps.
-const MAX_TABLES: usize = 16;
+/// How many RSDT/XSDT entries to keep. QEMU lists a handful of tables; real
+/// Intel firmware lists twenty to forty (one SSDT per power, graphics and
+/// thermal feature), and the Wyse 5070's Dell firmware failed the whole parse
+/// at the old limit of 16 - no MADT, so no cores, no I/O APIC and no PCI
+/// layout. Past this the first entries are kept and the rest counted, never
+/// a failure: the tables this reader wants are listed early everywhere seen.
+const MAX_TABLES: usize = 64;
 
-/// A table may not declare more than this many bytes.
-const MAX_TABLE: usize = 1 << 16;
+/// A table may not declare more than this many bytes. Most are a page or two;
+/// the DSDT, which holds the firmware's whole program, runs to a few hundred
+/// kilobytes.
+const MAX_TABLE: usize = 1 << 21;
 
 /// Error values; nothing in this module panics on malformed input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +127,8 @@ fn read_list<'a>(
     if sum(body) != 0 {
         return Err(Error::Checksum);
     }
-    let n = (len - 36) / stride;
-    if n > MAX_TABLES {
-        return Err(Error::Limit);
-    }
+    // More entries than fit: keep the first MAX_TABLES rather than failing.
+    let n = ((len - 36) / stride).min(MAX_TABLES);
     let mut tables = [0u64; MAX_TABLES];
     for (i, addr) in tables[..n].iter_mut().enumerate() {
         let off = 36 + i * stride;
@@ -150,6 +155,10 @@ pub struct Acpi {
     pub madt: Madt,
     /// The decoded FADT, or None if the firmware has no valid "FACP".
     pub fadt: Option<Fadt>,
+    /// The sleep types that switch the machine off, for PM1a and PM1b, from
+    /// `\_S5` in the DSDT or the first SSDT that has it. Read here because the
+    /// tables' memory is only certain to be intact while the machine starts.
+    pub s5: Option<(u8, u8)>,
     /// The decoded HPET, or None if there is no valid "HPET" table.
     pub hpet: Option<Hpet>,
     /// The MCFG PCI host-bridge segment allocations, in table order.
@@ -177,30 +186,22 @@ impl Acpi {
         signature: &str,
         mem: &dyn Fn(u64, usize) -> Option<&'a [u8]>,
     ) -> Result<&'a [u8], Error> {
-        for &addr in &self.tables[..self.n_tables] {
-            if addr == 0 {
-                continue;
-            }
-            let Some(h) = mem(addr, 36) else {
-                continue;
-            };
-            if &h[0..4] != signature.as_bytes() {
-                continue;
-            }
-            let len = le32(h, 4) as usize;
-            if !(36..=MAX_TABLE).contains(&len) {
-                continue;
-            }
-            let Some(body) = mem(addr, len) else {
-                continue;
-            };
-            if sum(body) != 0 {
-                continue;
-            }
-            return Ok(body);
-        }
-        Err(Error::NotFound)
+        self.tables[..self.n_tables].iter().find_map(|&addr| table_at(addr, signature, mem)).ok_or(Error::NotFound)
     }
+}
+
+/// The table at `addr`, header included, when it is there, carries this
+/// signature and its checksum holds.
+fn table_at<'a>(addr: u64, signature: &str, mem: &dyn Fn(u64, usize) -> Option<&'a [u8]>) -> Option<&'a [u8]> {
+    if addr == 0 {
+        return None;
+    }
+    let h = mem(addr, 36)?;
+    let len = le32(h, 4) as usize;
+    if &h[0..4] != signature.as_bytes() || !(36..=MAX_TABLE).contains(&len) {
+        return None;
+    }
+    mem(addr, len).filter(|body| sum(body) == 0)
 }
 
 /// Parse the ACPI tables from the RSDP at `rsdp_addr`, reading memory through
@@ -224,6 +225,7 @@ pub fn parse<'a>(
         n_tables,
         madt: Madt::default(),
         fadt: None,
+        s5: None,
         hpet: None,
         mcfg: [Segment::default(); MAX_SEGMENTS],
         n_mcfg: 0,
@@ -233,7 +235,11 @@ pub fn parse<'a>(
         acpi.madt = parse_madt(m);
     }
     if let Ok(f) = acpi.find("FACP", mem) {
-        acpi.fadt = Some(parse_fadt(f));
+        let f = parse_fadt(f);
+        let dsdt = table_at(f.dsdt, "DSDT", mem);
+        let ssdts = tables[..n_tables].iter().filter_map(|&addr| table_at(addr, "SSDT", mem));
+        acpi.s5 = dsdt.into_iter().chain(ssdts).find_map(|t| crate::acpi_s5::find_s5(&t[36..]));
+        acpi.fadt = Some(f);
     }
     if let Ok(h) = acpi.find("HPET", mem) {
         acpi.hpet = parse_hpet(h);
@@ -547,6 +553,18 @@ fn parse_madt(t: &[u8]) -> Madt {
 pub struct Fadt {
     /// The SCI interrupt number.
     pub sci: u16,
+    /// The SMI command port, and the value that asks the firmware for ACPI
+    /// mode there. Zero in either means the machine is always in ACPI mode.
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    /// The PM1a/PM1b event blocks and their length in bytes: a status half,
+    /// then an enable half.
+    pub pm1a_evt: Option<Gas>,
+    pub pm1b_evt: Option<Gas>,
+    pub pm1_evt_len: u8,
+    /// The two general purpose event blocks and their lengths in bytes, laid
+    /// out the same way.
+    pub gpe: [Option<(Gas, u8)>; 2],
     /// The PM timer register; the 64-bit X_ GAS wins over the 32-bit port.
     pub pm_timer: Option<Gas>,
     /// Flags bit 8: the PM timer is 32-bit, not 24-bit.
@@ -576,6 +594,17 @@ pub struct Fadt {
     pub dsdt: u64,
 }
 
+/// An event block's base: the 64-bit X_ register where the table has one, else
+/// the 32-bit port. Callers add their own offsets, so only the address space
+/// and the address mean anything here.
+fn event_block(t: &[u8], x_off: usize, port_off: usize) -> Option<Gas> {
+    if t.len() >= x_off + 12 && Gas::at(t, x_off).address != 0 {
+        return Some(Gas::at(t, x_off));
+    }
+    let port = if t.len() >= port_off + 4 { le32(t, port_off) } else { 0 };
+    (port != 0).then_some(Gas { space: Gas::SPACE_IO, bit_width: 16, bit_offset: 0, access: 2, address: port as u64 })
+}
+
 /// Decode the FADT; `find` has already validated its header and checksum.
 /// A revision 1 FADT is 116 bytes and has no reset register or X_ fields, so
 /// each field is read only if the declared length covers it. The 32-bit
@@ -588,6 +617,12 @@ fn parse_fadt(t: &[u8]) -> Fadt {
     let iapc = if covers(109, 2) { le16(t, 109) } else { 0 };
     let mut f = Fadt {
         sci: if covers(46, 2) { le16(t, 46) } else { 0 },
+        smi_cmd: if covers(48, 4) { le32(t, 48) } else { 0 },
+        acpi_enable: if covers(52, 1) { t[52] } else { 0 },
+        pm1a_evt: event_block(t, 148, 56),
+        pm1b_evt: event_block(t, 160, 60),
+        pm1_evt_len: if covers(88, 1) { t[88] } else { 0 },
+        gpe: [(220, 80, 92), (232, 84, 93)].map(|(x, port, len)| event_block(t, x, port).filter(|_| covers(len, 1)).map(|g| (g, t[len]))),
         pm_timer: None,
         pm_timer_32bit: flags & (1 << 8) != 0,
         pm1a_cnt: None,

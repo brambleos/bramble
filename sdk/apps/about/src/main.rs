@@ -86,7 +86,7 @@ fn draw(win: &mut Window, f: &Facts, logged: &mut bool, pressed: Option<usize>) 
     let mut y = (top + logo_h) as i32 + m.p(28.0);
     draw_centered(&mut s, cx, y, Face::Regular, m.small, &format!("Version {}", f.version), t.dim, clip);
     y += m.p(28.0);
-    let rows = [("Board", f.board.clone()), ("Memory", format!("{} MB", f.ram >> 20)), ("Display", f.display.clone())];
+    let rows = [("Board", f.board.clone()), ("Memory", ui::mem_size(f.ram)), ("Display", f.display.clone())];
     for (label, value) in rows {
         let lw = font::measure(Face::Bold, m.small, label);
         font::draw(&mut s, (cx - m.p(6.0) - lw) as f32, y, Face::Bold, m.small, label, t.text, clip);

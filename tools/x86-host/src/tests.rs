@@ -1,6 +1,7 @@
 //! Host tests for the pure parts of the processor layer.
 
-use crate::cpuid::{decode_version, features_from, nominal_crystal_hz, tsc_hz_from, Cpu};
+use crate::pstate;
+use crate::cpuid::{decode_version, nominal_crystal_hz, tsc_hz_from, Cpu};
 
 #[test]
 fn tsc_hz_from_with_crystal() {
@@ -47,34 +48,6 @@ fn family_model_stepping() {
     assert_eq!(decode_version(0x000006A2), Cpu { family: 6, model: 0x0A, stepping: 2 });
     // Extended family: base 0xF + 0 => family 15, model is not extended.
     assert_eq!(decode_version(0x00000F75), Cpu { family: 15, model: 7, stepping: 5 });
-}
-
-#[test]
-fn features_from_bits() {
-    // Gemini Lake J5005 shape: SSE 4.2, x2APIC, TSC deadline, RDRAND,
-    // FSGSBASE, PCID, INVPCID, SMEP, SMAP, 1 GiB pages, NX, RDPID;
-    // no AVX, no AVX2, no OS-XSAVE; invariant TSC and SYSCALL from the
-    // extended leaves; RDTSCP present.
-    let leaf1_ecx: u32 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 20)
-        | (1 << 21) | (1 << 22) | (1 << 30);
-    let leaf1_edx: u32 = (1 << 11) | (1 << 12) | (1 << 26);
-    let leaf7_ecx: u32 = 0;
-    let leaf80000001_ecx: u32 = 1;
-    let leaf80000001_edx: u32 = 1 << 27;
-    let leaf80000007_edx: u32 = 1 << 8;
-    let f = features_from(
-        leaf1_ecx,
-        leaf1_edx,
-        leaf7_ecx,
-        leaf80000001_ecx,
-        leaf80000001_edx,
-        leaf80000007_edx,
-    );
-    assert!(f.sse42 && f.x2apic && f.tsc_deadline && f.rdrand);
-    assert!(f.fsgsbase && f.pcid && f.invpcid && f.smep && f.smap);
-    assert!(f.large_1gb && f.nx && f.rdpid && f.syscall && f.rdtscp);
-    assert!(f.invariant_tsc);
-    assert!(!f.avx && !f.avx2 && !f.xsave && !f.osxsave && !f.umip);
 }
 
 use crate::cr;
@@ -282,10 +255,17 @@ fn acpi_target_decodes_each_space() {
         reset::acpi_target(1, 0xB004, 0x06),
         Some(reset::AcpiTarget::Io { port: 0xB004, value: 0x06 })
     );
-    let address = (3u64 << 47) | (1u64 << 31) | 0x40;
+    // ACPI 6.5 Table 5.2, PCI configuration space: device in 47:32,
+    // function in 31:16, offset in 15:0, bus 0, segment 0.
+    let address = (3u64 << 32) | (1u64 << 16) | 0x40;
     assert_eq!(
         reset::acpi_target(2, address, 0x06),
         Some(reset::AcpiTarget::Pci { dev: 3, func: 1, off: 0x40, value: 0x06 })
+    );
+    // The spec's own example: offset 0x23 of function 2 on device 7.
+    assert_eq!(
+        reset::acpi_target(2, 0x0000_0007_0002_0023, 0x06),
+        Some(reset::AcpiTarget::Pci { dev: 7, func: 2, off: 0x23, value: 0x06 })
     );
 }
 
@@ -302,4 +282,50 @@ fn pci_cfg_word_layout() {
     assert_eq!(reset::pci_cfg_word(3, 1, 0x40), 0x8000_1940);
     // Low two bits of the offset are masked out of the address word.
     assert_eq!(reset::pci_cfg_word(0, 0, 0x01), 0x8000_0000);
+}
+
+#[test]
+fn speed_is_set_only_where_it_is_known_how() {
+    use pstate::{Way, way};
+    const EIST: u32 = 1 << 7;
+    const HWP: u32 = 1 << 7;
+    // The 5070's Pentium Silver J5005: family 6, model 7AH.
+    assert_eq!(way(true, 6, 0x7A, 0, EIST), Way::Ratio);
+    assert_eq!(way(true, 6, 0x7A, 0, 0), Way::No);
+    // Any processor that says it chooses its own speed.
+    assert_eq!(way(true, 6, 0x9E, HWP, EIST), Way::Own);
+    // Others keep the ratios in other registers.
+    assert_eq!(way(true, 6, 0x37, 0, EIST), Way::No);
+    assert_eq!(way(false, 6, 0x7A, HWP, EIST), Way::No);
+}
+
+#[test]
+fn speed_ratios_come_out_of_the_registers() {
+    // Base 15, burst 28 for one or two busy cores and 27 for more.
+    let (info, limit) = (15u64 << 8, 0x1B1B_1C1C);
+    assert_eq!(pstate::ratios(info, limit, true), Some((15, 28)));
+    assert_eq!(pstate::ratios(info, limit, false), Some((15, 15)));
+    // No limit register, or one that holds nonsense: the base speed.
+    assert_eq!(pstate::ratios(info, 0, true), Some((15, 15)));
+    assert_eq!(pstate::ratios(info, u64::MAX, true), Some((15, 15)));
+    // A limit below the base never slows the processor down.
+    assert_eq!(pstate::ratios(info, 0x0808, true), Some((15, 15)));
+    // A processor that answers zero is left alone.
+    assert_eq!(pstate::ratios(0, limit, true), None);
+}
+
+#[test]
+fn speed_request_stays_between_guaranteed_and_highest() {
+    // Highest 28, guaranteed 15, efficient 11, lowest 8.
+    assert_eq!(pstate::own_request(0x080B_0F1C), Some((0x1C0F, 15, 28)));
+    assert_eq!(pstate::own_request(0), None);
+    assert_eq!(pstate::own_request(0x0000_1C0F), None);
+}
+
+#[test]
+fn speed_average_is_the_ratio_of_the_counters() {
+    assert_eq!(pstate::average(1500, 2_800_000, 1_500_000), Some(2800));
+    assert_eq!(pstate::average(1500, 1_500_000, 1_500_000), Some(1500));
+    assert_eq!(pstate::average(1500, 5, 0), None);
+    assert_eq!(pstate::average(1500, u64::MAX / 2, u64::MAX / 2), Some(1500));
 }

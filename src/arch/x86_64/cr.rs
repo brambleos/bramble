@@ -549,8 +549,8 @@ fn tsc_aux() -> u32 {
 ///
 /// # Safety
 ///
-/// The RDPID feature must be present (CPUID 0x80000001 `ecx` bit 4,
-/// `cpuid::Features::rdpid`), or the instruction is `#UD`.
+/// The RDPID feature must be present (CPUID.(EAX=7,ECX=0):ECX[22]), or the
+/// instruction is `#UD`.
 #[inline]
 #[must_use]
 pub unsafe fn rdpid() -> u64 {

@@ -21,6 +21,10 @@ pub struct Process {
     pub name: String,
     pub kind: Kind,
     pub started: u64,
+    /// Which turn of the pid counter this entry is. `NEXT` wraps, so a pid can
+    /// come round again; a reference that must not follow the number into a
+    /// later process carries this stamp as well.
+    pub born: u64,
     pub cpu: u64,
     pub mem: u64,
     pub core: Option<usize>,
@@ -56,6 +60,9 @@ struct Load {
 static TABLE: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
 static LOAD: SpinLock<Load> = SpinLock::new(Load { next: 0, avg: [0; 3] });
 static NEXT: AtomicU32 = AtomicU32::new(2);
+/// Counts process births, one ahead of every `start`. Only `start` and the two
+/// exit paths touch it, and a pidfd open reads it once, so it is never hot.
+static BORN: AtomicU64 = AtomicU64::new(1);
 static CURRENT: AtomicU32 = AtomicU32::new(0);
 static BOOT: AtomicU64 = AtomicU64::new(0);
 static GONE_LOCAL: AtomicU64 = AtomicU64::new(0);
@@ -96,6 +103,7 @@ pub fn init(boot: u64) {
         name: String::from("kernel"),
         kind: Kind::Kernel,
         started: boot,
+        born: 0,
         cpu: 0,
         mem: 0,
         core: None,
@@ -131,6 +139,7 @@ pub fn start(ppid: u32, uid: u32, name: &str, kind: Kind) -> u32 {
         name: String::from(name),
         kind,
         started: timer::now(),
+        born: BORN.fetch_add(1, Ordering::Relaxed),
         cpu: 0,
         mem: 0,
         core: None,
@@ -160,11 +169,14 @@ pub fn end(pid: u32) {
     ENDS.fetch_add(1, Ordering::AcqRel);
     crate::shell::process_gone(pid);
     let mut t = TABLE.lock();
+    let mut born = 0;
     if let Some(i) = t.iter().position(|p| p.pid == pid) {
         GONE_LOCAL.fetch_add(t[i].local, Ordering::Relaxed);
+        born = t[i].born;
         t.swap_remove(i);
     }
     drop(t);
+    crate::shell::pidfd::ended(pid, born);
     sample();
 }
 
@@ -184,11 +196,15 @@ pub fn account(pid: u32, away: u64, local: u64, span: u64, mem: u64, core: Optio
 
 pub fn zombie(pid: u32) {
     ENDS.fetch_add(1, Ordering::AcqRel);
+    let mut born = 0;
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.zombie = true;
         p.running = false;
         p.core = None;
+        born = p.born;
     }
+    // A zombie has finished, which is what a process descriptor waits for.
+    crate::shell::pidfd::ended(pid, born);
 }
 
 pub fn set_group(pid: u32, pgid: u32, sid: u32) {
@@ -228,6 +244,23 @@ pub fn rename(pid: u32, name: &str) {
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.name = String::from(name);
     }
+}
+
+/// What one entry of the table says about a process, without the sample and the
+/// clone the list does for the process browser. A signal, or a descriptor that
+/// has to say whether the process it names is still the same one, needs these
+/// four things and nothing else.
+pub fn peek(pid: u32) -> Option<(u32, Kind, u64, bool)> {
+    let t = TABLE.lock();
+    t.iter().find(|p| p.pid == pid).map(|p| (p.uid, p.kind, p.born, p.zombie))
+}
+
+/// The processor time of one process, in the arch timer's ticks. `list` is the
+/// answer for a screen that shows every process; a caller that wants one number
+/// must not pay for the load sample and the clone of the whole table with it.
+pub fn cpu_of(pid: u32) -> Option<u64> {
+    let t = TABLE.lock();
+    t.iter().find(|p| p.pid == pid).map(|p| p.cpu)
 }
 
 pub fn list() -> Vec<Process> {

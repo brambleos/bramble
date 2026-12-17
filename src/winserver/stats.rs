@@ -48,6 +48,8 @@ impl Ring {
 struct Stats {
     frames: Ring,
     input: Ring,
+    input_present: Ring,
+    present_stale: u64,
     pictures: Ring,
     presents: Ring,
     shared: u64,
@@ -58,7 +60,7 @@ struct Stats {
 
 impl Stats {
     const fn new(since: u64) -> Self {
-        Stats { frames: Ring::new(), input: Ring::new(), pictures: Ring::new(), presents: Ring::new(), shared: 0, copied: 0, count: 0, since }
+        Stats { frames: Ring::new(), input: Ring::new(), input_present: Ring::new(), present_stale: 0, pictures: Ring::new(), presents: Ring::new(), shared: 0, copied: 0, count: 0, since }
     }
 }
 
@@ -109,13 +111,35 @@ pub fn picture(start: u64, end: u64) {
     STATS.lock().pictures.push(timer::ticks_to_us(end.saturating_sub(start)));
 }
 
+static LAST_PRESENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// When a frame last reached the screen, in ticks; 0 until the first
+/// present. The deep-idle picker reads it to keep every core in the
+/// shallow park while the desktop is being drawn.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn last_present() -> u64 {
+    LAST_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn present(start: u64, end: u64, shared: bool) {
     let mut s = STATS.lock();
+    LAST_PRESENT.store(end, core::sync::atomic::Ordering::Relaxed);
     s.presents.push(timer::ticks_to_us(end.saturating_sub(start)));
     if shared {
         s.shared += 1;
     } else {
         s.copied += 1;
+    }
+    if let Some(at) = crate::input::take_present() {
+        let age = end.saturating_sub(at);
+        // A key that caused no redraw (a modifier on its own) leaves the
+        // marker until the next visible present; a sample that old is not a
+        // latency, so it is counted separately instead of skewing the ring.
+        if age <= timer::us_to_ticks(1_000_000) {
+            s.input_present.push(timer::ticks_to_us(age));
+        } else {
+            s.present_stale += 1;
+        }
     }
 }
 
@@ -133,6 +157,10 @@ pub fn report(ram: u64) -> String {
     let mut out = format!("desktop: {} frames in {secs:.1} s, {}\n", s.count, if crate::gpu::active() { "composited by the display engine" } else { "composited on the CPU" });
     out += &s.frames.line("frame time", "frames");
     out += &s.input.line("input to screen", "inputs");
+    out += &s.input_present.line("input to present", "inputs");
+    if s.present_stale > 0 {
+        out += &format!("input to present: {} keys caused no redraw within 1 s, not counted\n", s.present_stale);
+    }
     out += &s.pictures.line("picture decoding", "pictures");
     out += &s.presents.line_us("window presents", "presents");
     out += &format!("window presents: {} from shared surfaces, {} copied\n", s.shared, s.copied);

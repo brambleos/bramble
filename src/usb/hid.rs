@@ -23,6 +23,10 @@ pub struct Mouse {
     pub x: Field,
     pub y: Field,
     pub wheel: Option<Field>,
+    /// True when the descriptor carries absolute positions (a tablet):
+    /// `read` then returns positions in the device's logical range, not
+    /// deltas, and the USB layer converts them against its last reading.
+    pub absolute: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,6 +59,7 @@ pub fn parse_mouse(desc: &[u8]) -> Option<Mouse> {
     let mut mouse_level: Option<u32> = None;
     let mut done_mouse = false;
     let mut found = Found::default();
+    let mut x_relative = true;
     let mut found_id: Option<u8> = None;
     let mut at = 0usize;
     while at < desc.len() {
@@ -127,8 +132,15 @@ pub fn parse_mouse(desc: &[u8]) -> Option<Mouse> {
                                     took = false;
                                 }
                             }
-                            (PAGE_DESKTOP, USAGE_X) if relative && found.x.is_none() => found.x = Some(field),
-                            (PAGE_DESKTOP, USAGE_Y) if relative && found.y.is_none() => found.y = Some(field),
+                            // X and Y are accepted absolute as well (a
+                            // tablet): the caller gets the flag and turns
+                            // the positions into deltas. The wheel stays
+                            // relative-only.
+                            (PAGE_DESKTOP, USAGE_X) if found.x.is_none() => {
+                                found.x = Some(field);
+                                x_relative = relative;
+                            }
+                            (PAGE_DESKTOP, USAGE_Y) if found.y.is_none() => found.y = Some(field),
                             (PAGE_DESKTOP, USAGE_WHEEL) if relative && found.wheel.is_none() => found.wheel = Some(field),
                             _ => took = false,
                         }
@@ -201,7 +213,7 @@ pub fn parse_mouse(desc: &[u8]) -> Option<Mouse> {
     let id = found_id?;
     let (x, y) = (found.x?, found.y?);
     let with_id = n_ids > 1 || offsets[..n_ids].iter().any(|(i, _)| *i != 0);
-    Some(Mouse { id: if with_id { id } else { 0 }, buttons: found.buttons, x, y, wheel: found.wheel })
+    Some(Mouse { id: if with_id { id } else { 0 }, buttons: found.buttons, x, y, wheel: found.wheel, absolute: !x_relative })
 }
 
 fn bits(data: &[u8], f: Field) -> Option<i32> {

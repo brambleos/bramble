@@ -109,6 +109,11 @@ pub fn wfe() {
 }
 
 #[inline(always)]
+pub fn clear_event() {
+    unsafe { asm!("clrex", "sevl", "wfe", options(nostack, preserves_flags)) };
+}
+
+#[inline(always)]
 pub fn sevl() {
     unsafe { asm!("sevl", options(nostack, preserves_flags)) };
 }

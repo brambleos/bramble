@@ -9,9 +9,9 @@ use crate::prefs::{self, Layout, Wallpaper};
 use crate::syscall::{EFAULT, EINVAL};
 use crate::task::Task;
 #[cfg(not(feature = "wyse"))]
-use crate::{bluetooth, clock, heap, net, timer, vfs, wifi};
+use crate::{block, bluetooth, clock, heap, net, timer, vfs, wifi};
 #[cfg(feature = "wyse")]
-use crate::{clock, heap, net, timer, vfs};
+use crate::{block, clock, heap, net, timer, vfs};
 
 const REQUEST_MAX: u64 = 4096;
 
@@ -43,10 +43,22 @@ fn clean(s: &str) -> String {
 }
 
 // The answer for a settings topic whose subsystem is not on this machine
-// yet; the shared format is error\t<text>, the one the other arms use.
+// yet; the shared format is error\t<text>, the one the other arms use. The
+// reason comes from `unavail`, so every pane, command and script hears the
+// same sentence about the same missing piece of this machine.
 #[cfg(feature = "wyse")]
-fn not_yet(what: &str) -> String {
-    format!("error\t{what}: {}\n", super::unavail::NOT_YET)
+fn not_yet(what: &str, why: &str) -> String {
+    format!("error\t{what}: {why}\n")
+}
+
+/// The sentence for a change that works now and will not come back at the
+/// next start, in the words of the volume this machine has.
+fn not_saved() -> String {
+    if cfg!(feature = "wyse") {
+        String::from("This could not be saved to the disk.")
+    } else {
+        String::from("This could not be saved to the SD card.")
+    }
 }
 
 fn done(r: Result<(), String>) -> String {
@@ -61,6 +73,13 @@ fn on(b: bool) -> u8 {
 }
 
 fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
+    run_with(text, me, info, &|path| table.may(path, false))
+}
+
+/// [`run`] with the descriptor table replaced by the one question it is
+/// asked (`may_read`: may this account read that wallpaper file), so the
+/// shell can put a request in through the same door a pane uses.
+fn run_with(text: &str, me: Account, info: &Info, may_read: &dyn Fn(&str) -> bool) -> String {
     let mut lines = text.split('\n');
     let head = lines.next().unwrap_or("");
     let (verb, rest) = head.split_once(' ').unwrap_or((head, ""));
@@ -68,68 +87,73 @@ fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
     match verb {
         "whoami" => format!("name\t{}\nuid\t{}\nhome\t{}\nadmin\t{}\n", me.name, me.uid, me.home, on(admin)),
         "prefs" => prefs_text(),
-        "set" => set(rest, table),
+        "set" => set(rest, may_read),
         "about" => about(info),
         #[cfg(not(feature = "wyse"))]
         "wifi" => wifi_text(),
         #[cfg(feature = "wyse")]
-        "wifi" => not_yet("wifi"),
+        "wifi" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "scan" => done(wifi::scan_start()),
         #[cfg(feature = "wyse")]
-        "scan" => not_yet("wifi"),
+        "scan" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "scanned" => scanned(),
         #[cfg(feature = "wyse")]
-        "scanned" => not_yet("wifi"),
+        "scanned" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "join" => done(wifi::connect(rest, lines.next())),
         #[cfg(feature = "wyse")]
-        "join" => not_yet("wifi"),
+        "join" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "joined" => match wifi::join_poll() {
             None => "pending".to_string(),
             Some(r) => done(r),
         },
         #[cfg(feature = "wyse")]
-        "joined" => not_yet("wifi"),
+        "joined" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "disconnect" => done(wifi::disconnect()),
         #[cfg(feature = "wyse")]
-        "disconnect" => not_yet("wifi"),
+        "disconnect" => not_yet("wifi", super::unavail::NO_WIFI),
         #[cfg(not(feature = "wyse"))]
         "bt" => bt_text(me.uid),
         #[cfg(feature = "wyse")]
-        "bt" => not_yet("bluetooth"),
+        "bt" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btpower" => done(bluetooth::set_power(rest.trim() == "1")),
         #[cfg(feature = "wyse")]
-        "btpower" => not_yet("bluetooth"),
+        "btpower" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btscan" => done(bluetooth::discover()),
         #[cfg(feature = "wyse")]
-        "btscan" => not_yet("bluetooth"),
+        "btscan" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btconnect" => done(bluetooth::connect(rest, me.uid)),
         #[cfg(feature = "wyse")]
-        "btconnect" => not_yet("bluetooth"),
+        "btconnect" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btdisconnect" => done(bluetooth::disconnect(rest)),
         #[cfg(feature = "wyse")]
-        "btdisconnect" => not_yet("bluetooth"),
+        "btdisconnect" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btforget" => done(bluetooth::forget(rest, me.uid)),
         #[cfg(feature = "wyse")]
-        "btforget" => not_yet("bluetooth"),
+        "btforget" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         #[cfg(not(feature = "wyse"))]
         "btanswer" => done(bluetooth::answer(rest, me.uid)),
         #[cfg(feature = "wyse")]
-        "btanswer" => not_yet("bluetooth"),
+        "btanswer" => not_yet("bluetooth", super::unavail::NO_BLUETOOTH),
         "net" => net_text(),
         #[cfg(not(feature = "wyse"))]
         "update" => crate::update::status_text(),
         #[cfg(feature = "wyse")]
-        "update" => not_yet("software update"),
+        // The engine plans A/B slots for a named board and edits the Pi
+        // firmware's config.txt; there is neither here. The reason is the
+        // same one the `softwareupdate` command gives.
+        "update" => not_yet("software update", super::unavail::NO_UPDATE),
+        #[cfg(feature = "wyse")]
+        "install" => crate::install::ctl(&me, rest),
         "packages" => super::pkg::listing(&me),
         "pkgprogress" => super::pkg::progress(),
         "dhcp" if admin => net_dhcp(rest),
@@ -145,7 +169,7 @@ fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
         #[cfg(not(feature = "wyse"))]
         "display" => crate::display::text(),
         #[cfg(feature = "wyse")]
-        "display" => not_yet("display"),
+        "display" => not_yet("display", super::unavail::NO_DISPLAY),
         #[cfg(not(feature = "wyse"))]
         "displayset" if admin => match rest.trim() {
             "native" => done(crate::display::choose(true)),
@@ -155,15 +179,15 @@ fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
         #[cfg(not(feature = "wyse"))]
         "displayset" => "error\tOnly an administrator can change the resolution.".to_string(),
         #[cfg(feature = "wyse")]
-        "displayset" => not_yet("display"),
-        #[cfg(not(feature = "wyse"))]
+        "displayset" => not_yet("display", super::unavail::NO_DISPLAY),
+        // Kiosk mode is one app on the screen and a lock over it: the state,
+        // the account check and the reboot are all board-independent, so the
+        // Wyse answers it from the same code the Pi does.
         "kiosk" => crate::kiosk::ctl(&me, rest, &mut lines),
-        #[cfg(feature = "wyse")]
-        "kiosk" => not_yet("kiosk"),
         #[cfg(not(feature = "wyse"))]
         "hat" => crate::hat::ctl_text(),
         #[cfg(feature = "wyse")]
-        "hat" => not_yet("the 3.5-inch screen"),
+        "hat" => not_yet("hat", super::unavail::NO_HAT),
         #[cfg(not(feature = "wyse"))]
         "hatset" if admin => match rest.trim() {
             "on" | "off" => done(crate::hat::change(|s| s.on = rest.trim() == "on").map(|_| ())),
@@ -172,28 +196,26 @@ fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
         #[cfg(not(feature = "wyse"))]
         "hatset" => "error\tOnly an administrator can turn the 3.5-inch screen on or off.".to_string(),
         #[cfg(feature = "wyse")]
-        "hatset" => not_yet("the 3.5-inch screen"),
-        #[cfg(not(feature = "wyse"))]
+        "hatset" => not_yet("hat", super::unavail::NO_HAT),
+        // A login item is a LaunchAgent, and launchd starts one with
+        // `BrambleOpenApp`, which every board answers (src/shell/app.rs), so the
+        // item written here is the item that runs. What can still stop it is the
+        // machine having nobody logged in on the desktop, and `add` says that in
+        // so many words rather than writing a file that would never be run.
         "loginitems" => super::gui_jobs::list(&me),
-        #[cfg(feature = "wyse")]
-        "loginitems" => not_yet("login items"),
-        #[cfg(not(feature = "wyse"))]
         "loginitem" => match rest.split_once(' ') {
             Some(("add", path)) => done(super::gui_jobs::add(&me, path)),
             Some(("remove", path)) => done(super::gui_jobs::remove(&me, path)),
             _ => "error\tusage: loginitem add|remove PATH".to_string(),
         },
-        #[cfg(feature = "wyse")]
-        "loginitem" => not_yet("login items"),
         "passwd" => passwd(me, rest, &mut lines),
         "useradd" => useradd(me, rest, &mut lines),
         "userdel" => userdel(me, rest),
         "disks" => disks_text(),
-        #[cfg(not(feature = "wyse"))]
         "sound" => sound_text(),
-        #[cfg(feature = "wyse")]
-        "sound" => not_yet("sound"),
         "eject" => eject(rest),
+        #[cfg(feature = "wyse")]
+        "hdmi" => not_yet("hdmi", super::unavail::NO_HDMI),
         "clock" => {
             let d: i64 = rest.trim().parse().unwrap_or(0);
             clock::set((clock::now() as i64 + d).max(0) as u64);
@@ -204,6 +226,39 @@ fn run(text: &str, me: Account, table: &Table, info: &Info) -> String {
     }
 }
 
+/// `ctl` in the Wyse shell: the words after the command are the request line
+/// a settings pane sends, asked of the same engine here, so a pane and a
+/// serial line cannot drift apart. The answer comes out as the engine wrote
+/// it - key and value over a tab - except that an `error` line becomes the
+/// command's own failure with the reason after `ctl:`, which is what a person
+/// reading a console wants. `may_read` is the descriptor table's one question
+/// (may this account open that wallpaper file), answered by the shell's own
+/// rule for reading a file.
+#[cfg(feature = "wyse")]
+pub fn command(args: &[String], me: Account, info: &Info, may_read: &dyn Fn(&str) -> bool) -> (String, i32) {
+    const USAGE: &str = "usage: ctl whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | dhcp DEVICE | manual DEVICE ... | kiosk [apps|set|restart] | packages | pkgprogress | eject ID | clock SECONDS | install ...\n";
+    if args.is_empty() {
+        return (String::from(USAGE), 1);
+    }
+    let request = args.join(" ");
+    let reply = run_with(&request, me, info, may_read);
+    let mut text = String::new();
+    let mut failed = false;
+    for line in reply.lines() {
+        match line.strip_prefix("error\t") {
+            Some(why) => {
+                failed = true;
+                text.push_str(&format!("ctl: {why}\n"));
+            }
+            None => {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    (text, i32::from(failed))
+}
+
 fn prefs_text() -> String {
     let p = prefs::get();
     let wallpaper = match &p.wallpaper {
@@ -212,7 +267,7 @@ fn prefs_text() -> String {
         Wallpaper::Image(path) => format!("picture {}", clean(path)),
     };
     format!(
-        "gen\t{}\ndark\t{}\naccent_rgb\t{:06x}\nwallpaper\t{wallpaper}\naccent\t{}\nappearance\t{}\ndock_size\t{:.3}\nmagnify\t{}\nmagnify_size\t{:.3}\nindicators\t{}\nshow_drives\t{}\ntracking\t{:.3}\nnatural\t{}\ndouble_click\t{:.3}\nrepeat_rate\t{:.3}\nrepeat_delay\t{:.3}\nclock_24h\t{}\nshow_date\t{}\ntz_minutes\t{}\nzone\t{}\nlayout\t{}\nscale\t{}\n",
+        "gen\t{}\ndark\t{}\naccent_rgb\t{:06x}\nwallpaper\t{wallpaper}\naccent\t{}\nappearance\t{}\ndock_size\t{:.3}\nmagnify\t{}\nmagnify_size\t{:.3}\nindicators\t{}\nshow_drives\t{}\ntracking\t{:.3}\nnatural\t{}\ndouble_click\t{:.3}\nrepeat_rate\t{:.3}\nrepeat_delay\t{:.3}\nclock_24h\t{}\nshow_date\t{}\ntz_minutes\t{}\nzone\t{}\nlayout\t{}\nscale\t{}\ndeep_idle\t{}\n",
         prefs::generation(),
         on(prefs::wants_dark(&p, crate::clock::now())),
         prefs::accent() & 0xFF_FFFF,
@@ -234,10 +289,10 @@ fn prefs_text() -> String {
         crate::tz::name(),
         p.layout.id(),
         p.scale,
+        on(p.deep_idle),
     )
 }
 
-#[cfg(not(feature = "wyse"))]
 fn sound_text() -> String {
     let s = crate::sound::settings();
     let (outputs, active) = crate::sound::outputs();
@@ -263,7 +318,7 @@ fn sound_text() -> String {
     out
 }
 
-fn set(rest: &str, table: &Table) -> String {
+fn set(rest: &str, may_read: &dyn Fn(&str) -> bool) -> String {
     let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
     let flag = value == "1";
     let unit = value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
@@ -273,7 +328,7 @@ fn set(rest: &str, table: &Table) -> String {
         match kind {
             "theme" => arg.parse().ok().filter(|i| *i < bramble_draw::art::THEMES.len()).map(Wallpaper::Theme),
             "color" => arg.parse().ok().filter(|i| *i < bramble_draw::art::COLORS.len()).map(Wallpaper::Color),
-            "picture" if arg.starts_with('/') && table.may(arg, false) => Some(Wallpaper::Image(arg.to_string())),
+            "picture" if arg.starts_with('/') && may_read(arg) => Some(Wallpaper::Image(arg.to_string())),
             _ => None,
         }
     };
@@ -286,10 +341,23 @@ fn set(rest: &str, table: &Table) -> String {
             None => false,
         },
         "accent" => index.filter(|i| *i < prefs::ACCENTS.len()).map(|i| prefs::update(|p| p.accent = i)).is_some(),
-        "appearance" => index.filter(|i| *i < 3).map(|i| prefs::update(|p| p.appearance = i as u8)).is_some(),
+        // The pane sends the number, a person types the word settings.txt uses.
+        "appearance" => ["light", "dark", "auto"]
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case(value))
+            .or(index.filter(|i| *i < 3))
+            .map(|i| prefs::update(|p| p.appearance = i as u8))
+            .is_some(),
         "zone" => crate::tz::set(value).is_ok(),
         "layout" => Layout::from_id(value).map(|l| prefs::update(|p| p.layout = l)).is_some(),
         "scale" => value.parse::<u16>().ok().filter(|v| *v == 0 || bramble_draw::metrics::offered(*v)).map(|v| prefs::update(|p| p.scale = v)).is_some(),
+        #[cfg(feature = "wyse")]
+        "deepidle" => matches!(value, "on" | "off")
+            .then(|| {
+                prefs::update(|p| p.deep_idle = value == "on");
+                crate::idle::set_deep(value == "on");
+            })
+            .is_some(),
         "magnify" | "indicators" | "show_drives" | "natural" | "clock_24h" | "show_date" => {
             prefs::update(|p| {
                 *match key {
@@ -303,25 +371,17 @@ fn set(rest: &str, table: &Table) -> String {
             });
             true
         }
-        // Sound settings are answered by the sound subsystem, which this
-        // machine does not have yet; they are simply not valid here.
-        #[cfg(feature = "wyse")]
-        "volume" | "mute" | "startup_sound" | "alert" | "sound_output" => false,
-        #[cfg(not(feature = "wyse"))]
+        // The sound keys belong to the mixer, which every board builds.
         "volume" => unit.map(crate::sound::set_volume).is_some(),
-        #[cfg(not(feature = "wyse"))]
         "mute" => {
             crate::sound::set_muted(flag);
             true
         }
-        #[cfg(not(feature = "wyse"))]
         "startup_sound" => {
             crate::sound::set_startup(flag);
             true
         }
-        #[cfg(not(feature = "wyse"))]
         "alert" => index.filter(|i| *i < crate::sound::ALERTS.len()).map(crate::sound::set_alert).is_some(),
-        #[cfg(not(feature = "wyse"))]
         "sound_output" if value.len() <= 64 && !value.contains(['\t', '\n']) => {
             crate::sound::set_output(if value == "auto" { "" } else { value });
             true
@@ -504,7 +564,7 @@ fn firewall_set(rest: &str) -> String {
     }
     let saved = net::pf::set_firewall(fw.clone());
     crate::println!("firewall: {} (block all {}, stealth {})", if fw.enabled { "on" } else { "off" }, on(fw.block_all), on(fw.stealth));
-    format!("ok\t{}", if saved || !net::pf::can_save() { "" } else { "This could not be saved to the SD card." })
+    format!("ok\t{}", if saved || !net::pf::can_save() { String::new() } else { not_saved() })
 }
 
 fn title(name: &str) -> String {
@@ -522,7 +582,7 @@ fn net_dhcp(name: &str) -> String {
         return "ok".to_string();
     }
     match net::configure(name, None, true) {
-        Ok(saved) => format!("ok\t{} uses DHCP again.{}", title(name), if saved { "" } else { " This could not be saved to the SD card." }),
+        Ok(saved) => format!("ok\t{} uses DHCP again.{}", title(name), if saved { String::new() } else { format!(" {}", not_saved()) }),
         Err(e) => format!("error\t{}", clean(&e)),
     }
 }
@@ -555,7 +615,15 @@ fn net_manual<'a>(name: &str, lines: &mut impl Iterator<Item = &'a str>) -> Stri
     let ip = net::show(m.ip);
     match net::configure(name, Some(m), true) {
         Ok(saved) => {
-            let tail = if saved { "Saved for the next start." } else { "This could not be saved to the SD card, so it lasts until restart." };
+            // Whole sentence per board: the base text is one literal, and
+            // splitting it would move bytes in the Pi's string table.
+            let tail = if saved {
+                String::from("Saved for the next start.")
+            } else if cfg!(feature = "wyse") {
+                String::from("The disk did not take it, so it lasts until restart.")
+            } else {
+                String::from("This could not be saved to the SD card, so it lasts until restart.")
+            };
             format!("ok\t{} now uses {ip}. {tail}", title(name))
         }
         Err(e) => {
@@ -577,7 +645,14 @@ fn users_text() -> String {
 fn saved(r: Result<accounts::Saved, String>, done: String) -> String {
     match r {
         Ok(accounts::Saved::Card) => format!("ok\t{done}"),
-        Ok(accounts::Saved::Memory) => format!("ok\t{done} There is no SD card, so this lasts until the next restart."),
+        // The same sentence in both boards' words, whole per board so a Pi
+        // reply keeps the bytes it has today.
+        Ok(accounts::Saved::Memory) if cfg!(feature = "wyse") => {
+            format!("ok\t{done} There is no disk, so this lasts until the next restart.")
+        }
+        Ok(accounts::Saved::Memory) => {
+            format!("ok\t{done} There is no SD card, so this lasts until the next restart.")
+        }
         Err(e) => format!("error\tNothing was changed: {}.", clean(&e)),
     }
 }
@@ -645,9 +720,18 @@ fn userdel(me: Account, name: &str) -> String {
 fn disks_text() -> String {
     let ((used, quota, _, _), all) = vfs::with(|fs| (fs.usage(), fs.volumes())).unwrap_or(((0, 0, 0, 0), Vec::new()));
     let mut out = format!("gen\t{}\nmemory\t{used}\t{quota}\n", vfs::generation());
+    // The raw block devices, from the same registry Disk Utility reads, so the
+    // two panes can disagree about nothing: a disk shows here whether or not a
+    // file system on it is mounted.
+    for d in block::list() {
+        out.push_str(&format!("disk\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", d.id, clean(&d.name), clean(&d.model), u8::from(d.removable), u8::from(d.system), d.block_size, d.blocks, u8::from(d.read_only)));
+    }
     for v in all {
+        // The device name is last so an old reader simply ignores it: it is
+        // how the Storage pane tells which disk a volume sits on, the same
+        // match Disk Utility makes.
         out.push_str(&format!(
-            "vol\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "vol\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             v.id,
             on(v.system),
             on(v.read_only),
@@ -657,7 +741,8 @@ fn disks_text() -> String {
             clean(&v.model),
             v.health.as_deref().map(clean).unwrap_or_default(),
             clean(&v.name),
-            clean(&v.path)
+            clean(&v.path),
+            clean(&v.device)
         ));
     }
     out

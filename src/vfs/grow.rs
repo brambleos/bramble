@@ -40,7 +40,11 @@ fn extend(fat: &mut dyn FileSystem, ino: Ino, dev: &block::Handle, device: &str,
             Ok(()) => size = next,
             Err(Error::Unsupported) => break,
             Err(e) => {
-                println!("mount: {device}: {SYSTEM_DIR}/{STORE} could not take more of the card ({})", e.text());
+                if cfg!(feature = "wyse") {
+                    println!("mount: {device}: {SYSTEM_DIR}/{STORE} could not take more of the disk ({})", e.text());
+                } else {
+                    println!("mount: {device}: {SYSTEM_DIR}/{STORE} could not take more of the card ({})", e.text());
+                }
                 break;
             }
         }

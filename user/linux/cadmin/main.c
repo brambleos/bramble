@@ -41,12 +41,28 @@ struct cap_data {
 
 static int bad;
 
+/* Which call of a chained check was attempted last. `&&` short-circuits, so the term that
+   fails is the one whose name is left in `step`, and a BAD line over four system calls can
+   say which of the four it died on instead of printing an errno an earlier step left
+   behind. */
+static const char *step;
+
+static const char *step_at(const char *name)
+{
+    step = name;
+    return name;
+}
+
+#define STEP(name, expr) (step_at(name), (expr))
+
 static void check(int ok, const char *what)
 {
     printf("%s %s\n", ok ? "ok" : "BAD", what);
     if (!ok)
-        printf("    errno %d (%s)\n", errno, strerror(errno));
+        printf("    errno %d (%s)%s%s\n", errno, strerror(errno),
+               step ? " at " : "", step ? step : "");
     bad += !ok;
+    step = 0;
 }
 
 static int fails(long r, int e)
@@ -105,7 +121,11 @@ static void names(void)
     check(sethostname("x", 65) == -1 && errno == EINVAL, "sethostname refuses 65 bytes");
     check(sethostname((const char *)8, 4) == -1 && errno == EFAULT, "sethostname with a bad pointer");
     check(setdomainname("example.org", 11) == 0 && uname(&u) == 0 && strcmp(u.domainname, "example.org") == 0, "setdomainname");
-    check(setdomainname("", 0) == 0 && sethostname("bramble", 7) == 0 && uname(&u) == 0 && strcmp(u.nodename, "bramble") == 0, "names restored");
+    errno = 0;
+    check(STEP("setdomainname(\"\", 0)", setdomainname("", 0) == 0)
+          && STEP("sethostname(\"bramble\", 7)", sethostname("bramble", 7) == 0)
+          && STEP("uname", uname(&u) == 0)
+          && STEP("the nodename reads back", strcmp(u.nodename, "bramble") == 0), "names restored");
 }
 
 static void times(void)
@@ -133,7 +153,9 @@ static void times(void)
     check(fails(syscall(SYS_settimeofday, &tv, NULL), EINVAL), "settimeofday refuses 1000001 us");
     memset(&tx, 0, sizeof tx);
     int state = adjtimex(&tx);
-    check(state == TIME_ERROR && (tx.status & STA_UNSYNC) && tx.tick == 10000 && tx.precision == 1, "adjtimex reads an unsynchronised clock");
+    check(STEP("the return state", state == TIME_ERROR) && STEP("STA_UNSYNC", (tx.status & STA_UNSYNC))
+          && STEP("tick", tx.tick == 10000) && STEP("precision", tx.precision == 1),
+          "adjtimex reads an unsynchronised clock");
     memset(&tx, 0, sizeof tx);
     tx.modes = ADJ_STATUS;
     tx.status = STA_PLL;
@@ -253,7 +275,11 @@ static void caps(void)
     struct cap_data d[2];
     struct timespec t;
     memset(d, 0, sizeof d);
-    check(syscall(SYS_capget, &h, d) == 0 && d[0].effective == 0xffffffff && d[1].effective == 0x1ff && d[0].permitted == 0xffffffff, "root has every capability");
+    errno = 0;
+    check(STEP("capget", syscall(SYS_capget, &h, d) == 0)
+          && STEP("effective set 0", d[0].effective == 0xffffffff)
+          && STEP("effective set 1", d[1].effective == 0x1ff)
+          && STEP("permitted set 0", d[0].permitted == 0xffffffff), "root has every capability");
     h.version = 1;
     check(syscall(SYS_capget, &h, NULL) == 0 && h.version == CAP_V3, "capget with no data names the preferred version");
     h.version = 1;
@@ -359,7 +385,10 @@ static void queues(void)
     mq_unlink("/rootq");
     mqd_t q = mq_open("/q1", O_CREAT | O_RDWR, 0600, NULL);
     check(q >= 0, "mq_open creates a queue");
-    check(mq_getattr(q, &a) == 0 && a.mq_maxmsg == 10 && a.mq_msgsize == 8192 && a.mq_curmsgs == 0 && a.mq_flags == 0, "default attributes 10 x 8192");
+    errno = 0;
+    check(STEP("mq_getattr", mq_getattr(q, &a) == 0) && STEP("mq_maxmsg", a.mq_maxmsg == 10)
+          && STEP("mq_msgsize", a.mq_msgsize == 8192) && STEP("mq_curmsgs", a.mq_curmsgs == 0)
+          && STEP("mq_flags", a.mq_flags == 0), "default attributes 10 x 8192");
     check((fcntl(q, F_GETFD) & FD_CLOEXEC) != 0, "queue descriptors close on exec");
     check(mq_send(q, "low", 3, 1) == 0 && mq_send(q, "high", 4, 5) == 0 && mq_send(q, "high2", 5, 5) == 0, "mq_send");
     check(mq_getattr(q, &a) == 0 && a.mq_curmsgs == 3, "three messages queued");
@@ -389,7 +418,10 @@ static void queues(void)
     pthread_join(th, NULL);
     check(n == 4 && prio == 3 && waited >= 150, "a blocked mq_receive wakes for a message from another thread");
     mqd_t q2 = mq_open("/q2", O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &small);
-    check(q2 >= 0 && mq_getattr(q2, &a) == 0 && a.mq_maxmsg == 2 && a.mq_msgsize == 64 && a.mq_flags == O_NONBLOCK, "mq_open with attributes and O_NONBLOCK");
+    errno = 0;
+    check(STEP("mq_open", q2 >= 0) && STEP("mq_getattr", mq_getattr(q2, &a) == 0)
+          && STEP("mq_maxmsg", a.mq_maxmsg == 2) && STEP("mq_msgsize", a.mq_msgsize == 64)
+          && STEP("mq_flags", a.mq_flags == O_NONBLOCK), "mq_open with attributes and O_NONBLOCK");
     check(fails(mq_receive(q2, buf, 64, NULL), EAGAIN), "O_NONBLOCK on an empty queue");
     struct pollfd pf = {q2, POLLIN | POLLOUT, 0};
     check(poll(&pf, 1, 0) == 1 && pf.revents == POLLOUT, "an empty queue polls writable only");
@@ -407,7 +439,11 @@ static void queues(void)
     struct timeval tv0 = {0, 0};
     check(select(q2 + 1, &rs, NULL, NULL, &tv0) == 1, "select sees the queue");
     struct mq_attr blocking = {0}, old;
-    check(mq_setattr(q2, &blocking, &old) == 0 && old.mq_flags == O_NONBLOCK && mq_getattr(q2, &a) == 0 && a.mq_flags == 0, "mq_setattr clears O_NONBLOCK");
+    errno = 0;
+    check(STEP("mq_setattr", mq_setattr(q2, &blocking, &old) == 0)
+          && STEP("the old flags", old.mq_flags == O_NONBLOCK)
+          && STEP("mq_getattr", mq_getattr(q2, &a) == 0)
+          && STEP("the new flags", a.mq_flags == 0), "mq_setattr clears O_NONBLOCK");
     deadline(&t, 200);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     check(fails(mq_timedsend(q2, "c", 1, 0, &t), ETIMEDOUT) && ms_since(&t0) >= 150, "mq_timedsend times out on a full queue");
@@ -444,7 +480,12 @@ static void queues(void)
         usleep(10000);
     check(got_sig == SIGUSR1 && got_code == SI_MESGQ && got_value == 1234 && got_pid == getpid(), "SIGUSR1 arrives with SI_MESGQ, the value and the sender");
     mq_receive(q, buf, sizeof buf, NULL);
-    check(mq_notify(q, &se) == 0 && mq_notify(q, NULL) == 0 && mq_notify(q, &se) == 0 && mq_notify(q, NULL) == 0, "the registration is single-shot and can be removed");
+    errno = 0;
+    check(STEP("notify once", mq_notify(q, &se) == 0)
+          && STEP("remove it", mq_notify(q, NULL) == 0)
+          && STEP("notify again", mq_notify(q, &se) == 0)
+          && STEP("remove it again", mq_notify(q, NULL) == 0),
+          "the registration is single-shot and can be removed");
     se.sigev_notify = 99;
     check(fails(mq_notify(q, &se), EINVAL), "an unknown notification kind");
     memset(&se, 0, sizeof se);
@@ -568,7 +609,11 @@ static void nonroot(void)
     p.sched_priority = 0;
     check(syscall(SYS_sched_setscheduler, 0, SCHED_BATCH, &p) == 0, "SCHED_BATCH does not");
     memset(d, 0xff, sizeof d);
-    check(syscall(SYS_capget, &h, d) == 0 && d[0].effective == 0 && d[0].permitted == 0 && d[1].effective == 0, "a user has no capabilities");
+    errno = 0;
+    check(STEP("capget", syscall(SYS_capget, &h, d) == 0)
+          && STEP("effective set 0 is clear", d[0].effective == 0)
+          && STEP("permitted set 0 is clear", d[0].permitted == 0)
+          && STEP("effective set 1 is clear", d[1].effective == 0), "a user has no capabilities");
     d[0].effective = d[0].permitted = 1u << CAP_SYS_TIME;
     check(fails(syscall(SYS_capset, &h, d), EPERM), "capset cannot add capabilities");
     memset(d, 0, sizeof d);

@@ -235,7 +235,7 @@ pub fn init(acpi: &crate::acpi::Acpi) -> usize {
     // no probe state and the first page a driver touches gets asked about.
     let mut writer = Bus::new(ecam);
     let assigned = table.assign(&mut writer, &mut pool);
-    let mapped = map_windows(&table);
+    let mapped = map_windows(table);
 
     *ECAM.lock() = Some(reader);
 
@@ -247,6 +247,7 @@ pub fn init(acpi: &crate::acpi::Acpi) -> usize {
     let found = table.len();
     // The mutable borrow ends here, by name: from the release onward the only
     // reference anyone holds is the shared one `table()` hands out.
+    #[allow(dropping_references)] // deliberate last use: ends the &mut borrow here; `let _ =` would extend it to end of scope
     drop(table);
     READY.store(true, Ordering::Release);
 
@@ -597,7 +598,7 @@ pub fn release(claim: &Claim) {
 
 /// Whether a driver holds this function.
 pub fn is_claimed(f: &Function) -> bool {
-    table().index_of(f).map_or(false, |i| CLAIMS[i].load(Ordering::Acquire) != 0)
+    table().index_of(f).is_some_and(|i| CLAIMS[i].load(Ordering::Acquire) != 0)
 }
 
 /// Functions nobody has claimed, which is what the boot log's summary line
@@ -626,9 +627,7 @@ pub fn alloc_msi(handler: crate::irq::Handler) -> Option<(usize, Message)> {
 /// platform refuses MSI, the core is out of vectors, or the function will not
 /// take the block. The caller's fallback is [`route_intx`].
 pub fn enable_msi(f: &Function, core: usize, handler: crate::irq::Handler) -> Option<Message> {
-    if f.caps.msi.is_none() {
-        return None;
-    }
+    f.caps.msi?;
     let message = msi_for(core, handler)?;
     if with_config(|cfg| f.program_msi(cfg, message, 1)) {
         Some(message)
@@ -644,8 +643,7 @@ pub fn enable_msi(f: &Function, core: usize, handler: crate::irq::Handler) -> Op
 /// vector needs it.
 pub fn enable_msi_any(f: &Function, handler: crate::irq::Handler) -> Option<(usize, Message)> {
     let core = crate::irq::x86::pick_core();
-    let r = enable_msi(f, core, handler).map(|message| (core, message));
-    r
+    enable_msi(f, core, handler).map(|message| (core, message))
 }
 
 /// How many MSI-X entries a function has: 0 without the capability, so a driver
@@ -666,7 +664,7 @@ pub fn msix_window(f: &Function) -> Option<pci::Reg> {
     // write a second offset further on - BAR0+0x6000 for QEMU's xHCI, whose
     // table is at 0x3000 of a 16 KiB BAR.
     let bar = at - u64::from(f.caps.msix?.table_offset);
-    (!unmapped(index) && live(at, bytes as u64)).then(|| pci::Reg(bar as usize))
+    (!unmapped(index) && live(at, bytes as u64)).then_some(pci::Reg(bar as usize))
 }
 
 /// One MSI-X entry: allocate the vector on `core`, write the entry through the
@@ -738,7 +736,7 @@ pub fn route_intx(f: &Function, handler: crate::irq::Handler) -> Option<u8> {
 
 /// Mask or unmask a routed legacy line, leaving its vector and handler alone.
 pub fn mask_intx(f: &Function, masked: bool) -> bool {
-    intx_gsi(f).map_or(false, |gsi| crate::irq::x86::mask_gsi(gsi, masked))
+    intx_gsi(f).is_some_and(|gsi| crate::irq::x86::mask_gsi(gsi, masked))
 }
 
 /// A message for `handler` on `core`, or None when the platform or the core

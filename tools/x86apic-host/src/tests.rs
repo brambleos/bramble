@@ -275,9 +275,48 @@ fn page() -> Vec<u8> {
     vec![0u8; 4096]
 }
 
+// The cores run the two legs at the same moment, so a far pointer written by one
+// leg must never be a location the other leg writes. With one shared pointer, a
+// core in the 32-bit leg stored selector 0x18 and the 64-bit entry between
+// another core's store and its `ljmpl`; that core ran the 64-bit leg as 32-bit
+// code and triple-faulted (seen in about 2 starts of 60 under QEMU).
+#[test]
+fn the_two_legs_use_different_far_pointers() {
+    let text = smpboot::TRAMP_ASM;
+    let leg1 = &text[..text.find(".code32").unwrap()];
+    let rest = &text[text.find(".code32").unwrap()..];
+    let leg2 = &rest[..rest.find(".code64").unwrap()];
+    // Every store whose operand is a (0xNNN) page offset, with the width of the store.
+    fn stores(leg: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for line in leg.lines() {
+            let l = line.trim();
+            let width = if l.starts_with("movl %eax, (0x") {
+                4
+            } else if l.starts_with("movw $") && l.contains(", (0x") {
+                2
+            } else {
+                continue;
+            };
+            let at = l.find("(0x").unwrap() + 3;
+            let hex: String = l[at..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            out.push((usize::from_str_radix(&hex, 16).unwrap(), width));
+        }
+        out
+    }
+    let (a, b) = (stores(leg1), stores(leg2));
+    assert!(a.len() >= 2 && b.len() >= 2, "each leg builds a far pointer: {a:?} {b:?}");
+    for &(x, xw) in &a {
+        for &(y, yw) in &b {
+            assert!(x + xw <= y || y + yw <= x, "leg 1 stores {x:#x}+{xw} and leg 2 stores {y:#x}+{yw}: the pointers overlap");
+        }
+    }
+    assert!(smpboot::P_FAR2 >= smpboot::P_FAR + 6 && smpboot::P_FAR2 + 6 <= smpboot::P_STACKS, "the second pointer has its own six bytes");
+}
+
 #[test]
 fn the_parameter_block_is_disjoint_and_inside_the_page() {
-    let offs = [smpboot::P_CR3, smpboot::P_ENTRY, smpboot::P_GDT_PTR, smpboot::P_FAR, smpboot::P_NEXT, smpboot::P_STACKS, smpboot::P_READY, smpboot::P_XCSR];
+    let offs = [smpboot::P_CR3, smpboot::P_ENTRY, smpboot::P_GDT_PTR, smpboot::P_FAR, smpboot::P_NEXT, smpboot::P_FAR2, smpboot::P_STACKS, smpboot::P_READY, smpboot::P_XCSR];
     for (a, b) in offs.iter().zip(offs.iter().skip(1)) {
         assert!(a < b, "the block is in order");
     }
@@ -379,6 +418,7 @@ fn the_trampoline_text_touches_the_page_only_through_the_named_offsets() {
         (smpboot::P_GDT_PTR, "(0x110)"),
         (smpboot::P_FAR, "(0x118)"),
         (smpboot::P_NEXT, "(0x120)"),
+        (smpboot::P_FAR2, "(0x140)"),
         (smpboot::P_STACKS, "(0x180)"),
         (smpboot::P_READY, "(0x380)"),
         (smpboot::P_XCSR, "(0x5a0)"),

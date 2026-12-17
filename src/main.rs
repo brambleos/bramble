@@ -24,7 +24,8 @@ mod compat;
 mod console;
 #[cfg(feature = "wyse")]
 mod acpi;
-#[cfg(not(feature = "wyse"))]
+#[cfg(feature = "wyse")]
+mod acpi_s5;
 mod cursor;
 mod crypt;
 #[cfg(not(feature = "wyse"))]
@@ -37,7 +38,6 @@ mod ed25519;
 mod fan;
 mod font;
 mod framebuffer;
-#[cfg(not(feature = "wyse"))]
 mod gpu;
 #[cfg(not(feature = "wyse"))]
 mod hat;
@@ -45,15 +45,19 @@ mod fs;
 mod futex;
 mod gfx;
 #[cfg(feature = "wyse")]
+mod hda;
+#[cfg(feature = "wyse")]
 mod gpt;
-#[cfg(not(feature = "wyse"))]
 mod health;
 mod heap;
+#[cfg(feature = "wyse")]
+mod idle_policy;
 mod initrd;
+#[cfg(feature = "wyse")]
+mod install;
 mod input;
 mod irq;
 mod jitnote;
-#[cfg(not(feature = "wyse"))]
 mod kiosk;
 #[cfg(not(feature = "wyse"))]
 mod mailbox;
@@ -65,10 +69,6 @@ mod notify;
 mod pci;
 #[cfg(all(not(feature = "pi3"), not(feature = "wyse")))]
 mod pcie;
-#[cfg(not(feature = "wyse"))]
-mod power;
-#[cfg(feature = "wyse")]
-#[path = "arch/x86_64/power.rs"]
 mod power;
 mod prefs;
 mod process;
@@ -83,12 +83,9 @@ mod sdio;
 mod sha1;
 mod sha512;
 mod shell;
-#[cfg(not(feature = "wyse"))]
 mod shutdown;
 mod smp;
-#[cfg(not(feature = "wyse"))]
 mod sound;
-#[cfg(not(feature = "wyse"))]
 mod splash;
 mod swap;
 mod sync;
@@ -104,6 +101,7 @@ mod uart;
 #[cfg(not(feature = "wyse"))]
 mod update;
 mod usb;
+mod vdso;
 #[cfg(any(feature = "pi3", feature = "pi4"))]
 mod vchiq;
 #[cfg(not(feature = "wyse"))]
@@ -111,7 +109,6 @@ mod v3d;
 mod vfs;
 #[cfg(not(feature = "wyse"))]
 mod wifi;
-#[cfg(not(feature = "wyse"))]
 mod winserver;
 
 // The processor layer re-exports its modules (cpu, cache, mmu, exception,
@@ -159,6 +156,12 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
     process::set_machine(board::name(info.revision), ram_total);
     process::init(start);
     clock::init();
+    // plan 3.3: the two pages programs read the clock from. Before any task can
+    // be created, so every address space gets them, and after the wall clock has
+    // its first value, so the offset it publishes is the one the RTC gave us.
+    // A false return is not a failure: the system call still answers, and the
+    // boot line says which path the kernel took.
+    let _ = vdso::init();
 
     println!();
     println!(
@@ -382,8 +385,14 @@ fn run(session: &mut shell::Session, deadline: Option<u64>) -> Outcome {
             return Outcome::TimedOut;
         }
         let mut wake = now.saturating_add(timer::us_to_ticks(1_000_000));
-        for t in [session.next_deadline(), deadline, shell::service_wake(), winserver::next_wake()].into_iter().flatten() {
-            wake = wake.min(t);
+        let at = timer::now();
+        for (i, t) in [session.next_deadline(), deadline, shell::service_wake(), winserver::next_wake()].into_iter().enumerate() {
+            if let Some(t) = t {
+                if t <= at {
+                    shell::speed::due_now(i);
+                }
+                wake = wake.min(t);
+            }
         }
         drop(_console);
         let _idle = smp::section(smp::LAP_IDLE);
@@ -404,6 +413,16 @@ fn polls(now: u64) {
     {
         let _part = smp::section(smp::LAP_SOUND);
         sound::poll(now);
+    }
+    #[cfg(feature = "wyse")]
+    {
+        // The mixer's own lap (the null-output accounting, and nothing else on
+        // this board) and one step of the HD Audio reset and verb walk.
+        let _part = smp::section(smp::LAP_SOUND);
+        sound::poll(now);
+        // Intel HD Audio: one step of the reset, one look at the verb in flight,
+        // and nothing else. The response messages do the rest on another core.
+        hda::kern::service(now);
     }
     {
         let _part = smp::section(smp::LAP_INPUT);
@@ -428,16 +447,20 @@ fn polls(now: u64) {
         let _part = smp::section(smp::LAP_HEALTH);
         health::poll(now);
     }
+    #[cfg(feature = "wyse")]
+    smp::take_release_core0();
     let _part = smp::section(smp::LAP_VFS);
     vfs::poll();
+    // After `vfs::poll`, which is where block completions are noticed: the
+    // install engine looks for finished requests rather than waiting for one.
+    #[cfg(feature = "wyse")]
+    install::poll(timer::now());
     shell::drain_notes();
 }
 
-// On the Wyse the window server never exists, so the input queue is
-// always readable; the check is the one that keeps the Pi's bytes out of
-// the console while the desktop owns the keyboard.
+// While the desktop owns the input queue the console gets nothing: a command
+// running in the console (`pump`) must not take the keys typed into a window.
 fn keyboard() -> Option<u8> {
-    #[cfg(not(feature = "wyse"))]
     if winserver::owns_input() {
         return None;
     }
@@ -479,15 +502,34 @@ fn shut_down(reboot: bool) {
 // subsystems the Wyse does not have yet (sound, bluetooth) are cfg'd out
 // inside; the 1 ms floor for the busy devices, the UART drain and the
 // sleep itself are the same on both.
+/// How many times core 0 has gone to sleep in `idle` and been woken. The
+/// counter exists because the wyse report had no way to answer "how often does
+/// this machine wake up to do nothing", which is the number a polled 16550 makes
+/// expensive: every wake costs the round trip out of `wfi` plus whatever the lap
+/// prints, and a periodic report that says nothing is pure cost.
+static IDLE_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Idle wakes so far, for the speed report. Read-only, and the only consumer.
+pub fn idle_wakes() -> u64 {
+    IDLE_WAKES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn idle(now: u64, until: u64) {
     #[cfg(not(feature = "wyse"))]
     let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now)).min(sound::next_wake(now));
     #[cfg(feature = "wyse")]
-    let mut wake = usb::next_wake(now).min(until).min(net::next_wake(now));
+    let mut wake = usb::next_wake(now)
+        .min(until)
+        .min(net::next_wake(now))
+        .min(sound::next_wake(now))
+        .min(hda::kern::next_wake(now));
     #[cfg(feature = "pi5")]
     {
         wake = wake.min(fan::next_wake());
     }
+    // Pi only: the PL011 ring is sent from here before the sleep. On the Wyse
+    // the transmitter-empty interrupt sends it.
+    #[cfg(not(feature = "wyse"))]
     uart::drain();
     if vfs::checking() || swap::busy() || uart::pending() || block::busy() {
         wake = wake.min(now.saturating_add(timer::us_to_ticks(1_000)));
@@ -512,17 +554,22 @@ fn idle(now: u64, until: u64) {
         timer::wake_at(wake);
         if smp::waiting() {
             cpu::irq_enable();
-            cpu::wfe();
+            #[cfg(not(feature = "wyse"))]
+            smp::core0_rest(wake);
+            #[cfg(feature = "wyse")]
+            crate::idle::park(0, start, Some(wake));
         } else {
             cpu::wfi();
         }
         timer::add_idle(timer::now().saturating_sub(start));
+        IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     cpu::irq_enable();
 }
 
-// Shared between the boards: it is the wait a command does while it runs.
-// The only Pi-only step inside is the window server's own poll, cfg'd out.
+// Shared between the boards: it is the wait a command does while it runs. The
+// window server is polled here too, so the desktop goes on while a console
+// command is in the foreground. Cost: one `due` check a pass, as in the main loop.
 fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shell::Poll {
     let _kernel = console::kernel_output();
     loop {
@@ -540,7 +587,6 @@ fn pump(ahead: &mut VecDeque<u8>, until: Option<u64>, want: shell::Want) -> shel
             let _part = smp::section(smp::LAP_SERVICES);
             shell::step_services();
         }
-        #[cfg(not(feature = "wyse"))]
         {
             let _part = smp::section(smp::LAP_WINSERVER);
             winserver::poll(now);
@@ -636,15 +682,7 @@ pub fn save_log() {
     });
 }
 
-#[cfg(not(feature = "wyse"))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     power::panic(info)
-}
-
-// On wyse the shared console and power paths arrive with stage 1 step 5.
-#[cfg(feature = "wyse")]
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    entry_panic(info)
 }

@@ -254,13 +254,11 @@ fn reloc_name(kind: u64) -> String {
     }
 }
 
+/// A minimal 64-bit little-endian ELF: one RX PT_LOAD over the whole file
+/// plus a PT_DYNAMIC holding a single entry, with or without one
+/// relocation. Test fixture only: it is not a program, it is a shape.
 #[cfg(test)]
-mod tests {
-    use super::{machine_name, parse, EM_AARCH64, EM_X86_64};
-
-    const R_AARCH64_RELATIVE: u64 = 1027;
-    const R_X86_64_RELATIVE: u64 = 8;
-
+pub(crate) fn test_elf(machine: u16, reloc: Option<u64>) -> Vec<u8> {
     fn put_u16(d: &mut [u8], at: usize, v: u16) {
         d[at..at + 2].copy_from_slice(&v.to_le_bytes());
     }
@@ -273,10 +271,7 @@ mod tests {
         d[at..at + 8].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// A minimal 64-bit little-endian ELF: one RX PT_LOAD over the whole file
-    /// plus a PT_DYNAMIC holding a single entry, with or without one
-    /// relocation.
-    fn minimal_elf(machine: u16, reloc: Option<u64>) -> Vec<u8> {
+    {
         const CODE: usize = 176;
         const DYN: usize = 192;
         const RELA: usize = 256;
@@ -328,10 +323,18 @@ mod tests {
         }
         d
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{machine_name, parse, test_elf, EM_AARCH64, EM_X86_64};
+
+    const R_AARCH64_RELATIVE: u64 = 1027;
+    const R_X86_64_RELATIVE: u64 = 8;
 
     #[test]
     fn accepts_an_aarch64_static_pie_with_relative_relocs() {
-        let elf = parse(&minimal_elf(EM_AARCH64, Some(R_AARCH64_RELATIVE))).expect("aarch64 parses");
+        let elf = parse(&test_elf(EM_AARCH64, Some(R_AARCH64_RELATIVE))).expect("aarch64 parses");
         assert_eq!(elf.machine, EM_AARCH64);
         assert_eq!(elf.relocs.len(), 1);
         assert_eq!(elf.relocs[0].place, 0x1000);
@@ -340,7 +343,7 @@ mod tests {
 
     #[test]
     fn accepts_an_x86_64_static_pie_with_relative_relocs() {
-        let elf = parse(&minimal_elf(EM_X86_64, Some(R_X86_64_RELATIVE))).expect("x86_64 parses");
+        let elf = parse(&test_elf(EM_X86_64, Some(R_X86_64_RELATIVE))).expect("x86_64 parses");
         assert_eq!(elf.machine, EM_X86_64);
         assert_eq!(elf.relocs.len(), 1);
         assert_eq!(elf.relocs[0].addend, 0x2000);
@@ -348,19 +351,19 @@ mod tests {
 
     #[test]
     fn rejects_an_aarch64_elf_with_x86_64_relocs() {
-        let error = parse(&minimal_elf(EM_AARCH64, Some(R_X86_64_RELATIVE))).unwrap_err();
+        let error = parse(&test_elf(EM_AARCH64, Some(R_X86_64_RELATIVE))).unwrap_err();
         assert!(error.contains("only the relative relocation"), "{error}");
     }
 
     #[test]
     fn rejects_an_x86_64_elf_with_aarch64_relocs() {
-        let error = parse(&minimal_elf(EM_X86_64, Some(R_AARCH64_RELATIVE))).unwrap_err();
+        let error = parse(&test_elf(EM_X86_64, Some(R_AARCH64_RELATIVE))).unwrap_err();
         assert!(error.contains("only the relative relocation"), "{error}");
     }
 
     #[test]
     fn rejects_another_machine() {
-        let error = parse(&minimal_elf(3, None)).unwrap_err(); // i386
+        let error = parse(&test_elf(3, None)).unwrap_err(); // i386
         assert!(error.contains("not an aarch64 or x86_64"), "{error}");
     }
 

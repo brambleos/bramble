@@ -23,6 +23,8 @@ mod tcp;
 #[cfg(any(feature = "virt", feature = "wyse"))]
 mod virtio;
 #[cfg(feature = "wyse")]
+pub mod rtl8111;
+#[cfg(feature = "wyse")]
 mod virtio_pci;
 mod wire;
 
@@ -73,6 +75,15 @@ pub trait Device: Send {
     fn mac(&self) -> [u8; 6];
     fn link_up(&self) -> bool;
     fn transmit(&mut self, frame: &[u8]) -> bool;
+    /// Hand everything `transmit` has posted since the last call to the hardware.
+    ///
+    /// A driver that batches its doorbell needs to be told where the batch ends,
+    /// and the stack is the only thing that knows: it is the one that decided this
+    /// burst of frames is one burst. A driver that rings its own doorbell per frame
+    /// has nothing to close and inherits the default. See the RTL8111's
+    /// `Nic::flush`, where the absence of this call means frames are accepted,
+    /// reclaimed, and never transmitted.
+    fn kick(&mut self) {}
     fn receive(&mut self) -> Option<Vec<u8>>;
     fn poll(&mut self, now: u64);
     fn next_wake(&self, now: u64) -> u64 {
@@ -80,6 +91,15 @@ pub trait Device: Send {
     }
     fn quiet(&self, _now: u64) -> bool {
         false
+    }
+    /// Where an interrupt handler that cannot borrow this device has to write to
+    /// acknowledge one receive queue: the available ring's flags, its
+    /// `used_event`, and the used ring's `idx`. `None` means the device
+    /// acknowledges its interrupts some other way (a register read, for instance)
+    /// and the stack's poll is enough. Default `None`, so a device that predates
+    /// this changes not at all.
+    fn signal_addrs(&self, _queue: usize) -> Option<(usize, usize, usize)> {
+        None
     }
     fn speed(&self) -> Option<mii::Link> {
         None
@@ -358,6 +378,11 @@ impl core::ops::Deref for Look<'_> {
 
 static NET: Net = Net(SpinLock::new(Stack::new()));
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
+/// Wyse only: how many socket callers are parked inside `step` right now.
+/// The 1 ms busy cadence is owned by a parked waiter, not by the last API
+/// call (see `Stack::next_wake`); nothing on the other boards reads it.
+#[cfg(feature = "wyse")]
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
 static LAP: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const LAP_TURNS: usize = 0;
 const LAP_QUIET: usize = 1;
@@ -441,6 +466,61 @@ pub fn init() {
             (Some((ip, p)), Some(gw)) => crate::println!("net: {} {} {}/{} via {}", f.name, mac, show(ip), p, show(gw)),
             (Some((ip, p)), None) => crate::println!("net: {} {} {}/{}", f.name, mac, show(ip), p),
             _ => crate::println!("net: {} {} {}", f.name, mac, if f.up { "waiting for DHCP" } else { "link down" }),
+        }
+    }
+}
+
+/// Bring up the PCI Ethernet controllers and their interrupts. Stage 5 step 1,
+/// called from `devices::init` after `pci::init` has mapped every BAR: the
+/// drivers attach, program their vectors, and register themselves here, and the
+/// stack then runs entirely from the run loop's `poll`.
+///
+/// It does not wait for an address, unlike `init` on the Pi: that loop delays a
+/// millisecond at a time on core 0 until DHCP answers, which is a synchronous
+/// wait on the core the plan says must not carry any. A wyse boot leaves the
+/// lease to `poll`, which is where the DHCP timers live anyway, and prints its
+/// line when the answer arrives.
+#[cfg(feature = "wyse")]
+pub fn init_pci() {
+    let start = timer::now();
+    let virtio = virtio_pci::attach_all();
+    let rtl = rtl8111::pci::attach_all();
+    let cards = virtio + rtl;
+    crate::println!(
+        "net: {cards} PCI controller(s) attached, {virtio} virtio, {rtl} RTL8111, {} us",
+        timer::ticks_to_us(timer::now().saturating_sub(start))
+    );
+    if cards == 0 {
+        crate::println!("net: no PCI Ethernet controller came up");
+    }
+    // Say out loud why the Realtek is not among them, because on a board where it
+    // should be, silence and a refusal read the same: an absent chip is a wrong
+    // cable or a wrong machine, and a present-but-unusable one is a driver bug with
+    // a reason already on the line above. The virtio count is not annotated the
+    // same way - on these machines its absence is the expected answer, since the
+    // Wyse has a Realtek on board and QEMU is where virtio runs.
+    if rtl == 0 {
+        let seen = rtl8111::pci::present();
+        if seen == 0 {
+            let others = rtl8111::pci::other_ethernet();
+            let who = if others.is_empty() {
+                "no Ethernet function of any kind".to_string()
+            } else {
+                alloc::format!(
+                    "Ethernet function(s) present: {}",
+                    others
+                        .iter()
+                        .map(|(v, d)| alloc::format!("{v:04x}:{d:04x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            crate::println!(
+                "net: no RTL8111 on PCI: no function 10ec:8168 among {} device(s) scanned, {who}",
+                crate::pci::table().len()
+            );
+        } else {
+            crate::println!("net: {seen} RTL8111 on PCI, none usable: see the reason above");
         }
     }
 }
@@ -800,10 +880,16 @@ pub fn step(wait: Wait, deadline: u64) -> Result<(), Error> {
     if now >= deadline {
         return Err(Error::TimedOut);
     }
-    if wait(next_wake(now).min(deadline)) {
-        return Err(Error::Interrupted);
-    }
-    Ok(())
+    #[cfg(feature = "wyse")]
+    WAITERS.fetch_add(1, Ordering::Relaxed);
+    let r = if wait(next_wake(now).min(deadline)) {
+        Err(Error::Interrupted)
+    } else {
+        Ok(())
+    };
+    #[cfg(feature = "wyse")]
+    WAITERS.fetch_sub(1, Ordering::Relaxed);
+    r
 }
 
 pub struct Udp(u16);
@@ -1320,6 +1406,18 @@ impl Stack {
                     break;
                 }
             }
+            // The driver's own turn. It is not only bookkeeping: a transmit
+            // ring is reclaimed here, and a card that fills its ring in one
+            // burst stops accepting frames the moment the driver runs out of
+            // descriptors it has not been allowed to take back. It goes after
+            // `receive`, so the driver re-arms with the buffers it just
+            // consumed rather than the ones it had a moment ago.
+            // Close whatever this pass put on the wire - the backlog drained
+            // above, and any ACK or reply the input pass owed - before the driver
+            // is asked for its next turn, so a batch never waits a whole tick for
+            // a doorbell that was rung two lines earlier.
+            self.ifaces[i].dev.kick();
+            self.ifaces[i].dev.poll(now);
             if self.ifaces[i].up && self.ifaces[i].dhcp.deadline().is_some_and(|t| now >= t) {
                 let xid = self.rand();
                 let f = &mut self.ifaces[i];
@@ -1335,6 +1433,9 @@ impl Stack {
             happened();
         }
         self.flush(now);
+        for i in 0..self.ifaces.len() {
+            self.ifaces[i].dev.kick();
+        }
         self.due = self.timers_due(now);
         self.seen = TOUCHED.load(Ordering::Relaxed);
         lap_add(LAP_FRAMES, frames);
@@ -1373,6 +1474,16 @@ impl Stack {
         for f in &self.ifaces {
             wake = wake.min(f.dev.next_wake(now));
         }
+        #[cfg(feature = "wyse")]
+        // Wyse: the 1 ms busy cadence runs only while a socket caller is
+        // parked in `step`. Idle API calls (SNTP tick, mDNS browse, DHCP)
+        // still re-arm `busy_until`, but with nobody parked the traffic
+        // arrives by interrupt and is drained on the wake the interrupt
+        // causes, so the stack's real deadline owns core 0 instead.
+        if WAITERS.load(Ordering::Relaxed) > 0 && now < self.busy_until && !self.ifaces.is_empty() {
+            wake = wake.min(now + timer::us_to_ticks(BUSY_POLL_US));
+        }
+        #[cfg(not(feature = "wyse"))]
         if now < self.busy_until && !self.ifaces.is_empty() {
             wake = wake.min(now + timer::us_to_ticks(BUSY_POLL_US));
         }
@@ -1425,12 +1536,28 @@ impl Stack {
         let f = &mut self.ifaces[i];
         match event {
             dhcp::Event::Bound(l) => {
-                if f.addr != Some((l.ip, l.prefix)) {
+                let again = f.addr == Some((l.ip, l.prefix));
+                if !again {
                     f.forget();
                 }
                 f.addr = Some((l.ip, l.prefix));
                 f.gateway = l.gateway.filter(|g| in_subnet(*g, l.ip, l.prefix));
                 f.dns = l.dns;
+                // The lease line. Without it an address appears in the interface
+                // table and nowhere else, and "did DHCP work" on a serial console
+                // during a bring-up has to have an answer. Printed on a new lease
+                // and on a renewal that changed something, not on every renew.
+                if !again {
+                    let dns = f.dns.first().copied().map(show).unwrap_or(String::from("none"));
+                    crate::println!(
+                        "net: {} leased {}/{} via {} dns {}",
+                        f.dev.name(),
+                        show(l.ip),
+                        l.prefix,
+                        f.gateway.map(show).unwrap_or(String::from("none")),
+                        dns
+                    );
+                }
             }
             dhcp::Event::Lost => f.forget(),
             dhcp::Event::None => {}
@@ -1441,7 +1568,10 @@ impl Stack {
             Some(3) => "request",
             _ => "message",
         };
-        crate::println!("dhcp: {} sent a {kind} ({})", self.ifaces[i].dev.name(), self.ifaces[i].dhcp.phase.name());
+        // Kernel log only: a retry every few seconds on a cable with no server
+        // scrolled the login prompt off the real Wyse's screen (14 Dec), and
+        // nothing waits for a lease. `dmesg` keeps the whole exchange.
+        crate::console::log_line(&alloc::format!("dhcp: {} sent a {kind} ({})", self.ifaces[i].dev.name(), self.ifaces[i].dhcp.phase.name()));
         let u = wire::udp(s.src, s.dst, 68, 67, &s.data);
         let id = self.next_id();
         let packet = wire::ipv4(s.src, s.dst, 17, id, &u);
@@ -1897,7 +2027,7 @@ impl Stack {
             let f = &mut self.ifaces[i];
             if f.up {
                 let kind = dhcp::kind_of(&u[8..]);
-                crate::println!("dhcp: {} received {kind}", f.dev.name());
+                crate::console::log_line(&alloc::format!("dhcp: {} received {kind}", f.dev.name()));
                 let (event, send) = f.dhcp.input(now, f.mac, &u[8..]);
                 self.dhcp_result(i, event, send, now);
             }

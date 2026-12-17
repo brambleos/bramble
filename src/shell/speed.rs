@@ -188,6 +188,16 @@ fn name_of(tid: u32, tgid: u32) -> String {
     super::threads::name(tid).unwrap_or_else(|| String::from("-"))
 }
 
+#[cfg(not(feature = "wyse"))]
+static DUE_NOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(not(feature = "wyse"))]
+pub fn due_now(source: usize) {
+    if let Some(c) = DUE_NOW.get(source) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub fn proc_text() -> String {
     WATCHING.store(true, Ordering::Relaxed);
     let mut out = String::new();
@@ -223,6 +233,10 @@ pub fn proc_text() -> String {
     let total_ticks: u64 = calls.iter().map(|c| c.ticks).sum();
     let slices: u64 = waits.iter().sum();
     let _ = writeln!(out, "seconds {}", us(now - since) / 1_000_000);
+    #[cfg(feature = "wyse")]
+    if let Some(mhz) = crate::arch::pstate::measured() {
+        let _ = writeln!(out, "core0_mhz {mhz} while working, since the last look");
+    }
     let _ = writeln!(out, "calls {} core0_us {}", total, us(total_ticks));
     let _ = writeln!(out, "slices {} wait_us {} lag_us {}", slices, us(wait_ticks), us(lag_ticks));
     let _ = writeln!(out, "wait_hist <10us {} <100us {} <1ms {} <10ms {} >=10ms {}", waits[0], waits[1], waits[2], waits[3], waits[4]);
@@ -243,6 +257,110 @@ pub fn proc_text() -> String {
     }
     let [loops, services, steps] = crate::smp::passes();
     let _ = writeln!(out, " loops {loops} service_steps {services} group_steps {steps}");
+    let sw = crate::swap::core0_cost();
+    let _ = writeln!(
+        out,
+        "swap_core0 polls {} poll_us {} worst_poll_us {} pages {} | write_in_poll_us {} worst {} | write_demand_us {} worst {} | read_us {} worst {}",
+        sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7], sw[8], sw[9]
+    );
+    // The wake census, on every board. `core0_loop_ms` says what core 0 spent
+    // its time on; this says how many times it was dragged out of sleep to do
+    // any of it, which is the number that matters on a machine whose console is a
+    // polled 16550 and whose idle cost is therefore per-wake rather than per-second.
+    {
+        let wakes = crate::idle_wakes();
+        let idle_ms = us(timer::idle_ticks()) / 1_000;
+        let secs = (us(now - since) / 1_000_000).max(1);
+        // Since-boot averages hide the thing being asked about, which is what the
+        // machine does when nobody is using it: the boot burst of DNS, DHCP and
+        // login is a large share of the total in the first minute. So remember
+        // where the last read left off and report the window between reads, which
+        // is what a pair of `cat /proc/bramble/speed` around a `sleep` measures.
+        static LAST: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+        let seen_wakes = LAST[0].swap(wakes, core::sync::atomic::Ordering::Relaxed);
+        let seen_now = LAST[1].swap(now, core::sync::atomic::Ordering::Relaxed);
+        let seen_busy = LAST[2].swap(busy.first().copied().unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+        let span = us(now.saturating_sub(seen_now)) / 1_000_000;
+        let (dw, db) = (wakes - seen_wakes, busy.first().copied().unwrap_or(0).saturating_sub(seen_busy));
+        let window = if seen_now == 0 {
+            String::from("first")
+        } else {
+            alloc::format!(
+                "wake_per_s {}/s busy {:.2}% over {} s",
+                if span > 0 { dw / span.max(1) } else { 0 },
+                if span > 0 { us(db) as f64 / 10_000.0 / span as f64 } else { 0.0 },
+                span
+            )
+        };
+        let _ = writeln!(
+            out,
+            "core0_idle wakes {wakes} wake_per_s {} idle_ms {idle_ms} busy_ms {} | {}",
+            wakes / secs,
+            busy.first().copied().map_or(0, |b| us(b) / 1_000),
+            window
+        );
+    }
+    #[cfg(feature = "wyse")]
+    let _ = writeln!(out, "core_sleep {} {}", crate::cpu::sleeps_in(), crate::idle::report());
+    #[cfg(not(feature = "wyse"))]
+    {
+        let d = DUE_NOW.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let w = super::service::due_whys();
+        let _ = writeln!(out, "core0_due_now session {} deadline {} services {} (files {} futex {} timer {}) winserver {}", d[0], d[1], d[2], w[0], w[1], w[2], d[3]);
+        let r = crate::smp::rest_counts();
+        let _ = writeln!(out, "core0_rest waits {} woken_for_nothing {} irqs {}", r[0], r[1], crate::irq::handled());
+    }
+    // The same census on the Wyse, where the Pi line is compiled out because it
+    // asks after sources that machine does not have. The six that remain are the
+    // six the Wyse idle wait actually folds together, so this is the list of what
+    // is allowed to wake core 0 and how far off each one is right now - which is
+    // how a 1.5 ms cadence that nobody chose gets found instead of argued about.
+    #[cfg(feature = "wyse")]
+    {
+        let now = timer::now();
+        let ahead = |t: u64| if t >= now { us(t - now) as i64 } else { -(us(now - t) as i64) };
+        let opt = |t: Option<u64>| t.map_or(String::from("-"), |t| alloc::format!("{}", ahead(t)));
+        let _ = writeln!(
+            out,
+            "core0_wake_in_us usb {} net {} console {} keys {} services {} winserver {}",
+            ahead(crate::usb::next_wake(now)),
+            ahead(crate::net::next_wake(now)),
+            opt(crate::console::settle(now)),
+            opt(crate::input::next_deadline()),
+            opt(super::service::next_wake()),
+            opt(crate::winserver::next_wake()),
+        );
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
+        let now = timer::now();
+        let ahead = |t: u64| if t >= now { us(t - now) as i64 } else { -(us(now - t) as i64) };
+        let opt = |t: Option<u64>| t.map_or(String::from("-"), |t| alloc::format!("{}", ahead(t)));
+        let _ = writeln!(
+            out,
+            "core0_wake_in_us usb {} net {} sound {} input {} bluetooth {} console {} | busy vfs {} swap {} uart {} block {} | waiting uart {} keys {} bluetooth {}",
+            ahead(crate::usb::next_wake(now)),
+            ahead(crate::net::next_wake(now)),
+            ahead(crate::sound::next_wake(now)),
+            opt(crate::input::next_deadline()),
+            opt(crate::bluetooth::next_wake(now)),
+            opt(crate::console::settle(now)),
+            crate::vfs::checking() as u8,
+            crate::swap::busy() as u8,
+            crate::uart::pending() as u8,
+            crate::block::busy() as u8,
+            crate::uart::has_input() as u8,
+            crate::input::has_input() as u8,
+            crate::bluetooth::has_input() as u8
+        );
+    }
+    let [prints, print_us, redraws, redraw_us] = crate::console::costs();
+    let _ = writeln!(out, "console prints {prints} us {print_us} redraws {redraws} us {redraw_us}");
+    #[cfg(feature = "wyse")]
+    {
+        let (sent, dropped, waiting, each) = crate::uart::tx_stats();
+        let _ = writeln!(out, "serial present {} sent {sent} dropped {dropped} waiting {waiting} ns_per_char {each}", crate::uart::present() as u8);
+    }
     let _ = writeln!(out, "presents {} present_bytes {} swaps {} swap_pixels {}", PRESENTS.load(Ordering::Relaxed), PRESENT_BYTES.load(Ordering::Relaxed), SWAPS.load(Ordering::Relaxed), SWAP_PIXELS.load(Ordering::Relaxed));
     let (stirs, keyed) = super::files::stir_counts();
     let _ = writeln!(out, "events {stirs} keyed {keyed} net {} notify {}", crate::net::events(), crate::notify::events());
@@ -271,11 +389,53 @@ pub fn proc_text() -> String {
     let _ = writeln!(out, "net_lap turns {} quiet {} full {} touched {} due {} device {} locked {} frames {} full_us {} wifi_woken {} wifi_checks {} wifi_polled {}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], w[0], w[1], w[2]);
     let _ = write!(out, "{}", super::unavail::speed_line());
     let _ = writeln!(out, "reclaims {} waited_out {}", crate::smp::reclaims(), super::group::waited_out());
+    // What a removal is waiting on before it can hand its pages back. `lost` is the one
+    // that matters, and it is the count behind the `pages lost` line; `taken` says how
+    // often the .bss backlog was not enough and a heap receipt carried the wait instead,
+    // which is the ordinary answer to a big unmap. `receipts` are the pages in use now,
+    // `taken` all the pages the heap has ever given one, and `high` the deepest backlog
+    // a single core has owed. Cost: nine atomic loads, on a file nobody reads in a loop.
+    let (quarantined, deferred, chained, full, lost) = crate::mmu::reclaim_state();
+    let (receipts, high, taken) = crate::mmu::reclaim_backlog();
+    let _ = writeln!(
+        out,
+        "unmap quarantine {quarantined} deferred {deferred} chained {chained} receipts {receipts} taken {taken} high {high} full {full} lost {lost}"
+    );
     let c = super::group::clone_times().map(crate::timer::ticks_to_us);
     let raw = super::group::clone_times();
     let _ = writeln!(out, "clone_us threads {} copy {} name {} table {} rest {} forks {} copy {} name {} table {} rest {} vforks {} copy {} name {} table {} rest {}", raw[0], c[1], c[2], c[3], c[4], raw[5], c[6], c[7], c[8], c[9], raw[10], c[11], c[12], c[13], c[14]);
     let f = crate::task::fork_times();
     let _ = writeln!(out, "fork_copy forks {} image_us {} walk_us {} share_us {} image_kib {} pages_kib {} vmas {}", f[0], crate::timer::ticks_to_us(f[1]), crate::timer::ticks_to_us(f[2]), crate::timer::ticks_to_us(f[6]), f[3] >> 10, f[4] >> 10, f[5]);
+    // The same removal seen from the other end, and the damage report. `breaks` is a
+    // frame that came off the heap's frames list with its free mark gone: somebody wrote
+    // to it after it was given back, which only happens if a page was freed while a core
+    // that was never asked still held a writable translation, and the write landed on the
+    // list's own link - so the next allocation of that class got a wild pointer, which is
+    // the crash this catcher exists to explain instead of. `double` is a frame handed
+    // back twice, refused. Cost: four loads and, when something is broken, one lock held
+    // long enough to copy two words.
+    let (broken, doubled) = crate::heap::break_count();
+    let _ = writeln!(out, "frames lost {lost} full {full} breaks {broken} double {doubled}");
+    if let Some(bad) = crate::heap::smashed() {
+        let _ = writeln!(
+            out,
+            "  bad frame {:x} {} by {} core {} link {:x} free #{}",
+            bad.frame,
+            if bad.double { "twice freed" } else { "written over" },
+            match bad.site & 0xff {
+                crate::heap::site::TASK_RELEASE => "unmap",
+                crate::heap::site::QUARANTINE => "quarantine",
+                crate::heap::site::FRAME_FREE => "free_frame",
+                crate::heap::site::FRAME_ARRAY => "free array",
+                crate::heap::site::DEALLOC => "dealloc",
+                crate::heap::site::EVICT => "eviction",
+                _ => "never pushed",
+            },
+            (bad.site >> 8) & 0xff,
+            bad.mark,
+            bad.freed
+        );
+    }
     let p = super::group::picks();
     let x = super::group::pick_misses();
     let _ = writeln!(out, "picks calls {} rebuilds {} evaluated {} torn {} stir_checks {} stir_us {} empty {} queued {} pick_us {} scan_us {} handed_unkeyed {} | pick_missed {} run_wanted {} run {} loose {} keyed {} sleep {} page {} futex {} shell {} other {} raced {} late {}", p[0], p[1], p[2], p[3], p[4], crate::timer::ticks_to_us(p[5]), p[6], p[7], crate::timer::ticks_to_us(p[8]), crate::timer::ticks_to_us(p[9]), p[11], x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11]);
@@ -292,6 +452,8 @@ pub fn proc_text() -> String {
     let m = super::fast::mm_calls();
     let _ = writeln!(out, "mm_on_cores mmap {} munmap {} mprotect {}", m[0], m[1], m[2]);
     let _ = writeln!(out, "calls_on_cores {} parks {parks} handed {handed} futex_wakes {} faults_on_cores {} file_reads_on_cores {file_reads} file_writes_on_cores {file_writes}", crate::smp::quick_calls(), crate::futex::wakes(), crate::smp::quick_faults());
+    let g = crate::task::gate_counters();
+    let _ = writeln!(out, "mm_gate enter_spins {} enter_spin_iters {} enter_spin_us {} enter_worst_us {} away_gave_main {} away_ran_out {}", g[0], g[1], us(g[2]), us(g[3]), g[4], g[5]);
     let _ = writeln!(out, "file_pages {} file_us {}", FILE_PAGES.load(Ordering::Relaxed), us(FILE_TICKS.load(Ordering::Relaxed)));
     let [issued, waits, claimed, failed, issue_us, swap] = crate::task::pagein::stats();
     let _ = writeln!(out, "file_async reads {issued} waits {waits} done {claimed} failed {failed} wait_us {issue_us} swap {swap} fell_back {} vfs_busy {}", crate::task::pagein::fallbacks(), crate::vfs::busy_count());

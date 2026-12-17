@@ -21,13 +21,10 @@ mod faultcode;
 pub mod fast;
 mod edge;
 mod service;
-// The sound and USB-audio paths are Pi-only until the Wyse's USB stack
-// ships an audio class; their /dev/snd and command surface are gated out
-// of this build (see unavail).
-#[cfg(not(feature = "wyse"))]
+// The sound command surface and the OSS device files are in every build:
+// the Wyse mixes like the Pi does, and its output is the HD Audio driver's.
 mod sound;
 mod systemsetup;
-#[cfg(not(feature = "wyse"))]
 mod oss;
 mod commands;
 mod compat;
@@ -59,19 +56,25 @@ mod turn;
 mod threads;
 mod ownproc;
 mod users;
+#[cfg(any(feature = "pi3", feature = "pi4"))]
+mod vcgencmd;
 #[cfg(not(feature = "wyse"))]
 mod wifi;
-#[cfg(not(feature = "wyse"))]
+// Kiosk mode is one app on the screen, a lock, and the account rules: all
+// board-independent, so the Wyse runs the same command the Pi does.
+mod kioskctl;
 mod gui_jobs;
+// A process as a descriptor, and the record that stops a reference to one from
+// following its number into a later process. Board-independent.
+pub mod pidfd;
 mod remote_login;
 #[cfg(not(feature = "wyse"))]
 mod hatctl;
-#[cfg(not(feature = "wyse"))]
-mod kioskctl;
 mod ending;
-// The one place that knows which subsystems this machine does not have
-// yet; shared by both boards (see the module docs).
-mod unavail;
+// The one place that knows which subsystems this machine does not have yet,
+// and what this board calls the volume its files live on; shared by both
+// boards (see the module docs).
+pub mod unavail;
 // The x86 boot hands off to the console here instead of halting.
 #[cfg(feature = "wyse")]
 pub(crate) mod wyse;
@@ -84,20 +87,15 @@ use crate::accounts::{self, Account};
 use crate::{console, print, println, timer, vfs};
 
 pub use commands::Info;
-// The re-exports below exist for the window server and the desktop;
-// without a window server on the Wyse the only live one is drain_notes.
-#[cfg(not(feature = "wyse"))]
+// The re-exports below exist for the window server and the desktop; the
+// file-event, futex and seat calls are board-independent.
 pub use shm::{futex_post, futex_posts};
-#[cfg(not(feature = "wyse"))]
 pub use files::{drain_notes, events as file_events};
-#[cfg(feature = "wyse")]
-pub use files::drain_notes;
-#[cfg(not(feature = "wyse"))]
 pub use ending::{signal_all, survivors};
 #[cfg(not(feature = "wyse"))]
 pub use service::{Seat, launchd_running, login, logout, next_wake as service_wake, program, program_ended, start_at_boot, step as step_services, stop_launchd};
 #[cfg(feature = "wyse")]
-pub use service::{Seat, next_wake as service_wake, start_at_boot, step as step_services};
+pub use service::{Seat, launchd_running, login, logout, next_wake as service_wake, program, program_ended, start_at_boot, step as step_services, stop_launchd};
 pub use ctl_files::step as step_share_jobs;
 pub use pkg::restore as restore_packages;
 
@@ -108,6 +106,10 @@ pub const HOSTNAME: &str = "bramble";
 
 pub use admin::load_names;
 const FAIL_DELAY_US: u64 = 2_000_000;
+/// How long the console waits for the volume with the accounts before it offers
+/// a login without them, and how often it looks while it waits.
+const SETTLE_US: u64 = 30_000_000;
+const SETTLE_LOOK_US: u64 = 50_000;
 const LOCKOUT_DELAY_US: u64 = 30_000_000;
 const LOCKOUT_AFTER: u32 = 5;
 
@@ -267,6 +269,8 @@ fn fit(text: &str, room: usize) -> &str {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    /// No prompt yet: the startup volume, which has the accounts, is still to come.
+    Settling,
     Login,
     Password,
     Shell,
@@ -284,6 +288,8 @@ pub struct Session {
     last_cr: bool,
     failures: u32,
     wait_until: u64,
+    /// When [`Mode::Settling`] stops waiting for the startup volume.
+    settle_by: u64,
     history: Vec<String>,
     browse: usize,
     cwd: String,
@@ -389,6 +395,7 @@ impl Session {
             last_cr: false,
             failures: 0,
             wait_until: 0,
+            settle_by: 0,
             history: Vec::new(),
             browse: 0,
             cwd: "/".to_string(),
@@ -412,7 +419,10 @@ impl Session {
 
     fn greet(&mut self) {
         self.leave();
-        self.mode = Mode::Login;
+        self.mode = if accounts::settled() { Mode::Login } else { Mode::Settling };
+        let now = timer::now();
+        self.settle_by = now + timer::us_to_ticks(SETTLE_US);
+        self.wait_until = now;
         self.user = None;
         self.clear_line();
         println!();
@@ -446,7 +456,7 @@ impl Session {
                 };
                 print!("{name}@{}:{shown}{} ", crate::syscall::hostname(), if root { '#' } else { '$' });
             }
-            Mode::Waiting | Mode::Closed => {}
+            Mode::Settling | Mode::Waiting | Mode::Closed => {}
         }
     }
 
@@ -463,11 +473,24 @@ impl Session {
                     print!("*");
                 }
             }
-            Mode::Waiting | Mode::Closed => {}
+            Mode::Settling | Mode::Waiting | Mode::Closed => {}
         }
     }
 
     pub fn tick(&mut self, now: u64) {
+        if self.mode == Mode::Settling && now >= self.wait_until {
+            if !accounts::settled() && now >= self.settle_by {
+                println!("The startup disk did not answer, so your own accounts and files are not here.");
+                println!();
+                accounts::settle();
+            }
+            if accounts::settled() {
+                self.mode = Mode::Login;
+                self.prompt();
+            } else {
+                self.wait_until = now + timer::us_to_ticks(SETTLE_LOOK_US);
+            }
+        }
         if self.mode == Mode::Waiting && now >= self.wait_until {
             println!("Login incorrect");
             println!();
@@ -477,11 +500,11 @@ impl Session {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        (self.mode == Mode::Waiting).then_some(self.wait_until)
+        matches!(self.mode, Mode::Settling | Mode::Waiting).then_some(self.wait_until)
     }
 
     pub fn feed(&mut self, b: u8, now: u64, tick: Tick) -> Action {
-        if matches!(self.mode, Mode::Waiting | Mode::Closed) {
+        if matches!(self.mode, Mode::Settling | Mode::Waiting | Mode::Closed) {
             return Action::None;
         }
         let after_cr = self.last_cr;
@@ -693,7 +716,7 @@ impl Session {
                 }
                 return action;
             }
-            Mode::Waiting | Mode::Closed => {}
+            Mode::Settling | Mode::Waiting | Mode::Closed => {}
         }
         Action::None
     }
@@ -740,8 +763,12 @@ impl Session {
             }
         } else {
             println!("Welcome to Bramble {}. Type help to see the commands.", env!("CARGO_PKG_VERSION"));
+            // The Wyse keeps its store on its own disk, not on an SD card.
             if crate::vfs::with(|v| v.can_save()).unwrap_or(false) {
-                println!("Your home folder and settings are kept on the SD card.");
+                let media = if cfg!(feature = "wyse") { "disk" } else { "SD card" };
+                println!("Your home folder and settings are kept on the {media}.");
+            } else if cfg!(feature = "wyse") {
+                println!("No store was found on the disk, so files in your home folder are lost on reboot.");
             } else {
                 println!("No SD card was found, so files in your home folder are lost on reboot.");
             }

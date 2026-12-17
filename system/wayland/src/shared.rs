@@ -4,7 +4,10 @@ use crate::draw::Rect;
 
 const WIN_SURFACE: u64 = 1047;
 const WIN_SWAP: u64 = 1048;
+#[cfg(target_arch = "aarch64")]
 const SYS_MUNMAP: u64 = 215;
+#[cfg(target_arch = "x86_64")]
+const SYS_MUNMAP: u64 = 11;
 const PAGE: usize = 4096;
 const BUFFERS: usize = 2;
 

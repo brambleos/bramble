@@ -272,19 +272,42 @@ impl Pty {
         self.echo(b);
     }
 
+    /// Typed-ahead input survives a change of mode. A program that switches
+    /// to raw mode reads what was typed while the terminal was canonical, and
+    /// a line ended by the EOF character comes back with that character, so a
+    /// Ctrl-D typed while a shell was still running its last command reaches
+    /// the shell's line editor as the 0x04 it was. Going the other way, raw
+    /// bytes are cut into lines at the line ends the new settings name; no
+    /// editing characters are applied to text that was typed as raw input.
     fn set_termios(&mut self, data: &[u8], flush: bool) {
         let was = self.canonical();
+        let (eof, eol, eol2) = (self.cc(VEOF), self.cc(VEOL), self.cc(VEOL2));
         self.termios.copy_from_slice(&data[..TERMIOS]);
         if flush {
             self.raw.clear();
             self.line.clear();
             self.ready.clear();
         } else if was && !self.canonical() {
-            let mut all: Vec<u8> = self.ready.drain(..).flatten().collect();
-            all.append(&mut self.line);
-            self.raw.extend(all);
+            for mut line in self.ready.drain(..) {
+                let ended = line.last().is_some_and(|&b| b == b'\n' || (b == eol && eol != 0) || (b == eol2 && eol2 != 0));
+                if !ended && eof != 0 {
+                    line.push(eof);
+                }
+                self.raw.extend(line);
+            }
+            self.raw.extend(self.line.drain(..));
         } else if !was && self.canonical() {
-            self.line.extend(self.raw.drain(..));
+            let (eof, eol, eol2) = (self.cc(VEOF), self.cc(VEOL), self.cc(VEOL2));
+            for b in self.raw.drain(..).collect::<Vec<u8>>() {
+                if b == eof && eof != 0 {
+                    self.ready.push_back(core::mem::take(&mut self.line));
+                } else if b == b'\n' || (b == eol && eol != 0) || (b == eol2 && eol2 != 0) {
+                    self.line.push(b);
+                    self.ready.push_back(core::mem::take(&mut self.line));
+                } else {
+                    self.line.push(b);
+                }
+            }
         }
     }
 }

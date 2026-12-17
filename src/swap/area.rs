@@ -16,6 +16,11 @@ const UUID_AT: usize = 1036;
 const LABEL_AT: usize = 1052;
 const LABEL_MAX: usize = 15;
 const HELD: u16 = u16::MAX;
+/// A slot whose last reference was dropped while a write to it was still in flight.
+/// It is neither allocatable nor freeable until that write completes: the
+/// completion frees it. Without the state the slot would be handed to a new
+/// swap-out and the older write would land on top of the newer data.
+const FREE_ON_DONE: u16 = HELD - 1;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -148,21 +153,45 @@ impl Area {
     }
 
     pub fn dup(&mut self, page: u64) {
-        if let Some(r) = self.refs.get_mut(page as usize).filter(|r| **r != 0 && **r != HELD) {
-            *r = r.saturating_add(1);
+        // A slot at FREE_ON_DONE has no reference left to copy; no page table names it.
+        if let Some(r) = self.refs.get_mut(page as usize).filter(|r| (1..FREE_ON_DONE).contains(*r)) {
+            *r = r.saturating_add(1).min(FREE_ON_DONE - 1);
         }
     }
 
-    pub fn put(&mut self, page: u64) {
-        if let Some(r) = self.refs.get_mut(page as usize).filter(|r| **r != 0 && **r != HELD) {
+    /// Drop one reference. The last one frees the slot, unless `writing`: a write to
+    /// the slot is in flight, so the slot waits at FREE_ON_DONE for its completion.
+    pub fn put(&mut self, page: u64, writing: bool) {
+        if let Some(r) = self.refs.get_mut(page as usize).filter(|r| (1..FREE_ON_DONE).contains(*r)) {
             *r -= 1;
             if *r == 0 {
-                self.used -= 1;
+                if writing {
+                    *r = FREE_ON_DONE;
+                } else {
+                    self.used -= 1;
+                }
             }
         }
     }
 
+    /// No reference and no write pending: the slot is free.
+    pub fn is_free(&self, page: u64) -> bool {
+        self.refs.get(page as usize).is_some_and(|&r| r == 0)
+    }
+
+    pub fn is_free_on_done(&self, page: u64) -> bool {
+        self.refs.get(page as usize).is_some_and(|&r| r == FREE_ON_DONE)
+    }
+
+    /// The write completed: a slot that was waiting for it is free now.
+    pub fn settle(&mut self, page: u64) {
+        if let Some(r) = self.refs.get_mut(page as usize).filter(|r| **r == FREE_ON_DONE) {
+            *r = 0;
+            self.used -= 1;
+        }
+    }
+
     pub fn count(&self, page: u64) -> u16 {
-        self.refs.get(page as usize).copied().filter(|&r| r != HELD).unwrap_or(0)
+        self.refs.get(page as usize).copied().filter(|&r| r != HELD && r != FREE_ON_DONE).unwrap_or(0)
     }
 }

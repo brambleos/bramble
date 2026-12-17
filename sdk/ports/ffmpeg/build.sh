@@ -26,7 +26,7 @@ cd "$work/ffmpeg-$version"
     --disable-gpl --disable-nonfree --disable-version3 \
     --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-network --disable-encoders --disable-muxers \
     --disable-autodetect --enable-pthreads --enable-zlib --enable-iconv \
-    --extra-cflags="-I$root/usr/include" --extra-ldflags="-L$root/usr/lib" >configure.log 2>&1 \
+    --extra-cflags="${PORT_TUNE:-} -I$root/usr/include" --extra-ldflags="-L$root/usr/lib" >configure.log 2>&1 \
     || { tail -40 configure.log; tail -40 ffbuild/config.log 2>/dev/null; exit 1; }
 grep -q '^License: LGPL version 2.1 or later' configure.log || { echo "!! ffmpeg is not configured as LGPL 2.1+" >&2; exit 1; }
 make -j4 >make.log 2>&1 || { tail -40 make.log; exit 1; }
@@ -45,7 +45,7 @@ cd "$work/ffmpeg-$version-oss"
     --disable-encoders --enable-encoder=pcm_s16le,pcm_s16be,pcm_u8,pcm_f32le,flac \
     --disable-muxers --enable-muxer=wav,null,s16le,flac \
     --disable-indevs --disable-outdevs --enable-outdev=oss \
-    --extra-cflags="-I$root/usr/include" --extra-ldflags="-L$root/usr/lib -static" >configure.log 2>&1 \
+    --extra-cflags="${PORT_TUNE:-} -I$root/usr/include" --extra-ldflags="-L$root/usr/lib -static${PORT_PIE_LINK:+ $PORT_PIE_LINK}" >configure.log 2>&1 \
     || { tail -40 configure.log; tail -40 ffbuild/config.log 2>/dev/null; exit 1; }
 grep -q '^License: LGPL version 2.1 or later' configure.log || { echo "!! the ffmpeg program is not configured as LGPL 2.1+" >&2; exit 1; }
 sed -n '/^Enabled outdevs:/,/^$/p' configure.log | grep -qw oss || { echo "!! ffmpeg found no sys/soundcard.h, so it has no OSS output" >&2; exit 1; }

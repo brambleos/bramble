@@ -99,8 +99,24 @@ SECTIONS
 
         __ist_area = .;
         . += 9 * 0x11000;
+
+        /* Entry stacks: the stack a trap or SYSCALL from ring 3 starts
+           on, one per core, guard page below. The scheduler's frames of
+           the task being run live on that core's kernel stack *above*
+           the point that entered ring 3, and an entry from ring 3 can
+           not use that same stack without overwriting them: the kernel
+           stack top is already spent on the way in. Ring-3 entries
+           therefore land here, and the scheduler is resumed through the
+           saved frame the entry stub reads, never through live stack. */
+        /* Each slot is a 4 KiB guard and 8 KiB of stack, page-aligned:
+           the guard hole unmaps whole pages, so an unaligned slot loses
+           its live stack page (ap.rs ENTRY_STRIDE). */
+        . = ALIGN(0x1000);
+        __entry_stacks = .;
+        . += 4 * 0x3000;
         . = ALIGN(0x1000);
     }
+    ASSERT((__entry_stacks & 0xFFF) == 0, "entry stacks are not page-aligned")
     ASSERT((__core0_guard & 0x7FFFF) == 0, "core 0 stack guard is not on a 512 KiB boundary")
     ASSERT(__stack_top - __core0_guard == 0x40000, "core 0 stack region is not 256 KiB")
 

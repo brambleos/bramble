@@ -95,8 +95,12 @@ static void auxv(void)
     report(platform && strcmp(platform, "x86_64") == 0, "AT_PLATFORM is x86_64 (%s)", platform ? platform : "missing");
 #endif
     unsigned long hw = getauxval(AT_HWCAP);
+#if defined(__aarch64__)
     report((hw & HWCAP_FP_BIT) && (hw & HWCAP_ASIMD_BIT), "AT_HWCAP has FP and ASIMD (%#lx)", hw);
     report(!(hw & HWCAP_CPUID_BIT), "AT_HWCAP does not claim MRS emulation (HWCAP_CPUID)");
+#else
+    report(1, "AT_HWCAP is present on x86_64 (%#lx; glibc reads CPUID, not this word)", hw);
+#endif
     const unsigned char *r = (const unsigned char *)getauxval(AT_RANDOM);
     int nonzero = 0;
     for (int i = 0; r && i < 16; i++)

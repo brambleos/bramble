@@ -47,6 +47,7 @@ const H_STATUS: u64 = 5;
 const H_DO: u64 = 6;
 const H_FRAME: u64 = 7;
 const H_REPORT: u64 = 8;
+const H_PRESENT: u64 = 9;
 
 const D_BUFFER: u64 = 0;
 const D_FREE: u64 = 1;
@@ -105,6 +106,9 @@ const FALLBACK_US: u64 = 4_000_000;
 
 static SERVER: AtomicU32 = AtomicU32::new(0);
 static HELD: AtomicBool = AtomicBool::new(false);
+/// Whether the desktop owns the screen. The Pi presents at the claim; the
+/// Wyse's text console keeps screen and keyboard until `winserver::present()`.
+static PRESENTED: AtomicBool = AtomicBool::new(cfg!(not(feature = "wyse")));
 
 struct Bell {
     object: Rc<Object>,
@@ -273,6 +277,9 @@ fn start_services(st: &mut State) {
     }
     st.started = true;
     crate::prefs::load();
+    #[cfg(feature = "wyse")]
+    crate::idle::set_deep(crate::prefs::get().deep_idle);
+    #[cfg(not(feature = "wyse"))]
     crate::sound::startup();
     if let Some(info) = st.relay.info {
         crate::winserver::decoder::start(info);
@@ -310,6 +317,11 @@ fn fall_back(st: &mut State) {
     input::set_desktop(false);
     HELD.store(false, Ordering::Release);
     st.screen = false;
+    // On the Wyse the console is the only way back to a shell, and the 5070
+    // has no serial line: a window server that comes back after this must
+    // wait for the next `desktop present` instead of covering the console.
+    #[cfg(feature = "wyse")]
+    PRESENTED.store(false, Ordering::Release);
     console::restore_screen();
     println!("windowserver: no window server came back; the text console has the screen");
 }
@@ -385,17 +397,9 @@ fn hello(task: &mut Task, caller: u32, permitted: bool, info_at: u64, info_len: 
             SERVER.store(caller, Ordering::Release);
             st.lost = None;
             st.splash = crate::splash::hand_off();
-            if let Some(fb) = gpu::framebuffer() {
-                if !st.screen {
-                    console::detach_screen();
-                    st.screen = true;
-                }
-                if !cursor::active() {
-                    cursor::start(fb, 1.0);
-                }
+            if PRESENTED.load(Ordering::Acquire) {
+                take_screen(st);
             }
-            input::set_desktop(true);
-            HELD.store(true, Ordering::Release);
             st.relay.connect();
             start_services(st);
             println!("windowserver: process {caller} is serving windows");
@@ -407,6 +411,62 @@ fn hello(task: &mut Task, caller: u32, permitted: bool, info_at: u64, info_len: 
         st.bell.as_ref().map_or(EIO, |b| b.at as i64)
     })
     .unwrap_or(EBUSY)
+}
+
+/// The screen handover: the console gives the framebuffer and the keyboard to
+/// the desktop. On the Pi this runs at the claim; on the Wyse only when the
+/// user asks for the desktop, so the text console keeps both until then.
+fn take_screen(st: &mut State) {
+    if let Some(fb) = gpu::framebuffer() {
+        if !st.screen {
+            console::detach_screen();
+            st.screen = true;
+        }
+        if !cursor::active() {
+            cursor::start(fb, 1.0);
+        }
+    }
+    // A key pressed for the console may have set the input-pending marker;
+    // drain it here so the desktop's first frame does not report that key's
+    // age (about the boot time) as a desktop input latency.
+    stats::idle();
+    // The present-side marker is drained here too: it is consumed only by
+    // present(), and a console key must not ride into the first desktop
+    // present.
+    input::take_present();
+    input::set_desktop(true);
+    HELD.store(true, Ordering::Release);
+}
+
+/// Hand the screen and the keyboard to the desktop (the `desktop` command).
+/// Wyse only: the Pi presents at the claim.
+#[cfg(feature = "wyse")]
+pub fn present() -> bool {
+    let first = !PRESENTED.swap(true, Ordering::AcqRel);
+    let took = with(|st| {
+        if st.ending {
+            return false;
+        }
+        if st.screen {
+            return true;
+        }
+        take_screen(st);
+        ring(st);
+        crate::winserver::decoder::resume();
+        true
+    })
+    .unwrap_or(false);
+    if first && took {
+        println!("windowserver: the desktop has the screen");
+    }
+    took
+}
+
+/// When a frame last reached the screen, in ticks; 0 until the first
+/// present. One relaxed atomic load - the deep-idle picker's draw gate.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn last_present() -> u64 {
+    stats::last_present()
 }
 
 fn info_text(st: &State) -> String {
@@ -423,6 +483,7 @@ fn info_text(st: &State) -> String {
         u8::from(st.splash),
         crate::smp::runners(),
     );
+    t.push_str(&format!("presented={}\n", u8::from(PRESENTED.load(Ordering::Acquire))));
     if let Some(u) = st.relay.user {
         t.push_str(&format!("user={}\n", u.name));
     }
@@ -511,6 +572,7 @@ fn hello_op(st: &mut State, task: &mut Task, a: [u64; 6]) -> i64 {
             let ram = st.relay.info.map_or(0, |i| i.ram_bytes);
             put(task, a[1], a[2], &crate::winserver::stats::report(ram))
         }
+        H_PRESENT => PRESENTED.load(Ordering::Acquire) as i64,
         _ => EINVAL,
     }
 }

@@ -675,7 +675,7 @@ static void big_library(void) {
 static void io_uring(void) {
     unsigned char params[120] = {0};
     errno = 0;
-    long r = syscall(425, 4, params);
+    long r = syscall(SYS_io_uring_setup, 4, params);
     check(r == -1 && errno == ENOSYS, "io_uring_setup says ENOSYS, so libuv falls back to epoll (errno %d)", errno);
 }
 

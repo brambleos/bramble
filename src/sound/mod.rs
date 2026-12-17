@@ -4,10 +4,14 @@ pub mod bcm2712;
 #[cfg(feature = "pi3")]
 pub mod bcmdma;
 pub mod dsp;
+// The EDID parser and the HDMI screen probe belong to the boards with an HDMI
+// output; the Wyse's output is HD Audio, which reports no screen.
+#[cfg(not(feature = "wyse"))]
 pub mod edid;
 #[cfg(feature = "pi5")]
 #[allow(dead_code)]
 mod fdt;
+#[cfg(not(feature = "wyse"))]
 mod hdmi;
 #[cfg(feature = "pi5")]
 pub mod hdmi5;
@@ -22,9 +26,13 @@ pub mod synth;
 #[cfg(any(feature = "pi3", feature = "pi4"))]
 mod vcaudio;
 #[cfg(any(feature = "pi3", feature = "pi4"))]
+pub use vcaudio::tune as firmware_tune;
+#[cfg(any(feature = "pi3", feature = "pi4"))]
 #[allow(dead_code)]
 mod vcmsg;
 pub mod wav;
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -37,6 +45,21 @@ use crate::task::Task;
 use crate::{println, timer};
 use dsp::{Frame, Ramp, Resampler};
 pub use synth::ALERTS;
+
+/// The deep-park sound gate reads this one relaxed atomic instead of
+/// taking the state lock on its way to sleep: written wherever a sound
+/// starts or stops - always under the lock the caller already holds -
+/// and once per mixer poll, which on this board is every 8 ms at most.
+/// The store is skipped when the flag already says the same, so a
+/// steady stream costs one scan on the working path and nothing on the
+/// way to sleep.
+static BUSY_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// The lock-free [busy] the deep-idle gate reads on the way to sleep.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn busy_flag() -> bool {
+    BUSY_FLAG.load(Ordering::Relaxed)
+}
 
 pub const MIX_RATE: u32 = 48_000;
 const MAX_STREAMS: usize = 16;
@@ -150,6 +173,13 @@ static STATE: SpinLock<State> = SpinLock::new(State {
 });
 
 impl State {
+    /// Mirror the stream count where an output driver can read it without the
+    /// lock. Called with the lock held, after anything that grew or shrank the
+    /// list; the value is only ever a hint, and it errs towards "open".
+    fn count(&mut self) {
+        OPEN.store(self.streams.len() as u64, Ordering::Relaxed);
+    }
+
     fn choose(&mut self) {
         let chosen = self
             .outputs
@@ -189,6 +219,15 @@ impl State {
 
     fn busy(&self) -> bool {
         self.streams.iter().any(|s| !s.held && (s.pending() > 0 || (s.closing && !s.done())))
+    }
+
+    /// Publish [busy] to the lock-free gate flag; callers hold the lock.
+    /// The store is skipped when the flag already says the same.
+    fn note(&self) {
+        let b = self.busy();
+        if BUSY_FLAG.load(Ordering::Relaxed) != b {
+            BUSY_FLAG.store(b, Ordering::Relaxed);
+        }
     }
 
     fn render(&mut self, rate: u32, out: &mut [i16]) -> bool {
@@ -232,6 +271,7 @@ impl State {
             }
         }
         self.streams.retain(|s| !s.done());
+        self.count();
         let target = if self.muted { 0.0 } else { dsp::volume_gain(self.volume) };
         self.ramp.finish(&self.mix[..frames], target, out);
         self.played += frames as u64;
@@ -245,6 +285,7 @@ impl State {
         let id = self.next_stream;
         self.next_stream = self.next_stream.wrapping_add(1).max(1);
         self.streams.push(Stream::new(id, rate, channels, capacity));
+        self.count();
         Some(id)
     }
 
@@ -254,21 +295,27 @@ impl State {
 }
 
 pub fn init() {
-    let screen = hdmi::probe();
-    #[cfg(any(feature = "pi3", feature = "pi4"))]
-    let firmware = vcaudio::init(&screen);
-    #[cfg(feature = "pi5")]
-    let firmware = hdmi5::init(&screen);
-    #[cfg(feature = "virt")]
-    let firmware = {
-        drop(screen);
-        false
-    };
-    hdmi::report(firmware);
-    #[cfg(feature = "pi3")]
-    if !firmware {
-        pwm::init();
+    #[cfg(not(feature = "wyse"))]
+    {
+        let screen = hdmi::probe();
+        #[cfg(any(feature = "pi3", feature = "pi4"))]
+        let firmware = vcaudio::init(&screen);
+        #[cfg(feature = "pi5")]
+        let firmware = hdmi5::init(&screen);
+        #[cfg(feature = "virt")]
+        let firmware = {
+            drop(screen);
+            false
+        };
+        hdmi::report(firmware);
+        #[cfg(feature = "pi3")]
+        if !firmware {
+            pwm::init();
+        }
     }
+    // The Wyse has no output of its own to stand up here: the HD Audio driver
+    // registers one when its codec walk finds an output path, and until then
+    // the mixer runs with nothing attached and drops what it renders.
     let mut st = STATE.lock();
     st.choose();
 }
@@ -285,6 +332,7 @@ pub fn why_none() -> &'static str {
     } else if cfg!(feature = "pi3") {
         "The Raspberry Pi firmware's sound service didn't answer and the headphone jack didn't start, so there's no built-in output."
     } else {
+        // No machine name, no driver name: the pane shows the plain fact.
         "This computer has no built-in sound output."
     }
 }
@@ -348,7 +396,9 @@ pub fn pull(id: u32, rate: u32, out: &mut [i16]) -> bool {
         out.fill(0);
         return false;
     }
-    st.render(rate, out)
+    let rendered = st.render(rate, out);
+    st.note();
+    rendered
 }
 
 pub fn poll(now: u64) {
@@ -376,6 +426,7 @@ pub fn poll(now: u64) {
             st.null_done += n;
         }
     }
+    st.note();
     drop(st);
     #[cfg(feature = "pi3")]
     pwm::poll(now);
@@ -468,6 +519,8 @@ pub fn play(rate: u32, channels: u8, samples: &[i16]) -> Option<u32> {
         s.fifo.extend(samples.iter().map(|&v| [v, v]));
     }
     s.closing = true;
+    pad(s);
+    st.note();
     Some(id)
 }
 
@@ -510,6 +563,7 @@ pub fn write_frames(id: u32, pcm: &[u8]) -> Option<usize> {
     let n = (pcm.len() / width).min(s.room());
     let ch = s.channels;
     s.fifo.extend(dsp::frames_from(&pcm[..n * width], ch));
+    st.note();
     Some(n * width)
 }
 
@@ -529,6 +583,7 @@ pub fn write_samples(id: u32, samples: &[i16]) -> Option<usize> {
     } else {
         s.fifo.extend(samples[..n].iter().map(|&v| [v, v]));
     }
+    st.note();
     Some(n * ch)
 }
 
@@ -549,11 +604,41 @@ pub fn close(id: u32, drain: bool) {
         if let Some(s) = st.stream(id) {
             s.closing = true;
             s.held = false;
+            pad(s);
         }
     } else {
         st.streams.retain(|s| s.id != id);
     }
+    st.count();
+    st.note();
 }
+
+/// Push the resampler's tail of silence onto a stream that will take no more
+/// data, so its last frames come out and the fifo drains to nothing. Doing it
+/// here, on the caller's core, is what lets the refill path that runs on the
+/// output's interrupt core never grow a fifo: the padding in `render` is only
+/// a fallback for a stream closed by some other route.
+fn pad(s: &mut Stream) {
+    if s.padded || !s.closing {
+        return;
+    }
+    let tail = s.rs.tail();
+    for _ in 0..tail {
+        s.fifo.push_back([0, 0]);
+    }
+    s.padded = true;
+}
+
+/// Live streams, readable without the mixer's lock. An output that pulls from
+/// the mixer in its own interrupt needs this to decide whether to start a
+/// stream at all, and taking the lock to find an empty list is a waste. Only the
+/// x86 output refills on a message of its own, so on the Pi boards nothing asks.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn open_streams() -> u64 {
+    OPEN.load(Ordering::Relaxed)
+}
+
+static OPEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn open_sized(rate: u32, channels: u8, frames: usize) -> Option<u32> {
     STATE.lock().add(rate, channels, frames.max(STREAM_MIN_FRAMES / 16))
@@ -571,19 +656,23 @@ pub fn set_gain(id: u32, gain: [f32; 2]) {
 }
 
 pub fn flush(id: u32) {
-    if let Some(s) = STATE.lock().stream(id)
+    let mut st = STATE.lock();
+    if let Some(s) = st.stream(id)
         && s.pad == 0
         && s.pending() > 0
     {
         s.pad = s.rs.tail();
         s.fifo.extend(core::iter::repeat_n([0, 0], s.pad));
+        st.note();
     }
 }
 
 pub fn hold(id: u32, held: bool) {
-    if let Some(s) = STATE.lock().stream(id) {
+    let mut st = STATE.lock();
+    if let Some(s) = st.stream(id) {
         s.held = held && !s.closing;
     }
+    st.note();
 }
 
 pub fn playing(id: u32) -> bool {

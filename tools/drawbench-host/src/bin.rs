@@ -93,6 +93,23 @@ fn main() {
     add("frost grow 1t", PX_SCREEN, 1, time(10, || veil::grow_rows(&small, SCREEN_W, SCREEN_H, veil::DARK, &mut grown, 0, SCREEN_H)));
     add("frost grow 4t", PX_SCREEN, 4, time(10, || frost_grow(&small, grown.as_mut_ptr(), SCREEN_W, SCREEN_H, 4)));
 
+    // The Launchpad's opening frame: the still desktop fading into the blurred
+    // one, and the grid of icons zooming over it.
+    let grid = {
+        let mut g = Surface::new(SCREEN_W, SCREEN_H, 0);
+        for i in 0..35 {
+            let (x, y) = (190 + (i % 7) * 230, 160 + (i / 7) * 160);
+            op_rounded(&mut g, Rect::new(x, y, 76, 76), 17.0, 0xFF30_80E0, screen);
+            op_rounded(&mut g, Rect::new(x - 10, y + 88, 96, 14), 4.0, rgba(255, 255, 255, 192), screen);
+        }
+        g
+    };
+    let spans = veil::spans(&grid);
+    let (zw, zh) = (SCREEN_W as f32 * 1.05, SCREEN_H as f32 * 1.05);
+    let (zl, zt) = ((SCREEN_W as f32 - zw) / 2.0, (SCREEN_H as f32 - zh) / 2.0);
+    add("launchpad fade", PX_SCREEN, 1, time(REPS, || veil::mix_into(&mut dst, &f.wall, &f.back, 120, screen)));
+    add("launchpad zoom", PX_SCREEN, 1, time(REPS, || veil::zoom_into(&mut dst, &grid, &spans, (zl, zt, zl + zw, zt + zh), 128, screen)));
+
     // The kernel's flush of the dirty rows into the firmware framebuffer.
     let mut fb = vec![0u32; (SCREEN_W * SCREEN_H) as usize];
     let rects = [(0, 0, SCREEN_W, SCREEN_H)];

@@ -24,6 +24,16 @@ use files::{EntryKind, Files, Request, View};
 use gfx::{Face, Rect, Surface, font, rgb, rgba};
 use ui::Key;
 
+// Linux system-call numbers: the arm64 table, then the x86-64 one.
+#[cfg(target_arch = "aarch64")]
+const SYS_GETUID: u64 = 174;
+#[cfg(target_arch = "x86_64")]
+const SYS_GETUID: u64 = 102;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETGID: u64 = 176;
+#[cfg(target_arch = "x86_64")]
+const SYS_GETGID: u64 = 104;
+
 pub mod gfx {
     pub use bramble_draw::*;
 }
@@ -1534,8 +1544,8 @@ fn main() {
         std::process::exit(1);
     }
     prefs::load();
-    let uid = syscall(174, 0, 0, 0, 0).max(0) as u32;
-    let gid = syscall(176, 0, 0, 0, 0).max(0) as u32;
+    let uid = syscall(SYS_GETUID, 0, 0, 0, 0).max(0) as u32;
+    let gid = syscall(SYS_GETGID, 0, 0, 0, 0).max(0) as u32;
     let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/"));
     let mut app = App { wins: Vec::new(), home: home.clone(), uid, gid, clip: Vec::new(), prefs_at: timer::now() + PREFS_US, focus: None, dismissed: Vec::new(), progress_at: 0 };
     let args: Vec<String> = std::env::args().skip(1).collect();

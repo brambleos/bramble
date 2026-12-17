@@ -273,8 +273,10 @@ pub fn exfat_extra(work: &Path, rep: &mut Report) {
             return Err("fragmented.bin differs".into());
         }
         let first = f.lookup(root, "first").map_err(|e| format!("{e:?}"))?;
-        if f.list(first).map_err(|e| format!("{e:?}"))?.len() != 200 {
-            return Err("first/ count".into());
+        let entries = f.list(first).map_err(|e| format!("{e:?}"))?;
+        // macOS leaves `._` AppleDouble shadows behind; only the real files count.
+        if entries.iter().filter(|(n, _)| !n.starts_with("._")).count() != 200 {
+            return Err(format!("first/ count {} (want 200)", entries.len()));
         }
         Ok(())
     })();
@@ -485,24 +487,38 @@ pub fn saved_suite(rep: &mut Report) {
         Err(format!("{parts:?}"))
     });
 
-    saved::set(saved::KIND_GPT, 1, 2048, size, &[7; 16]);
+    saved::set(saved::KIND_GPT, 1, 2048, size, &[1; 16]);
     rep.check("saved: the GPT boot partition is known and matches", if saved::known() && saved::range() == (2048, size) && saved::match_partition(&parts) == Some(0) {
         Ok(())
     } else {
         Err("no match".into())
     });
 
-    saved::set(saved::KIND_GPT, 1, 2049, size, &[7; 16]);
+    saved::set(saved::KIND_GPT, 1, 2049, size, &[1; 16]);
     rep.check("saved: a shifted start is not the boot partition", if saved::match_partition(&parts).is_none() {
         Ok(())
     } else {
         Err("matched".into())
     });
-    saved::set(saved::KIND_GPT, 1, 2048, size - 1, &[7; 16]);
+    saved::set(saved::KIND_GPT, 1, 2048, size - 1, &[1; 16]);
     rep.check("saved: a different size is not the boot partition", if saved::match_partition(&parts).is_none() {
         Ok(())
     } else {
         Err("matched".into())
+    });
+
+    // `gpt` gives the first partition the GUID 01 01 ...
+    saved::set(saved::KIND_GPT, 1, 2048, size, &[7; 16]);
+    rep.check("saved: another disk of the same size is not the boot disk", if saved::match_partition(&parts).is_none() {
+        Ok(())
+    } else {
+        Err("matched".into())
+    });
+    saved::set(saved::KIND_GPT, 1, 2048, size, &[0; 16]);
+    rep.check("saved: a record without a GUID matches by range and number", if saved::match_partition(&parts) == Some(0) {
+        Ok(())
+    } else {
+        Err("no match".into())
     });
 
     saved::set(saved::KIND_NONE, 0, 0, 0, &[0; 16]);

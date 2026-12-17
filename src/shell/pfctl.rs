@@ -140,7 +140,11 @@ pub fn pfctl(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -
                     out_rules(ctx, out, &text);
                 }
                 if !o.check && anchor.is_none() && is_boot_file(ctx, path) && !pf::keep_boot_rules(&text) && pf::can_save() {
-                    println!("pfctl: the rules are loaded, but could not be saved to the SD card");
+                    if cfg!(feature = "wyse") {
+                        println!("pfctl: the rules are loaded, but could not be saved to the disk");
+                    } else {
+                        println!("pfctl: the rules are loaded, but could not be saved to the SD card");
+                    }
                 }
                 if o.check && o.verbose == 0 && n == 0 {
                     println!("pfctl: {path} has no rules");
@@ -258,7 +262,11 @@ pub fn socketfilterfw(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut O
     let value = a.get(1);
     let changed = |fw: &Firewall| {
         if !pf::set_firewall(fw.clone()) && pf::can_save() {
-            println!("{CMD}: the setting is in use, but could not be saved to the SD card");
+            if cfg!(feature = "wyse") {
+                println!("{CMD}: the setting is in use, but could not be saved to the disk");
+            } else {
+                println!("{CMD}: the setting is in use, but could not be saved to the SD card");
+            }
         }
     };
     match op.as_str() {

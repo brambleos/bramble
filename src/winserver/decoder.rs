@@ -2,7 +2,7 @@ use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::accounts::Account;
+use crate::accounts::{self, Account};
 use crate::gfx::Surface;
 use crate::shell::Info;
 use crate::shell::proc::{self as procs, DEC_NATURAL, DEC_PICTURE, Decoded, Opened, Proc};
@@ -19,7 +19,12 @@ const LIMIT_US: u64 = 8_000_000;
 const QUEUE_MAX: usize = 64;
 const DONE_MAX: usize = 32;
 const DONE_BYTES: usize = 48 << 20;
-const USER: Account = Account { name: "nobody", uid: 65534, gid: 65534, home: "/" };
+/// Crash backoff: 3 crashes of decoders that lived under 30 s stop respawns
+/// until the desktop is presented again or a fresh request comes much later.
+const QUICK_MAX: u32 = 3;
+const QUICK_US: u64 = 30_000_000;
+const DORMANT_US: u64 = 60_000_000;
+const USER: Account = Account { name: "nobody", uid: accounts::NOBODY_UID, gid: accounts::NOBODY_UID, home: "/" };
 
 pub struct Picture {
     pub surface: Surface,
@@ -54,11 +59,16 @@ struct Helper {
     queue: VecDeque<Key>,
     busy: Option<Busy>,
     done: VecDeque<(Key, Result<Picture, String>)>,
+    /// Crash backoff: consecutive crashes of short-lived decoders.
+    quick: u32,
+    spawn_at: u64,
+    last_end: u64,
+    dormant: bool,
 }
 
 unsafe impl Send for Helper {}
 
-static HELPER: Owned<Helper> = Owned::new(Helper { proc: None, info: None, started: 0, queue: VecDeque::new(), busy: None, done: VecDeque::new() });
+static HELPER: Owned<Helper> = Owned::new(Helper { proc: None, info: None, started: 0, queue: VecDeque::new(), busy: None, done: VecDeque::new(), quick: 0, spawn_at: 0, last_end: 0, dormant: false });
 
 struct Refuse;
 
@@ -94,6 +104,15 @@ pub fn stop() {
         h.busy = None;
         h.queue.clear();
         h.done.clear();
+    }
+}
+
+/// A fresh start after the crash backoff: the desktop was presented again.
+#[cfg(feature = "wyse")]
+pub fn resume() {
+    if let Some(mut h) = HELPER.take() {
+        h.dormant = false;
+        h.quick = 0;
     }
 }
 
@@ -266,9 +285,18 @@ fn keep(g: &mut Helper, key: Key, r: Result<Picture, String>) {
 fn begin(g: &mut Helper, kind: u32, w: u32, h: u32, fill: bool, data: &[u8]) -> Result<(), String> {
     let info = g.info.ok_or_else(|| String::from("The desktop is not running."))?;
     if g.proc.is_none() {
+        if g.dormant {
+            if timer::now().saturating_sub(g.last_end) > crate::timer::us_to_ticks(DORMANT_US) {
+                g.dormant = false;
+                g.quick = 0;
+            } else {
+                return Err(String::from("The picture decoder keeps crashing."));
+            }
+        }
         match Proc::decoder(ID, PATH, USER, info) {
             Ok(p) => {
                 g.started += 1;
+                g.spawn_at = timer::now();
                 if g.started > 1 {
                     println!("desktop: picture decoder restarted as process {}", p.pid);
                 }
@@ -313,6 +341,13 @@ fn advance(g: &mut Helper, until: u64, deadline: u64) -> Option<Result<Decoded, 
         }
         if let Some(status) = p.exited {
             println!("desktop: picture decoder stopped with status {status}");
+            let ran = timer::now().saturating_sub(g.spawn_at);
+            g.quick = if ran < crate::timer::us_to_ticks(QUICK_US) { g.quick + 1 } else { 1 };
+            g.last_end = timer::now();
+            if g.quick >= QUICK_MAX && !g.dormant {
+                g.dormant = true;
+                println!("desktop: the picture decoder ended with status {status}, {} times in a row within 30 s of starting; it is not started again until the desktop is presented or 60 s have passed", g.quick);
+            }
             g.proc = None;
             return Some(Err(String::from("The picture couldn't be read.")));
         }

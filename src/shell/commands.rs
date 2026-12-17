@@ -15,7 +15,7 @@ use crate::vfs::{self, Error, Kind, Node, ROOT, Vfs};
 #[cfg(not(feature = "wyse"))]
 use crate::{clock, console, heap, print, println, sha512, timer, usb};
 #[cfg(feature = "wyse")]
-use crate::{clock, console, heap, print, println, sha512, timer};
+use crate::{clock, console, heap, print, println, sha512, timer, usb};
 
 pub(super) const OUT_MAX: usize = 8 << 20;
 const CHUNK: usize = 512;
@@ -144,14 +144,8 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("[", "EXPRESSION ]", "same as test", bracket),
     (":", "", "do nothing, successfully", true_),
     ("adduser", "NAME", "add a user (root only)", super::users::adduser),
-    #[cfg(not(feature = "wyse"))]
     ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
-    #[cfg(feature = "wyse")]
-    ("afplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", afplay),
-    #[cfg(not(feature = "wyse"))]
     ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", super::sound::play),
-    #[cfg(feature = "wyse")]
-    ("aplay", "[-q] FILE.wav...", "play WAV sound files (same as play)", aplay),
     ("arch", "", "print the machine hardware name", super::more::arch),
     ("base64", "[-d] [-w COLS] [FILE]", "encode or decode base64", base64),
     ("basename", "NAME [SUFFIX]", "strip the directory and suffix from a name", basename),
@@ -206,7 +200,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     #[cfg(not(feature = "wyse"))]
     ("desktop", "stats [reset]", "show the desktop's frame times, input delay and memory", desktop),
     #[cfg(feature = "wyse")]
-    ("desktop", "stats [reset]", "show the desktop's frame times, input delay and memory", desktop),
+    ("desktop", "present | stats [reset]", "hand the screen to the desktop, or show its frame times, input delay and memory", desktop),
     #[cfg(not(feature = "wyse"))]
     ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
     #[cfg(feature = "wyse")]
@@ -220,18 +214,14 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     #[cfg(not(feature = "wyse"))]
     ("ctl", "hat [status | on | off | test | touch [N] | detect | calibrate | speed MHZ | orientation 0-3 | colour rgb|bgr | invert on|off] | hdmi [regs | status]", "show or change the 3.5-inch screen on the GPIO pins (changes are root only); on a Pi 5, show the HDMI audio registers", super::hatctl::ctl),
     #[cfg(feature = "wyse")]
-    ("ctl", "hat [status | on | off | test | touch [N] | detect | calibrate | speed MHZ | orientation 0-3 | colour rgb|bgr | invert on|off] | hdmi [regs | status]", "show or change the 3.5-inch screen on the GPIO pins (changes are root only); on a Pi 5, show the HDMI audio registers", ctl),
-    #[cfg(not(feature = "wyse"))]
+    ("ctl", "whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | dhcp DEVICE | manual DEVICE ADDRESS ... | kiosk [apps | set | restart] | packages | eject ID | clock SECONDS | install ...", "ask or change a setting, the same request the settings panes make", ctl),
     ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", super::kioskctl::kioskctl),
     #[cfg(feature = "wyse")]
-    ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", kioskctl),
+    ("install", "[-l] [DISK] | -r DISK -y CONFIRM | status | cancel", "install Bramble from the startup disk onto this machine's own disk", install),
     ("logout", "", "log out", exit),
     ("ln", "[-s] [-f] [-n] [-v] TARGET [LINK] | TARGET... DIR", "make links between files", super::extra::ln),
     ("ls", "[-aAdFhlrRStr1] [PATH]...", "list files", ls),
     ("lsblk", "[-b]", "list block devices such as USB sticks", super::lsblk::lsblk),
-    #[cfg(not(feature = "wyse"))]
-    ("lsusb", "", "list USB devices", lsusb),
-    #[cfg(feature = "wyse")]
     ("lsusb", "", "list USB devices", lsusb),
     ("md5sum", "[FILE]...", "print MD5 checksums", super::more::md5sum),
     ("mkdir", "[-p] DIR...", "make directories", mkdir),
@@ -252,10 +242,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("ping6", "[-c COUNT] [-s SIZE] HOST", "send ICMPv6 echo requests to a host", net::ping6),
     ("poweroff", "", "shut down", poweroff),
     ("printenv", "[NAME]...", "print environment variables", printenv),
-    #[cfg(not(feature = "wyse"))]
     ("play", "[-q] FILE.wav...", "play WAV sound files", super::sound::play),
-    #[cfg(feature = "wyse")]
-    ("play", "[-q] FILE.wav...", "play WAV sound files", play),
     ("pkg", "update | list | installed | search TEXT | info NAME | install NAME... | remove NAME... | upgrade | verify | repo [URL [KEY]]", "install apps from the signed package repository", super::pkg::pkg),
     ("printf", "FORMAT [ARG]...", "print formatted text", printf),
     ("ps", "[-e|-A] [-f] [aux]", "list processes", super::top::ps),
@@ -279,16 +266,13 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     #[cfg(feature = "wyse")]
     ("softwareupdate", "-l | -i [-a] [--restart] | --restart | --status", "find, install and try signed Bramble system updates", softwareupdate),
     ("smbutil", "view [-N] [-g] //[USER@]SERVER[:PORT] | statshares -a | lookup NAME", "list the shares of an SMB server, or the shares in use", super::netfs::smbutil),
-    #[cfg(not(feature = "wyse"))]
     ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right] | test hdmi [44100|48000]]", "show or change the sound output, volume and alert sound", super::sound::command),
-    #[cfg(feature = "wyse")]
-    ("sound", "[volume [+|-]N | mute | unmute | output [NAME | auto] | alert [NAME] | startup on|off | test [HZ] [SECONDS] [left|right] | test hdmi [44100|48000]]", "show or change the sound output, volume and alert sound", sound),
     ("socketfilterfw", "--getglobalstate | --setglobalstate on|off | --getblockall | --setblockall on|off | --getstealthmode | --setstealthmode on|off | --listapps | --add|--remove|--blockapp|--unblockapp|--getappblocked SERVICE", "show or change the firewall settings, as in System Settings", super::pfctl::socketfilterfw),
     ("sort", "[-bfnru] [-k FIELD] [-t SEP] [FILE]...", "sort lines", sort),
     ("source", "FILE [ARG]...", "run the commands in FILE in this shell (also .)", super::script::source),
     ("stat", "FILE...", "show file details", stat),
     ("sudo", "[-u USER] [-k] [-v] [-l] COMMAND [ARG]...", "run a command as root (or another user) with your own password", super::users::sudo),
-    ("swapctl", "[-l] [-s] [default [auto|off|SIZE]]", "list swap areas, or show or set the card's swap file", super::swapcmd::swapctl),
+    ("swapctl", "[-l] [-s] [default [auto|off|SIZE]]", if cfg!(feature = "wyse") { "list swap areas, or show or set the disk's swap file" } else { "list swap areas, or show or set the card's swap file" }, super::swapcmd::swapctl),
     ("swapoff", "[-a] FILE|/dev/DEVICE...", "stop swapping to a file or device, bringing its pages back (root only)", super::swapcmd::swapoff),
     ("swapon", "[-a] [-s] [-p PRIO] [FILE|/dev/DEVICE]...", "start swapping to a file or device, or list swap areas", super::swapcmd::swapon),
     ("sync", "", "write all cached data to the disks", sync),
@@ -316,7 +300,11 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("useradd", "NAME", "add a user (root only)", super::users::adduser),
     ("usermod", "-aG admin NAME | -rG admin NAME", "let a user use sudo, or stop them (root only)", super::users::usermod),
     ("userdel", "NAME", "delete a user, keeping their home folder (root only)", super::users::deluser),
+    #[cfg(feature = "wyse")]
+    ("usb", "", "USB devices and the interrupt path's counters", usb_cmd),
     ("users", "", "list the users", super::users::users),
+    #[cfg(any(feature = "pi3", feature = "pi4"))]
+    ("vcgencmd", "COMMAND [ARGS]...", "ask the VideoCore firmware, for example get_config int or measure_clock pwm", super::vcgencmd::command),
     ("wc", "[-lwmc] [FILE]...", "count lines, words and bytes", wc),
     ("wget", "[-q] [-O FILE] URL", "download a file over http", net::wget),
     ("which", "NAME...", "show where a command is", which),
@@ -3509,6 +3497,53 @@ fn uptime(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     0
 }
 
+/// The USB device list and the interrupt path's counters, re-runnable
+/// after login. The boot report in `crate::usb` prints the same things
+/// once at bring-up: the input devices, the device list, and each
+/// controller's interrupts, events and answering cores. This is that
+/// data through the command interface, because a controller whose
+/// interrupt count stays at zero is one still being polled, and one
+/// whose event count is zero has a message that never arrived. Wyse
+/// only: the interrupt path does not exist on the Pi.
+#[cfg(feature = "wyse")]
+fn usb_cmd(ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    use crate::usb;
+    let (keyboards, mice) = usb::input_devices();
+    let mut text = Vec::new();
+    {
+        let mut w = Bytes(&mut text);
+        let _ = writeln!(&mut w, "input: {keyboards} keyboard(s), {mice} mouse/mice, {} pointer events", crate::input::mouse_events());
+        usb::list(&mut w);
+        // At most two controllers (usb::MAX_BUSES); an empty slot
+        // answers None and is skipped, as the boot report does.
+        for bus in 0..2 {
+            if let Some((interrupts, events, skipped, cores)) = usb::interrupt_report(bus) {
+                let mut mask = String::new();
+                for core in 0..32 {
+                    if cores >> core & 1 != 0 {
+                        if !mask.is_empty() {
+                            mask.push(' ');
+                        }
+                        mask.push_str(&format!("{core}"));
+                    }
+                }
+                let _ = writeln!(
+                    &mut w,
+                    "usb{bus}: {interrupts} interrupt(s), {events} event(s) drained by them, {skipped} found the controller elsewhere, cores {}",
+                    if mask.is_empty() { "-" } else { &mask }
+                );
+                if let Some(debug) = usb::interrupt_debug(bus) {
+                    for line in debug.lines() {
+                        let _ = writeln!(&mut w, "usb{bus}: {line}");
+                    }
+                }
+            }
+        }
+    }
+    ctx.emit(out, &text);
+    0
+}
+
 fn uname(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let host = crate::syscall::hostname();
     let fields = [
@@ -3680,7 +3715,19 @@ fn help(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let mut text = String::from("Commands (help NAME shows how to use one):\n");
     text.push_str(&columns(&names, width));
     text.push_str("Pipes |, redirection > >> <, ; && ||, $VAR, quotes, * ? [] and ~ work.\n");
-    text.push_str(if crate::vfs::with(|v| v.persistent()).unwrap_or(false) { "Every folder except /tmp, /dev and the system folders is kept on the SD card, in bramble/system.bfs.\n" } else { "There is no SD card store, so folders live in memory until the next restart.\n" });
+    // Where the files live, in this machine's words. Whole sentences per board,
+    // so the Pi's bytes stay the bytes the Pi prints today.
+    text.push_str(if crate::vfs::with(|v| v.persistent()).unwrap_or(false) {
+        if cfg!(feature = "wyse") {
+            "Every folder except /tmp, /dev and the system folders is kept on the disk, in bramble/system.bfs.\n"
+        } else {
+            "Every folder except /tmp, /dev and the system folders is kept on the SD card, in bramble/system.bfs.\n"
+        }
+    } else if cfg!(feature = "wyse") {
+        "There is no disk store, so folders live in memory until the next restart.\n"
+    } else {
+        "There is no SD card store, so folders live in memory until the next restart.\n"
+    });
     ctx.emit(out, text.as_bytes());
     0
 }
@@ -3726,83 +3773,90 @@ fn poweroff(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
 }
 
 fn lsusb(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    // The Wyse has no USB hub in this build yet; the answer is the one
-    // in unavail, so the real body below compiles only where the hub is.
-    #[cfg(feature = "wyse")]
-    return unavail_cmd(ctx, "lsusb", out);
-    #[cfg(not(feature = "wyse"))]
-    {
-        let mut text = String::new();
-        usb::list(&mut text);
-        ctx.emit(out, text.as_bytes());
-        0
-    }
+    // Every board has a controller by now: the Pi's DWC2 or xHCI, the Wyse's
+    // xHCI attached in `xhci_pci::attach_all`, so one body answers both.
+    let mut text = String::new();
+    usb::list(&mut text);
+    ctx.emit(out, text.as_bytes());
+    0
 }
 
-// The body of a command whose subsystem has not landed on this machine
-// yet: it says so and does nothing else. The wrappers below exist only
-// in the wyse build, where the module the command lives in is gated out.
+// The body of a command whose subsystem has not landed on this machine yet:
+// it says which piece is missing and does nothing else. These wrappers exist
+// only in the wyse build, because that build leaves the module the command
+// lives in out (src/shell/mod.rs: no Wi-Fi chip, no Bluetooth controller) and
+// the command line stays the same on both boards. The reasons come from
+// `unavail`, which is also what the settings panes are answered from.
 #[cfg(feature = "wyse")]
-fn unavail_cmd(ctx: &mut Ctx, name: &str, out: &mut Out) -> i32 {
-    ctx.emit(out, format!("{name}: {}", super::unavail::NOT_YET).as_bytes());
+fn unavail_cmd(ctx: &mut Ctx, name: &str, why: &str, out: &mut Out) -> i32 {
+    ctx.emit(out, format!("{name}: {why}\n").as_bytes());
     1
 }
 
+/// `install`: the whole thing is in the kernel, so this is the argument line
+/// handed over and the answer printed. The rules are the engine's, not here.
 #[cfg(feature = "wyse")]
-fn afplay(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "afplay", out)
-}
-
-#[cfg(feature = "wyse")]
-fn aplay(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "aplay", out)
-}
-
-#[cfg(feature = "wyse")]
-fn play(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "play", out)
-}
-
-#[cfg(feature = "wyse")]
-fn sound(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "sound", out)
+fn install(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    let (text, code) = crate::install::command(a, ctx.user.is_admin());
+    ctx.emit(out, text.as_bytes());
+    code
 }
 
 #[cfg(feature = "wyse")]
 fn bluetooth(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "bluetooth", out)
+    unavail_cmd(_ctx, "bluetooth", super::unavail::NO_BLUETOOTH, out)
 }
 
 #[cfg(feature = "wyse")]
 fn wifi(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "wifi", out)
+    unavail_cmd(_ctx, "wifi", super::unavail::NO_WIFI, out)
 }
 
+/// `ctl` on the Wyse: the request line goes to the same engine the settings
+/// panes drive (see `super::ctl::command`). The one thing the pane path has
+/// and the shell does not is the descriptor table, so the wallpaper picture
+/// check is made here, from the node: the same rule `cat` uses to decide it
+/// may read the file, without reading it.
 #[cfg(feature = "wyse")]
-fn ctl(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "ctl", out)
-}
-
-#[cfg(feature = "wyse")]
-fn kioskctl(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "kioskctl", out)
+fn ctl(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    let (uid, gid) = ctx.ids();
+    let cwd = ctx.cwd.clone();
+    let may_read = |path: &str| {
+        vfs::with(|fs| {
+            locate(fs, &cwd, path).ok().and_then(|id| fs.node(id)).is_some_and(|n| !n.is_dir() && n.allows(uid, gid, 4))
+        })
+        .unwrap_or(false)
+    };
+    let (text, code) = super::ctl::command(a, ctx.user, ctx.info, &may_read);
+    ctx.emit(out, text.as_bytes());
+    ctx.end(code)
 }
 
 #[cfg(feature = "wyse")]
 fn softwareupdate(_ctx: &mut Ctx, _a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    unavail_cmd(_ctx, "softwareupdate", out)
+    unavail_cmd(_ctx, "softwareupdate", super::unavail::NO_UPDATE, out)
 }
 
 fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    // No window server on this machine yet, so there are no frames to
-    // time; the answer is the one in unavail.
-    #[cfg(feature = "wyse")]
-    {
-        let _ = args;
-        return unavail_cmd(ctx, "desktop", out);
-    }
-    #[cfg(not(feature = "wyse"))]
+    // The Wyse boots to the text console and hands the screen to the
+    // window server on request; its window server feeds the same stats
+    // the Pi's does (H_FRAME, the presents and pictures rings, the poll
+    // laps), so stats answers from the same report on both boards.
+    // After `desktop present` the keyboard belongs to the desktop, but
+    // the serial line keeps feeding this console session, and the report
+    // still prints on it (the screen sink is detached, the 16550 is not).
+    // The scrutinee's temporary lives for the whole match (the no_std rule
+    // that made the two-branch version work); a `let` would drop it early.
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        #[cfg(feature = "wyse")]
+        ["present"] => {
+            if crate::winserver::present() {
+                0
+            } else {
+                ctx.emit(out, b"desktop: the desktop could not take the screen\n");
+                1
+            }
+        }
         ["stats"] => {
             let text = crate::winserver::stats::report(ctx.info.ram_bytes);
             ctx.emit(out, text.as_bytes());
@@ -3814,7 +3868,10 @@ fn desktop(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i
             0
         }
         _ => {
+            #[cfg(not(feature = "wyse"))]
             ctx.emit(out, b"usage: desktop stats [reset]\n");
+            #[cfg(feature = "wyse")]
+            ctx.emit(out, b"usage: desktop present | stats [reset]\n");
             2
         }
     }
@@ -3825,7 +3882,7 @@ fn gpu(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     #[cfg(feature = "wyse")]
     {
         let _ = args;
-        return unavail_cmd(ctx, "gpu", out);
+        unavail_cmd(ctx, "gpu", super::unavail::NO_GPU3D, out)
     }
     #[cfg(not(feature = "wyse"))]
     {

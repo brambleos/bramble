@@ -16,7 +16,7 @@
 use alloc::collections::VecDeque;
 
 use crate::shell::{self, Action, Session, Want};
-use crate::{input, println, power, smp, timer, uart};
+use crate::{input, println, power, smp, timer, uart, winserver};
 
 const BOARD: &str = "Wyse 5070";
 
@@ -25,24 +25,36 @@ const BOARD: &str = "Wyse 5070";
 pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     let boot = t_entry;
     // The Pi's kernel_main order with its Pi-only steps out: no splash,
-    // display, gpu, SD, sound, wifi, bluetooth, kiosk, hat, health,
-    // update or window server on this machine. The `initrd::publish`
-    // calls are no-ops until the loader wires the boot partition tree
-    // in; the built-in accounts still apply.
+    // display, gpu, SD, wifi, bluetooth, kiosk, hat, health, update or
+    // window server on this machine. The mixer is built here, because the
+    // OSS device files and the sound calls need it; it has no output to
+    // stand up at boot, only the one the HD Audio driver registers later.
+    // The `initrd::publish` calls are no-ops until the loader wires the boot
+    // partition tree in; the built-in accounts still apply.
     crate::random::init();
     crate::process::set_machine(BOARD, ram_total);
     crate::process::init(boot);
     crate::clock::init();
+    // plan 3.3, and in this order on purpose: after the wall clock has its first
+    // value from the RTC, so the offset published into the data page is the one
+    // programs will read, and before any task exists, so every address space gets
+    // the pages. This is the x86 mirror of `kernel_main`, which is why it is here
+    // too: without it the image is built, embedded, validated, and never mapped.
+    let _ = crate::vdso::init();
     crate::net::init();
     crate::random::settle();
     crate::ramfs::init(shell::HOSTNAME, BOARD, &shell::command_names());
     crate::initrd::publish();
     crate::initrd::publish_fonts();
     crate::vfs::init();
+    crate::sound::init();
     // The saved-files mount runs here, before anything that reads or
     // writes it: agent 17's after_ready keeps only the stick mount, the
     // prefs load and the save test, so nothing is initialised twice.
     crate::devices::after_ready();
+    // The salt the install confirmations are drawn with, before any disk can be
+    // offered as a target.
+    crate::install::boot();
     shell::link_programs();
     crate::vfs::poll();
     crate::swap::boot();
@@ -54,12 +66,25 @@ pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     crate::save_log();
     let mut session = Session::new(BOARD, ram_total, boot);
     shell::start_at_boot(BOARD, ram_total, boot);
+    // The window server is a launchd service on this board too; init only
+    // records the board facts the WS_HELLO status reply needs.
+    winserver::init(shell::Info { board: BOARD, ram_bytes: ram_total, boot });
     if !ok {
         println!("bramble: the self-tests failed; the console is running without them");
     }
     session.start();
     uart::queue_output();
     run(&mut session);
+}
+
+/// Like the Pi's `main.rs::keyboard`: while the desktop owns the input
+/// queue the console gets nothing, so the window server's WS_INPUT sees
+/// the keystrokes.
+fn keyboard() -> Option<u8> {
+    if winserver::owns_input() {
+        return None;
+    }
+    input::read_byte()
 }
 
 /// The console session loop: tick the session and the services, feed
@@ -81,6 +106,10 @@ fn run(session: &mut Session) -> ! {
             shell::step_services();
         }
         {
+            let _part = smp::section(smp::LAP_WINSERVER);
+            winserver::poll(now);
+        }
+        {
             let _part = smp::section(smp::LAP_SHARE);
             shell::step_share_jobs(&mut |until| {
                 crate::pump(&mut ahead, Some(until), Want::Quiet);
@@ -93,11 +122,17 @@ fn run(session: &mut Session) -> ! {
             action = Some(Action::PowerOff);
         }
         match action {
-            Some(Action::Reboot) => power::reboot(),
-            Some(Action::PowerOff) => power::poweroff(),
+            Some(Action::Reboot) => {
+                winserver::save_prefs();
+                power::reboot()
+            }
+            Some(Action::PowerOff) => {
+                winserver::save_prefs();
+                power::poweroff()
+            }
             _ => {}
         }
-        while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(input::read_byte) {
+        while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(keyboard) {
             let mut tick = |until: Option<u64>, want: Want| crate::pump(&mut ahead, until, want);
             let _session = crate::console::session_output();
             match session.feed(b, timer::now(), &mut tick) {
@@ -107,11 +142,13 @@ fn run(session: &mut Session) -> ! {
             }
         }
         crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
-        uart::drain();
+        // No `uart::drain()` here: the transmitter-empty interrupt sends the
+        // output ring. `idle` stays awake while typed input waits, through
+        // `uart::has_input`.
         // `net::next_wake` is a plain `u64`; the shared `idle` folds it
         // in with the rest of the wake sources.
         let mut wake = now.saturating_add(timer::us_to_ticks(1_000_000));
-        for t in [session.next_deadline(), shell::service_wake()].into_iter().flatten() {
+        for t in [session.next_deadline(), shell::service_wake(), winserver::next_wake()].into_iter().flatten() {
             wake = wake.min(t);
         }
         drop(_console);

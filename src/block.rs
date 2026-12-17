@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::{Owned, SpinLock};
 
@@ -39,6 +39,20 @@ pub trait Device: Send {
     fn flush(&mut self) -> Result<(), Error> {
         Ok(())
     }
+    /// Queue a flush of what the device holds unwritten and come back. This
+    /// is a request like a read or a write: its answer arrives through
+    /// [`Device::progress`] under `req`. The three answers say what to do
+    /// next, and none of them is a wait:
+    /// `Queued` took it, `Busy` means the device still has other commands in
+    /// its hand (ask again on a later pass), `Unsupported` means this device
+    /// has no flush to ask for, because it writes through or is read-only.
+    ///
+    /// Only the Wyse installer asks, so on a Pi build nothing calls this.
+    #[allow(dead_code)]
+    fn queue_flush(&mut self, _req: u64) -> Flush {
+        Flush::Unsupported
+    }
+
     fn queues(&self) -> bool {
         false
     }
@@ -88,6 +102,22 @@ impl Drop for Buffer {
     }
 }
 
+/// What a driver makes of a request to queue a cache flush. See
+/// [`Device::queue_flush`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[allow(dead_code)] // as [`Device::queue_flush`]
+pub enum Flush {
+    /// Submitted; the answer comes back through [`Device::progress`] as this
+    /// request id.
+    Queued(u64),
+    /// Nothing submitted: the device is busy with other commands, or has no
+    /// slot free. Asking again later is the whole of what a caller can do.
+    Busy,
+    /// Nothing submitted and nothing to wait for: this device has no write
+    /// cache to push out, or cannot be written at all.
+    Unsupported,
+}
+
 pub enum Finished {
     Read(Buffer),
     #[allow(dead_code)]
@@ -105,10 +135,16 @@ struct Request {
     bytes: u64,
     began: u64,
     write: bool,
+    /// A swap write: on completion the buffer goes back to the swap layer, never to `finished`.
+    swap: bool,
 }
 
 static REQUESTS: SpinLock<Vec<Request>> = SpinLock::new(Vec::new());
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+/// Requests with jobs left. Bumped and dropped only with the REQUESTS lock
+/// held, and a request leaves the list only once its jobs reach 0, so the
+/// count is exact.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static TICKS_PER_KB: AtomicU64 = AtomicU64::new(0);
 static COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 const SLOWEST_KB_US: u64 = 40;
@@ -137,8 +173,9 @@ pub fn nudge() {
     COMPLETIONS.fetch_add(1, Ordering::AcqRel);
 }
 
+/// One load, no lock: the run loop asks this on every pass.
 pub fn busy() -> bool {
-    REQUESTS.lock().iter().any(|r| r.jobs > 0)
+    IN_FLIGHT.load(Ordering::Relaxed) != 0
 }
 
 pub fn poll() {
@@ -164,19 +201,34 @@ pub fn poll() {
         return;
     }
     let now = crate::timer::now();
+    let mut swapped: Vec<(u64, Buffer, bool)> = Vec::new();
     let mut reqs = REQUESTS.lock();
     for (req, ok) in finished {
-        if let Some(r) = reqs.iter_mut().find(|r| r.id == req && r.jobs > 0) {
+        if let Some(i) = reqs.iter().position(|r| r.id == req && r.jobs > 0) {
+            let r = &mut reqs[i];
             r.jobs -= 1;
             r.failed |= !ok;
-            if r.jobs == 0 && ok && !r.write {
-                let per = now.saturating_sub(r.began) * 1024 / r.bytes.max(1);
-                let old = TICKS_PER_KB.load(Ordering::Relaxed);
-                TICKS_PER_KB.store(if old == 0 { per } else { (old * 7 + per) / 8 }, Ordering::Relaxed);
+            if r.jobs == 0 {
+                IN_FLIGHT.fetch_sub(1, Ordering::Release);
+                if r.swap {
+                    let r = reqs.swap_remove(i);
+                    swapped.push((r.id, r.buf, !r.failed));
+                    continue;
+                }
+                if ok && !r.write {
+                    let per = now.saturating_sub(r.began) * 1024 / r.bytes.max(1);
+                    let old = TICKS_PER_KB.load(Ordering::Relaxed);
+                    TICKS_PER_KB.store(if old == 0 { per } else { (old * 7 + per) / 8 }, Ordering::Relaxed);
+                }
             }
         }
     }
     reqs.retain(|r| r.jobs > 0 || !r.abandoned);
+    drop(reqs);
+    // Outside the request lock: the swap layer takes its own locks and frees frames.
+    for (id, buf, ok) in swapped {
+        crate::swap::on_finished(id, buf, ok);
+    }
     COMPLETIONS.fetch_add(1, Ordering::Release);
 }
 
@@ -305,6 +357,14 @@ impl Handle {
         r
     }
 
+    #[allow(dead_code)] // as [`Device::queue_flush`]
+    /// Whether the device this handle pointed at has been withdrawn. A flush
+    /// that the device reports as nothing-to-do is the same answer a device
+    /// that has gone gives, so a caller that must not mistake the two asks.
+    pub fn gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
     pub fn flush(&self) -> Result<(), Error> {
         if self.gone.load(Ordering::Acquire) {
             return Err(Error::Gone);
@@ -313,6 +373,62 @@ impl Handle {
         let r = self.dev.take().ok_or(Error::Busy)?.flush();
         dev_part(2, t);
         r
+    }
+
+    #[allow(dead_code)] // as [`Device::queue_flush`]
+    /// Ask for a flush as a request of its own and hand back what to do next,
+    /// for a caller that will look for the answer on a later pass instead of
+    /// standing here. A flush moves no blocks, so the one page its buffer
+    /// holds is the request's shell, and [`finished`] takes it back like any
+    /// write's.
+    pub fn flush_async(&self) -> Flush {
+        if self.gone.load(Ordering::Acquire) || self.info.read_only {
+            return Flush::Unsupported;
+        }
+        let buf = match Buffer::new(4096) {
+            Some(b) => b,
+            None => return Flush::Busy,
+        };
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let mut dev = match self.dev.take() {
+            Some(dev) => dev,
+            None => return Flush::Busy,
+        };
+        let flush = dev.queue_flush(id);
+        if flush == Flush::Queued(id) {
+            let mut reqs = REQUESTS.lock();
+            reqs.push(Request {
+                id,
+                dev: self.dev.clone(),
+                buf,
+                jobs: 1,
+                failed: false,
+                abandoned: false,
+                // Zero bytes: a flush moves no blocks, and `poll` samples its
+                // transfer rate only from reads.
+                bytes: 0,
+                began: crate::timer::now(),
+                // Marked as a write, so the empty buffer comes back as
+                // `Finished::Wrote` and is never taken for dirty data.
+                write: true,
+                swap: false,
+            });
+            IN_FLIGHT.fetch_add(1, Ordering::Release);
+        }
+        drop(dev);
+        flush
+    }
+
+    #[allow(dead_code)] // as [`Device::queue_flush`]
+    /// The answer to a flush this handle queued, or `None` while the disk
+    /// still holds it. A flush's buffer is not data, so it is taken back
+    /// here rather than handed to the caller.
+    pub fn flush_done(&self, id: u64) -> Option<Result<(), Error>> {
+        match finished(id) {
+            Some(Finished::Failed) => Some(Err(Error::Io)),
+            Some(_) => Some(Ok(())),
+            None => None,
+        }
     }
 
     pub fn queues(&self) -> bool {
@@ -328,7 +444,15 @@ impl Handle {
     }
 
     pub fn read_async(&self, runs: &[(u64, u64)], buf: Buffer) -> Result<u64, Buffer> {
-        self.submit(runs, buf, false)
+        self.submit(runs, buf, false, false)
+    }
+
+    /// A swap write the swap layer owns: its completion goes to `swap::on_finished`.
+    pub fn swap_write_async(&self, runs: &[(u64, u64)], buf: Buffer) -> Result<u64, Buffer> {
+        if self.info.read_only {
+            return Err(buf);
+        }
+        self.submit(runs, buf, true, true)
     }
 
     #[allow(dead_code)]
@@ -336,10 +460,10 @@ impl Handle {
         if self.info.read_only {
             return Err(buf);
         }
-        self.submit(runs, buf, true)
+        self.submit(runs, buf, true, false)
     }
 
-    fn submit(&self, runs: &[(u64, u64)], buf: Buffer, write: bool) -> Result<u64, Buffer> {
+    fn submit(&self, runs: &[(u64, u64)], buf: Buffer, write: bool, swap: bool) -> Result<u64, Buffer> {
         let bs = self.info.block_size;
         let total: u64 = runs.iter().map(|r| r.1).sum();
         if self.gone.load(Ordering::Acquire) || runs.is_empty() || total as usize * bs > buf.len() || runs.iter().any(|&(lba, n)| self.check(lba, n as usize * bs).is_err()) {
@@ -365,17 +489,22 @@ impl Handle {
         if !queued {
             return Err(buf);
         }
-        REQUESTS.lock().push(Request {
-            id,
-            dev: self.dev.clone(),
-            buf,
-            jobs: 1,
-            failed: false,
-            abandoned: false,
-            bytes: total * bs as u64,
-            began: crate::timer::now(),
-            write,
-        });
+        {
+            let mut reqs = REQUESTS.lock();
+            reqs.push(Request {
+                id,
+                dev: self.dev.clone(),
+                buf,
+                jobs: 1,
+                failed: false,
+                abandoned: false,
+                bytes: total * bs as u64,
+                began: crate::timer::now(),
+                write,
+                swap,
+            });
+            IN_FLIGHT.fetch_add(1, Ordering::Release);
+        }
         drop(dev);
         Ok(id)
     }

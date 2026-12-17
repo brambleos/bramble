@@ -106,6 +106,21 @@ fn report(out: &mut String) {
     }
     out.push_str(&format!("alert sound {}, startup sound {}\n", synth::ALERTS[s.alert.min(synth::ALERTS.len() - 1)], if s.startup { "on" } else { "off" }));
     out.push_str(&format!("{streams} stream(s) playing, {played} frames mixed, {underruns} short\n"));
+    // On the Wyse the output is the HD Audio stream itself, and what is worth
+    // knowing about it is which core pays for it, what one period costs that core,
+    // and whether the controller has raised anything since the stream stopped.
+    #[cfg(all(target_os = "none", feature = "wyse"))]
+    if let Some((core, out_id, fills, us, stopped, messages)) = crate::hda::out::counters() {
+        out.push_str(&format!(
+            "hda output: stream {out_id} on core {core}, {fills} refill(s) at {us} us, \
+{stopped} completion(s) while stopped, {messages} controller message(s) in all\n"
+        ));
+        let (pin, dac, role, armed, jacks, switches) = crate::hda::out::jacks_seen();
+        out.push_str(&format!(
+            "hda output: {role} on pin {pin:#04x} through dac {dac:#04x}; \
+{armed} jack(s) armed to report, {jacks} event(s), {switches} route change(s)\n"
+        ));
+    }
 }
 
 fn find_output(word: &str) -> Option<String> {
@@ -278,6 +293,26 @@ fn hdmi_test(_: &mut Ctx, _: &[&str], _: &mut Out) -> i32 {
     1
 }
 
+#[cfg(any(feature = "pi3", feature = "pi4"))]
+fn firmware(ctx: &mut Ctx, args: &[&str], out: &mut Out) -> i32 {
+    match sound::firmware_tune(args) {
+        Ok(text) => {
+            ctx.emit(out, format!("{text}\n").as_bytes());
+            0
+        }
+        Err(e) => {
+            println!("sound: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(any(feature = "pi3", feature = "pi4")))]
+fn firmware(_: &mut Ctx, _: &[&str], _: &mut Out) -> i32 {
+    println!("sound: 'sound fw' tunes the firmware's audio service on the Pi 3 and Pi 4; this board has none");
+    1
+}
+
 pub fn command(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -362,6 +397,7 @@ pub fn command(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) 
             println!("sound: startup sound {v}");
             0
         }
+        ["fw", rest @ ..] => firmware(ctx, rest, out),
         ["test", "hdmi", rest @ ..] => hdmi_test(ctx, rest, out),
         ["test", rest @ ..] => test_tone(ctx, rest),
         _ => {

@@ -9,11 +9,22 @@
 //! interrupt can land between a poll's LSR check and its RBR read and take the
 //! byte), so the poll stops the moment the interrupt path starts.
 //!
-//! Cost: one interrupt per FIFO trigger (one byte at trigger level 1, or the
+//! Transmit is queued as soon as the interrupt is live: `putc` puts the byte
+//! in a ring and returns, and the transmitter-empty interrupt moves 16 bytes
+//! at a time into the FIFO. At 115200 baud a character takes 87 us on the
+//! wire, so a caller that waited for each one paid 7 ms for an 80-column
+//! line. A full ring drops and counts; nobody waits for a serial line. Panic
+//! and fault reports call [`sync_output`] first and then write polled.
+//!
+//! Cost: a lock and a store per byte queued; while there is output, one
+//! interrupt of about 17 port writes per 16 characters (720 a second at
+//! most). On receive, one interrupt per FIFO trigger (one byte at trigger level 1, or the
 //! character timeout), on core 0, where the console reader runs; no core
 //! polls the port once the line is routed.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use crate::sync::SpinLock;
 
 use super::port;
 use super::serial;
@@ -34,6 +45,12 @@ const LSR_DR: u8 = 1 << 0;
 /// IER bit 0, ERBFI: interrupt on received data available and on the FIFO
 /// character timeout.
 const IER_ERBFI: u8 = 1 << 0;
+/// IER bit 1, ETBEI: interrupt when the transmit FIFO has emptied.
+const IER_ETBEI: u8 = 1 << 1;
+/// LSR bit 5, THRE: the transmit FIFO is empty, so it takes [`FIFO`] bytes.
+const LSR_THRE: u8 = 1 << 5;
+/// Transmit FIFO depth (PC16550D).
+const FIFO: usize = 16;
 /// MCR: DTR (bit 0), RTS (bit 1) and OUT2 (bit 3). On PC-compatible boards
 /// OUT2 gates the port's interrupt output onto the ISA IRQ line; without it
 /// the I/O APIC never sees the port.
@@ -69,11 +86,87 @@ static RX_IRQS: AtomicUsize = AtomicUsize::new(0);
 static RX_BYTES: AtomicUsize = AtomicUsize::new(0);
 static RX_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
+/// Transmit ring: the Pi's ring is 16 KiB; a boot log here is longer.
+const TX_LEN: usize = 64 << 10;
+
+struct Tx {
+    buf: [u8; TX_LEN],
+    head: usize,
+    len: usize,
+    /// ETBEI is set and an interrupt is owed, so a push need not touch the port.
+    busy: bool,
+    /// When a full FIFO was handed over, for the measured character time; 0 = none.
+    began: u64,
+}
+
+static TX: SpinLock<Tx> = SpinLock::new(Tx { buf: [0; TX_LEN], head: 0, len: 0, busy: false, began: 0 });
+/// Output goes through the ring.
+static QUEUED: AtomicBool = AtomicBool::new(false);
+/// No port answers: output is discarded without touching it.
+static ABSENT: AtomicBool = AtomicBool::new(false);
+static TX_SENT: AtomicU64 = AtomicU64::new(0);
+static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Full FIFOs timed from hand-over to empty, and the ticks they took.
+static TX_TIMED: AtomicU64 = AtomicU64::new(0);
+static TX_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Write IER: receive as the boot left it, transmit as asked.
+fn set_ier(tx: bool) {
+    let rx = if RX_IRQ_ON.load(Ordering::Relaxed) { IER_ERBFI } else { 0 };
+    unsafe { port::outb(PORT + IER, rx | if tx { IER_ETBEI } else { 0 }) };
+}
+
+impl Tx {
+    fn pop(&mut self) -> u8 {
+        let b = self.buf[self.head];
+        self.head = (self.head + 1) % TX_LEN;
+        self.len -= 1;
+        b
+    }
+
+    /// One FIFO's worth if the last has gone. Never waits.
+    fn fill(&mut self) {
+        if unsafe { port::inb(PORT + LSR) } & LSR_THRE == 0 {
+            return;
+        }
+        let now = crate::timer::now();
+        if self.began != 0 {
+            TX_TIMED.fetch_add(1, Ordering::Relaxed);
+            TX_TICKS.fetch_add(now.saturating_sub(self.began), Ordering::Relaxed);
+        }
+        let n = self.len.min(FIFO);
+        for _ in 0..n {
+            let b = self.pop();
+            unsafe { port::outb(PORT, b) };
+        }
+        TX_SENT.fetch_add(n as u64, Ordering::Relaxed);
+        self.began = if n == FIFO { now } else { 0 };
+    }
+}
+
+/// Characters sent from the ring, dropped on a full ring, still waiting, and
+/// the measured time of one character on the wire in nanoseconds (0 = not
+/// measured yet).
+pub fn tx_stats() -> (u64, u64, usize, u64) {
+    let timed = TX_TIMED.load(Ordering::Relaxed);
+    let ns = crate::timer::ticks_to_us(TX_TICKS.load(Ordering::Relaxed)) * 1000;
+    let waiting = TX.try_lock().map_or(0, |t| t.len);
+    let each = ns.checked_div(timed * FIFO as u64).unwrap_or(0);
+    (TX_SENT.load(Ordering::Relaxed), TX_DROPPED.load(Ordering::Relaxed), waiting, each)
+}
+
 /// Bring the port up: 115200 8N1 with FIFOs (serial.rs), every interrupt
 /// source off until the vector is routed.
 pub fn init() {
     serial::COM1.init();
     unsafe { port::outb(PORT + IER, 0) };
+    // A missing port floats: every register reads all ones.
+    ABSENT.store(unsafe { port::inb(PORT + LSR) } == 0xFF, Ordering::Relaxed);
+}
+
+/// False if nothing answers at COM1.
+pub fn present() -> bool {
+    !ABSENT.load(Ordering::Relaxed)
 }
 
 /// Hand the receiver to the interrupt path. Call once, after COM1's line is
@@ -86,6 +179,7 @@ pub fn enable_rx_irq() {
         port::outb(PORT + MCR, MCR_DTR_RTS_OUT2);
         port::outb(PORT + IER, IER_ERBFI);
     }
+    queue_output();
 }
 
 /// Interrupts taken, bytes queued and bytes dropped since boot.
@@ -97,26 +191,72 @@ pub fn rx_stats() -> (usize, usize, usize) {
     )
 }
 
-pub fn queue_output() {}
+/// Queue output from here on. Only the interrupt empties the ring, so this
+/// does nothing until the line is routed.
+pub fn queue_output() {
+    if RX_IRQ_ON.load(Ordering::Acquire) {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
 
+/// Whether the idle loop must keep coming back to send output. Never: the
+/// interrupt does it.
 pub fn pending() -> bool {
     false
 }
 
-pub fn drain() {
-    while has_input() {
-        let _ = read_byte();
+/// Nothing to do from the loops, for the same reason.
+pub fn drain() {}
+
+/// Send what is queued and write polled from now on: for a panic, a fault
+/// report and a restart, where no interrupt may come.
+pub fn sync_output() {
+    QUEUED.store(false, Ordering::Release);
+    let Some(mut tx) = TX.try_lock() else { return };
+    while tx.len > 0 {
+        let b = tx.pop();
+        put_now(b);
+    }
+    tx.busy = false;
+    set_ier(false);
+}
+
+pub fn putc(b: u8) {
+    if ABSENT.load(Ordering::Relaxed) {
+        return;
+    }
+    if b == b'\n' {
+        put(b'\r');
+    }
+    put(b);
+}
+
+fn put(b: u8) {
+    if !QUEUED.load(Ordering::Acquire) {
+        return put_now(b);
+    }
+    // The lock masks interrupts, so this core's handler cannot spin on it.
+    let mut tx = TX.lock();
+    if tx.len == TX_LEN {
+        // One look at the port now and then, in case an interrupt was lost.
+        if TX_DROPPED.fetch_add(1, Ordering::Relaxed) % 1024 == 0 {
+            tx.fill();
+        }
+        return;
+    }
+    let at = (tx.head + tx.len) % TX_LEN;
+    tx.buf[at] = b;
+    tx.len += 1;
+    if !tx.busy {
+        // Idle transmitter: hand it the byte and ask to be told when it has
+        // gone. If it is still busy, the interrupt comes all the same.
+        tx.busy = true;
+        tx.fill();
+        set_ier(true);
     }
 }
 
-/// 16550 has no FIFO-depth read-back worth polling mid-write; the transmitter
-/// is drained byte by byte, so this is a no-op kept for API parity.
-pub fn sync_output() {}
-
-pub fn putc(b: u8) {
-    if b == b'\n' {
-        serial::COM1.write_byte(b'\r');
-    }
+fn put_now(b: u8) {
     serial::COM1.write_byte(b);
 }
 
@@ -142,10 +282,29 @@ pub fn on_irq() {
                 let _ = unsafe { port::inb(PORT + MSR) };
             }
             // Reading IIR has already cleared a transmitter-empty report.
-            IIR_THRE => {}
+            IIR_THRE => send_next(),
             _ => {}
         }
     }
+    // Still asking after MAX_SOURCES: drop the line and raise it again, so
+    // the edge-triggered input sees the rest.
+    let tx = TX.lock();
+    unsafe { port::outb(PORT + IER, 0) };
+    set_ier(tx.busy);
+}
+
+/// The FIFO has emptied: the next 16 bytes, or stop asking.
+fn send_next() {
+    let mut tx = TX.lock();
+    if tx.len == 0 {
+        tx.began = 0;
+        if tx.busy {
+            tx.busy = false;
+            set_ier(false);
+        }
+        return;
+    }
+    tx.fill();
 }
 
 /// Move every byte the FIFO holds into the ring, checking LSR.DR before each

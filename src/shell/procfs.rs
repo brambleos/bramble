@@ -67,6 +67,20 @@ pub fn open(path: &str) -> Option<Open> {
                 [] => dir(names(&PER)),
                 [f] if PER.contains(f) => file(per(&p, f)),
                 ["auxv"] => Open { path: path.to_string(), data: super::group::auxv(pid)?, offset: 0, dir: None },
+                // A debugger looks at its program through one of the threads. They share
+                // everything these files show, so each answers for the process.
+                ["task"] => dir(super::threads::of(pid).into_iter().map(|t| (t.to_string(), true)).collect()),
+                ["task", tid, of @ ..] => {
+                    let tid: u32 = tid.parse().ok()?;
+                    if tid != pid && super::threads::group_of(tid) != Some(pid) {
+                        return None;
+                    }
+                    match of {
+                        [] => dir(names(&PER)),
+                        [f] if PER.contains(f) => file(per(&p, f)),
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             }
         }
@@ -348,7 +362,7 @@ fn per(p: &Process, f: &str) -> String {
             );
         }
         _ => {
-            let user = accounts::list().iter().find(|a| a.uid == p.uid).map_or_else(|| p.uid.to_string(), |a| a.name.to_string());
+            let user = accounts::name_for(p.uid);
             let _ = write!(
                 s,
                 "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\nVmRSS:\t{} kB\nThreads:\t1\nKind:\t{}\nUser:\t{user}\n",

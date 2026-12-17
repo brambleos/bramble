@@ -3,11 +3,13 @@
 //! widget tables modelled on a thin-client analogue codec plus a display
 //! codec, per the task brief.
 
-use crate::hda::codec::{self, select_paths, Transport, WidgetType};
+use crate::hda::codec::{self, select_paths, Transport, WidgetType, MAX_PATHS};
+use crate::hda::{MAX_POWER_VERBS, VERB_JOURNAL};
 use crate::hda::corb::{
     cmd, cmd_cad, cmd_nid, cmd_verb_payload, cmd_wide, corb_rp, ring_cap_supported, ring_entries,
     rint_ack, rint_count, rint_pending, unsol_subtag, unsol_tag, CONN_SEL_SET, CONV_CTRL_SET,
-    Corb, EAPD_SET, GET_PARAMETER, PIN_CTRL_SET, PWR_SET, Rirb, SET_AMP, SET_STREAM_FMT,
+    Corb, EAPD_SET, GET_PARAMETER, PIN_CTRL_SET, PIN_SENSE, PWR_SET, Rirb, SET_AMP, SET_STREAM_FMT,
+    UNSOL_SET,
 };
 use crate::hda::irq::{
     gsts_fsts_ack, intctl_decode, intctl_encode, intsts_decode, rirb_sts_ack, rirb_sts_decode,
@@ -47,7 +49,7 @@ fn wcaps(
 }
 
 /// Pin Capabilities raw word (spec 7.3.4.9, Figure 89).
-fn pcap(
+const fn pcap(
     hbr: bool,
     dp: bool,
     hdmi: bool,
@@ -58,26 +60,26 @@ fn pcap(
     presence: bool,
     impedance: bool,
 ) -> u32 {
-    u32::from(hbr) << 27
-        | u32::from(dp) << 24
-        | u32::from(hdmi) << 16
-        | u32::from(eapd) << 7
-        | u32::from(in_cap) << 5
-        | u32::from(out_cap) << 4
-        | u32::from(hp_drive) << 3
-        | u32::from(presence) << 2
-        | u32::from(impedance)
+    (hbr as u32) << 27
+        | (dp as u32) << 24
+        | (hdmi as u32) << 16
+        | (eapd as u32) << 7
+        | (in_cap as u32) << 5
+        | (out_cap as u32) << 4
+        | (hp_drive as u32) << 3
+        | (presence as u32) << 2
+        | impedance as u32
 }
 
 /// Configuration Default raw word (spec 7.3.3.31, Figure 74).
-fn cfg(port_conn: u8, location: u8, device: u8, conn_type: u8, color: u8, assoc: u8, seq: u8) -> u32 {
-    (u32::from(port_conn) << 30)
-        | (u32::from(location) << 24)
-        | (u32::from(device) << 20)
-        | (u32::from(conn_type) << 16)
-        | (u32::from(color) << 12)
-        | (u32::from(assoc) << 4)
-        | u32::from(seq)
+const fn cfg(port_conn: u8, location: u8, device: u8, conn_type: u8, color: u8, assoc: u8, seq: u8) -> u32 {
+    ((port_conn as u32) << 30)
+        | ((location as u32) << 24)
+        | ((device as u32) << 20)
+        | ((conn_type as u32) << 16)
+        | ((color as u32) << 12)
+        | ((assoc as u32) << 4)
+        | seq as u32
 }
 
 /// Amplifier Capabilities raw word (spec 7.3.4.10, Figure 91).
@@ -89,14 +91,25 @@ fn acaps(mute: bool, step: u8, steps: u8, offset: u8) -> u32 {
 #[derive(Debug, Clone, Copy)]
 struct Param(u8, u8, u32);
 
+/// The ELD header answers of one display pin: (nid, the four answers in
+/// `codec::ELD_BYTES` order, each with bit 31 as the codec sets it).
+#[derive(Debug, Clone, Copy)]
+struct EldBytes(u8, [u32; 4]);
+
 /// One connection list: (nid, entries, long form). Each entry is
 /// (nid, range indicator).
 #[derive(Debug, Clone, Copy)]
-struct ConnList(u8, [(u8, bool); 8], u8, bool);
+struct ConnList(u8, [(u16, bool); 16], u8, bool);
 
-/// Pad a connection list to the fixed eight-entry table.
-const fn conns(entries: &[(u8, bool)]) -> [(u8, bool); 8] {
-    let mut out = [(0u8, false); 8];
+/// The connection list of one walked node.
+fn node_conns(info: &codec::CodecInfo, node: &codec::Node) -> Vec<u8> {
+    info.conn(node).to_vec()
+}
+
+/// Pad a connection list to the fixed table. Entries are 16 bits so a
+/// long-form model can name a node the verb format cannot reach.
+const fn conns(entries: &[(u16, bool)]) -> [(u16, bool); 16] {
+    let mut out = [(0u16, false); 16];
     let mut i = 0;
     while i < entries.len() {
         out[i] = entries[i];
@@ -111,12 +124,14 @@ const fn conns(entries: &[(u8, bool)]) -> [(u8, bool); 8] {
 struct FakeCodec {
     cad: u8,
     impl_id: u32,
-    params: [Param; 128],
+    params: [Param; 512],
     nparams: usize,
-    conns: [ConnList; 16],
+    conns: [ConnList; 40],
     nconns: usize,
-    configs: [(u8, u32); 16],
+    configs: [(u8, u32); 48],
     nconfigs: usize,
+    elds: [EldBytes; 4],
+    nelds: usize,
 }
 
 impl FakeCodec {
@@ -124,12 +139,14 @@ impl FakeCodec {
         FakeCodec {
             cad,
             impl_id,
-            params: [Param(0, 0, 0); 128],
+            params: [Param(0, 0, 0); 512],
             nparams: 0,
-            conns: [ConnList(0, [(0, false); 8], 0, false); 16],
+            conns: [ConnList(0, [(0, false); 16], 0, false); 40],
             nconns: 0,
-            configs: [(0, 0); 16],
+            configs: [(0, 0); 48],
             nconfigs: 0,
+            elds: [EldBytes(0, [0; 4]); 4],
+            nelds: 0,
         }
     }
 
@@ -146,6 +163,12 @@ impl FakeCodec {
     fn config(&mut self, nid: u8, v: u32) {
         self.configs[self.nconfigs] = (nid, v);
         self.nconfigs += 1;
+    }
+
+    /// Give one display pin an ELD header.
+    fn eld(&mut self, e: EldBytes) {
+        self.elds[self.nelds] = e;
+        self.nelds += 1;
     }
 
     /// Answer one verb (command already carries codec address and NID).
@@ -178,7 +201,7 @@ impl FakeCodec {
                     for (k, slot) in [idx, idx + 1].into_iter().enumerate() {
                         let raw = if slot < list.2 as usize {
                             let (n, r) = list.1[slot];
-                            (u32::from(r) << 15) | (n as u32 & 0x7FFF)
+                            (u32::from(r) << 15) | (u32::from(n) & 0x7FFF)
                         } else {
                             0
                         };
@@ -192,7 +215,7 @@ impl FakeCodec {
                         let slot = idx + k;
                         let raw = if slot < list.2 as usize {
                             let (n, r) = list.1[slot];
-                            (u32::from(r) << 7) | (n as u32 & 0x7F)
+                            (u32::from(r) << 7) | (u32::from(n) & 0x7F)
                         } else {
                             0
                         };
@@ -200,6 +223,21 @@ impl FakeCodec {
                     }
                     out
                 }
+            }
+            // Get ELD Data: verb F2Fh, payload = byte offset, one byte per verb
+            // with bit 31 the valid flag (spec 7.3.3.34).
+            _ if vp >> 8 == 0xF2F => {
+                let off = (vp & 0xFF) as u8;
+                self.elds
+                    .iter()
+                    .find(|e| e.0 == nid)
+                    .and_then(|e| {
+                        codec::ELD_BYTES
+                            .iter()
+                            .position(|b| *b == off)
+                            .map(|i| e.1[i])
+                    })
+                    .unwrap_or(0)
             }
             // Implementation Identification: verb F20h.
             _ if vp >> 8 == 0xF20 => self.impl_id,
@@ -247,7 +285,7 @@ fn analog_codec() -> FakeCodec {
     c.param(12, 0x0C, pcap(false, false, false, false, false, true, false, true, true));
     c.config(
         12,
-        cfg(0, 0x10, 1, 7, 1, 0, 2), // Internal speaker.
+        cfg(2, 0x10, 1, 7, 1, 0, 2), // Internal speaker: a fixed device, 10b.
     );
     c.param(13, 0x0C, pcap(false, false, false, false, true, false, false, true, true));
     c.config(
@@ -311,6 +349,45 @@ fn display_codec() -> FakeCodec {
     c.conn(ConnList(8, conns(&[(5, false)]), 1, false));
     c.conn(ConnList(9, conns(&[(6, false)]), 1, false));
     c
+}
+
+/// Hard-wired codec of the emulator kind: one stereo DAC and one output
+/// pin, neither carrying a Connection List (the widgets report ConnList=0),
+/// so the pin-to-DAC path is wired inside the codec and not discoverable.
+/// `dacs` is 1 for the unambiguous case, 2 for the ambiguous one (a second
+/// converter at nid 6). NID map: 0 root, 2 audio FG, 4 DAC, 5 line out pin.
+fn hardwired_codec(dacs: u8) -> FakeCodec {
+    let mut c = FakeCodec::new(0, 0x10EC1001);
+    c.param(0, 0x00, (0x2555 << 16) | 0x10EC);
+    c.param(0, 0x02, (1 << 20) | (0x10 << 8));
+    c.param(0, 0x04, (2 << 16) | 1); // one function group at nid 2
+    c.param(2, 0x05, 0x01);
+    c.param(2, 0x04, (4 << 16) | 1 + u32::from(dacs)); // widgets start at 4
+    // DAC: output, stereo, no Connection List, own amp at offset 0x10.
+    c.param(4, 0x09, wcaps(0, true, false, false, false, true, true, false, true));
+    c.param(4, 0x12, acaps(true, 1, 0x1E, 0x10));
+    // Line out pin: output capable, no Connection List.
+    c.param(5, 0x09, wcaps(4, true, false, false, false, false, false, false, true));
+    c.param(5, 0x0C, pcap(false, false, false, false, false, true, false, true, true));
+    c.config(5, cfg(0, 0x01, 0, 1, 4, 0, 0));
+    if dacs == 2 {
+        // A second converter: two DACs and no Connection Lists anywhere, so
+        // the pin-to-DAC wiring is ambiguous.
+        c.param(6, 0x09, wcaps(0, true, false, false, false, false, false, false, true));
+    }
+    c
+}
+
+/// Transport that answers straight from a simulated codec, without the
+/// controller: enough for the walk, which only issues verbs.
+struct CodecTransport<'a> {
+    codec: &'a FakeCodec,
+}
+
+impl Transport for CodecTransport<'_> {
+    fn verb(&mut self, _cad: u8, nid: u8, verb: u32) -> Result<u32, codec::WalkError> {
+        Ok(self.codec.respond(nid, verb))
+    }
 }
 
 // --- Simulated DMA and controller ------------------------------------------
@@ -486,11 +563,26 @@ impl FakeController {
         let idx = self.rirb_wp as usize;
         self.dma.write32(rvirt, idx * 8, resp);
         self.dma.write32(rvirt, idx * 8 + 4, ex);
-        self.wr(regs::RIRBWP, u32::from(self.rirb_wp) << 8, 2);
-        let rint = self.rd8(regs::RINTCNT as usize as u32);
+        // RIRBWP (0x70): bits 3:0 are the hardware write pointer and read-only,
+        // bits 7:4 the software read pointer the driver owns. The pointer goes in
+        // the low nibble, which is where a controller puts it and where
+        // `Rirb::read_wp` looks; the high nibble is left exactly as the driver
+        // left it.
+        // The pointer goes in the low byte: CORBWP (spec 3.3.21) and RIRBWP
+        // (3.3.26) both hold an eight-bit pointer in bits 7:0, which is what a
+        // 256-entry ring needs and what `Corb::push`/`Rirb::read_wp` read and
+        // write. The old sim put it at bits 15:8, where nothing reads it, which is
+        // why every test that rang a doorbell and then looked saw an empty ring.
+        self.wr(regs::RIRBWP, u32::from(self.rirb_wp & 0xFF), 1);
+        // One more response the driver has not read yet.
+        let rint = self.rd8(regs::RINTCNT);
         self.wr(regs::RINTCNT, u32::from((rint.wrapping_add(1)) & 0xFF), 1);
-        let sts = self.rd8(regs::RIRBSTS as usize as u32);
-        self.wr(regs::RIRBSTS, u32::from(sts | 1), 1);
+        // RIRBSTS (0x71): RINTFL is the "responses are waiting" bit the driver's
+        // `pending()` looks at, and it is bit 0 in this tree's regs.rs (bit 2 there
+        // is OIS). Setting a status bit the driver does not treat as a signal is how
+        // this sim used to answer nothing while logging a full ring.
+        let sts = self.rd8(regs::RIRBSTS);
+        self.wr(regs::RIRBSTS, u32::from(sts | regs::RIRBSTS_RINTFL), 1);
         let ist = self.rd32(INTSTS);
         self.wr(INTSTS, ist | 0xC000_0000, 4);
     }
@@ -931,17 +1023,17 @@ fn walk_decodes_connection_lists_and_config_defaults() {
     // Short form list: HP pin 10 connects to selector 9.
     let hp = a.node(10).unwrap();
     assert_eq!(hp.conn_len, 1);
-    assert_eq!(hp.conn[0], 9);
+    assert_eq!(node_conns(&a, hp), vec![9]);
     // Range expansion: mixer 8 lists [4 independent, 6 range], which must
     // expand to 4, 5, 6 (spec 7.1.2: a range covers the previous
     // independent entry and the entry carrying the indicator).
     let mix = a.node(8).unwrap();
     assert_eq!(mix.conn_len, 3);
-    assert_eq!(mix.conn[..3], [4, 5, 6]);
+    assert_eq!(node_conns(&a, mix), vec![4, 5, 6]);
     // Long form list: ADC2 (7) uses the 16-bit entry form.
     let adc2 = a.node(7).unwrap();
     assert_eq!(adc2.conn_len, 1);
-    assert_eq!(adc2.conn[0], 13);
+    assert_eq!(node_conns(&a, adc2), vec![13]);
 
     // Configuration defaults decode exactly (spec 7.3.3.31, Tables
     // 109-114).
@@ -991,26 +1083,37 @@ fn path_selection_prefers_unshared_dacs() {
     let mut tr = WalkTransport::new(&mut ctl, corb, rirb);
     let a = codec::walk(&mut tr, 0).unwrap();
     let set = select_paths(&a);
-    // Three output pins reach DACs (the mic is input only), ordered by
-    // (association, sequence): HP seq 0, line seq 1, speaker seq 2.
+    // Three output pins reach DACs (the mic is input only), ordered the way
+    // the driver prefers them: what the pin is first - headphone jack, then
+    // the fixed speaker, then the line output - and only then the
+    // (association, sequence) the codec's defaults carry.
     assert_eq!(set.n, 3);
     assert_eq!(set.paths[0].pin, 10);
-    assert_eq!(set.paths[1].pin, 11);
-    assert_eq!(set.paths[2].pin, 12);
+    assert_eq!(set.paths[1].pin, 12);
+    assert_eq!(set.paths[2].pin, 11);
     // HP takes the selector's first input (DAC1, nid 4); line is forced to
     // DAC2 (nid 5): the two analogue paths use different DACs.
     let hp = &set.paths[0];
-    let line = &set.paths[1];
+    let line = &set.paths[2];
     assert_eq!(hp.dac, 4);
     assert_eq!(line.dac, 5);
     assert_eq!(hp.sel, Some((9, 0)));
     assert_eq!(line.chain_len, 1);
     assert_eq!(line.chain[0], 5);
     // Speaker goes through the mixer to a DAC.
-    let spk = &set.paths[2];
+    let spk = &set.paths[1];
     assert_eq!(spk.chain_len, 2);
     assert_eq!(spk.chain[0], 8);
     assert!(spk.dac == 4 || spk.dac == 5);
+
+    // The roles the order came from (spec 7.3.3.31, Tables 109 and 111).
+    assert_eq!(set.paths[0].role, codec::Port::Headphone);
+    assert!(set.paths[0].jack && set.paths[0].presence);
+    assert_eq!(set.paths[1].role, codec::Port::Speaker);
+    assert!(!set.paths[1].jack);
+    assert_eq!(set.paths[2].role, codec::Port::LineOut);
+    assert_eq!(set.pins_lost, 0);
+    assert_eq!(set.limit, None);
 
     // Display codec: three pins, three unshared digital converters.
     let d = codec::walk(&mut tr, 1).unwrap();
@@ -1022,7 +1125,65 @@ fn path_selection_prefers_unshared_dacs() {
     for p in dset.paths[..3].iter() {
         assert_eq!(p.score, 1);
         assert_eq!(p.sel, None);
+        // All three are digital display pins, which the chooser will not use
+        // until one of them reports a sink with a valid ELD.
+        assert_eq!(p.role, codec::Port::DigitalDisplay);
     }
+    assert!(codec::choose_path(&dset, &[NO_SENSE; 16]).is_some());
+}
+
+/// A pin with no Connection List pairs with the codec's only DAC: the
+/// fallback for codecs that hard-wire the path (spec 7.3.4.6 leaves the
+/// input of such a pin undefined). The power-up list still builds and ends
+/// with the pin output enable.
+#[test]
+fn hardwired_pin_pairs_with_the_only_dac() {
+    let c = hardwired_codec(1);
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    assert_eq!(set.n, 1);
+    let p = &set.paths[0];
+    assert_eq!(p.pin, 5);
+    assert_eq!(p.dac, 4);
+    assert_eq!(p.chain_len, 1);
+    assert_eq!(p.chain[0], 4);
+    assert_eq!(p.sel, None);
+    assert_eq!(p.score, 1);
+    // The power-up verb list for the fallback path builds: AFG power state
+    // first, the DAC gets its format and amplifier at its own offset, and
+    // the pin output enable comes last (the pin controls no EAPD).
+    let up = codec::power_upverbs(&info, p, 0x0011, 1, 0).unwrap();
+    assert_eq!(up.verbs[0].nid, 2);
+    assert_eq!(
+        up.verbs[0].cmd,
+        cmd(0, 2, PWR_SET, 0),
+        "AFG power state D0 is the first verb"
+    );
+    assert!(up
+        .verbs
+        .iter()
+        .any(|v| v.cmd == cmd_wide(0, 4, SET_STREAM_FMT, 0x0011)));
+    assert!(up
+        .verbs
+        .iter()
+        .any(|v| v.cmd == cmd_wide(0, 4, SET_AMP, 0xB010)));
+    assert_eq!(
+        up.verbs[up.n - 1].cmd,
+        cmd(0, 5, PIN_CTRL_SET, 1 << 6),
+        "pin output enable is the last verb"
+    );
+}
+
+/// With two DACs and no Connection Lists the wiring is not discoverable and
+/// the fallback must not guess: no path.
+#[test]
+fn hardwired_pin_with_two_dacs_offers_no_path() {
+    let c = hardwired_codec(2);
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    assert_eq!(set.n, 0);
 }
 
 #[test]
@@ -1056,7 +1217,7 @@ fn power_up_verb_list_is_exact() {
 
     // The speaker path exercises the mixer: its amplifier takes the
     // function group default (spec 7.3.4.10), and the pin has no EAPD.
-    let spk = &set.paths[2];
+    let spk = &set.paths[1];
     assert_eq!(spk.pin, 12);
     assert_eq!(spk.dac, 4);
     let up2 = codec::power_upverbs(&a, spk, 0x0011, 1, 0).unwrap();
@@ -1233,4 +1394,517 @@ fn interrupt_status_and_stream_bit_mapping() {
     assert_eq!(rirb_sts_ack(ois, rintfl), 0x05);
     // GSTS.FSTS is bit 1, write-1-to-clear (spec 3.3.10).
     assert_eq!(gsts_fsts_ack(), 0x2);
+}
+
+
+// --- A full desktop codec: what a big Realtek part puts on the link ---------
+
+/// One widget of the big model: what the walk is told it is.
+#[derive(Clone, Copy)]
+struct W {
+    nid: u8,
+    /// Type field of Audio Widget Capabilities (spec 7.3.4.6).
+    wtype: u8,
+    power: bool,
+    out_amp: bool,
+    in_amp: bool,
+    digital: bool,
+    unsol: bool,
+    /// 0 dB step of its own output amplifier, when it carries its own.
+    amp_off: u8,
+    /// Pin Capabilities, or 0 when the widget is not a pin.
+    pin: u32,
+    /// Configuration Default, when the widget is a pin.
+    conf: u32,
+    /// Connection list entries, `(nid, range indicator)`; empty for no list.
+    conns: &'static [(u16, bool)],
+    /// The list is long form (bit 7 of the Connection List Length parameter).
+    long: bool,
+}
+
+// Pin Capabilities shapes, in the helper's own field names (spec 7.3.4.9).
+
+/// Pin Capabilities of an output pin: whether it can drive headphones, carries
+/// its own amplifier enable, and can say whether anything is in it. Whether the
+/// pin is a jack the user can reach comes from the Configuration Default, not
+/// here (spec 7.3.3.31, Table 109).
+const fn jack(out: bool, hp: bool, eapd: bool, presence: bool) -> u32 {
+    pcap(false, false, false, eapd, false, out, hp, presence, true)
+}
+
+/// Pin Capabilities of an input pin.
+const fn jack_in() -> u32 {
+    pcap(false, false, false, false, true, false, false, false, true)
+}
+
+/// A model of a typical large desktop Realtek part - the shape a board carries
+/// on SDI 0: forty-four node numbers from 0x02, six DACs, three ADCs, a
+/// selector with twelve sources, six mixers, eight input jacks, a front
+/// headphone jack with EAPD and presence detect, a fixed internal speaker, a
+/// three-pin surround line-out group, an optical S/PDIF output, two pins the
+/// Configuration Default says are wired to nothing, a bank of three
+/// vendor-defined GPIO widgets, and five node numbers inside the reported
+/// range that answer nothing at all.
+///
+/// The point of the shape is the size and the oddities: a driver that only
+/// ever met a thin-client codec's dozen widgets has no table big enough here,
+/// and nothing about the part is illegal - the ranges, the long-form list and
+/// the holes are all in the spec.
+const BIG_WIDGETS: [W; 44] = [
+    // Six output converters, 0x02 to 0x07, each with an amp at 0 dB.
+    W { nid: 0x02, wtype: 0, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x03, wtype: 0, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x04, wtype: 0, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x05, wtype: 0, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x06, wtype: 0, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x07, wtype: 0, power: true, out_amp: true, in_amp: false, digital: true, unsol: false, amp_off: 0x10, pin: 0, conf: 0, conns: &[], long: false },
+    // Three input converters. 0x08's list is written as a range: two entries,
+    // eight node numbers.
+    W { nid: 0x08, wtype: 1, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[(0x18, false), (0x1f, true)], long: false },
+    W { nid: 0x09, wtype: 1, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[(0x18, false), (0x19, false), (0x1a, false), (0x1b, false)], long: false },
+    W { nid: 0x0a, wtype: 1, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[(0x1c, false), (0x1d, false)], long: false },
+    // The input selector: twelve sources, which is what a thin-client codec
+    // never shows a walk.
+    W { nid: 0x0b, wtype: 3, power: true, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0,
+       conns: &[(0x18, false), (0x19, false), (0x1a, false), (0x1b, false), (0x1c, false), (0x1d, false), (0x1e, false), (0x1f, false), (0x08, false), (0x09, false), (0x0a, false), (0x17, false)], long: false },
+    // An output selector written as one range: two list entries, four NIDs.
+    W { nid: 0x0c, wtype: 3, power: true, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0,
+       conns: &[(0x02, false), (0x05, true)], long: false },
+    W { nid: 0x0d, wtype: 3, power: true, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[(0x06, false), (0x07, false)], long: false },
+    // Six mixers, each taking a converter and the input selector.
+    W { nid: 0x0e, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x02, false), (0x1e, false), (0x1f, false), (0x0b, false)], long: false },
+    W { nid: 0x0f, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x03, false), (0x0b, false)], long: false },
+    W { nid: 0x10, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x04, false), (0x0b, false)], long: false },
+    W { nid: 0x11, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x05, false), (0x0b, false)], long: false },
+    W { nid: 0x12, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x06, false), (0x0b, false)], long: false },
+    W { nid: 0x13, wtype: 2, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: 0, conf: 0, conns: &[(0x07, false), (0x0b, false)], long: false },
+    // A long-form selector: four entries in 16-bit form, one of them naming
+    // a node the verb format cannot reach at all.
+    W { nid: 0x14, wtype: 3, power: true, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0,
+       conns: &[(0x02, false), (0x03, false), (0x1f, false), (0x0123, false)], long: true },
+    // Three vendor-defined widgets: the GPIO data, direction, and wake/unsol
+    // mask registers. No connection list, no amplifiers, nothing to route.
+    W { nid: 0x15, wtype: 0xf, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x16, wtype: 0xf, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x17, wtype: 0xf, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    // Eight input jacks: line in, mic in, an S/PDIF input, an AUX pair.
+    W { nid: 0x18, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: true, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x02, 8, 1, 2, 1, 0), conns: &[(0x0b, false)], long: false },
+    W { nid: 0x19, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: true, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x02, 8, 1, 2, 1, 1), conns: &[(0x0b, false)], long: false },
+    W { nid: 0x1a, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x01, 0xa, 1, 4, 2, 0), conns: &[(0x0b, false)], long: false },
+    W { nid: 0x1b, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x01, 0xa, 1, 4, 2, 1), conns: &[(0x0b, false)], long: false },
+    W { nid: 0x1c, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x10, 0xa, 7, 1, 3, 0), conns: &[(0x0a, false)], long: false },
+    W { nid: 0x1d, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x10, 0xa, 7, 1, 3, 1), conns: &[(0x0a, false)], long: false },
+    W { nid: 0x1e, wtype: 4, power: true, out_amp: false, in_amp: true, digital: true, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x01, 0xc, 6, 1, 4, 0), conns: &[(0x0e, false)], long: false },
+    W { nid: 0x1f, wtype: 4, power: true, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(0, 0x01, 9, 7, 1, 4, 1), conns: &[(0x0b, false)], long: false },
+    // The front headphone jack: HP out, jack, 1/8", EAPD, presence detect,
+    // unsolicited capable, behind the range-written output selector.
+    W { nid: 0x20, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: true, amp_off: 0x00, pin: jack(true, true, true, true), conf: cfg(0, 0x02, 2, 4, 4, 3, 0), conns: &[(0x0c, false)], long: false },
+    // A rear headphone jack, second association for the same role.
+    W { nid: 0x21, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: true, amp_off: 0x00, pin: jack(true, true, true, true), conf: cfg(0, 0x01, 2, 4, 4, 6, 1), conns: &[(0x0d, false)], long: false },
+    // The fixed internal speaker: no jack, no presence detect, on its own DAC
+    // through a mixer.
+    W { nid: 0x22, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: jack(true, false, false, false), conf: cfg(2, 0x10, 1, 0, 1, 0, 2), conns: &[(0x0f, false)], long: false },
+    // The three-pin surround line-out group: one association, three
+    // sequences, each behind a mixer.
+    W { nid: 0x23, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: jack(true, false, true, true), conf: cfg(0, 0x01, 0, 4, 4, 1, 1), conns: &[(0x10, false)], long: false },
+    W { nid: 0x24, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: jack(true, false, true, true), conf: cfg(0, 0x01, 0, 4, 4, 1, 3), conns: &[(0x11, false)], long: false },
+    W { nid: 0x25, wtype: 4, power: true, out_amp: true, in_amp: false, digital: false, unsol: false, amp_off: 0x00, pin: jack(true, false, true, true), conf: cfg(0, 0x01, 0, 4, 4, 1, 2), conns: &[(0x12, false)], long: false },
+    // Optical S/PDIF out on the digital converter.
+    W { nid: 0x26, wtype: 4, power: true, out_amp: false, in_amp: false, digital: true, unsol: false, amp_off: 0, pin: jack(true, false, true, false), conf: cfg(0, 0x01, 3, 5, 1, 0, 0), conns: &[(0x13, false)], long: false },
+    // Two pins wired to nothing at all: the Configuration Default says so.
+    W { nid: 0x27, wtype: 4, power: false, out_amp: false, in_amp: true, digital: false, unsol: false, amp_off: 0, pin: jack_in(), conf: cfg(1, 0x01, 0xf, 0, 0, 1, 0), conns: &[(0x0b, false)], long: false },
+    W { nid: 0x28, wtype: 4, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: jack(true, false, false, false), conf: cfg(1, 0x01, 0xf, 0, 0, 1, 0), conns: &[(0x0e, false)], long: false },
+    // Five node numbers inside the reported range that answer nothing. The
+    // builder gives them no parameter at all, which is what a hole does.
+    W { nid: 0x29, wtype: 0xff, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x2a, wtype: 0xff, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x2b, wtype: 0xff, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x2c, wtype: 0xff, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+    W { nid: 0x2d, wtype: 0xff, power: false, out_amp: false, in_amp: false, digital: false, unsol: false, amp_off: 0, pin: 0, conf: 0, conns: &[], long: false },
+];
+
+/// The big codec as a walk sees it: an AFG at node 1, the widgets above, and
+/// five node numbers at the end of the range with nothing behind them.
+fn big_realtek() -> FakeCodec {
+    let mut c = FakeCodec::new(0, 0x10ec0222);
+    // Root: Realtek vendor id, then the one function group at node 1.
+    c.param(0, 0x00, (0x0222 << 16) | 0x10EC);
+    c.param(0, 0x02, (1 << 20) | 0x10EC);
+    c.param(0, 0x04, (1 << 16) | 1);
+    c.param(1, 0x05, 0x01);
+    // The range runs five past the last real widget.
+    c.param(1, 0x04, (2 << 16) | BIG_WIDGETS.len() as u32);
+    // Function group default output amp: mute, 0.25 dB steps, 0 dB at 0x10.
+    c.param(1, 0x12, acaps(true, 1, 0x1F, 0x10));
+    for w in BIG_WIDGETS.iter() {
+        if w.wtype == 0xff {
+            continue; // a hole: nothing answers at this node number
+        }
+        let stereo = matches!(w.wtype, 0 | 1 | 2 | 4);
+        c.param(
+            w.nid,
+            0x09,
+            wcaps(
+                w.wtype,
+                true,
+                !w.conns.is_empty(),
+                w.power,
+                w.digital,
+                w.out_amp,
+                w.out_amp,
+                w.in_amp,
+                stereo,
+            ) | u32::from(w.unsol) << 11,
+        );
+        if w.pin != 0 {
+            c.param(w.nid, 0x0C, w.pin);
+            c.config(w.nid, w.conf);
+        }
+        if w.out_amp {
+            c.param(w.nid, 0x12, acaps(true, 1, 0x1F, w.amp_off));
+        }
+        if !w.conns.is_empty() {
+            c.param(w.nid, 0x0E, u32::from(w.long) << 7 | w.conns.len() as u32);
+            c.conn(ConnList(w.nid, conns(w.conns), w.conns.len() as u8, w.long));
+        }
+    }
+    c
+}
+
+/// A sense record for no pin at all: node 0 is the MFG node and can never be
+/// an output, so a table full of these says "this pin was not read".
+const NO_SENSE: codec::Sense = codec::Sense { nid: 0, resp: 0 };
+
+/// Count the verbs a walk needs, which is what the driver's log has to hold
+/// (see `hda::VERB_JOURNAL`).
+struct Counting<'a> {
+    inner: CodecTransport<'a>,
+    verbs: usize,
+}
+
+impl Transport for Counting<'_> {
+    fn verb(&mut self, cad: u8, nid: u8, cmd: u32) -> Result<u32, codec::WalkError> {
+        self.verbs += 1;
+        self.inner.verb(cad, nid, cmd)
+    }
+}
+
+/// What the walk said it could not keep, in the form the boot line prints.
+fn note_lines(info: &codec::CodecInfo) -> Vec<String> {
+    use codec::Limit::*;
+    let mut v = Vec::new();
+    for n in info.notes[..info.n_notes].iter() {
+        let what = match n.what {
+            Widgets => "widgets past the node space",
+            ConnList => "connection list past the per-widget table",
+            ConnArena => "connection arena full",
+            LongForm => "long-form node id the verb cannot reach",
+            RangePair => "illegal range entry",
+            Depth => "chain deeper than the table",
+            Candidates => "candidate routes full",
+            Paths => "output pins past the path table",
+            Absent => "node answering nothing",
+        };
+        v.push(format!(
+            "{what} at {:#04x}: {} asked, {} kept",
+            n.nid, n.want, n.got
+        ));
+    }
+    v
+}
+
+#[test]
+fn walk_survives_a_full_desktop_codec() {
+    let c = big_realtek();
+    let mut tr = Counting {
+        inner: CodecTransport { codec: &c },
+        verbs: 0,
+    };
+    let info = codec::walk(&mut tr, 0).expect("a big codec must not be refused");
+
+    // The AFG plus the thirty-nine widgets that answer, and none of the holes.
+    assert_eq!(info.afg, 1);
+    assert_eq!(info.n, 1 + 39, "walked nodes");
+    assert_eq!(info.holes, 5);
+    // A twelve-entry list is read whole: three responses of four short-form
+    // entries each (spec 7.3.3.3).
+    let sel = info.node(0x0b).unwrap();
+    assert_eq!(sel.conn_len, 12);
+    assert_eq!(
+        node_conns(&info, sel),
+        vec![0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x08, 0x09, 0x0a, 0x17]
+    );
+    // A two-entry range expands to the eight node numbers it names (spec
+    // 7.3.4.6: the range entry goes from the preceding entry to itself).
+    let mixed = info.node(0x08).unwrap();
+    assert_eq!(node_conns(&info, mixed), (0x18u8..=0x1f).collect::<Vec<_>>());
+    assert_eq!(mixed.conn_seen, 2);
+    // A long-form list is read in 16-bit entries, and the one entry naming a
+    // node the verb format cannot reach is the only one dropped.
+    let lf = info.node(0x14).unwrap();
+    assert!(lf.conn_long);
+    assert_eq!(node_conns(&info, lf), vec![0x02, 0x03, 0x1f]);
+    // The walk said which limit that was and at which node, and nothing else
+    // was lost: the GPIO bank is there, unread as anything but a widget.
+    let notes = note_lines(&info);
+    assert!(
+        notes.iter().any(|l| l.contains("long-form") && l.contains("0x14")),
+        "{notes:?}"
+    );
+    // The holes in the range are counted, and the first one named.
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[1].starts_with("node answering nothing at 0x29"), "{notes:?}");
+    assert_eq!(info.node(0x15).unwrap().caps.wtype, WidgetType::Vendor);
+    assert_eq!(info.node(0x20).unwrap().config.unwrap().device, 2);
+    // The whole enumeration is what the verb log has to hold: it fits.
+    assert!(
+        tr.verbs <= VERB_JOURNAL,
+        "the walk needed {} verbs",
+        tr.verbs
+    );
+}
+
+#[test]
+fn the_big_codec_offers_the_headphone_jack_first() {
+    let c = big_realtek();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+
+    // Seven output pins have a path. The eight input jacks are not among
+    // them, nor the two pins whose Configuration Default says no connection,
+    // and nothing was dropped for want of room.
+    let got: Vec<(u8, u8)> = set.paths[..set.n].iter().map(|p| (p.pin, p.role.rank())).collect();
+    assert_eq!(set.n, 7, "paths: {got:?}");
+    assert_eq!(set.pins_lost, 0);
+    assert_eq!(set.limit, None);
+    assert!(!got.iter().any(|(p, _)| *p == 0x27 || *p == 0x28));
+    // What the brief asks the order to be: the front headphone jack, then the
+    // rear one, then the fixed speaker, then the line-out group in
+    // association sequence order, then the optical output.
+    assert_eq!(
+        set.paths[..set.n].iter().map(|p| p.pin).collect::<Vec<_>>(),
+        vec![0x20, 0x21, 0x22, 0x23, 0x25, 0x24, 0x26]
+    );
+    assert_eq!(set.paths[0].role, codec::Port::Headphone);
+    assert_eq!(set.paths[2].role, codec::Port::Speaker);
+    assert_eq!(set.paths[6].role, codec::Port::SpdifOut);
+    // The front jack's route runs through the range-written selector onto the
+    // first converter it names, and carries its own amp, pin control and EAPD
+    // into the power-up list.
+    let hp = &set.paths[0];
+    assert_eq!(hp.dac, 0x02);
+    assert_eq!(hp.sel, Some((0x0c, 0)));
+    assert_eq!(hp.chain_len, 2);
+    assert!(hp.eapd && hp.jack && hp.presence && hp.unsol);
+    let up = codec::power_upverbs(&info, hp, 0x0011, 1, 0).unwrap();
+    let cmds: Vec<(u8, u32)> = up.verbs[..up.n].iter().map(|v| (v.nid, v.cmd)).collect();
+    assert!(cmds.contains(&(0x20, cmd(0, 0x20, PIN_CTRL_SET, 0xC0))), "{cmds:?}");
+    assert!(cmds.contains(&(0x20, cmd(0, 0x20, EAPD_SET, 1 << 1))), "{cmds:?}");
+    assert!(cmds.contains(&(0x20, cmd_wide(0, 0x20, SET_AMP, 0xB000))), "{cmds:?}");
+    assert!(up.n <= MAX_POWER_VERBS);
+}
+
+/// Nothing has been read unplugged, so the chooser takes the best-ranked
+/// path: the front jack. A codec with no presence pin wired says nothing at
+/// all, and silence on the sense line must not cost the machine its output.
+#[test]
+fn choose_path_starts_at_the_front_jack() {
+    let c = big_realtek();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    let none = [NO_SENSE; MAX_PATHS];
+    assert_eq!(codec::choose_path(&set, &none).unwrap().pin, 0x20);
+}
+
+/// Unplug the front jack and the next one takes over; that is the decision an
+/// unsolicited response drives. A digital display pin is not an output until
+/// its sink says so, and presence alone is not enough (spec 7.3.3.34).
+#[test]
+fn choose_path_follows_the_jack_and_the_display() {
+    let c = big_realtek();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    let mut sense = [NO_SENSE; MAX_PATHS];
+    sense[0] = codec::Sense { nid: 0x20, resp: 0 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x21);
+    sense[1] = codec::Sense { nid: 0x21, resp: 0 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x22);
+    // A pin with no jack to detect has nothing to say: the speaker keeps the
+    // stream even when something answers its sense query as "empty", because
+    // that answer describes nothing.
+    sense[2] = codec::Sense { nid: 0x22, resp: 0 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x22);
+    // The line-out group is jacked, so unplugging all three does move the
+    // stream - to a path the chooser kept anyway rather than to silence.
+    for i in 3..6 {
+        sense[i] = codec::Sense { nid: set.paths[i].pin, resp: 0 };
+    }
+    sense[6] = codec::Sense { nid: set.paths[6].pin, resp: 0 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x22);
+
+    // Display codec of the existing fixture: HDMI pins, no ELD, nothing wired.
+    let d = display_codec();
+    let mut tr = CodecTransport { codec: &d };
+    let dinfo = codec::walk(&mut tr, 1).unwrap();
+    let dset = select_paths(&dinfo);
+    let mut dsense = [NO_SENSE; MAX_PATHS];
+    // A monitor on the second pin, and a cable on the first whose sink has not
+    // put a usable ELD in the codec: the second pin takes the stream, because
+    // presence without an ELD says nothing about what formats the sink speaks.
+    dsense[0] = codec::Sense { nid: 7, resp: 1 << 31 };
+    dsense[1] = codec::Sense { nid: 8, resp: (1 << 31) | (1 << 30) };
+    assert_eq!(
+        codec::choose_path(&dset, &dsense).unwrap().pin,
+        8,
+        "presence without a valid ELD must not win a digital display pin"
+    );
+    // Nothing on any cable at all: the best-ranked path still comes back, so a
+    // codec that cannot tell the driver about its pins does not lose sound.
+    assert!(codec::choose_path(&dset, &[NO_SENSE; MAX_PATHS]).is_some());
+}
+
+/// The tag the driver arms a pin with is the only thing an unsolicited response
+/// carries back, so the mapping has to survive the round trip - including the
+/// pins that cannot report, which must not shift the tags of the ones that can.
+#[test]
+fn armed_pins_are_answerable_by_tag() {
+    let c = big_realtek();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    let rep = codec::report_verbs(&info, &set, 8);
+    // Of the seven paths, two can report: the headphone jacks. The fixed
+    // speaker has no detect at all and the line-out group is not wired to
+    // report, which is how a real part ships it - and a pin that cannot report
+    // must take no tag, or every tag after it would name the wrong pin.
+    assert_eq!(rep.senses(), 2, "{:?}", rep.tag_pin);
+    assert_eq!(rep.n, 4);
+    assert_eq!(&rep.tag_pin[..2], &[0x20, 0x21]);
+    assert_eq!(rep.tag_pin[2], 0, "a pin that cannot report takes no tag");
+    // Each pair is an arm verb with the enable bit and the tag, then a sense
+    // read of the same pin (spec 7.3.3.14, 7.3.3.15).
+    assert_eq!(
+        rep.cmds[0],
+        cmd(0, 0x20, UNSOL_SET, 0x80 | 8),
+        "{:#010x}",
+        rep.cmds[0]
+    );
+    assert_eq!(rep.cmds[1], cmd(0, 0x20, PIN_SENSE, 0));
+    assert_eq!(rep.cmds[2], cmd(0, 0x21, UNSOL_SET, 0x80 | 9));
+    assert_eq!(rep.cmds[3], cmd(0, 0x21, PIN_SENSE, 0));
+    // An answer comes back with the tag in bits 31:26 and the sub tag in 25:21.
+    let word = (rep.tag_base as u32 + 1) << 26 | 0x1234_5678 & 0x001F_FFFF;
+    assert_eq!(rep.pin_of(word), Some(0x21));
+    assert_eq!(rep.pin_of(word | 1 << 21), None, "a sub tag is not a plug event");
+    assert_eq!(rep.pin_of(3 << 26), None, "a tag never armed is not ours");
+}
+
+/// The ELD header of a display sink: four verbs, and what they say about whether
+/// the pin is an output the mixer can be routed to. Version `0b11111` is a codec's
+/// own placeholder rather than a monitor's answer, and a clear bit 31 says the
+/// codec does not have the data at all (spec 7.3.3.34, Table 118).
+#[test]
+fn a_display_names_its_audio_formats() {
+    let mut c = display_codec();
+    // Byte 0: ver 2. Byte 2: baseline three doublewords long. Byte 4: CEA
+    // version 3 with an eight-byte monitor name. Byte 5: two short audio
+    // descriptors, connector type 1.
+    c.eld(EldBytes(
+        7,
+        [0x8000_0002, 0x8000_0003, 0x8000_0068, 0x8000_0044],
+    ));
+    // The verbs are the four header offsets, aimed at the codec and pin asked for.
+    let verbs = codec::eld_verbs(1, 7);
+    assert_eq!(cmd_cad(verbs[0]), 1);
+    assert_eq!(cmd_nid(verbs[0]), 7);
+    assert_eq!(cmd_verb_payload(verbs[0]) & 0xFF, codec::ELD_BYTES[0] as u32);
+    assert_eq!(cmd_verb_payload(verbs[3]) & 0xFF, codec::ELD_BYTES[3] as u32);
+
+    let mut t = CodecTransport { codec: &c };
+    let got: [u32; 4] = core::array::from_fn(|i| t.verb(1, 7, verbs[i]).unwrap());
+    let eld = codec::Eld::decode(&got);
+    assert!(eld.valid);
+    assert_eq!(eld.ver, 2);
+    assert_eq!(eld.baseline_dw, 3);
+    assert_eq!(eld.cea_ver, 3);
+    assert_eq!(eld.mnl, 8);
+    assert_eq!(eld.sad_count, 2);
+    assert_eq!(eld.conn_type, 1);
+    assert!(!eld.hdcp && !eld.ai);
+    assert!(!eld.canned());
+    // The descriptors sit after the monitor name string, so the name length moves
+    // them (Figure 79).
+    assert_eq!(eld.sad_start(), 28);
+
+    // A pin with nothing behind it answers the same verbs with zero, which is not
+    // a valid ELD: the chooser must not call that pin an output.
+    let mut t = CodecTransport { codec: &c };
+    let none: [u32; 4] = core::array::from_fn(|i| t.verb(1, 9, verbs[i]).unwrap());
+    assert_eq!(none, [0; 4]);
+    assert!(!codec::Eld::decode(&none).valid);
+    let canned = codec::Eld::decode(&[0x8000_001F, 0x8000_0001, 0, 0]);
+    assert!(canned.canned());
+}
+
+/// A codec whose lists together are bigger than the arena: the walk has to keep
+/// what fits, name the widget it cut and the size it wanted, and still hand back a
+/// usable path table. Refusing the codec would take the machine its only output.
+#[test]
+fn an_over_grown_arena_cuts_the_list_and_says_so() {
+    // Thirty-four output pins that each route through every converter in the codec
+    // (spec 7.3.4.11 allows a list of up to 127 entries; the model answers sixteen
+    // each, which is enough to want more than the arena holds). 544 entries asked
+    // against the kernel's 512, so the arena is what runs out, and the pin that
+    // finds it full keeps a short list rather than the codec losing its walk.
+    let mut c = FakeCodec::new(0, 0x10ec0899);
+    c.param(0, 0x00, (0x0899 << 16) | 0x10EC);
+    c.param(0, 0x04, (1 << 16) | 1);
+    c.param(1, 0x05, 0x01);
+    c.param(1, 0x04, (2 << 16) | 40);
+    c.param(1, 0x12, acaps(true, 1, 0x1F, 0x10));
+    for dac in 2..8u8 {
+        c.param(
+            dac,
+            0x09,
+            wcaps(0, true, false, true, false, false, false, false, true),
+        );
+    }
+    for pin in 8..42u8 {
+        c.param(
+            pin,
+            0x09,
+            wcaps(4, true, true, true, false, false, false, false, true),
+        );
+        c.param(pin, 0x0C, pcap(false, false, false, false, false, true, false, true, true));
+        c.config(pin, cfg(0, 0x01, 0, 1, 4, (pin - 8) % 15, 0));
+        c.param(pin, 0x0E, 16);
+        c.conn(ConnList(
+            pin,
+            conns(&[(2, false), (3, false), (4, false), (5, false), (6, false), (7, false),
+                    (2, false), (3, false), (4, false), (5, false), (6, false), (7, false),
+                    (2, false), (3, false), (4, false), (5, false)]),
+            16,
+            false,
+        ));
+    }
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).expect("an over-grown list must not refuse the codec");
+    let notes = note_lines(&info);
+    let cut = notes
+        .iter()
+        .find(|l| l.starts_with("connection arena full at "))
+        .expect("the walk must say which widget it cut, and never say 'too many'");
+    // The note names the node, the length it was asked for, and what it kept.
+    assert!(cut.contains("16 asked"), "the note is bare: {cut}");
+    assert!(info.conn_used <= 512, "the arena over-flowed");
+    // The widgets read after the cut are still in the table, and the routes that
+    // did fit are still routable.
+    assert!(info.node(41).is_some(), "the last pin was lost with its list");
+    let set = select_paths(&info);
+    assert!(set.n >= 4, "only {} path(s) survived the cut", set.n);
+    assert_eq!(info.holes, 0);
+    assert_eq!(info.notes_lost, 0, "every note fit, so none went missing");
 }

@@ -92,7 +92,21 @@ def entry(name, data, mode):
     return head + data + b"\0" * (-len(data) % 4)
 
 
+# The Wyse tree has no pre-built locales (the locale step needs a chroot, and
+# Docker is not used for amd64): the guest builds the test locales with Debian's
+# own localedef, so the sources for those stay in the archive and the rest go.
+WYSE_TREE = [False]
+WYSE_I18N = ("usr/share/i18n/locales/", "usr/share/i18n/charmaps/")
+WYSE_LOCALE_FILES = {"pl_PL", "en_US", "en_GB", "i18n", "i18n_ctype", "iso14651_t1", "iso14651_t1_common", "translit_combining", "translit_neutral", "translit_circle", "translit_cjk_compat", "translit_cjk_variants", "translit_compat", "translit_font", "translit_fraction", "translit_narrow", "translit_small", "translit_wide", "translit_hangul", "translit_combining", "translit_ligatures", "translit_diphthongs"}
+
+
 def dropped(rel, lean):
+    if lean and WYSE_TREE[0]:
+        if rel in ("usr/share/i18n/locales", "usr/share/i18n/charmaps"):
+            return False
+        if rel.startswith(WYSE_I18N):
+            name = os.path.basename(rel)
+            return name not in WYSE_LOCALE_FILES and name != "UTF-8.gz" and not name.startswith("translit_")
     return lean and any(rel == d or rel.startswith(d + "/") for d in LEAN)
 
 
@@ -117,16 +131,21 @@ def tree(out, name, root, lean=False):
     return size
 
 
+MUSL_LOADER = {"pi3": "lib/ld-musl-aarch64.so.1", "virt": "lib/ld-musl-aarch64.so.1", "wyse": "lib/ld-musl-x86_64.so.1"}
+
+
 def make_cpio(board, out_path, debian, tests, ports, ldso):
-    lean = board == "pi3"
+    lean = board != "virt"
+    WYSE_TREE[0] = board == "wyse"
     with open(out_path, "wb") as out:
-        out.write(entry("lib/ld-musl-aarch64.so.1", open(ldso, "rb").read(), 0o100444))
+        if os.path.isfile(ldso):
+            out.write(entry(MUSL_LOADER.get(board, "lib/ld-musl-aarch64.so.1"), open(ldso, "rb").read(), 0o100444))
         size = tree(out, "usr", ports)
         size += tree(out, "usr", os.path.join(tests, "usr"))
         size += tree(out, ROOT, debian, lean)
         out.write(entry("TRAILER!!!", b"", 0))
         out.write(b"\0" * (-out.tell() % 4096))
-    print(f"glibc-test: {out_path}: {os.path.getsize(out_path) >> 20} MiB ({size >> 20} MiB of files{', lean tree for pi3' if lean else ''})")
+    print(f"glibc-test: {out_path}: {os.path.getsize(out_path) >> 20} MiB ({size >> 20} MiB of files{', lean tree' if lean else ''})")
 
 
 class Guest:
@@ -209,8 +228,18 @@ def checks(port, board):
         ("locale and iconv", zsh(f"{d}/bash -c 'LC_ALL=pl_PL.UTF-8 {d}/date -d @0 +%B; LC_ALL=en_US.UTF-8 printf \"%'\"'\"'d\\n\" 1234567; echo zażółć | {d}/iconv -f UTF-8 -t ISO-8859-2 | {d}/od -An -tx1'"), [r"stycznia", r"1,234,567", r"7a 61 bf f3 b3 e6 0a"]),
         ("dpkg reads its database", zsh(f"{d}/dpkg-query -W -f '${{Package}} ${{Status}}\\n' libc6 bash; {d}/dpkg -S /usr/bin/bash"), [r"libc6 install ok installed", r"bash: /usr/bin/bash"]),
         ("glibc test program", "/usr/lib/glibctest/gtest", [r"gtest: all ok"]),
+        ("writev longer than 64 KiB", "zsh -c '/usr/lib/glibctest/gwr; echo gwr-end'", [r"write 1 MiB -> 1048576", r"writev 2 MiB -> 2097152", r"pwrite 1 MiB at 5 MiB -> 1048576", r"size 6291456", r"gwr-end"]),
+        ("timed sleeps under a waiting parent", "zsh -c '/usr/lib/glibctest/nsl; echo nsl-end'", [r"nsl: nanosleep r=0 took (2\d\d|3\d\d) ms", r"nsl: clock_nanosleep r=0 took", r"nsl-end"]),
         ("C++ exceptions and threads", "/usr/lib/glibctest/gexcept", [r"gexcept: 0 failed"]),
     ]
+    if board == "wyse":
+        # No locales were built into the tree (see WYSE_I18N): make them here with
+        # Debian's own localedef, into /tmp/loc, which LOCPATH names.
+        d2 = f"{d}/localedef"
+        make = zsh("mkdir -p /tmp/loc; " + "; ".join(f"{d2} -i {i} -f UTF-8 /tmp/loc/{o}" for i, o in (("pl_PL", "pl_PL.UTF-8"), ("en_US", "en_US.UTF-8"))) + f"; test -s /tmp/loc/pl_PL.UTF-8/LC_COLLATE && test -s /tmp/loc/en_US.UTF-8/LC_NUMERIC && echo locales-made-$((1+1))")
+        out.insert(6, ("localedef builds the test locales", make, [r"locales-made-2"]))
+        out = [(n, c.replace("LC_ALL=", "LOCPATH=/tmp/loc LC_ALL="), w) for n, c, w in out]
+        out = [(n, "zsh -c 'LOCPATH=/tmp/loc /usr/lib/glibctest/gtest'" if c == "/usr/lib/glibctest/gtest" else c, w) for n, c, w in out]
     return out
 
 
@@ -218,7 +247,7 @@ def run(board, qemu):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    seconds = 600 if board == "pi3" else 240
+    seconds = {"virt": 240, "wyse": 900}.get(board, 600)
     guest = Guest(qemu)
     passed, failed, said = [], [], set()
     try:
@@ -380,6 +409,7 @@ def png_pixels(data):
 
 
 def firefox(out, debian, ports, ldso, qemu, sandbox=False):
+    board = os.environ.get("GT_BOARD", "virt")
     tmp = tempfile.mkdtemp(prefix="bramble-glibc-firefox-")
     profile = os.path.join(tmp, "tests", "usr", "lib", "fftest")
     os.makedirs(profile)
@@ -389,7 +419,15 @@ def firefox(out, debian, ports, ldso, qemu, sandbox=False):
     if sandbox:
         with open(os.path.join(profile, "sandboxed.zsh"), "w") as f:
             f.write(SANDBOXED_RUN.replace("@D@", f"/{ROOT}/usr/bin"))
-    make_cpio("virt", out, debian, os.path.join(tmp, "tests"), ports, ldso)
+    make_cpio(board, out, debian, os.path.join(tmp, "tests"), ports, ldso)
+    stick = os.environ.get("GT_STICK")
+    if stick:
+        # The x86 boot has no -device loader path: pack the cpio onto a stick
+        # the firmware hands to the kernel.
+        subprocess.run([sys.executable, "-I", os.path.join(HERE, "mkstick.py"), stick, "--size-mib", os.environ.get("GT_STICK_MIB", "1024"),
+                        "EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi",
+                        "bramble-wyse.img=build/wyse/bramble-wyse.img",
+                        f"bramble-firmware.cpio={out}"], check=True)
 
     class Page(http.server.BaseHTTPRequestHandler):
         def do_GET(self):

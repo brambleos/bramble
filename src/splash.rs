@@ -125,7 +125,13 @@ fn has_word(line: &[u8], word: &[u8]) -> bool {
 #[cfg(not(feature = "virt"))]
 fn asked_verbose() -> bool {
     let mut line = [0u8; 2048];
-    crate::mailbox::command_line(&mut line).is_some_and(|n| has_word(&line[..n], b"verbose"))
+    #[cfg(not(feature = "wyse"))]
+    return crate::mailbox::command_line(&mut line).is_some_and(|n| has_word(&line[..n], b"verbose"));
+    #[cfg(feature = "wyse")]
+    {
+        let _ = &mut line;
+        false
+    }
 }
 
 #[cfg(feature = "virt")]

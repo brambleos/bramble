@@ -10,21 +10,55 @@
 //! The not-yet knowledge lives in one place; call sites stay identical
 //! on both boards.
 
-#[cfg(feature = "wyse")]
 use alloc::format;
 use alloc::string::String;
 
-// Only the Wyse answers "not yet"; on the Pi the subsystems these
-// commands reach for are the real ones.
-#[cfg(feature = "wyse")]
-pub const NOT_YET: &str = "not available on this machine yet";
-
-/// One not-yet line for a /proc or /sys file owned by a missing subsystem.
-#[cfg(feature = "wyse")]
-pub fn proc_line() -> String {
-    format!("{NOT_YET}\n")
+/// The volume this machine keeps its settings on refused a write, with the
+/// reason the file layer gave. A pair of functions rather than one sentence
+/// with the noun filled in, so the Pi's message stays the bytes it always
+/// printed and only the Wyse's line is new.
+#[cfg(not(feature = "wyse"))]
+pub fn write_refused(why: &str) -> String {
+    format!("the SD card could not be written ({}), so nothing was changed", why)
 }
 
+/// [`write_refused`] for a machine whose store sits on its own disk.
+#[cfg(feature = "wyse")]
+pub fn write_refused(why: &str) -> String {
+    format!("the disk could not be written ({}), so nothing was changed", why)
+}
+
+// What is missing, per subsystem, in the words an operator reads: which
+// piece of hardware or which driver is absent, so the answer says what to
+// go and get. They live here for the same reason the stubs do: one place,
+// so a command and a settings pane cannot describe the same gap twice.
+/// The DC500 board carries no Wi-Fi, and the driver this tree has speaks to
+/// the Raspberry Pi's on-board Cypress chips over the Pi's SDIO host.
+#[cfg(feature = "wyse")]
+pub const NO_WIFI: &str = "this machine has no Wi-Fi chip";
+/// No controller: the Wyse's Bluetooth would sit on the same UART/USB
+/// interface the Pi's module does, and nothing here is attached to one.
+#[cfg(feature = "wyse")]
+pub const NO_BLUETOOTH: &str = "this machine has no Bluetooth controller";
+/// The Adafruit 3.5-inch Pi screen, on the Pi's GPIO pins.
+#[cfg(feature = "wyse")]
+pub const NO_HAT: &str = "this machine has no 3.5-inch screen on GPIO pins";
+/// Resolution on this machine is the video mode UEFI booted with; there is
+/// no VideoCore property mailbox to ask for another one.
+#[cfg(feature = "wyse")]
+pub const NO_DISPLAY: &str = "this machine's screen size comes from the video mode its firmware started, which cannot be changed while it runs";
+/// The update engine needs a board name to plan slots for, and none is
+/// defined for this machine yet.
+#[cfg(feature = "wyse")]
+pub const NO_UPDATE: &str = "no update slots are defined for this machine yet";
+/// The Pi's V3D. The Wyse's i915 engine is a different device and has no
+/// driver in this kernel yet.
+#[cfg(feature = "wyse")]
+pub const NO_GPU3D: &str = "this machine has no 3D GPU driver yet";
+/// The HDMI audio register window the Pi's `ctl hdmi` prints is a set of
+/// VideoCore mailbox tags; x86 has no mailbox and no such window.
+#[cfg(feature = "wyse")]
+pub const NO_HDMI: &str = "the HDMI audio registers are the Pi firmware's, and this machine has no firmware mailbox to read them from";
 /// The wake counters `crate::wifi::wakes` reports: [wakes, checks, polls].
 #[cfg(not(feature = "wyse"))]
 pub fn wifi_wakes() -> [u64; 3] {
@@ -38,14 +72,8 @@ pub fn wifi_wakes() -> [u64; 3] {
 
 /// The frame-count line `crate::winserver::stats::speed_line` contributes
 /// to /proc/bramble/speed.
-#[cfg(not(feature = "wyse"))]
 pub fn speed_line() -> String {
     crate::winserver::stats::speed_line()
-}
-/// No window server here, so no frames to count.
-#[cfg(feature = "wyse")]
-pub fn speed_line() -> String {
-    String::new()
 }
 
 /// Whether a process was granted the window-server role. On the Pi the
@@ -57,24 +85,13 @@ pub fn server_granted(_by_system: bool, _path: &str, _uid: u32) -> bool {
 }
 
 /// Whether the desktop owns the pointer and the keyboard.
-#[cfg(not(feature = "wyse"))]
 pub fn desktop_active() -> bool {
     crate::input::desktop_active()
 }
-/// No desktop here, so the shell keeps the input.
-#[cfg(feature = "wyse")]
-pub fn desktop_active() -> bool {
-    false
-}
 
 /// The keyboard layout in force, as the input layer sees it.
-#[cfg(not(feature = "wyse"))]
 pub fn layout() -> &'static str {
     crate::input::layout().id()
-}
-#[cfg(feature = "wyse")]
-pub fn layout() -> &'static str {
-    "us"
 }
 
 /// The text of /proc/bramble/gpu3d.
@@ -84,7 +101,7 @@ pub fn v3d_text() -> String {
 }
 #[cfg(feature = "wyse")]
 pub fn v3d_text() -> String {
-    proc_line()
+    format!("{NO_GPU3D}\n")
 }
 
 /// The SoC temperature in thousandths of a degree, if a sensor reports one.
@@ -99,32 +116,16 @@ pub fn temperature() -> Option<u32> {
 }
 
 /// The text of /proc/bramble/sysinfo.
-#[cfg(not(feature = "wyse"))]
 pub fn sysinfo_text() -> String {
     crate::winserver::sysinfo::proc_text()
 }
-#[cfg(feature = "wyse")]
-pub fn sysinfo_text() -> String {
-    proc_line()
-}
 
 /// The text of /proc/bramble/report.
-#[cfg(not(feature = "wyse"))]
 pub fn report_text() -> String {
     crate::winserver::sysinfo::report_text()
 }
-#[cfg(feature = "wyse")]
-pub fn report_text() -> String {
-    proc_line()
-}
 
 /// The framebuffer size, or (0, 0) when there is none.
-#[cfg(not(feature = "wyse"))]
 pub fn framebuffer() -> (u32, u32) {
     crate::gpu::framebuffer().map_or((0, 0), |f| (f.width, f.height))
-}
-/// No display engine here yet.
-#[cfg(feature = "wyse")]
-pub fn framebuffer() -> (u32, u32) {
-    (0, 0)
 }

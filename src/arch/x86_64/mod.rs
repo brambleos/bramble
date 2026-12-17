@@ -32,11 +32,13 @@ pub mod fiber;
 pub mod firmware;
 pub mod gdt;
 pub mod idt;
+pub mod idle;
 pub mod ioapic;
 pub mod linux_abi;
 pub mod syscall_adapter;
 pub mod user;
 pub mod user_regs;
+pub mod signal;
 // memmap.rs is another agent's file; its clippy cleanups belong with it, so
 // the declaration site quiets them instead of editing across the boundary.
 #[allow(clippy::len_without_is_empty, clippy::new_without_default)]
@@ -46,6 +48,7 @@ pub mod msr;
 pub mod paging;
 pub mod pci_cfg;
 pub mod port;
+pub mod pstate;
 pub mod rng;
 #[cfg(feature = "wyse")]
 pub mod rtc;
@@ -57,4 +60,3 @@ pub mod timer;
 
 core::arch::global_asm!(include_str!("boot.S"));
 
-pub use entry::entry_panic;

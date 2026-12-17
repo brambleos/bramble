@@ -5,8 +5,8 @@ use super::syscall_adapter::{
     pre, post, Frame, Post, Pre, UserMem, ADAPTER_NATIVE, ENOSYS, SCRATCH_SIZE,
 };
 use super::linux_abi::{
-    ms_to_timespec, oflags_to_arm, stat_arm_to_x86, AT_FDCWD, O_DIRECTORY, O_DIRECTORY_ARM,
-    O_NOFOLLOW, O_NOFOLLOW_ARM,
+    ms_to_timespec, oflags_to_arm, stat_arm_to_x86, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
+    CREAT_FLAGS, FORK_FLAGS, O_DIRECTORY, O_DIRECTORY_ARM, O_NOFOLLOW, O_NOFOLLOW_ARM, VFORK_FLAGS,
 };
 
 /// A sparse page table: page number to a backing buffer.
@@ -157,7 +157,9 @@ fn epoll_wait_three_events() {
     else {
         panic!("expected Run with Epoll");
     };
-    assert_eq!(f.nr, 23); // arm64 epoll_wait
+    // aarch64 has no epoll_wait: the target is the pwait handler (22)
+    // with a NULL mask, whose infinite wait matches the x86_64 call.
+    assert_eq!(f.nr, 22); // arm64 epoll_pwait
     let evs = f.a[1]; // the epoll region of the scratch (0x00A0)
     assert_eq!(evs, scratch + 0x00A0);
     assert_eq!(f.a[2], 8);
@@ -342,27 +344,48 @@ fn time_via_clock_gettime() {
 
 #[test]
 fn utime_semantics() {
-    // A NULL mtime half must come back as the handler's leave-alone
-    // sentinel; a real atime half passes through the shape.
+    // The x86_64 utimbuf is 16 bytes: tv_sec i64 @ 0, tv_usec i32 @ 8,
+    // pad. The old -1 sentinels apply to the pair; a zero usec is a
+    // plain zero, never an omit.
+    // (sec, usec) -> (mtime sec, mtime nsec)
+    let cases: [((i64, i32), (u64, u64)); 4] = [
+        ((-1, -1), (0, 0x3fff_ffff)), // both -1: now
+        ((-1, 7), (0, 7_000)),        // -1 sec: seconds zero, keep usec
+        ((5, -1), (5, 0)),            // -1 usec: zero the subsecond
+        ((5, 250_000), (5, 250_000_000)),
+    ];
+    for ((sec, usec), (want_sec, want_nsec)) in cases {
+        let mut mem = Mem::default();
+        let ubuf = mem.alloc(4096);
+        let mut u = [0u8; 16];
+        put64(&mut u, 0, sec as u64);
+        put32(&mut u, 8, usec as u32);
+        u[12] = 0xab; // uninitialised pad: must be ignored
+        mem.put(ubuf, &u);
+        let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem); // utime
+        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+            panic!("expected Run without post");
+        };
+        assert_eq!(f.nr, 88, "x86 utime targets the arm64 utimensat");
+        assert_eq!(f.a[0], AT_FDCWD);
+        assert_eq!(f.a[2], f.scratch + 0x0010);
+        let mut p = [0u8; 32];
+        mem.get(f.scratch + 0x0010, &mut p);
+        assert_eq!(u64_at(&p, 0), 0, "atime half is carried but unused");
+        assert_eq!(u64_at(&p, 8), 0);
+        assert_eq!(u64_at(&p, 16), want_sec, "mtime sec");
+        assert_eq!(u64_at(&p, 24), want_nsec, "mtime nsec");
+    }
+    // An out-of-range usec (and not a sentinel) is EINVAL before dispatch.
     let mut mem = Mem::default();
     let ubuf = mem.alloc(4096);
     let mut u = [0u8; 16];
-    put64(&mut u, 0, 5); // atime real
-    put64(&mut u, 8, 0); // mtime NULL: leave it
+    put64(&mut u, 0, 5);
+    put32(&mut u, 8, 1_000_000);
     mem.put(ubuf, &u);
-    let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem); // utime (this kernel's x86 table)
-    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-        panic!("expected Run without post");
-    };
-    assert_eq!(f.nr, 88); // arm64 utimensat
-    assert_eq!(f.a[0], AT_FDCWD);
-    assert_eq!(f.a[2], f.scratch + 0x0010);
-    let mut p = [0u8; 32];
-    mem.get(f.scratch + 0x0010, &mut p);
-    assert_eq!(u64_at(&p, 0), 5);
-    assert_eq!(u64_at(&p, 16), 0);
-    assert_eq!(u64_at(&p, 24), 0x3fff_fffe, "NULL mtime becomes the omit sentinel");
-    // A NULL utimbuf is the handler's \"now\": a null array pointer.
+    let mut f = frame(132, [4, ubuf, 0, 0, 0, 0], &mut mem);
+    assert_eq!(pre(&mut f, &mut mem), Pre::Done(-22));
+    // A NULL utimbuf is the handler's "now": a null array pointer.
     let mut mem = Mem::default();
     let mut f = frame(132, [4, 0, 0, 0, 0, 0], &mut mem);
     let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
@@ -370,33 +393,205 @@ fn utime_semantics() {
     };
     assert_eq!(f.nr, 88);
     assert_eq!(f.a[2], 0);
-    // utimes: a real pair becomes a timespec pair (usec * 1000).
-    let mut mem = Mem::default();
-    let tv = mem.alloc(4096);
-    let mut t = [0u8; 32];
-    put64(&mut t, 0, 100);
-    put64(&mut t, 8, 500); // atime 100.000500
-    put64(&mut t, 16, 200);
-    put64(&mut t, 24, 250_000); // mtime 200.250000
-    mem.put(tv, &t);
-    let mut f = frame(235, [4, tv, 0, 0, 0, 0], &mut mem); // utimes (this kernel's x86 table)
-    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
-        panic!("expected Run without post");
-    };
-    assert_eq!(f.nr, 88);
-    let mut p = [0u8; 32];
-    mem.get(f.scratch + 0x0010, &mut p);
-    assert_eq!(u64_at(&p, 0), 100);
-    assert_eq!(u64_at(&p, 8), 500_000);
-    assert_eq!(u64_at(&p, 16), 200);
-    assert_eq!(u64_at(&p, 24), 250_000_000);
-    // A NULL utimes buffer is also \"now\".
+    // utimes: two 16-byte timevals {sec i64, usec i32, pad}, per-field
+    // sentinels. A zero usec is a plain zero, never an omit.
+    let cases: [((i64, i32, i64, i32), (u64, u64, u64, u64)); 4] = [
+        ((100, 0, 200, 250_000), (100, 0, 200, 250_000_000)),
+        // per-field -1: the -1 sec wins (now), even over a -1 usec
+        ((-1, 0, -1, -1), (0, 0x3fff_ffff, 0, 0x3fff_ffff)),
+        ((5, -1, 6, 1000), (5, 0, 6, 1_000_000)),
+        // -1 sec means now regardless of the usec: this second-granular
+        // clock cannot carry the 3 microseconds anyway
+        ((-1, 3, 0, 0), (0, 0x3fff_ffff, 0, 0)),
+    ];
+    for ((a_sec, a_usec, m_sec, m_usec), (wa_s, wa_n, wm_s, wm_n)) in cases {
+        let mut mem = Mem::default();
+        let tv = mem.alloc(4096);
+        let mut t = [0u8; 32];
+        put64(&mut t, 0, a_sec as u64);
+        put32(&mut t, 8, a_usec as u32);
+        u32_to_u64_pad(&mut t, 12, 0x99); // uninitialised pad
+        put64(&mut t, 16, m_sec as u64);
+        put32(&mut t, 24, m_usec as u32);
+        mem.put(tv, &t);
+        let mut f = frame(235, [4, tv, 0, 0, 0, 0], &mut mem); // utimes
+        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+            panic!("expected Run without post");
+        };
+        assert_eq!(f.nr, 88);
+        let mut p = [0u8; 32];
+        mem.get(f.scratch + 0x0010, &mut p);
+        assert_eq!(u64_at(&p, 0), wa_s, "atime sec");
+        assert_eq!(u64_at(&p, 8), wa_n, "atime nsec");
+        assert_eq!(u64_at(&p, 16), wm_s, "mtime sec");
+        assert_eq!(u64_at(&p, 24), wm_n, "mtime nsec");
+    }
+    // A NULL utimes buffer is also "now".
     let mut mem = Mem::default();
     let mut f = frame(235, [4, 0, 0, 0, 0, 0], &mut mem);
     let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
         panic!("expected Run without post");
     };
     assert_eq!(f.a[2], 0);
+    // futimesat carries the user's dirfd, not AT_FDCWD.
+    let mut mem = Mem::default();
+    let tv = mem.alloc(4096);
+    let mut t = [0u8; 32];
+    put64(&mut t, 16, 7);
+    put32(&mut t, 24, 500);
+    mem.put(tv, &t);
+    let mut f = frame(261, [9, 4, tv, 0, 0, 0], &mut mem); // futimesat
+    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+        panic!("expected Run without post");
+    };
+    assert_eq!(f.nr, 88);
+    assert_eq!(f.a[0], 9, "the user's dirfd stays");
+}
+
+fn u32_to_u64_pad(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn alarm_arms_a_one_shot() {
+    // alarm(sec) is a one-shot: the seconds go in the itimerval value
+    // slot (the kernel arms the timer from that slot, not the interval
+    // slot) and a zero interval means no repeat. The new itimerval goes
+    // at 0x1F80 and the old one the kernel writes at 0x1FA0: they cannot
+    // share ITIM at 0x0030, where the old it_value would land on the new
+    // it_value at 0x0040 and the handler's write of the old one would
+    // zero the timer it just armed.
+    let mut mem = Mem::default();
+    let mut f = frame(37, [30, 0, 0, 0, 0, 0], &mut mem); // alarm(30)
+    let Pre::Run {
+        post: Some(Post::Alarm { scratch }),
+    } = pre(&mut f, &mut mem)
+    else {
+        panic!("expected Run with Alarm");
+    };
+    assert_eq!(f.nr, 103); // arm64 setitimer
+    assert_eq!(f.a[0], 0); // ITIMER_REAL
+    assert_eq!(f.a[1], scratch + 0x1F80, "the new itimerval");
+    assert_eq!(f.a[2], scratch + 0x1FA0, "the old itimerval, 32 bytes past the new one");
+    let mut it = [0u8; 32];
+    mem.get(f.a[1], &mut it);
+    assert_eq!(u64_at(&it, 0), 0, "no repeat interval");
+    assert_eq!(u64_at(&it, 16), 30, "the seconds are in the value slot");
+    assert_eq!(u64_at(&it, 24), 0);
+    // The two itimervals are disjoint: the old one is 32 bytes past the new
+    // one, and the new one's value slot is only written by alarm() itself.
+}
+
+/// The old itimerval the kernel writes back is read from its own value
+/// slot, not the new one's: the two regions are 32 bytes apart and the
+/// post must not see the new it_value as the old, nor the reverse.
+#[test]
+fn alarm_regions_are_disjoint() {
+    let mut mem = Mem::default();
+    let mut f = frame(37, [7, 0, 0, 0, 0, 0], &mut mem);
+    let Pre::Run { post: Some(Post::Alarm { scratch }) } = pre(&mut f, &mut mem) else { panic!() };
+    // The kernel wrote the old it_value here; the post reads it back.
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&42u64.to_le_bytes());
+    mem.put(scratch + 0x1FA0 + 16, &v);
+    assert_eq!(post(Post::Alarm { scratch }, 0, &mut mem), 42, "the old it_value is read from the old itimerval's value slot");
+    // And the new it_value is not touched by that write: it sits at 0x1F90.
+    let mut newv = [0u8; 8];
+    mem.get(scratch + 0x1F80 + 16, &mut newv);
+    assert_eq!(u64_at(&newv, 0), 7, "the new it_value stays what alarm() armed");
+    // The kernel's EFAULT answer passes straight through.
+    assert_eq!(post(Post::Alarm { scratch }, -14, &mut mem), -14);
+}
+
+#[test]
+fn stat_family_targets_the_native_stat_handlers() {
+    // stat(4)/lstat(6) take (path, buf) and become newfstatat with a
+    // synthesised AT_FDCWD; newfstatat(262) in this kernel's table is the
+    // four-argument fstatat form (dfd, path, buf, flags) and passes
+    // through with its own dfd. All three must reach the kernel's
+    // Newfstatat (79), which writes the 128-byte arm64 stat that
+    // Post::Stat converts; Statx (291) instead reads its flags word where
+    // the argument is a buffer pointer and fails with EFAULT.
+    for (nr, want) in [
+        (4u64, [AT_FDCWD, 0x1000, 0x2000, 0, 0, 0]),
+        (6, [AT_FDCWD, 0x1000, 0x2000, AT_SYMLINK_NOFOLLOW, 0, 0]),
+        (262, [0x3000, 0x1000, 0x2000, 0x4000, 0, 0]),
+    ] {
+        let a = if nr == 262 {
+            [0x3000, 0x1000, 0x2000, 0x4000, 0, 0]
+        } else {
+            [0x1000, 0x2000, 0, 0, 0, 0]
+        };
+        let mut mem = Mem::default();
+        let mut f = frame(nr, a, &mut mem);
+        let Pre::Run { post: Some(Post::Stat { buf }) } = pre(&mut f, &mut mem) else {
+            panic!("expected Run with Stat");
+        };
+        assert_eq!(f.nr, 79, "x86 {nr} must target arm64 newfstatat");
+        assert_eq!(f.a, want);
+        assert_eq!(buf, 0x2000, "the buffer pointer is the stat target");
+    }
+}
+
+#[test]
+fn semctl_ipc_stat_and_set_wire() {
+    // IPC_STAT: the kernel writes the generic 88-byte semid64_ds into the
+    // scratch; the post lays it out as the 104-byte x86_64 semid_ds.
+    let mut mem = Mem::default();
+    let buf = mem.alloc(4096);
+    let mut f = frame(66, [7, 0, 2, buf, 0, 0], &mut mem); // semctl(7, 0, IPC_STAT, buf)
+    let Pre::Run {
+        post: Some(Post::Semctl { buf: b, cmd, scratch }),
+    } = pre(&mut f, &mut mem)
+    else {
+        panic!("expected Run with Semctl");
+    };
+    assert_eq!(f.nr, 191); // arm64 semctl
+    assert_eq!(&f.a[..3], &[7, 0, 2], "semid, semnum, cmd: the order both kernels take");
+    assert_eq!(f.a[3], scratch + 0x0050);
+    let mut wire = [0u8; 88];
+    put32(&mut wire, 0, 0x1234); // key (i32)
+    put32(&mut wire, 4, 1000); // uid
+    put32(&mut wire, 8, 100); // gid
+    put32(&mut wire, 20, 0o644); // mode
+    put32(&mut wire, 24, 99); // seq
+    put64(&mut wire, 48, 222); // sem_otime
+    put64(&mut wire, 56, 111); // sem_ctime
+    put64(&mut wire, 64, 5); // nsems
+    mem.put(scratch + 0x0050, &wire);
+    assert_eq!(post(Post::Semctl { buf: b, cmd, scratch }, 0, &mut mem), 0);
+    assert_eq!(b, buf);
+    let mut x = [0u8; 104];
+    mem.get(buf, &mut x);
+    assert_eq!(u32_at(&x, 0), 0x1234);
+    assert_eq!(u32_at(&x, 4), 1000);
+    assert_eq!(u32_at(&x, 8), 100);
+    assert_eq!(u32_at(&x, 20), 0o644);
+    assert_eq!(u32_at(&x, 24), 99);
+    assert_eq!(u64_at(&x, 48), 222, "sem_otime");
+    assert_eq!(u64_at(&x, 64), 111, "sem_ctime");
+    assert_eq!(u16_at(&x, 80), 5, "sem_nsems");
+    // IPC_SET: the x86_64 struct's ipc_perm is the kernel's 48-byte perm
+    // wire (uid @ 4, gid @ 8, mode @ 20).
+    let mut mem = Mem::default();
+    let u = mem.alloc(4096);
+    let mut s = [0u8; 104];
+    put32(&mut s, 0, 0x1234); // key
+    put32(&mut s, 4, 1000);
+    put32(&mut s, 8, 100);
+    put32(&mut s, 20, 0o640);
+    mem.put(u, &s);
+    let mut f = frame(66, [7, 3, 1, u, 0, 0], &mut mem); // semctl(7, 3, IPC_SET, buf)
+    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+        panic!("expected Run without post");
+    };
+    assert_eq!(f.nr, 191);
+    assert_eq!(&f.a[..3], &[7, 3, 1]);
+    let mut w = [0u8; 48];
+    mem.get(f.scratch + 0x0050, &mut w);
+    assert_eq!(u32_at(&w, 4), 1000);
+    assert_eq!(u32_at(&w, 8), 100);
+    assert_eq!(u32_at(&w, 20), 0o640);
 }
 
 #[test]
@@ -423,13 +618,41 @@ fn fcntl_getfl_and_setfl() {
 }
 
 #[test]
-fn dup2_same_fd_is_native() {
+fn dup2_same_fd_asks_whether_the_descriptor_is_open() {
     let mut mem = Mem::default();
     let mut f = frame(33, [5, 5, 0, 0, 0, 0], &mut mem); // dup2
+    assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: Some(Post::Dup2Same { fd: 5 }) });
+    assert_eq!(f.nr, 25, "fcntl");
+    assert_eq!(&f.a[..2], &[5, 1], "F_GETFD");
+    assert_eq!(post(Post::Dup2Same { fd: 5 }, 1, &mut mem), 5, "open (FD_CLOEXEC set): the answer is the descriptor");
+    assert_eq!(post(Post::Dup2Same { fd: 5 }, -9, &mut mem), -9, "closed: EBADF stays");
+}
+
+/// Until 14 Dec these two went to a native helper that did not exist and
+/// answered ENOSYS, so no x86_64 program could install a signal handler.
+#[test]
+fn rt_sigaction_runs_as_the_arm64_call_with_the_same_arguments() {
+    let mut mem = Mem::default();
+    let mut f = frame(13, [10, 0x7000, 0x7100, 8, 0, 0], &mut mem); // rt_sigaction
+    assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None });
+    assert_eq!(f.nr, 134);
+    assert_eq!(f.a, [10, 0x7000, 0x7100, 8, 0, 0]);
+}
+
+#[test]
+fn rt_sigreturn_runs_as_the_arm64_call() {
+    let mut mem = Mem::default();
+    let mut f = frame(15, [0, 0, 0, 0, 0, 0], &mut mem); // rt_sigreturn
+    assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None });
+    assert_eq!(f.nr, 139);
+}
+
+#[test]
+fn arch_prctl_stays_native() {
+    let mut mem = Mem::default();
+    let mut f = frame(158, [0x1002, 0x7000, 0, 0, 0, 0], &mut mem);
     assert_eq!(pre(&mut f, &mut mem), Pre::Done(ADAPTER_NATIVE));
-    // The frame stays x86_64 so the dispatcher re-derives the variant.
-    assert_eq!(f.nr, 33);
-    assert_eq!(f.a, [5, 5, 0, 0, 0, 0]);
+    assert_eq!(f.nr, 158);
 }
 
 #[test]
@@ -471,7 +694,10 @@ fn private_and_nosys_calls() {
     // No arm64 equivalent: the dispatcher answers -ENOSYS.
     let mut f = frame(136, [0; 6], &mut mem); // ustat
     assert_eq!(pre(&mut f, &mut mem), Pre::NoSys);
-    assert_eq!(ENOSYS, -39);
+    // The modern errno table (kernel asm-generic == musl generic) gives
+    // ENOSYS=38 / ENOTEMPTY=39 for BOTH x86_64 and arm64. The old x86
+    // table's 39 would read as ENOTEMPTY to this userland.
+    assert_eq!(ENOSYS, -38);
 }
 
 #[test]
@@ -496,6 +722,12 @@ fn scratch_layout_fits() {
         assert!(end <= SCRATCH_SIZE, "{} spills past the scratch", name);
         prev_end = end;
     }
+    // The alarm pair sits at 0x1F80..0x1FC0: inside the two pages each
+    // thread's slot maps (task.rs: 2 * PAGE = 8 KiB) and clear of ITIM
+    // (0x0030..0x0050) and the small regions. It shares the tail of the
+    // epoll window only nominally: a thread stages one call at a time.
+    assert!(0x1F80 >= 0x0098 && 0x1F80 + 64 <= 2 * 4096, "the alarm pair inside the mapped slot");
+    assert!(0x1F80 >= 0x0030 + 32, "clear of the ITIM region it used to alias");
 }
 
 #[test]
@@ -517,4 +749,152 @@ fn openat2_flags_patched_in_place() {
     assert_eq!(u32_at(&out, 0), oflags_to_arm(O_DIRECTORY | O_NOFOLLOW) as u32);
     assert_eq!(u32_at(&out, 4), 0o755, "the other words stay put");
     assert_eq!(u32_at(&out, 8), 0, "resolve stays put");
+}
+
+// ---------------------------------------------------------------------------
+// The x86_64-only legacy calls (disassembly of the 31 Stage 3 programs shows
+// 181 reachable numbers; every one of these arms is exercised by at least one
+// of them). The arm64 targets are the kernel's handler numbers from
+// src/shell/app.rs's CALLS table.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn legacy_translation_arms() {
+    let atfd = AT_FDCWD;
+    let cases: [(u64, [u64; 6], u64, [u64; 6]); 24] = [
+        // (nr, x86 args) -> (arm nr, arm args)
+        (2, [0x1000, 0, 0, 0, 0, 0], 56, [atfd, 0x1000, 0, 0, 0, 0]), // open
+        (85, [0x1000, 0o644, 0, 0, 0, 0], 56, [atfd, 0x1000, CREAT_FLAGS, 0o644, 0, 0]), // creat
+        (21, [0x1000, 4, 0, 0, 0, 0], 48, [atfd, 0x1000, 4, 0, 0, 0]), // access
+        (22, [0x2000, 0, 0, 0, 0, 0], 59, [0x2000, 0, 0, 0, 0, 0]), // pipe
+        (34, [0; 6], 73, [0; 6]), // pause = ppoll(0, 0, NULL)
+        (57, [0; 6], 220, [FORK_FLAGS, 0, 0, 0, 0, 0]), // fork
+        (58, [0; 6], 220, [VFORK_FLAGS, 0, 0, 0, 0, 0]), // vfork
+        (82, [0x1000, 0x2000, 0, 0, 0, 0], 38, [atfd, 0x1000, atfd, 0x2000, 0, 0]), // rename
+        (83, [0x1000, 0o755, 0, 0, 0, 0], 34, [atfd, 0x1000, 0o755, 0, 0, 0]), // mkdir
+        (84, [0x1000, 0, 0, 0, 0, 0], 35, [atfd, 0x1000, AT_REMOVEDIR, 0, 0, 0]), // rmdir
+        (86, [0x1000, 0x2000, 0, 0, 0, 0], 37, [atfd, 0x1000, atfd, 0x2000, 0, 0]), // link
+        (87, [0x1000, 0, 0, 0, 0, 0], 35, [atfd, 0x1000, 0, 0, 0, 0]), // unlink
+        (88, [0x1000, 0x2000, 0, 0, 0, 0], 36, [0x1000, atfd, 0x2000, 0, 0, 0]), // symlink
+        (89, [0x1000, 0x3000, 255, 0, 0, 0], 78, [atfd, 0x1000, 0x3000, 255, 0, 0]), // readlink
+        (90, [0x1000, 0o640, 0, 0, 0, 0], 53, [atfd, 0x1000, 0o640, 0, 0, 0]), // chmod
+        (92, [0x1000, 0, 1, 0, 0, 0], 54, [atfd, 0x1000, 0, 1, 0, 0]), // chown
+        (94, [0x1000, 2, 3, 0, 0, 0], 54, [atfd, 0x1000, 2, 3, AT_SYMLINK_NOFOLLOW, 0]), // lchown
+        (133, [0x1000, 0o600, 0x103, 0, 0, 0], 33, [atfd, 0x1000, 0o600, 0x103, 0, 0]), // mknod
+        (111, [0; 6], 155, [0; 6]), // getpgrp
+        (213, [8, 0, 0, 0, 0, 0], 20, [0; 6]), // epoll_create
+        (253, [0; 6], 26, [0; 6]), // inotify_init
+        (282, [5, 0x4000, 1, 0, 0, 0], 74, [5, 0x4000, 1, 0, 0, 0]), // signalfd
+        (284, [7, 0, 0, 0, 0, 0], 19, [7, 0, 0, 0, 0, 0]), // eventfd
+        (290, [7, 8, 0, 0, 0, 0], 19, [7, 8, 0, 0, 0, 0]), // eventfd2
+    ];
+    let mut mem = Mem::default();
+    for (nr, a, want_nr, want_a) in cases {
+        let mut f = frame(nr, a, &mut mem);
+        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+            panic!("{nr} must be a plain rewrite, no post-fixup");
+        };
+        assert_eq!(f.nr, want_nr, "{nr} -> wrong arm number");
+        assert_eq!(f.a, want_a, "{nr} -> wrong arm args");
+    }
+}
+
+#[test]
+fn gettimeofday_fixup() {
+    let mut mem = Mem::default();
+    let tv = mem.alloc(4096);
+    let tz = mem.alloc(16);
+    let mut f = frame(96, [tv, tz, 0, 0, 0, 0], &mut mem);
+    let Pre::Run { post: Some(Post::Gettimeofday { ts, tz: ptz }) } = pre(&mut f, &mut mem) else {
+        panic!("gettimeofday must run clock_gettime with a post-fixup");
+    };
+    assert_eq!((ts, ptz), (tv, tz));
+    assert_eq!(f.nr, 113, "the arm64 clock_gettime number");
+    assert_eq!(f.a, [0, tv, 0, 0, 0, 0], "CLOCK_REALTIME, tv, tz dropped from the call");
+    // The kernel wrote the arm64 timespec: 8-byte sec, 8-byte nsec.
+    let nsec: u64 = 12_345_678;
+    mem.put(tv, &5i64.to_le_bytes());
+    mem.put(tv + 8, &nsec.to_le_bytes());
+    assert_eq!(post(Post::Gettimeofday { ts: tv, tz }, 0, &mut mem), 0);
+    // The x86_64 timeval: 8-byte sec, 32-bit usec at +8, zeroed pad.
+    let mut out = [0u8; 16];
+    mem.get(tv, &mut out);
+    assert_eq!(u64_at(&out, 0), 5, "sec survives");
+    assert_eq!(u32_at(&out, 8), nsec as u32 / 1000, "usec = nsec / 1000");
+    assert_eq!(u32_at(&out, 12), 0, "pad zeroed");
+    // A non-null tz is zero-filled (the kernel's timezone is {0, 0}).
+    mem.put(tz, &[9u8; 8]);
+    assert_eq!(post(Post::Gettimeofday { ts: tv, tz }, 0, &mut mem), 0);
+    mem.get(tz, &mut out);
+    assert_eq!(&out[0..8], &[0u8; 8], "tz zero-filled on success");
+}
+
+#[test]
+fn gettimeofday_fixup_error_passes_through() {
+    let mut mem = Mem::default();
+    let tv = mem.alloc(4096);
+    let tz = mem.alloc(8);
+    mem.put(tv + 8, &9u64.to_le_bytes());
+    mem.put(tz, &[9u8; 8]);
+    assert_eq!(post(Post::Gettimeofday { ts: tv, tz }, -14, &mut mem), -14);
+    // On an error the handler wrote nothing; both buffers stay untouched.
+    let mut out = [0u8; 8];
+    mem.get(tv + 8, &mut out);
+    assert_eq!(u64_at(&out, 0), 9);
+    mem.get(tz, &mut out);
+    assert_eq!(&out, &[9u8; 8]);
+}
+
+/// semctl(id, 0, SETVAL, 0) is the call musl makes for semctl(id, 0,
+/// SETVAL, arg). Until 14 Dec the adapter took semnum (0) for the command
+/// and ran an IPC_STAT into address 0: EFAULT for every semaphore test.
+#[test]
+fn semctl_value_commands_pass_through_in_order() {
+    let mut mem = Mem::default();
+    for (num, cmd, arg) in [(0u64, 16u64, 5u64), (1, 12, 0), (0, 0, 0), (0, 13, 0x7000), (0, 17, 0x7000), (0, 3, 0x7000), (0, 19, 0x7000)] {
+        let mut f = frame(66, [9, num, cmd, arg, 0, 0], &mut mem);
+        assert_eq!(pre(&mut f, &mut mem), Pre::Run { post: None }, "cmd {cmd}");
+        assert_eq!(f.nr, 191);
+        assert_eq!(f.a, [9, num, cmd, arg, 0, 0], "cmd {cmd}");
+    }
+}
+
+/// IPC_RMID answers 0 and must not be reshaped as a stat.
+#[test]
+fn semctl_rmid_has_no_stat_fixup() {
+    let mut mem = Mem::default();
+    assert_eq!(post(Post::Semctl { buf: 0, cmd: 0, scratch: 0 }, 0, &mut mem), 0);
+}
+
+/// epoll_ctl hands the kernel a 16-byte arm64 event for ADD (1) and MOD
+/// (3), unpacked from the program's 12-byte one; DEL (2) passes the
+/// pointer through untouched, since the kernel ignores it. MOD once went
+/// through unconverted and the kernel read the data four bytes late.
+#[test]
+fn epoll_ctl_unpacks_the_event_for_add_and_mod() {
+    for op in [1u64, 3] {
+        let mut mem = Mem::default();
+        let event = mem.alloc(4096);
+        let mut x = [0u8; 12];
+        put32(&mut x, 0, 0x4000_0001); // EPOLLIN | EPOLLONESHOT
+        put64(&mut x, 4, 44); // data
+        mem.put(event, &x);
+        let mut f = frame(233, [5, op, 7, event, 0, 0], &mut mem);
+        let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+            panic!("epoll_ctl op {op} must run with no fixup");
+        };
+        assert_eq!(f.nr, 21, "arm64 epoll_ctl");
+        assert_eq!(&f.a[..3], &[5, op, 7]);
+        assert_ne!(f.a[3], event, "op {op} must read the converted copy");
+        let mut arm = [0u8; 16];
+        mem.get(f.a[3], &mut arm);
+        assert_eq!(u32_at(&arm, 0), 0x4000_0001, "op {op} events");
+        assert_eq!(u64_at(&arm, 8), 44, "op {op} data at the arm64 offset");
+    }
+    let mut mem = Mem::default();
+    let mut f = frame(233, [5, 2, 7, 0, 0, 0], &mut mem);
+    let Pre::Run { post: None } = pre(&mut f, &mut mem) else {
+        panic!("epoll_ctl DEL must run");
+    };
+    assert_eq!(f.a[..4], [5, 2, 7, 0], "DEL passes its arguments through");
 }

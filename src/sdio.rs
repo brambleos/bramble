@@ -170,8 +170,9 @@ impl Host {
 
     fn w(&self, off: usize, v: u32) {
         self.regs.write(off, v);
-        if self.arasan && self.hz <= INIT_HZ {
-            timer::delay_us(10);
+        if self.arasan {
+            let _ = self.regs.read(STATUS);
+            timer::delay_us(if self.hz <= INIT_HZ { 10 } else { 1 });
         }
     }
 
@@ -728,6 +729,9 @@ mod board {
         let set = status("set state", TAG_SET_GPIO_STATE, &[WL_ON, on as u32], 2);
         let after = status("get state", 0x0003_0041, &[WL_ON], 2);
         println!("wifi: WL_ON asked {}, now reads {:x?}", on as u32, after.map(|s| [s[0], s[1]]));
+        if after.is_some_and(|s| s[0] == 0 && (s[1] != 0) == on) {
+            return Ok(());
+        }
         match set {
             Some(r) if r[0] == 0 => Ok(()),
             Some(_) if made => Err("the firmware refused to switch WL_ON (expander GPIO 1)"),
@@ -738,7 +742,7 @@ mod board {
 
     pub fn power() -> &'static str {
         if let Err(e) = wl_on(false) {
-            return e;
+            println!("wifi: switching off first: {e}");
         }
         timer::delay_ms(20);
         if let Err(e) = wl_on(true) {

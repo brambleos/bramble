@@ -11,8 +11,8 @@
 //!    `BootInfo` (`boot_part_kind`, `boot_part_number`,
 //!    `boot_part_start_lba`, `boot_part_size_lba`, `boot_part_signature`)
 //!    and whoever holds it hands it to [`set`] before the first block
-//!    device arrives; the match is then by exact LBA range (and by GPT
-//!    number, a cross-check, for GPT tables).
+//!    device arrives; the match is then by exact LBA range (and, for GPT
+//!    tables, by the partition's number and its own GUID).
 //! 2. Derivation, when no record is in reach: `BootInfo` is a parameter
 //!    of `entry_main` and nothing stores it yet, so the boot (the
 //!    `vfs::after_ready` slot, called from `devices::after_ready`) lets
@@ -69,6 +69,17 @@ pub fn range() -> (u64, u64) {
     (START.load(Ordering::Acquire), SIZE.load(Ordering::Acquire))
 }
 
+/// The record's partition kind: `KIND_NONE`, `KIND_MBR` or `KIND_GPT`.
+pub fn kind() -> u32 {
+    KIND.load(Ordering::Acquire)
+}
+
+/// The record's partition number: the GPT entry number, or the MBR table
+/// slot the firmware's device path named.
+pub fn number() -> u32 {
+    NUMBER.load(Ordering::Acquire)
+}
+
 /// The boot partition among a device's scanned partitions. The stick
 /// carries the GPT table the loader read, so its ranges line up one to
 /// one with the device's LBAs. The partition number is a further check
@@ -82,5 +93,11 @@ pub fn match_partition(parts: &[part::Partition]) -> Option<usize> {
     let (start, size) = range();
     let number = NUMBER.load(Ordering::Acquire);
     let gpt = KIND.load(Ordering::Acquire) == KIND_GPT;
-    parts.iter().position(|p| p.start == start && p.blocks == size && (!gpt || p.index == number))
+    let mut guid = [0u8; 16];
+    guid[..8].copy_from_slice(&GUID_HI.load(Ordering::Acquire).to_le_bytes());
+    guid[8..].copy_from_slice(&GUID_LO.load(Ordering::Acquire).to_le_bytes());
+    // Two disks of one size have the same range and number, so with a GPT the
+    // partition's own GUID decides. A record without one leaves it at that.
+    let same = |p: &part::Partition| !gpt || (p.index == number && (guid == [0; 16] || p.guid == guid));
+    parts.iter().position(|p| p.start == start && p.blocks == size && same(p))
 }

@@ -825,6 +825,7 @@ pub fn route_gsi(
 ) -> Option<u8> {
     let (index, _) = ioapic_for(gsi)?;
     let vector = TABLE.alloc(core, handler)?;
+    serve(core);
     let dest = hardware().id_of(core);
     let io = unsafe { &*(IOS[index].load(Ordering::Relaxed) as *const IoApic) };
     if io.route(gsi, vector, dest, polarity, trigger) {
@@ -939,10 +940,29 @@ pub fn shootdown() -> bool {
     TABLE.shootdown(hardware())
 }
 
+/// A core that has been given a device vector must take its interrupts. The
+/// secondary cores idle in `wfe` with interrupts masked unless
+/// `smp::serve_irqs` has marked them, and a message aimed at an unmarked core
+/// waits in its IRR forever. Before this, only the Pi's HDMI audio marked a
+/// core: every Wyse MSI or MSI-X vector on cores 1-3 (the virtio NIC; the xHCI
+/// while it aimed at core 1) was never taken - zero interrupts, no unknown
+/// vector anywhere, while the same devices aimed at core 0 worked. Core 0 runs
+/// the main loop's idle, which already takes interrupts. Cost: one atomic OR
+/// and one wake per allocation, at bring-up.
+fn serve(core: usize) {
+    if core != 0 {
+        crate::smp::serve_irqs(core);
+    }
+}
+
 /// Give `core` the next free device vector for `handler`, or `None` when it
 /// has all 208.
 pub fn alloc(core: usize, handler: Handler) -> Option<u8> {
-    TABLE.alloc(core, handler)
+    let vector = TABLE.alloc(core, handler);
+    if vector.is_some() {
+        serve(core);
+    }
+    vector
 }
 
 /// Give a device vector back.
@@ -962,12 +982,20 @@ pub fn allocated(core: usize) -> usize {
 
 /// A message for a handler on `core`, with the vector already allocated.
 pub fn msi(core: usize, handler: Handler) -> Option<Message> {
-    TABLE.msi(hardware(), core, handler)
+    let message = TABLE.msi(hardware(), core, handler);
+    if message.is_some() {
+        serve(core);
+    }
+    message
 }
 
 /// A message for a handler on whichever core has the least to do.
 pub fn msi_any(handler: Handler) -> Option<(usize, Message)> {
-    TABLE.msi_any(hardware(), handler)
+    let picked = TABLE.msi_any(hardware(), handler);
+    if let Some((core, _)) = picked {
+        serve(core);
+    }
+    picked
 }
 
 /// Give back the vector an MSI message carries.

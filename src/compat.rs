@@ -73,6 +73,24 @@ pub fn brand(file: &crate::app::Program, interp: Option<&str>) -> bool {
     interp.is_none() && dynamic.is_some_and(|d| file.flat().is_some_and(|f| soname(f, d)))
 }
 
+/// The ELF machine word. On x86-64 every ELF program the kernel runs is a
+/// Linux binary: there is no other x86-64 syscall convention to brand, and
+/// the static musl images that answer first have no interpreter, no ABI
+/// note, and no dynamic section for `brand` to read. Native-status on the
+/// Pi is decided by the same field where the Pi's own programs carry it.
+pub fn machine_x86(file: &crate::app::Program) -> bool {
+    // The Bramble container puts its own header where the ELF header of a
+    // bare file would be, so the embedded image is found by its magic in
+    // the first page rather than assumed at offset zero. A container or
+    // bare ELF both answer the same way from here.
+    let Some(f) = file.flat() else { return false };
+    let head = &f[..f.len().min(4096)];
+    match head.windows(4).position(|w| w == b"\x7fELF") {
+        Some(at) => u16_at(head, at + 18) == Some(62),
+        None => false,
+    }
+}
+
 fn program_headers(file: &crate::app::Program) -> Option<Vec<(u32, usize, usize)>> {
     let head = file.get(0..64)?;
     if !head.starts_with(b"\x7fELF") || head[4] != 2 || head[5] != 1 {

@@ -74,6 +74,40 @@ pub fn functions(devices: &pci::Pci) -> impl Iterator<Item = &Function> {
     devices.iter().filter(|f| f.vendor == VENDOR_REALTEK && f.device == DEVICE_RTL8111)
 }
 
+/// How many RTL8111s the PCI scan found, whether or not any of them was usable.
+///
+/// `attach_all` counts the cards that came up, so zero means two quite different
+/// things, and a board run needs to know which: no Realtek chip on the bus at all,
+/// or a chip that was there and refused. The first says look at the wrong machine;
+/// the second says read the line the driver already printed. The count is taken
+/// from the table after attaching, so a function the driver claimed and then
+/// released on a failed bring-up is still counted - it was on the bus.
+pub fn present() -> usize {
+    functions(pci::table()).count()
+}
+
+/// The Ethernet functions the bus *does* have, as `vendor:device`, most
+/// scan-order first. Say what is there, not only what is missing.
+///
+/// The reason for this is a QEMU run that read as a failure while working
+/// correctly: the machine boots with an implicit `rtl8139` on the bus, which is a
+/// Realtek and an Ethernet controller and is not one this driver can use, so
+/// "no RTL8111" and "a Realtek is sitting right there" are both true at once and
+/// the first one alone sends someone to look at the wrong chip. The same line on a
+/// board answers the first question the board run exists to ask - is the socketed
+/// chip the one the schematic says it is - without anyone having to go and list
+/// the bus by hand.
+pub fn other_ethernet() -> Vec<(u16, u16)> {
+    let mut seen: Vec<(u16, u16)> = Vec::new();
+    for f in pci::table().iter().filter(|f| f.class == CLASS_NETWORK && f.subclass == SUBCLASS_ETHERNET) {
+        let id = (f.vendor, f.device);
+        if id != (VENDOR_REALTEK, DEVICE_RTL8111) && !seen.contains(&id) {
+            seen.push(id);
+        }
+    }
+    seen
+}
+
 /// BAR2, the 64-bit memory window. `NoBar` when it is absent, I/O or
 /// unassigned, or when the function is not an Ethernet controller at all.
 pub fn bar2(f: &Function) -> Result<(u64, u64), Refusal> {
@@ -204,5 +238,361 @@ impl Dma for PoolDma {
 
     fn fence(&mut self) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The kernel side: what `net::init_pci` calls.
+//
+// Above, a function of its arguments; below, the part that needs a machine.
+// Costs, named. One vector per controller - the RTL8111 has a single interrupt
+// line and a single pair of rings, so there is nothing to spread. It goes to
+// `irq::x86::pick_core`, which weights core 0 at two messages against any other
+// core. The handler acknowledges the chip, masks its interrupt mask register and
+// records what fired: three MMIO writes and four atomics, no allocation, no
+// stack entry. The rings are drained by the core that runs the stack's poll,
+// which the handler's kick wakes; unmasking is `Nic::poll`'s, once the rings are
+// empty, so a burst costs one interrupt rather than one per frame.
+//
+// `CONFIG` is left as the driver's init pipeline set it: the pipeline is stepped
+// from `poll`, never waited on, and every one of its own waits is bounded
+// (10 ms reset, 2.5 ms per PHY access, 20 BMSR polls).
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "none")]
+use alloc::boxed::Box;
+#[cfg(target_os = "none")]
+use alloc::format;
+#[cfg(target_os = "none")]
+use alloc::vec::Vec;
+#[cfg(target_os = "none")]
+use crate::irq::x86::Handler;
+#[cfg(target_os = "none")]
+use crate::net::rtl8111::{self, Nic};
+#[cfg(target_os = "none")]
+use crate::pci::Claim;
+#[cfg(target_os = "none")]
+use crate::sync::SpinLock;
+
+/// What the handler reaches: the driver, its register window and its DMA pool,
+/// behind a lock the interrupt takes only to acknowledge the chip. A controller
+/// still busy in `poll` is not waited for; the pending bit in the driver's own
+/// `Irq` state stays set and the next pass takes the frames.
+#[cfg(target_os = "none")]
+struct Owner {
+    nic: Nic,
+    regs: Window,
+    dma: PoolDma,
+}
+
+#[cfg(target_os = "none")]
+mod controller {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+    pub const CARDS: usize = 4;
+
+    static NIC: [SpinLock<Option<Owner>>; CARDS] =
+        [const { SpinLock::new(None) }; CARDS];
+    static IRQ: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+    static SKIP: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+    static CORES: [AtomicU32; CARDS] = [const { AtomicU32::new(0) }; CARDS];
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn slot() -> Option<usize> {
+        let n = COUNT.load(Ordering::Acquire);
+        (n < CARDS).then(|| {
+            COUNT.store(n + 1, Ordering::Release);
+            n
+        })
+    }
+
+    pub fn install(slot: usize, owner: Owner) {
+        if let Some(cell) = NIC.get(slot) {
+            *cell.lock() = Some(owner);
+        }
+    }
+
+    /// The interrupt: acknowledge the chip, record that it has work, and say
+    /// whether the run loop has to be told about it. `Nic::irq` is the driver's
+    /// own entry - it writes the ISR bits back and zeroes the IMR, so a burst costs
+    /// one interrupt, and unmasking is `Nic::poll`'s once the rings are empty.
+    ///
+    /// A controller whose lock is held elsewhere is not waited for: its frames are
+    /// already in the ring, the ISR bit stays set and the chip will raise again, so
+    /// this counts the interrupt, says the loop must come, and leaves.
+    pub fn interrupt(slot: usize, core: usize) -> bool {
+        let first = || PENDING.fetch_or(1u64 << slot.min(63), Ordering::Relaxed) & (1u64 << slot.min(63)) == 0;
+        let Some(cell) = NIC.get(slot) else { return false };
+        let Some(mut held) = cell.try_lock() else {
+            if let Some(s) = SKIP.get(slot) {
+                s.fetch_add(1, Ordering::Relaxed);
+            }
+            return first();
+        };
+        let Some(owner) = held.as_mut() else { return false };
+        let isr = owner.regs.read16(rtl8111::regs::ISR);
+        owner.nic.irq(&mut owner.regs, isr);
+        drop(held);
+        if let (Some(irq), Some(c)) = (IRQ.get(slot), CORES.get(slot)) {
+            irq.fetch_add(1, Ordering::Relaxed);
+            c.fetch_or(1u32 << core.min(31), Ordering::Relaxed);
+        }
+        first()
+    }
+
+    pub fn pending(slot: usize) -> bool {
+        PENDING.load(Ordering::Relaxed) >> slot.min(63) & 1 != 0
+    }
+
+    pub fn clear(slot: usize) {
+        PENDING.fetch_and(!(1u64 << slot.min(63)), Ordering::Relaxed);
+    }
+
+    /// Take the controller for one pass of the stack's poll.
+    pub fn with<T>(slot: usize, f: impl FnOnce(&mut Owner) -> T) -> Option<T> {
+        NIC.get(slot)?.lock().as_mut().map(f)
+    }
+
+    pub fn read(slot: usize) -> (u64, u64, u32) {
+        match (IRQ.get(slot), SKIP.get(slot), CORES.get(slot)) {
+            (Some(a), Some(b), Some(c)) => (a.load(Ordering::Relaxed), b.load(Ordering::Relaxed), c.load(Ordering::Relaxed)),
+            _ => (0, 0, 0),
+        }
+    }
+}
+
+/// The station address registers: six bytes at 0x00, loaded from the EEPROM at
+/// reset (8169 1.21 §6.1). Local because the driver proper reads none of them -
+/// it is handed the address, which is what lets its tests inject one.
+#[cfg(target_os = "none")]
+const ERID0: u16 = 0x0000;
+
+/// The handler every card's vector points at. The cookie is the slot, and it is the
+/// whole argument: the card's state is in `controller::NIC`, which is also what the
+/// run loop reaches, so no pointer from here has to outlive anything.
+#[cfg(target_os = "none")]
+pub fn on_interrupt(cookie: usize) {
+    if controller::interrupt(cookie, crate::cpu::core_id()) {
+        // The core that drains this card is the one that ran its poll; until the
+        // first poll there is no such core, and core 0 takes the message.
+        match KICK.load(core::sync::atomic::Ordering::Relaxed) {
+            usize::MAX => crate::irq::wake_main(),
+            core => {
+                let _ = crate::irq::x86::wake(core);
+            }
+        }
+    }
+}
+
+/// Which core to kick when a frame arrives: the one that ran `poll` last. See the
+/// note on the handler: waking a core that is not idle costs one IPI it ignores,
+/// waking the wrong one costs the frames a trip across the machine.
+#[cfg(target_os = "none")]
+static KICK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Interrupts taken, interrupts that found the controller on another core, and the
+/// mask of cores that answered, for one card.
+#[cfg(target_os = "none")]
+pub fn interrupts(slot: usize) -> (u64, u64, u32) {
+    controller::read(slot)
+}
+
+/// The card as the network stack sees it: which controller slot holds it, where its
+/// interrupt went, and whether the driver has finished its init pipeline - the last
+/// of these is what makes `next_wake` ask to be called again promptly before ready
+/// and lazily after, instead of on a polling interval.
+#[cfg(target_os = "none")]
+pub struct Card {
+    slot: usize,
+    /// Vector numbers and the cores they name, for the boot line and `net` in the
+    /// shell.
+    pub vectors: Vec<(u16, usize)>,
+    pub kind: &'static str,
+    ready: bool,
+}
+
+#[cfg(target_os = "none")]
+impl super::super::Device for Card {
+    fn name(&self) -> &str {
+        controller::with(self.slot, |o| o.nic.name).unwrap_or("eth?")
+    }
+
+    fn mac(&self) -> [u8; 6] {
+        controller::with(self.slot, |o| o.nic.mac).unwrap_or([0; 6])
+    }
+
+    fn link_up(&self) -> bool {
+        controller::with(self.slot, |o| o.nic.link_up).unwrap_or(false)
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        controller::with(self.slot, |o| o.nic.transmit(&mut o.dma, frame)).unwrap_or(false)
+    }
+
+    /// The batch boundary. The stack has posted every frame it means to send in
+    /// this burst; this stamps EOR on the last one and writes TPPoll once, which
+    /// is what turns the descriptors in memory into frames on the wire.
+    ///
+    /// There is no version of the RTL8111 path that works without this call. The
+    /// transmit engine is enabled during init and then only ever looks at TPPoll;
+    /// a posted descriptor without a doorbell is invisible to it. Everything the
+    /// driver reports - ring slots consumed, frames accepted, descriptors reclaimed
+    /// when the ring wraps - stays true while nothing transmits, which is why this
+    /// is a hook the wiring layer has to own rather than a detail the driver can
+    /// assume.
+    fn kick(&mut self) {
+        controller::with(self.slot, |o| {
+            o.nic.flush(&mut o.dma, &mut o.regs);
+        });
+    }
+
+    /// One frame out of the RX ring, copied into a fresh buffer for the stack's
+    /// own type. The copy is 1.5 KB at most and happens once per inbound packet,
+    /// on the core running the run loop; the alternative - the stack taking a
+    /// borrow out of the ring - would keep the descriptor owned by the driver
+    /// unusable until it let go, which is how you lose a ring slot per packet.
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        let frame = controller::with(self.slot, |o| {
+            let mut buf = alloc::vec![0u8; rtl8111::BUF];
+            o.nic.receive(&mut o.dma, &mut buf).map(|n| {
+                buf.truncate(n);
+                buf
+            })
+        });
+        match frame.flatten() {
+            Some(frame) => Some(frame),
+            None => {
+                controller::clear(self.slot);
+                None
+            }
+        }
+    }
+
+    /// One step of the driver's pipeline plus the ring accounting. Every wait in it
+    /// is bounded and none of it sleeps, so this is safe at whatever cadence
+    /// `next_wake` asks for.
+    fn poll(&mut self, now: u64) {
+        KICK.store(crate::cpu::core_id(), core::sync::atomic::Ordering::Relaxed);
+        if let Some(ready) = controller::with(self.slot, |o| o.nic.poll(&mut o.regs, &mut o.dma, now)) {
+            self.ready |= ready;
+        }
+    }
+
+    fn next_wake(&self, now: u64) -> u64 {
+        super::next_wake(self.ready, self.link_up(), controller::pending(self.slot), now)
+    }
+
+    fn quiet(&self, _now: u64) -> bool {
+        !controller::pending(self.slot) && self.ready
+    }
+
+    fn speed(&self) -> Option<crate::net::mii::Link> {
+        controller::with(self.slot, |o| o.nic.speed()).flatten()
+    }
+}
+
+/// `n` page-aligned pages from the kernel allocator, zeroed, or None. Called for
+/// the two rings at attach and never again.
+#[cfg(target_os = "none")]
+fn pages(n: usize) -> Option<u64> {
+    let layout = core::alloc::Layout::from_size_align(n.max(1) * 4096, 4096).ok()?;
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+/// Names for the cards, in attach order: the stack wants a stable per-interface
+/// name and the plan calls the wired one `eth0`.
+#[cfg(target_os = "none")]
+const NAMES: [&str; controller::CARDS] = ["eth0", "eth1", "eth2", "eth3"];
+
+/// Attach every RTL8111 the PCI scan found. One line per card that came up, with
+/// its MAC and where its interrupt went, and one per refusal, because a board with
+/// a controller nobody attached is the failure worth seeing at boot.
+#[cfg(target_os = "none")]
+pub fn attach_all() -> usize {
+    let mut up = 0;
+    for (index, f) in functions(pci::table()).enumerate() {
+        let Some(claim) = pci::claim(f) else {
+            crate::println!("net: rtl8111 {:02x}:{:02x}.{} claimed by another driver", f.bus, f.dev, f.func);
+            continue;
+        };
+        match bring_up(&claim, index) {
+            Ok(card) => {
+                crate::net::register(Box::new(card));
+                up += 1;
+            }
+            Err(why) => {
+                crate::println!("net: rtl8111 {:02x}:{:02x}.{} not used: {}", f.bus, f.dev, f.func, why);
+                pci::release(&claim);
+            }
+        }
+    }
+    up
+}
+
+/// Bring one claimed card up: the window, the MAC out of the chip's own registers,
+/// one vector with its handler installed first, then the driver over the rings.
+#[cfg(target_os = "none")]
+fn bring_up(claim: &Claim, index: usize) -> Result<Card, &'static str> {
+    let f = claim.function;
+    let slot = controller::slot().ok_or("no controller slot left")?;
+    // The BAR comes from the claim, not the scan record, because the claim is what
+    // proved the window is mapped and live: `bar` is None for an unassigned BAR, an
+    // absent one, and one the PCI step could not map, and says so in the line below.
+    let (base, size) = claim.bar(BAR_SLOT).ok_or("register window absent, unassigned or unmapped")?;
+    if size < 256 {
+        return Err("register window shorter than 256 bytes");
+    }
+    let regs = Window(base as usize);
+    let mut mac = [0u8; 6];
+    for (n, byte) in mac.iter_mut().enumerate() {
+        *byte = regs.read8(ERID0 + n as u16);
+    }
+    if mac == [0; 6] || mac == [0xFF; 6] {
+        return Err("no station address in the chip or its EEPROM");
+    }
+    // The vector first: the handler exists before the message does, so a chip that
+    // came out of reset mid-attach has nowhere to raise to but a bound slot. The
+    // RTL8111 has one line, so one entry is the whole of it, and the core is
+    // `pick_core`'s answer, which is never core 0 while another core is free.
+    let handler = Handler::Entry(on_interrupt, slot);
+    let (kind, vectors) = match claim.msix_entries() {
+        0 => pci::enable_msi_any(f, handler)
+            .map(|(core, message)| ("msi", alloc::vec::Vec::from([(message.vector() as u16, core)])))
+            .ok_or("no usable interrupt: no MSI-X, no MSI")?,
+        _ => pci::enable_msix_any(f, 0, handler)
+            .map(|(core, message)| ("msi-x", alloc::vec::Vec::from([(message.vector() as u16, core)])))
+            .ok_or("MSI-X entry 0 refused")?,
+    };
+    let name = NAMES[index % NAMES.len()];
+    let dma = PoolDma { alloc_pages: pages };
+    let Some(nic) = Nic::new(&regs, &mut PoolDma { alloc_pages: pages }, mac, name) else {
+        free_vectors(&vectors);
+        return Err("ring allocation failed");
+    };
+    let xid = nic.xid;
+    controller::install(slot, Owner { nic, regs, dma });
+    let mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    crate::println!(
+        "net: {name} {mac} {:04x}:{:04x} at {:02x}:{:02x}.{}, rev {xid:#x}, registers {base:#x} {} KiB, {kind} on core(s) {cores}",
+        f.vendor,
+        f.device,
+        f.bus,
+        f.dev,
+        f.func,
+        size >> 10,
+        cores = vectors.iter().map(|(_, c)| alloc::format!("{c}")).collect::<Vec<_>>().join(","),
+    );
+    Ok(Card { slot, vectors, kind, ready: false })
+}
+
+/// Give back every vector taken, on the way out of a failed attach: a bound handler
+/// that will never be called is a leak that can still be pointed at.
+#[cfg(target_os = "none")]
+fn free_vectors(vectors: &[(u16, usize)]) {
+    for (vector, core) in vectors {
+        crate::irq::x86::free(*core, *vector as u8);
     }
 }

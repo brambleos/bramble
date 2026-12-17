@@ -6,6 +6,7 @@
 
 #[path = "bootinfo.rs"]
 mod bootinfo;
+mod edid;
 mod efi;
 mod load;
 
@@ -26,6 +27,44 @@ const MMAP_SLACK_DESCRIPTORS: usize = 8;
 
 macro_rules! say {
     ($st:expr, $($a:tt)*) => { say($st, format_args!($($a)*)) };
+}
+
+// One line to COM1 as well: with -display none the firmware console goes
+// nowhere, and the boot log the tests read is the 16550. Poll the Line
+// Status Register (bit 5: transmit holding empty), bounded, so an absent
+// port costs a few microseconds and never hangs the boot.
+fn com1(args: fmt::Arguments) {
+    let mut buf = [0u8; 512];
+    let mut len = 0;
+    struct Sink<'a>(&'a mut [u8], &'a mut usize);
+    impl fmt::Write for Sink<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for &b in s.as_bytes() {
+                if *self.1 < self.0.len() {
+                    self.0[*self.1] = b;
+                    *self.1 += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let _ = write!(Sink(&mut buf, &mut len), "{}", args);
+    for &b in &buf[..len] {
+        unsafe {
+            for _ in 0..100_000 {
+                let lsr: u8;
+                asm!("in al, dx", out("al") lsr, in("dx") 0x3FDu16);
+                if lsr & 0x20 != 0 {
+                    break;
+                }
+            }
+            asm!("out dx, al", in("dx") 0x3F8u16, in("al") b);
+        }
+    }
+}
+
+macro_rules! com1ln {
+    ($($a:tt)*) => { com1(format_args!($($a)*)) };
 }
 
 // Print one line on ConOut, converting to UTF-16 with CRLF line endings.
@@ -247,43 +286,134 @@ fn boot_partition(bs: &BootServices, dev: Handle) -> PartInfo {
     found
 }
 
-// Screen mode: keep the firmware's current 32-bit mode - on hardware it is the EDID-
-// native panel, SetMode only flicks; else largest RGBX/BGRX up to 1920x1200, RGBX first.
-fn screen(bs: &BootServices) -> (u64, u64, u32, u32, u32, u32) {
-    let mut gop_ptr: *mut GraphicsOutput = null_mut();
-    let status =
-        bs_call!(bs, locate_protocol(&GUID_GOP, null_mut(), &raw mut gop_ptr as *mut *mut u8));
-    if status != STATUS_SUCCESS || gop_ptr.is_null() {
-        return (0, 0, 0, 0, 0, FB_NONE);
-    }
-    let gop = unsafe { &*gop_ptr };
-    let m0 = unsafe { &*gop.mode };
-    let f0 = unsafe { (*m0.info).format };
-    if f0 != GOP_RGBX && f0 != GOP_BGRX {
-        let mut fit: Option<(u32, u64)> = None; // largest mode within 1920x1200
-        let mut any: Option<(u32, u64)> = None; // smallest 32-bit mode overall
-        for i in 0..m0.max_mode {
-            let mut info_size = 0usize;
-            let mut info: *mut GopModeInfo = null_mut();
-            let status = unsafe { (gop.query_mode)(gop, i, &raw mut info_size, &raw mut info) };
-            if status != STATUS_SUCCESS || info.is_null() {
+// The panel's preferred timing, from the EDID the firmware keeps (spec
+// 12.9): active first, else discovered, both read off the GOP handle (the
+// EDID protocols live on the console device, not in the global registry).
+// The first detailed timing descriptor carries the preferred resolution:
+// horizontal active = byte 2 (upper 8 bits) | byte 4, vertical active =
+// byte 6 upper nibble | byte 7.
+fn edid_preferred(bs: &BootServices, handles: &[Handle]) -> Option<(u32, u32)> {
+    for handle in handles {
+        for guid in [&GUID_EDID_ACTIVE, &GUID_EDID_DISCOVERED] {
+            let e: *mut EdidActive = match proto(bs, *handle, guid) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if unsafe { (*e).size_of_edid } < 128 || unsafe { (*e).edid.is_null() } {
                 continue;
             }
-            let inf = unsafe { &*info };
-            if inf.format != GOP_RGBX && inf.format != GOP_BGRX {
-                continue;
-            }
-            // pixels * 2, plus one for RGBX: still pixel order, but a tie prefers no swap.
-            let want = (inf.width as u64 * inf.height as u64) << 1 | (inf.format == GOP_RGBX) as u64;
-            if inf.width <= 1920 && inf.height <= 1200 && fit.is_none_or(|(_, b)| want > b) {
-                fit = Some((i, want));
-            }
-            if any.is_none_or(|(_, b)| want < b) {
-                any = Some((i, want));
+            let (edid_ptr, edid_len) = unsafe { ((*e).edid, (*e).size_of_edid as usize) };
+            let b = unsafe { core::slice::from_raw_parts(edid_ptr, edid_len) };
+            if let size @ Some(_) = edid::preferred(b) {
+                return size;
             }
         }
-        if let Some((idx, _)) = fit.or(any) {
-            unsafe { (gop.set_mode)(gop, idx) };
+    }
+    None
+}
+
+// `request` is the boot partition's optional \bramble-screen size; it is
+// honored only when a 32-bit mode of exactly that size is within the cap,
+// and it yields to the panel's EDID preferred size, which is the hardware.
+// The second return option is the request as honored (None when it was
+// absent, over cap, or matched no offered mode).
+fn screen(bs: &BootServices, request: Option<(u32, u32)>) -> (u64, u64, u32, u32, u32, u32, [u8; 320], usize, Option<(u32, u32)>, Option<(u32, u32)>) {
+    // The GOP handle: the EDID protocols hang off it too.
+    let mut nhandles = 0usize;
+    let mut handles: *mut Handle = null_mut();
+    let hstatus = bs_call!(bs, locate_handle_buffer(
+        2, // ByProtocol
+        &GUID_GOP as *const Guid,
+        null_mut(),
+        &raw mut nhandles,
+        &raw mut handles,
+    ));
+    if hstatus != STATUS_SUCCESS || handles.is_null() || nhandles == 0 {
+        return (0, 0, 0, 0, 0, FB_NONE, [0; 320], 0, None, None);
+    }
+    let handle = unsafe { *handles };
+    let gop: *mut GraphicsOutput = match proto(bs, handle, &GUID_GOP) {
+        Ok(p) => p,
+        Err(_) => return (0, 0, 0, 0, 0, FB_NONE, [0; 320], 0, None, None),
+    };
+    let gop = unsafe { &*gop };
+    let m0 = unsafe { &*gop.mode };
+    // The 32-bit modes on offer: (index, width, height, rgbx). A fixed
+    // array, no allocation in the loader; 24 covers every firmware seen.
+    let mut modes = [(0usize, 0u32, 0u32, false); 24];
+    let mut nmodes = 0usize;
+    for i in 0..m0.max_mode {
+        let mut info_size = 0usize;
+        let mut info: *mut GopModeInfo = null_mut();
+        let status = unsafe { (gop.query_mode)(gop, i, &raw mut info_size, &raw mut info) };
+        if status != STATUS_SUCCESS || info.is_null() {
+            continue;
+        }
+        let inf = unsafe { &*info };
+        if inf.format != GOP_RGBX && inf.format != GOP_BGRX {
+            continue;
+        }
+        if nmodes < modes.len() {
+            modes[nmodes] = (i as usize, inf.width, inf.height, inf.format == GOP_RGBX);
+            nmodes += 1;
+        }
+    }
+    let key = |k: usize| (modes[k].1 as u64 * modes[k].2 as u64) << 1 | modes[k].3 as u64;
+    let panel = edid_preferred(bs, unsafe { core::slice::from_raw_parts(handles, nhandles) });
+    // The panel's preferred size among the modes, when the EDID says and
+    // the compositing cap allows it.
+    let panel_mode = panel.and_then(|(w, h)| {
+        edid::within_cap((w, h))
+            .then(|| (0..nmodes).find(|&k| modes[k].1 == w && modes[k].2 == h))
+            .flatten()
+    });
+    // The requested size, the same way: within the cap, an exact match.
+    let requested = request.and_then(|(w, h)| {
+        edid::within_cap((w, h))
+            .then(|| (0..nmodes).find(|&k| modes[k].1 == w && modes[k].2 == h))
+            .flatten()
+    });
+    let mut fit: Option<usize> = None; // largest mode within the cap (edid.rs::within_cap)
+    let mut any: Option<usize> = None; // smallest 32-bit mode overall
+    for k in 0..nmodes {
+        let (_, w, h, _) = modes[k];
+        let want = key(k);
+        if edid::within_cap((w, h)) && fit.is_none_or(|b| want > key(b)) {
+            fit = Some(k);
+        }
+        if any.is_none_or(|b| want < key(b)) {
+            any = Some(k);
+        }
+    }
+    let chosen = panel_mode.or(requested).or(fit).or(any);
+    // The request as honored: it wins only when the choice fell on its mode.
+    let honored = match (chosen, request) {
+        (Some(c), Some(r)) if requested == Some(c) => Some(r),
+        _ => None,
+    };
+    if let Some(k) = chosen {
+        unsafe { (gop.set_mode)(gop, modes[k].0 as u32) };
+    }
+    // The one line the boot log keeps: every mode offered, then the choice.
+    let mut list = [0u8; 320];
+    let mut nlist = 0usize;
+    {
+        struct Sink<'a>(&'a mut [u8; 320], &'a mut usize);
+        impl fmt::Write for Sink<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                for &b in s.as_bytes() {
+                    if *self.1 < self.0.len() {
+                        self.0[*self.1] = b;
+                        *self.1 += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut w = Sink(&mut list, &mut nlist);
+        for k in 0..nmodes {
+            let (_, w_, h_, _) = modes[k];
+            let _ = write!(w, "{}x{}, ", w_, h_);
         }
     }
     let m = unsafe { &*gop.mode };
@@ -299,7 +429,7 @@ fn screen(bs: &BootServices) -> (u64, u64, u32, u32, u32, u32) {
     } else {
         stride as u64 * inf.height as u64 * 4
     };
-    (m.framebuffer, size, inf.width, inf.height, stride, format)
+    (m.framebuffer, size, inf.width, inf.height, stride, format, list, nlist, panel, honored)
 }
 
 fn fb_name(format: u32) -> &'static str {
@@ -361,6 +491,26 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
             None
         }
     };
+    // Optional screen request: one line `WxH`. Missing is the ordinary
+    // pick order; unparseable is a warning, because a typo would otherwise
+    // choose silently.
+    let request = match read_file(bs, root, &bramble_wide(b"\\bramble-screen")) {
+        Ok(None) => None,
+        Ok(Some(f)) => match edid::screen_request(unsafe { slice(f.0, f.1) }) {
+            Some(size) => Some(size),
+            None => {
+                say!(st, "bramble-uefi: warning: bramble-screen is not `WxH`, ignored\n");
+                None
+            }
+        },
+        Err(s) => {
+            say!(st, "bramble-uefi: warning: bramble-screen read failed ({}), ignored\n", s);
+            None
+        }
+    };
+    if let Some((w, h)) = request {
+        say!(st, "bramble-uefi: screen requested {}x{}\n", w, h);
+    }
     unsafe { ((*root).close)(root) };
 
     // Early memory map, for the kernel range checks.
@@ -383,6 +533,9 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
             );
         }
     };
+    // Before anything else is allocated: nothing allocated from here on may
+    // land in the range the kernel is copied to after ExitBootServices.
+    let fenced = load::fence_range(&map, bs, kernel.start, kernel.end);
     let (initrd, initrd_size) = match firmware {
         Some(f) => match load::load_cpio(unsafe { slice(f.0, f.1) }, bs) {
             Ok(v) => v,
@@ -399,7 +552,66 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     }
     bs_call!(bs, free_pool(map_ptr as *mut u8));
 
-    let (fb_base, fb_size, fb_width, fb_height, fb_stride, fb_format) = screen(bs);
+    let (fb_base, fb_size, fb_width, fb_height, fb_stride, fb_format, mode_list, nmode_list, panel, honored) = screen(bs, request);
+    // A request that parsed but was not honored: over cap, or no offered
+    // mode of that size. Named here, because the fallback choice below is
+    // otherwise indistinguishable from "no request at all".
+    if let Some((w, h)) = request
+        && honored != Some((w, h))
+    {
+        com1ln!("bramble-uefi: warning: screen request {}x{} not honored\n", w, h);
+        say!(st, "bramble-uefi: warning: screen request {}x{} not honored\n", w, h);
+    }
+    // One line on both consoles: the modes the firmware offered, the EDID
+    // preferred size (or none), then the mode chosen (the kernel gets the
+    // choice in BootInfo's fb fields).
+    let list = core::str::from_utf8(&mode_list[..nmode_list]).unwrap_or("");
+    match (panel, honored) {
+        (Some((w, h)), Some((rw, rh))) => {
+            com1ln!(
+                "bramble-uefi: screen modes {}edid preferred {}x{}, requested {}x{}, chose {}x{} {}\n",
+                list, w, h, rw, rh, fb_width, fb_height, fb_name(fb_format)
+            );
+            say!(
+                st,
+                "bramble-uefi: screen modes {}edid preferred {}x{}, requested {}x{}, chose {}x{} {}\n",
+                list, w, h, rw, rh, fb_width, fb_height, fb_name(fb_format)
+            );
+        }
+        (Some((w, h)), None) => {
+            com1ln!(
+                "bramble-uefi: screen modes {}edid preferred {}x{}, chose {}x{} {}\n",
+                list, w, h, fb_width, fb_height, fb_name(fb_format)
+            );
+            say!(
+                st,
+                "bramble-uefi: screen modes {}edid preferred {}x{}, chose {}x{} {}\n",
+                list, w, h, fb_width, fb_height, fb_name(fb_format)
+            );
+        }
+        (None, Some((rw, rh))) => {
+            com1ln!(
+                "bramble-uefi: screen modes {}no edid, requested {}x{}, chose {}x{} {}\n",
+                list, rw, rh, fb_width, fb_height, fb_name(fb_format)
+            );
+            say!(
+                st,
+                "bramble-uefi: screen modes {}no edid, requested {}x{}, chose {}x{} {}\n",
+                list, rw, rh, fb_width, fb_height, fb_name(fb_format)
+            );
+        }
+        (None, None) => {
+            com1ln!(
+                "bramble-uefi: screen modes {}no edid, chose {}x{} {}\n",
+                list, fb_width, fb_height, fb_name(fb_format)
+            );
+            say!(
+                st,
+                "bramble-uefi: screen modes {}no edid, chose {}x{} {}\n",
+                list, fb_width, fb_height, fb_name(fb_format)
+            );
+        }
+    }
     let rsdp = find_rsdp(st);
     let part = boot_partition(bs, dev);
 
@@ -431,6 +643,17 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     if status != STATUS_SUCCESS {
         return die(st, bs, format_args!("stack allocation failed ({})", status), status);
     }
+    // Where the handoff lives, on screen before the final memory map: on a
+    // real machine this line and the kernel's first marks are the whole
+    // record of a start that stops in between.
+    say!(
+        st,
+        "bramble-uefi: handoff BootInfo 0x{:X}, stack 0x{:X}, firmware archive 0x{:X}, {} kernel pages fenced\n",
+        bi_ptr as u64,
+        stack,
+        initrd,
+        fenced
+    );
 
     let mut size = 0usize;
     let mut desc_size = 0usize;
@@ -469,6 +692,30 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     }
     if !mapped {
         return die(st, bs, format_args!("GetMemoryMap did not settle"), STATUS_BUFFER_TOO_SMALL);
+    }
+    // Every buffer the kernel is handed must survive the kernel copy: one in
+    // [kernel.start, kernel.end) would be overwritten after ExitBootServices,
+    // and the kernel would start on a corrupt stack or a corrupt BootInfo with
+    // nothing on screen. The fence above should make this impossible; this
+    // says so on screen, while boot services can still print, if it did not.
+    let handoff = [
+        ("BootInfo", bi_ptr as u64, size_of::<BootInfo>() as u64),
+        ("stack", stack, (STACK_PAGES * 0x1000) as u64),
+        ("memory map", mmap_buf as u64, alloc as u64),
+        ("firmware archive", initrd, initrd_size),
+    ];
+    for (what, at, len) in handoff {
+        if load::overlaps(at, len, kernel.start, kernel.end) {
+            return die(
+                st,
+                bs,
+                format_args!(
+                    "{} at 0x{:X} overlaps the kernel range 0x{:X}-0x{:X} ({} pages fenced)",
+                    what, at, kernel.start, kernel.end, fenced
+                ),
+                STATUS_INVALID_PARAMETER,
+            );
+        }
     }
 
     let bi = unsafe { &mut *(bi_ptr as *mut BootInfo) };

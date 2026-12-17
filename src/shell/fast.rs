@@ -264,7 +264,28 @@ fn handled(nr: u64) -> bool {
     { nr == crate::hat::NR || matches!(nr, READ | WRITE | LSEEK | PREAD64 | PWRITE64 | PPOLL | PSELECT6 | EPOLL_PWAIT | SENDTO | RECVFROM | SENDMSG | RECVMSG | MADVISE | MMAP | MUNMAP | MPROTECT | FUTEX | NANOSLEEP | CLOCK_GETTIME | CLOCK_GETRES | CLOCK_NANOSLEEP | SCHED_YIELD | GETCPU | GETTIMEOFDAY | GETPID | GETUID..=GETTID | FACCESSAT | NEWFSTATAT | FACCESSAT2) }
 }
 
+/// Store a syscall answer in the result register: x0 on arm64, RAX
+/// (x[8]) on x86-64. The same split as `group::store_result`; the fast
+/// path answers where the caller's ABI reads. (`answer` is taken as a local name
+/// in the futex arm, hence the longer word.) Public for the parking loop in
+/// `smp`, which answers timeouts for calls this module parked.
+pub fn put_result(task: &mut Task, v: u64) {
+    if cfg!(feature = "wyse") {
+        task.regs().x[8] = v;
+    } else {
+        task.regs().x[0] = v;
+    }
+}
+
 pub fn call(task: &mut Task, fast: &Fast, demand: bool) -> Step {
+    // The kernel's arm64 view on both machines: the number in x8, the
+    // arguments in x0..x5. On x86-64 the SYSCALL entry
+    // (`user::from_syscall`) has already rewritten RAX and the argument
+    // registers into that view before any `Trap::Svc` reaches here, and the
+    // program gets its own registers back on the way out. Translating again
+    // would read an arm64 number as an x86-64 one: getitimer (102) was
+    // answered as getuid, timer_create (107) as geteuid, unlinkat (35) as
+    // nanosleep, and read (63) and write (64) never took this path at all.
     let nr = task.regs().x[8];
     if !handled(nr) {
         return Step::Core0;
@@ -310,7 +331,7 @@ pub fn call(task: &mut Task, fast: &Fast, demand: bool) -> Step {
             0
         }
         SCHED_YIELD => {
-            task.regs().x[0] = 0;
+            put_result(task, 0);
             return if demand { Step::Yield } else { Step::Answered };
         }
         FUTEX => return futex(task, fast, [a0, a1, a2, a3, a5]),
@@ -327,7 +348,7 @@ pub fn call(task: &mut Task, fast: &Fast, demand: bool) -> Step {
                     _ => files::quick_file_io(f, nr == PWRITE64, a1, a2, Some(a3)),
                 };
                 let Some(n) = done else { return Step::Core0 };
-                task.regs().x[0] = n as u64;
+                put_result(task, n as u64);
                 return Step::Answered;
             }
             if !matches!(nr, READ | WRITE) || !user(a1, a2) {
@@ -386,7 +407,7 @@ pub fn call(task: &mut Task, fast: &Fast, demand: bool) -> Step {
         }
         _ => return sleep(task, fast, nr, [a0, a1, a2]),
     };
-    task.regs().x[0] = value as u64;
+    put_result(task, value as u64);
     Step::Answered
 }
 
@@ -419,7 +440,7 @@ fn futex(task: &mut Task, fast: &Fast, [at, op, value, timeout, extra]: [u64; 5]
             };
             match futex::wait(&fast.sleeper, key, bits, value as u32, crate::smp::core_id(), || load32(at)) {
                 Queued::Yes => {
-                    task.regs().x[0] = 0;
+                    put_result(task, 0);
                     return Step::Futex(until);
                 }
                 Queued::Changed => EAGAIN,
@@ -428,7 +449,7 @@ fn futex(task: &mut Task, fast: &Fast, [at, op, value, timeout, extra]: [u64; 5]
         }
         _ => return Step::Core0,
     };
-    task.regs().x[0] = answer as u64;
+    put_result(task, answer as u64);
     Step::Answered
 }
 
@@ -442,7 +463,7 @@ fn sleep(task: &mut Task, fast: &Fast, nr: u64, [a0, a1, a2]: [u64; 3]) -> Step 
     }
     let Some(us) = timespec(spec).as_ref().and_then(|ts| syscall::duration_us(ts)) else { return Step::Core0 };
     let now_us = if absolute { syscall::clock(clock).and_then(|c| syscall::duration_us(&c)).unwrap_or(0) } else { 0 };
-    task.regs().x[0] = 0;
+    put_result(task, 0);
     Step::Sleep(timer::deadline_us(us.saturating_sub(now_us)))
 }
 
@@ -463,7 +484,7 @@ fn ppoll(task: &mut Task, fast: &Fast, [timeout, sigmask]: [u64; 2]) -> Step {
         Polled::Ready => Step::Answered,
         Polled::Core0 => Step::Core0,
         Polled::Waiting if timeout != 0 && timer::now() >= until => {
-            task.regs().x[0] = 0;
+            put_result(task, 0);
             Step::Answered
         }
         Polled::Waiting if fast.sleep => Step::Poll(until, seen),
@@ -491,7 +512,7 @@ fn pselect(task: &mut Task, fast: &Fast, [timeout, sigs]: [u64; 2]) -> Step {
             if !expire(task) {
                 return away(15);
             }
-            task.regs().x[0] = 0;
+            put_result(task, 0);
             Step::Answered
         }
         Polled::Waiting if fast.sleep => Step::Poll(until, seen),
@@ -559,7 +580,7 @@ fn select_fds(task: &mut Task, fast: &Fast) -> Polled {
             return gone(15);
         }
     }
-    task.regs().x[0] = ready;
+    put_result(task, ready);
     Polled::Ready
 }
 
@@ -578,7 +599,7 @@ fn epoll(task: &mut Task, fast: &Fast, [max, timeout, sigmask]: [u64; 3]) -> Ste
         Polled::Ready => Step::Answered,
         Polled::Core0 => Step::Core0,
         Polled::Waiting if timeout == 0 || timer::now() >= until => {
-            task.regs().x[0] = 0;
+            put_result(task, 0);
             Step::Answered
         }
         Polled::Waiting if fast.sleep => Step::Poll(until, seen),
@@ -601,7 +622,7 @@ fn epoll_fds(task: &mut Task, fast: &Fast) -> Polled {
         None => gone(13),
         Some(0) => Polled::Waiting,
         Some(n) => {
-            task.regs().x[0] = n as u64;
+            put_result(task, n as u64);
             Polled::Ready
         }
     }
@@ -652,7 +673,7 @@ pub fn poll_fds(task: &mut Task, fast: &Fast) -> Polled {
             return gone(7);
         }
     }
-    task.regs().x[0] = ready;
+    put_result(task, ready);
     Polled::Ready
 }
 

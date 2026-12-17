@@ -445,19 +445,33 @@ fn moderation_values() {
     assert_eq!(xhci::MODERATE_BULK >> 16, 8);
 }
 
-/// The Interrupter Target goes into bits 23:22 of a TRB control dword and
-/// bits 23:16 of the slot context's dword 2, and nothing else moves.
+/// The Interrupter Target is one ten-bit field at 31:22, in a TRB's control dword
+/// and in the slot context's dword 2 alike (xHCI 1.2 tables 6-9 and 6-3, and
+/// `TRB_INTR_SHIFT`/`TRB_INTR_MASK` in any other driver). It is worth a test
+/// because a wrong placement is invisible: the controller reads zero, routes every
+/// event of that device to interrupter 0, and the driver waits on the ring it
+/// thinks it named. With one interrupter - every Pi so far - the bug cannot show.
 #[test]
 fn interrupter_target_fields() {
     let control = 0x00AB_CDEFu32;
     let routed = xhci::trb_interrupter(control, 3);
-    assert_eq!(routed & (3 << 22), 3 << 22);
-    assert_eq!(routed & !(3 << 22), control & !(3 << 22));
+    assert_eq!(routed >> 22, 3, "the target sits at 31:22");
+    assert_eq!(routed & 0x003F_FFFF, control & 0x003F_FFFF, "nothing below 22 moves");
 
-    let d2 = 0x00FF_FFFFu32;
-    let slot = xhci::slot_context_interrupter(d2, 2);
-    assert_eq!(slot >> 16 & 0xFF, 2);
-    assert_eq!(slot & 0xFFFF, 0xFFFF, "the hub fields stay");
+    // The transaction translator's address and port live in the low half of the
+    // same dword and a hub's think time in bits 20:16, so a target write must
+    // leave all of them standing.
+    let d2 = 0x0003_1234u32;
+    let slot = xhci::slot_context_interrupter(d2, 5);
+    assert_eq!(slot >> 22, 5);
+    assert_eq!(slot & 0x001F_FFFF, d2 & 0x001F_FFFF, "hub address, port and think time stay");
+
+    // A target that does not fit the field is a bug in the caller, and the field
+    // must not silently borrow the bits above it.
+    assert_eq!(xhci::trb_interrupter(0, 255) >> 22, 255, "the field is ten bits, so a u8 always fits");
+    for target in 0..8u8 {
+        assert_eq!(xhci::slot_context_interrupter(0, target) >> 22, target as u32);
+    }
 }
 
 /// A controller that answers nothing is refused as having no registers, and

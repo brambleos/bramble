@@ -1,6 +1,6 @@
 [package]
 name = "bramble"
-version = "0.133.0"
+version = "0.155.0"
 edition = "2024"
 
 [features]
@@ -10,8 +10,13 @@ pi4 = []
 pi5 = []
 virt = []
 wyse = []
+# Host-test shape for the context engine's quarantine: the same code with small
+# rings, so its exhaustion paths fit in a test binary. No board build enables it,
+# and `arch/x86_64/paging.rs` refuses to compile if it ever meets a board feature.
+small-rings = []
 smpstress = []
 wyse-savetest = []
+hda-proof = []
 qemu = []
 qemu-exit = ["qemu"]
 wifi-sim = []

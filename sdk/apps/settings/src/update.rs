@@ -6,7 +6,10 @@ use bramble_gui::window::Key;
 use super::{Hit, Settings, ctl, fit_rows, text_field, value, wipe};
 
 const TERM_SHELL: u64 = 1036;
+#[cfg(target_arch = "aarch64")]
 const SYS_FCNTL: u64 = 25;
+#[cfg(target_arch = "x86_64")]
+const SYS_FCNTL: u64 = 72;
 const F_SETFL: u64 = 4;
 const O_NONBLOCK: u64 = 0o4000;
 const DONE: &str = "softwareupdate-finished";
@@ -262,9 +265,18 @@ impl Settings {
         let phase = value(st, "phase");
         let version = value(st, "version");
         g.heading("Software Update");
-        let mut rows = vec![row("Bramble", value(st, "running"))];
+        let running = value(st, "running");
+        let mut rows = vec![row("Bramble", if running.is_empty() { value(&self.about, "version") } else { running })];
         if board.is_empty() || board == "none" {
-            rows.push(row("Starts from", "QEMU, not a card"));
+            // The update status names no board. On the Wyse the about status still
+            // does; on the card machines an empty board means a QEMU or test run
+            // without a card.
+            let model = value(&self.about, "board");
+            if model.is_empty() || !cfg!(target_arch = "x86_64") {
+                rows.push(row("Starts from", "QEMU, not a card"));
+            } else {
+                rows.push(row("Board", model));
+            }
         } else {
             let model = value(&self.about, "board");
             rows.push(row("Board", if model.is_empty() { board } else { model }));

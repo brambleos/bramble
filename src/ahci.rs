@@ -13,13 +13,17 @@
 //! command is done when its PxCI bit (16-bit commands) or its PxSACT
 //! bit (NCQ) clears, per AHCI 5.5.3.
 //!
-//! Core 0 contract: nothing in this module polls.  `read`/`write`/
-//! `flush` are synchronous but are only called on the boot path before
-//! the desktop is live; they spin with a bounded deadline and are
-//! documented as such.  `queue` issues without waiting and `progress`
-//! only ever returns after seeing an HBA interrupt or an explicit
-//! nudge, so the desktop path never burns a cycle that was not first
-//! earned by hardware.
+//! Core 0 contract: nothing in this module polls.  `read` and `flush` are
+//! synchronous, are only called on the boot path before the desktop is
+//! live, and spin on a register with a short bound (200 ms) - short because
+//! it is a spin, not because a flush is quick: a disk is allowed to hold a
+//! flush for tens of seconds, which is why the install engine asks for one
+//! with `queue_flush` instead.  `queue` and `queue_flush` issue without
+//! waiting; `progress` only ever returns after seeing an HBA interrupt, an
+//! explicit nudge, or a command that has run past its deadline, so the
+//! desktop path never burns a cycle that was not first earned by hardware.
+
+use crate::block;
 
 /// Physical register access relative to the controller BAR base.
 /// Implementations must be `Send` and must not block for long.
@@ -125,6 +129,8 @@ const P_OFF_DEVSLP: u32 = 0x44;
 // PxCMD, identical in 1.0 and 1.3.1: ST 0, SUD 1, POD 2, CLO 3,
 // FRE 4, MPSS 13, FR 14, CR 15.
 const CMD_ST: u32 = 1 << 0;
+const CMD_SUD: u32 = 1 << 1;
+const CMD_POD: u32 = 1 << 2;
 const CMD_CLO: u32 = 1 << 3;
 const CMD_FRE: u32 = 1 << 4;
 const CMD_CR: u32 = 1 << 15;
@@ -136,11 +142,12 @@ const IS_FATAL: u32 = 0x09c0_0000;
 // DSE 2, PSE 1, DHRE 0.  Older controllers also report each queued
 // completion in the low word (tag bits), which the mask covers.
 const IE_PORT: u32 = 0x7900_ffff;
-// TFD status bits (byte 0 of PxTFD): ERR 0, DRQ 1, BSY 6, ready 7.
+// TFD status bits: byte 0 of PxTFD is the ATA status register. ERR 0, DRQ 3,
+// DRDY 6, BSY 7. An idle drive reads 0x50 (DRDY, and the old seek-complete
+// bit 4), which is how firmware leaves a port it has started from.
 const TFD_ERR: u8 = 0x01;
-const TFD_DRQ: u8 = 0x02;
-const TFD_BSY: u8 = 0x40;
-const TFD_READY: u8 = 0x80;
+const TFD_DRQ: u8 = 0x08;
+const TFD_BSY: u8 = 0x80;
 // PxSSTS.DET: 0 offline, 1 phy reset, 2 partial, 3 ready.
 const SSTS_DET_OFF: u32 = 0;
 const SSTS_DET_RST: u32 = 1;
@@ -154,8 +161,10 @@ const CMD_READ_DMA_EXT: u8 = 0x25;
 const CMD_WRITE_DMA_EXT: u8 = 0x35;
 const CMD_FPDMA_READ: u8 = 0x60;
 const CMD_FPDMA_WRITE: u8 = 0x61;
-const CMD_NCATA: u8 = 0x07;
 const CMD_IDENTIFY: u8 = 0xec;
+// FLUSH CACHE (28-bit) and FLUSH CACHE EXT (48-bit LBA devices).
+const CMD_FLUSH: u8 = 0xe7;
+const CMD_FLUSH_EXT: u8 = 0xea;
 // The 20-byte Register (H2D) FIS, the command form of every CFIS
 // slot (SATA 2.6 section 5.8, as placed in the command table by
 // AHCI 1.3.1 5.6.4.1): byte 0 the type 0x27, byte 1 the C flag, byte
@@ -193,6 +202,23 @@ const SYNC_PAGES: usize = MAX_SYNC_BYTES / 4096;
 // Bounded spin budgets for the boot-path waits (iterations).
 const WAIT_LONG: u32 = 200_000; // link up / COMRESET
 const WAIT_SHORT: u32 = 10_000; // command engine idle
+/// The queue's deadline for one FLUSH CACHE, in microseconds of the kernel
+/// clock. ATA8-ACS gives a flush no bound the host can spin on: the command
+/// ends when the device has pushed its write cache out, and a disk with a
+/// large cache behind a slow medium takes tens of seconds over it (the ATA
+/// figures run to 30 s and past it). The boot-path `flush` cannot wait that
+/// long on any core, so it asks for less time than a queue can and the
+/// queued flush gets this: nothing is spent waiting for the deadline, which
+/// `progress` compares on a lap the run loop was making anyway.
+const FLUSH_DEADLINE_US: u64 = 120_000_000;
+// Link bring-up, in microseconds of the kernel clock (AHCI 10.4.2 and the
+// SATA OOB timing): COMRESET held at least 1 ms; COMINIT from a present
+// device within 10 ms of the release; then the link trains, and the device
+// clears BSY once it is up (an SSD in well under a second).
+const COMRESET_HOLD_US: u64 = 1_000;
+const PRESENCE_US: u64 = 10_000;
+const LINK_US: u64 = 100_000;
+const READY_US: u64 = 1_000_000;
 
 /// The in-flight bookkeeping for a command in one 256-byte command
 /// table slot (NCQ tag, or the single synchronous 16-bit slot).
@@ -206,6 +232,14 @@ struct Slot {
     pub write: bool,
     pub ncq: bool,
     pub in_flight: bool,
+    /// The kernel clock when the command went out, in microseconds, for the
+    /// one command that may legitimately run a long time. Zero in the host
+    /// build, which has no clock (see `clock_us`).
+    pub began: u64,
+    /// How long the device may hold this slot before the driver reports the
+    /// command as answered-and-failed. Zero means no deadline here: a data
+    /// request's caller watches it and gives its own verdict.
+    pub deadline: u64,
     /// PRDT entries: (physical address, byte count - 1).
     pub prdt: [(u64, u32); TBL_PRDT_MAX],
     pub n_prdt: u32,
@@ -218,6 +252,8 @@ impl Slot {
         write: false,
         ncq: false,
         in_flight: false,
+        began: 0,
+        deadline: 0,
         prdt: [(0, 0); TBL_PRDT_MAX],
         n_prdt: 0,
     };
@@ -310,7 +346,6 @@ impl<R: Regs> Ahci<R> {
         // 31:16, minor in 15:0.  1.3.1 reads 0x0001_0301, 1.2 reads
         // 0x0001_0200, and so on.  An absent or dead controller
         // reads all-ones (or all-zeros) there.
-        crate::println!("dbg15: VS {:#x} CAP {:#x} CAP2 {:#x} GHC {:#x} BOH {:#x} PI {:#x}", regs.read32(OFF_VS), regs.read32(OFF_CAP), regs.read32(OFF_CAP2), regs.read32(OFF_GHC), regs.read32(OFF_BOH), regs.read32(OFF_PI));
         let vs = regs.read32(OFF_VS);
         if vs == 0 || vs == 0xffff_ffff {
             return Err(Error::NoHba);
@@ -321,20 +356,60 @@ impl<R: Regs> Ahci<R> {
         let ncs = ncs.min(MAX_SLOTS);
         let sncq = cap & CAP_SNCQ != 0;
         let s64a = cap & CAP_S64A != 0;
-        // Global enable plus the global interrupt enable (bit 1 of
-        // GHC in every revision).
+        // Enable the port phys, then the controller: PxCMD.POD and .SUD are
+        // what switch a port's phy on, and a controller enabled over ports
+        // whose phys are off has no links to report.
+        //
+        // The order is the other way round from what a COMRESET needs: the
+        // port registers (PxSSTS included) only answer once GHC.AE is set, so
+        // every port access before that reads zero. GHC.AE is written last and
+        // read back, and only then does the link state mean anything.
+        //
+        // Cost: one read and one write per implemented port, and one bounded
+        // wait for GHC to report the enable, once at boot. No disk is waited
+        // on here; a port with nothing plugged in reads DET=0 immediately.
+        for n in 0..8u32 {
+            let base = 0x100 + n * 0x80;
+            regs.write32(base + P_OFF_CMD, regs.read32(base + P_OFF_CMD) | CMD_POD | CMD_SUD);
+        }
+        // Global enable plus the global interrupt enable (bit 1 of GHC in
+        // every revision).
         regs.write32(OFF_GHC, (1 << 31) | 0x02);
+        wait_for(|| regs.read32(OFF_GHC) & (1 << 31) != 0, WAIT_SHORT);
+        // No port engine is started here: AHCI 5.3.3 starts ST only after
+        // the command list is programmed, which happens per port in `start`.
+        // A port's phy is on (PxCMD.SUD/.POD above); the probe below gives
+        // every port that is not already up one COMRESET.
         let nports = ((cap >> 4) & 0x1f) as usize + 1;
         let nports = nports.min(8);
+        // Two passes. The first probes each implemented port's link and asks
+        // whether a disk answered: a port already up costs one register read,
+        // and only a port that answers needs the whole 12 KiB of DMA memory a
+        // started port takes. The second starts and identifies the ports that
+        // came up, which is where the memory and the command engine go.
+        // Cost: an empty port pays one COMRESET attempt (a bounded wait that
+        // ends as soon as the phy reports nothing); a live port pays none
+        // when the link is already trained, which is the usual case after a
+        // firmware boot.
+        // Only the ports PI names exist; the rest of the 32 register blocks
+        // are reserved.
+        let pi = regs.read32(OFF_PI) & ((1u32 << nports) - 1);
+        let up = link_probe(&regs, pi);
+        let mut pending = [None; 8];
+        let mut n_pending = 0;
+        for n in (0..nports).filter(|&n| up & (1 << n) != 0) {
+            let base = 0x100 + (n * 0x80) as u32;
+            pending[n_pending] = Some((n, PendingPort { base, s64a }));
+            n_pending += 1;
+        }
         let mut ports: [Option<Port>; 8] = Default::default();
         let mut active = [0; 8];
         let mut n_active = 0;
-        for (n, slot) in (0..nports).zip(ports.iter_mut()) {
-            let base = 0x100 + (n * 0x80) as u32;
-            if let Some(port) = bringup(&regs, base, ncs, sncq, s64a, dma) {
+        for (n, p) in pending[..n_pending].iter().flatten().copied() {
+            if let Some(port) = start(&regs, p, ncs, sncq, dma) {
                 active[n_active] = n;
                 n_active += 1;
-                *slot = Some(port);
+                ports[n] = Some(port);
             }
         }
         if n_active == 0 {
@@ -362,6 +437,18 @@ impl<R: Regs> Ahci<R> {
 
     pub fn port(&mut self, n: usize) -> Option<&mut Port> {
         self.ports.get_mut(n).and_then(|p| p.as_mut())
+    }
+
+    /// How many in-flight commands the HBA has finished on port `n`,
+    /// counted without consuming them: the interrupt path counts for
+    /// its own tally, and the waking core's `progress` (through the
+    /// block layer's poll) is the one path that completes the slots.
+    pub fn port_done(&mut self, n: usize) -> usize {
+        if let Some((regs, port)) = self.port_with_regs(n) {
+            port.count_done(regs)
+        } else {
+            0
+        }
     }
 
     /// The `n`-th port together with the controller's register view,
@@ -456,39 +543,145 @@ fn take_ownership(regs: &impl Regs) -> Result<(), Error> {
     }
 }
 
-/// Bring up one port: link reset, command engine start, IDENTIFY.
-/// Returns the port with decoded identity, or `None` when no disk is
-/// present (memory is freed again in that case).
-fn bringup<R: Regs>(
-    regs: &R,
+/// A port whose link came up in the first pass, waiting to be started: its
+/// register base and whether the HBA addresses 64 bits, which is all the
+/// second pass needs from the first.
+#[derive(Clone, Copy)]
+struct PendingPort {
     base: u32,
+    s64a: bool,
+}
+
+/// Bring up the links of the ports in `ports` (a PI mask) and return the
+/// mask of those whose device came ready.
+///
+/// A port the firmware left trained reads DET=3 in PxSSTS and is taken as it
+/// stands: a COMRESET on a healthy link costs the device a re-identification.
+/// Every other port gets a COMRESET (AHCI 10.4.2: SCTL.DET=1 held at least
+/// 1 ms, then released with DET=0); a device answers with COMINIT within
+/// 10 ms and DET leaves 0, and a port with nothing plugged in stays at DET=0.
+///
+/// All the ports are reset together and share one deadline, so the cost is
+/// one window however many ports there are: nothing when every link is
+/// already up; 1 ms hold plus at most 10 ms presence wait when any port reads
+/// DET!=3 (the empty-port case, e.g. a Wyse with no M.2 drive); and for a
+/// present device, its own link-up and spin-up, bounded by LINK_US/READY_US.
+/// All of it is bring-up on the probing core, once.
+fn link_probe<R: Regs>(regs: &R, ports: u32) -> u32 {
+    let det = |n: u32| regs.read32(0x100 + n * 0x80 + P_OFF_SSTS) & 3;
+    let each = |m: u32| (0..8u32).filter(move |&n| m & (1 << n) != 0);
+    let mut up = 0u32;
+    let mut cold = 0u32;
+    for n in each(ports) {
+        if det(n) == SSTS_DET_READY {
+            up |= 1 << n;
+        } else {
+            cold |= 1 << n;
+        }
+    }
+    if cold == 0 {
+        return up;
+    }
+    for n in each(cold) {
+        regs.write32(0x100 + n * 0x80 + P_OFF_SCTL, SSTS_DET_RST);
+    }
+    hold_us(COMRESET_HOLD_US);
+    for n in each(cold) {
+        // Release always, present or not: a port left at DET=1 stays in
+        // reset, and nothing could ever train on it.
+        regs.write32(0x100 + n * 0x80 + P_OFF_SCTL, 0);
+    }
+    // Presence: a device's COMINIT moves DET off 0 within the window.
+    let mut present = 0u32;
+    let _ = wait_us(
+        || {
+            present = 0;
+            for n in each(cold) {
+                if det(n) != SSTS_DET_OFF {
+                    present |= 1 << n;
+                }
+            }
+            present == cold
+        },
+        PRESENCE_US,
+    );
+    let present = each(cold).filter(|&n| det(n) != SSTS_DET_OFF).fold(0u32, |m, n| m | (1 << n));
+    for n in each(present) {
+        let base = 0x100 + n * 0x80;
+        let ready = wait_us(|| det(n) == SSTS_DET_READY, LINK_US).and_then(|()| {
+            wait_us(
+                || (regs.read32(base + P_OFF_TFD) as u8) & (TFD_BSY | TFD_DRQ) == 0,
+                READY_US,
+            )
+        });
+        if ready.is_some() {
+            up |= 1 << n;
+        }
+    }
+    up
+}
+
+/// Wait for `f`, bounded by `us` microseconds of the kernel clock. The
+/// host build (tools/ahci-host) has no clock and its simulated controller
+/// answers within a few reads, so there the bound is a read count.
+#[cfg(target_os = "none")]
+fn wait_us(f: impl FnMut() -> bool, us: u64) -> Option<()> {
+    let mut f = f;
+    let end = crate::timer::deadline_us(us);
+    loop {
+        if f() {
+            return Some(());
+        }
+        if crate::timer::now() >= end {
+            return f().then_some(());
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn wait_us(f: impl FnMut() -> bool, us: u64) -> Option<()> {
+    let mut f = f;
+    (0..us.min(u64::from(WAIT_LONG))).any(|_| f()).then_some(())
+}
+
+/// The kernel clock in microseconds, for the deadline `progress` compares.
+/// The host build (tools/ahci-host) has no clock and its simulated controller
+/// answers on the next read, so there the clock is always zero and no command
+/// can be late: a deadline is a comparison, never a wait, on either build.
+#[cfg(target_os = "none")]
+fn clock_us() -> u64 {
+    crate::timer::ticks_to_us(crate::timer::now())
+}
+
+#[cfg(not(target_os = "none"))]
+fn clock_us() -> u64 {
+    0
+}
+
+/// Hold a COMRESET for `us` microseconds; nothing to hold in the host sim.
+#[cfg(target_os = "none")]
+fn hold_us(us: u64) {
+    crate::timer::delay_us(us);
+}
+
+#[cfg(not(target_os = "none"))]
+fn hold_us(_us: u64) {}
+
+/// Start a port whose link is up: descriptors, command engine, and the
+/// IDENTIFY DEVICE probe that decides whether the port is worth keeping.
+fn start<R: Regs>(
+    regs: &R,
+    p: PendingPort,
     ncs: usize,
     sncq: bool,
-    s64a: bool,
     dma: &impl Dma,
 ) -> Option<Port> {
+    let PendingPort { base, s64a } = p;
     // 12 KiB: 32-byte headers x32 (4 KiB) + 256-byte tables x32 (8 KiB).
     let (lv, lp) = dma.alloc_pages(3)?;
     let (fv, fp) = dma.alloc_pages(2)?; // 8 KiB: FIS structure + task-file data
     let (dv, dp) = dma.alloc_pages(SYNC_PAGES)?; // synchronous bounce buffer
-
-    // COMRESET: offline, then phy reset, then wait for the link.
-    regs.write32(base + P_OFF_SCTL, SSTS_DET_OFF);
-    wait_for(|| (regs.read32(base + P_OFF_SSTS) & 3) == SSTS_DET_OFF, WAIT_LONG)?;
-    regs.write32(base + P_OFF_SCTL, SSTS_DET_RST);
-    wait_for(|| (regs.read32(base + P_OFF_SSTS) & 3) == SSTS_DET_RST, WAIT_SHORT)?;
-    regs.write32(base + P_OFF_SCTL, SSTS_DET_PART);
-    wait_for(|| (regs.read32(base + P_OFF_SSTS) & 3) == SSTS_DET_READY, WAIT_LONG)?;
-    wait_for(|| {
-        let t = (regs.read32(base + P_OFF_TFD) & 0xff) as u8;
-        t & (TFD_BSY | TFD_DRQ) == 0
-    }, WAIT_LONG)?;
-    crate::println!("dbg15: port {base:#x} cap {:#x} ssts {:#x} sig {:#x} tfd {:#x} is {:#x}", regs.read32(OFF_CAP), regs.read32(base + P_OFF_SSTS), regs.read32(base + P_OFF_SIG), regs.read32(base + P_OFF_TFD), regs.read32(base + P_OFF_IS));
-    if regs.read32(base + P_OFF_SIG) != SIG_HDD {
-        // No hard disk on this port.
-        free_all(dma, (lv, lp), (fv, fp), (dv, dp));
-        return None;
-    }
 
     // Stop the engine before touching the descriptors, and wait for
     // it to report idle (CR, bit 15; FR, bit 14, follows ST and FRE
@@ -520,7 +713,11 @@ fn bringup<R: Regs>(
         },
         WAIT_SHORT,
     )?;
-    regs.write32(base + P_OFF_CMD, CMD_ST);
+    // AHCI 5.3.4/5.3.5: ST rides in the same write with FRE still set;
+    // PxCMD is a plain register, so a bare ST write would clear FRE and
+    // the HBA would never receive the Set Device Bits FIS that clears
+    // PxSACT for an NCQ command.
+    regs.write32(base + P_OFF_CMD, CMD_ST | CMD_FRE);
     // Interrupts for everything that completes or fails a command.
     regs.write32(base + P_OFF_IE, IE_PORT);
 
@@ -803,11 +1000,17 @@ impl Port {
         // NCQ: sector count in features (16-bit, 0 means 65536), tag in
         // count bits 7:3.  48-bit: 24-bit count, no features.  28-bit:
         // 8-bit count, no features.
+        // The tag travels in the CFIS device byte and in count bits 7:3,
+        // and the HBA only starts the command when SACT has that bit set
+        // (AHCI 5.5.1).  A synchronous command takes the lowest free tag;
+        // with nothing queued that is tag 0, the slot the header and the
+        // data buffer belong to.
+        let tag = self.slots[..self.n_slots].iter().position(|s| !s.in_flight).unwrap_or(0) as u32;
         let (opcode, features, count) = if ncq {
             (
                 if w { CMD_FPDMA_WRITE } else { CMD_FPDMA_READ },
                 if n == 65536 { 0 } else { n },
-                0,
+                tag << 3,
             )
         } else if c48 {
             (
@@ -830,7 +1033,7 @@ impl Port {
         self.build(
             regs,
             dma,
-            0,
+            tag as usize,
             opcode,
             // FPDMA QUEUED commands always carry the 48-bit LBA form.
             c48 || ncq,
@@ -841,11 +1044,12 @@ impl Port {
             count,
             &prdt[..entries],
         );
+        let bit = 1u32 << tag;
         if ncq {
-            wait_for(|| (self.r32(regs, P_OFF_SACT) & 1) == 0, WAIT_LONG)
+            wait_for(|| (self.r32(regs, P_OFF_SACT) & bit) == 0, WAIT_LONG)
                 .ok_or(Error::Timeout)?;
         } else {
-            wait_for(|| (self.r32(regs, P_OFF_CI) & 1) == 0, WAIT_LONG)
+            wait_for(|| (self.r32(regs, P_OFF_CI) & bit) == 0, WAIT_LONG)
                 .ok_or(Error::Timeout)?;
         }
         let tfd = (self.r32(regs, P_OFF_TFD) & 0xff) as u8;
@@ -916,12 +1120,13 @@ impl Port {
         Ok(())
     }
 
-    /// Synchronous FLUSH CACHE (NCATA, no data).  Boot path only.
+    /// Synchronous FLUSH CACHE (no data).  Boot path only.
     pub fn flush(&mut self, regs: &impl Regs, dma: &impl Dma) -> Result<(), Error> {
-        // A plain Register (H2D) FIS carries no count and no LBA, so the
-        // header says a 16-byte CFIS; the device byte stays 0, as it must for
-        // FLUSH CACHE (ATA8-ACS, the non-data command form).
-        self.build(regs, dma, 0, CMD_NCATA, false, false, false, 0, 0, 0, &[]);
+        // FLUSH CACHE for 28-bit devices, FLUSH CACHE EXT for 48-bit ones
+        // (ATA8-ACS): both a non-data command, so a plain Register (H2D)
+        // FIS with no count and no LBA, the device byte 0.
+        let c48 = self.ident.as_ref().is_some_and(|i| i.lba48);
+        self.build(regs, dma, 0, if c48 { CMD_FLUSH_EXT } else { CMD_FLUSH }, false, false, false, 0, 0, 0, &[]);
         wait_for(|| (self.r32(regs, P_OFF_CI) & 1) == 0, WAIT_LONG)
             .ok_or(Error::Timeout)?;
         let tfd = (self.r32(regs, P_OFF_TFD) & 0xff) as u8;
@@ -948,6 +1153,23 @@ impl Port {
     pub fn depth(&self) -> usize {
         self.in_flight
     }
+
+    /// How many in-flight slots the HBA has finished, seen from the
+    /// registers alone: an NCQ slot whose PxSACT bit cleared, a 16-bit
+    /// slot whose PxCI bit cleared. Nothing is consumed here; the
+    /// waking core's `progress` is the one path that completes slots.
+    fn count_done(&self, regs: &impl Regs) -> usize {
+        if self.in_flight == 0 {
+            return 0;
+        }
+        let sact = self.r32(regs, P_OFF_SACT);
+        let ci = self.r32(regs, P_OFF_CI);
+        self.slots[..self.n_slots]
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| s.in_flight && (if s.ncq { sact } else { ci }) & (1 << i) == 0)
+            .count()
+    }
 }
 
 impl Port {
@@ -970,6 +1192,11 @@ impl Port {
         if runs.is_empty() || self.in_flight >= self.n_slots {
             return false;
         }
+        // A queued command may not go out while a command without a tag, the
+        // cache flush, is still with the device (AHCI 5.5.1).
+        if self.slots[..self.n_slots].iter().any(|s| s.in_flight && !s.ncq) {
+            return false;
+        }
         // Merge runs: they must form one contiguous LBA range.
         let lba = runs[0].0;
         let mut mut_end = lba + runs[0].1;
@@ -989,6 +1216,14 @@ impl Port {
         let Some(i) = self.slots[..self.n_slots].iter().position(|s| !s.in_flight) else {
             return false;
         };
+        // The tag lives in the CFIS byte the header calls the device
+        // register, so it is a slot number, not a constant 0: a queued
+        // command carries its slot in count bits 7:3 and the HBA only
+        // runs it when SACT has that tag set.  With the tag left at 0
+        // the device sees tag 0, SACT bit 0 never clears, and a tag-1
+        // command waits for ever.
+        let tag = i as u32;
+        let count = tag << 3;
         // Build the PRDT: at most 8 entries, each below 4 MiB and
         // sector-aligned, into the caller's pinned buffer.
         let mut prdt: [(u64, u32); TBL_PRDT_MAX] = [(0, 0); TBL_PRDT_MAX];
@@ -1012,7 +1247,6 @@ impl Port {
             }
         }
         let features = if sectors == 65536 { 0 } else { sectors as u32 };
-        let count = (i as u32) << 3;
         let opcode = if write { CMD_FPDMA_WRITE } else { CMD_FPDMA_READ };
         // FPDMA QUEUED always uses the 48-bit command form.
         self.build(regs, dma, i, opcode, true, write, true, lba * mult, features, count, &prdt[..n_prdt as usize]);
@@ -1022,11 +1256,52 @@ impl Port {
             write,
             ncq: true,
             in_flight: true,
+            began: clock_us(),
+            // A data request is the caller's to time out: the install engine
+            // watches its own slots and says when one stopped answering.
+            deadline: 0,
             prdt,
             n_prdt,
         };
         self.in_flight += 1;
         true
+    }
+
+    /// Queue a FLUSH CACHE (EXT) with no data into a free slot and come back.
+    /// A flush carries no blocks, so it is one of the 16-bit commands: SATA
+    /// has no queued flush, and a non-queued command may not be issued while
+    /// the device still holds NCQ tags (AHCI 5.5.1). Nothing here waits, and
+    /// the answer says what to do next rather than what happened: `Busy` -
+    /// tags live, or no slot free - is the sign to ask again on a later pass,
+    /// and `Unsupported` is a device with no cache to push out. The answer,
+    /// when the disk has written back what it holds, arrives through
+    /// [`Port::progress`] like any other request's, and cannot arrive later
+    /// than `FLUSH_DEADLINE_US`: a device that stops answering is reported,
+    /// not left holding a slot for ever.
+    pub fn queue_flush(&mut self, regs: &impl Regs, dma: &impl Dma, req: u64) -> block::Flush {
+        if self.ident.is_none() || self.in_flight != 0 || self.r32(regs, P_OFF_SACT) != 0 {
+            return block::Flush::Busy;
+        }
+        let i = match self.slots[..self.n_slots].iter().position(|s| !s.in_flight) {
+            Some(i) => i,
+            None => return block::Flush::Busy,
+        };
+        // The same command the boot-path `flush` issues, in a slot of its own.
+        let c48 = self.ident.as_ref().is_some_and(|i| i.lba48);
+        self.build(regs, dma, i, if c48 { CMD_FLUSH_EXT } else { CMD_FLUSH }, c48, false, false, 0, 0, 0, &[]);
+        self.slots[i] = Slot {
+            req,
+            sectors: 0,
+            write: true,
+            ncq: false,
+            in_flight: true,
+            began: clock_us(),
+            deadline: FLUSH_DEADLINE_US,
+            prdt: [(0, 0); TBL_PRDT_MAX],
+            n_prdt: 0,
+        };
+        self.in_flight += 1;
+        block::Flush::Queued(req)
     }
 
     /// Complete whatever the HBA has finished since the last call.
@@ -1043,18 +1318,25 @@ impl Port {
         let ci = self.r32(regs, P_OFF_CI);
         let tfd_err = (self.r32(regs, P_OFF_TFD) as u8 & TFD_ERR) != 0;
         let fatal = is & IS_FATAL != 0 || tfd_err;
+        // The clock, read once, for the slots that carry a deadline. A late
+        // command is completed here as a failure: this is a lap the run loop
+        // was making anyway, so the deadline costs a subtraction and no core
+        // waits on it, and a disk that has stopped answering gives its slot
+        // back instead of holding it for ever.
+        let now = clock_us();
         let mut any_failed = false;
         for i in 0..self.n_slots {
             let slot = &mut self.slots[i];
             if !slot.in_flight {
                 continue;
             }
+            let late = slot.deadline != 0 && now.saturating_sub(slot.began) > slot.deadline;
             let comp = if slot.ncq {
                 (sact & (1 << i)) == 0
             } else {
                 (ci & (1 << i)) == 0
-            };
-            let ok = comp && !fatal;
+            } || late;
+            let ok = comp && !fatal && !late;
             if comp || fatal {
                 if !ok {
                     any_failed = true;
@@ -1088,33 +1370,24 @@ impl Port {
             // The device still holds a task-file state; only a
             // COMRESET puts it back in idle (software cannot write
             // TFD).
-            self.w32(regs, P_OFF_SCTL, SSTS_DET_OFF);
-            let _ = wait_for(
-                || (self.r32(regs, P_OFF_SSTS) & 3) == SSTS_DET_OFF,
-                WAIT_SHORT,
-            );
+            // AHCI 10.4.2: DET=1 held at least 1 ms, then released with
+            // DET=0 (SCTL.DET 2 is reserved, not a release).
             self.w32(regs, P_OFF_SCTL, SSTS_DET_RST);
-            let _ = wait_for(
-                || (self.r32(regs, P_OFF_SSTS) & 3) == SSTS_DET_RST,
-                WAIT_SHORT,
-            );
-            self.w32(regs, P_OFF_SCTL, SSTS_DET_PART);
-            let _ = wait_for(
-                || (self.r32(regs, P_OFF_SSTS) & 3) == SSTS_DET_READY,
-                WAIT_LONG,
-            );
-            let _ = wait_for(
+            hold_us(COMRESET_HOLD_US);
+            self.w32(regs, P_OFF_SCTL, 0);
+            let _ = wait_us(|| (self.r32(regs, P_OFF_SSTS) & 3) == SSTS_DET_READY, LINK_US);
+            let _ = wait_us(
                 || (self.r32(regs, P_OFF_TFD) as u8) & (TFD_BSY | TFD_DRQ) == 0,
-                WAIT_LONG,
+                READY_US,
             );
         }
         // If the device still holds BSY, the Command List Override
         // bit (bit 3 in every published revision) must ride in the
-        // same write as ST.
+        // same write as ST; FRE stays set either way (see `start`).
         let cmd = if (self.r32(regs, P_OFF_TFD) as u8) & TFD_BSY != 0 {
-            CMD_ST | CMD_CLO
+            CMD_ST | CMD_CLO | CMD_FRE
         } else {
-            CMD_ST
+            CMD_ST | CMD_FRE
         };
         self.w32(regs, P_OFF_CMD, cmd);
     }
@@ -1158,9 +1431,6 @@ impl<D: Dma + Sync + ?Sized> Dma for Arc<D> {
         (**self).invalidate(phys, len)
     }
 }
-
-#[cfg(target_os = "none")]
-use crate::block;
 
 #[cfg(target_os = "none")]
 use crate::sync::SpinLock;
@@ -1231,22 +1501,34 @@ impl<R: Regs, D: Dma + Sync> block::Device for PortDev<R, D> {
         port.flush(regs, &self.ctl.dma).map_err(err)
     }
 
+    fn queue_flush(&mut self, req: u64) -> block::Flush {
+        let mut a = self.ctl.ctl.lock();
+        match a.port_with_regs(self.port) {
+            Some((regs, port)) => port.queue_flush(regs, &self.ctl.dma, req),
+            // The port is gone, which the layer above reports as a flush that
+            // can never be answered - not as one that was never needed.
+            None => block::Flush::Busy,
+        }
+    }
+
     fn queues(&self) -> bool {
         self.ctl.ctl.lock().port(self.port).is_some_and(|p| p.ncq())
     }
 
     fn queue(&mut self, req: u64, runs: &[(u64, u64, usize)], write: bool) -> bool {
         let mut a = self.ctl.ctl.lock();
+        let n = runs.len().min(16);
         let runs: [(u64, u64, u64); 16] = {
             let mut r = [(0, 0, 0); 16];
-            let n = runs.len().min(16);
             for i in 0..n {
                 r[i] = (runs[i].0, runs[i].1, runs[i].2 as u64);
             }
             r
         };
+        // Only the real runs go down: the padding zeros are not part of
+        // the request, and the port's contiguity check would refuse them.
         a.port_with_regs(self.port)
-            .is_some_and(|(regs, port)| port.queue(regs, &self.ctl.dma, req, &runs, write))
+            .is_some_and(|(regs, port)| port.queue(regs, &self.ctl.dma, req, &runs[..n], write))
     }
 
     fn room(&self) -> usize {

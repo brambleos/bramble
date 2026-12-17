@@ -197,7 +197,13 @@ fn set_address(ctx: &mut Ctx, ops: &[String], out: &mut Out) -> i32 {
     };
     match net::configure(name, manual, true) {
         Ok(saved) => {
-            let tail = if saved { "saved for the next start" } else { "not saved: no writable SD card" };
+            let tail = if saved {
+                "saved for the next start"
+            } else if cfg!(feature = "wyse") {
+                "not saved: no writable disk"
+            } else {
+                "not saved: no writable SD card"
+            };
             ctx.emit(out, format!("{text}; {tail}\n").as_bytes());
             ctx.end(0)
         }

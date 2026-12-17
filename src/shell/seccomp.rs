@@ -59,10 +59,12 @@ const PR_SET_SECCOMP: u64 = 22;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
 
-// The four strict syscalls: read, write, open, close. The x86 table
-// numbers them 0, 1, 2, 3; the arm64 table 63, 64, 93, 139.
+// The four strict-mode syscalls: read, write, exit, rt_sigreturn -
+// the arm64 dispatcher's set, 63, 64, 93, 139 in that table. On the
+// x86_64 port the strict check sees the x86 table number, which numbers
+// the same four 0, 1, 60, 15.
 #[cfg(all(feature = "wyse", target_arch = "x86_64"))]
-const STRICT_CALLS: [u32; 4] = [0, 1, 2, 3];
+const STRICT_CALLS: [u32; 4] = [0, 1, 60, 15];
 #[cfg(not(all(feature = "wyse", target_arch = "x86_64")))]
 const STRICT_CALLS: [u32; 4] = [63, 64, 93, 139];
 const CACHED: usize = 1088;
@@ -140,14 +142,21 @@ pub(super) enum Verdict {
 
 fn data(task: &mut Task) -> [u32; bpf::WORDS] {
     let r = task.regs();
+    // On the x86_64 port the dispatcher sees the call rewritten into the
+    // arm64 number and argument order; a filter written against the x86
+    // table must see the call the program made.
+    #[cfg(all(feature = "wyse", target_arch = "x86_64"))]
+    let (nr, args) = r.x86_syscall_view().unwrap_or((r.x[8], [r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5]]));
+    #[cfg(not(all(feature = "wyse", target_arch = "x86_64")))]
+    let (nr, args) = (r.x[8], [r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5]]);
     let mut d = [0u32; bpf::WORDS];
-    d[0] = r.x[8] as u32;
+    d[0] = nr as u32;
     d[1] = AUDIT_ARCH;
     d[2] = r.pc as u32;
     d[3] = (r.pc >> 32) as u32;
-    for k in 0..6 {
-        d[4 + 2 * k] = r.x[k] as u32;
-        d[5 + 2 * k] = (r.x[k] >> 32) as u32;
+    for (k, a) in args.iter().enumerate() {
+        d[4 + 2 * k] = *a as u32;
+        d[5 + 2 * k] = (*a >> 32) as u32;
     }
     d
 }

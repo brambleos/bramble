@@ -179,6 +179,12 @@ pub mod usb {
         fn release(&mut self, dev: &DeviceInfo);
         fn service(&mut self) -> bool;
         fn next_wake(&self, now: u64) -> Option<u64>;
+        fn interrupts_live(&self) -> bool {
+            false
+        }
+        fn interrupt_debug(&mut self) -> alloc::string::String {
+            alloc::string::String::new()
+        }
         fn iso_space(&mut self, pipe: u8) -> Option<(usize, usize)>;
         fn iso_send(&mut self, pipe: u8, data: &[u8]) -> Result<(), Error>;
         fn iso_stop(&mut self, pipe: u8);
@@ -197,6 +203,62 @@ pub mod usb {
         fn irq_service(&mut self, _n: u8) -> Option<(u64, bool)> {
             None
         }
+        // The asynchronous reset and set-up halves, with the defaults
+        // `src/usb/mod.rs` gives them.
+        fn async_reset(&self) -> bool {
+            false
+        }
+        fn reset_root_port_start(&mut self, _port: u8) -> Result<Option<Speed>, Error> {
+            Err(Error::Protocol)
+        }
+        fn reset_root_port_poll(&mut self, _port: u8) -> Option<Result<Speed, Error>> {
+            None
+        }
+        fn async_setup(&self) -> bool {
+            false
+        }
+        fn slot_start(&mut self, _dev: &mut DeviceInfo) -> Result<(), Error> {
+            Err(Error::Protocol)
+        }
+        fn slot_result(&mut self, _dev: &mut DeviceInfo) -> Option<Result<(), Error>> {
+            None
+        }
+        fn slot_abort(&mut self, _dev: &DeviceInfo) {}
+        fn address_start(&mut self, _dev: &mut DeviceInfo) -> Result<(), Error> {
+            Err(Error::Protocol)
+        }
+        fn address_result(&mut self, _dev: &mut DeviceInfo) -> Option<Result<(), Error>> {
+            None
+        }
+        fn address_abort(&mut self, _dev: &DeviceInfo) {}
+        fn setup_control_start(&mut self, _dev: &DeviceInfo, _setup: Setup, _in_len: usize) -> Result<(), Error> {
+            Err(Error::Protocol)
+        }
+        fn setup_control_result(&mut self, _dev: &DeviceInfo, _buf: &mut [u8]) -> Option<Result<usize, Error>> {
+            None
+        }
+        fn setup_control_abort(&mut self, _dev: &DeviceInfo) {}
+        fn config_ep_start(&mut self, _dev: &DeviceInfo, _endpoints: &[Endpoint]) -> Result<[u8; MAX_ENDPOINTS], Error> {
+            Err(Error::Protocol)
+        }
+        fn config_ep_result(&mut self, _dev: &DeviceInfo) -> Option<Result<(), Error>> {
+            None
+        }
+        fn config_ep_abort(&mut self, _dev: &DeviceInfo) {}
+        fn set_hub_start(&mut self, _dev: &DeviceInfo, _hub: HubParams) -> Result<(), Error> {
+            Err(Error::Protocol)
+        }
+        fn set_hub_result(&mut self, _dev: &DeviceInfo) -> Option<Result<(), Error>> {
+            None
+        }
+        fn set_hub_abort(&mut self, _dev: &DeviceInfo) {}
+        fn mps0_start(&mut self, _dev: &DeviceInfo, _mps: u16) -> Result<(), Error> {
+            Err(Error::Protocol)
+        }
+        fn mps0_result(&mut self, _dev: &DeviceInfo) -> Option<Result<(), Error>> {
+            None
+        }
+        fn mps0_abort(&mut self, _dev: &DeviceInfo) {}
     }
 
     pub const MAX_DEVICES: usize = 16;
@@ -282,9 +344,10 @@ pub mod usb_xhci_pci;
 pub use usb::{
     Data, DeviceInfo, EpKind, Endpoint, Error, Host, HubParams, Poll, RootPort, Setup, Speed, MAX_DEVICES, MAX_ENDPOINTS,
     DESC_DEVICE, NONE,
+    // The mounted driver names its siblings through `super::`, which is this crate
+    // root, so the module names have to be reachable from here too.
+    rootwatch, xhci, xhci_pci,
 };
-pub use usb::rootwatch;
-pub use usb_xhci as xhci;
 
 #[cfg(test)]
 mod tests;

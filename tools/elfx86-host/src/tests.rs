@@ -260,6 +260,47 @@ fn the_system_library_list_holds_the_intel_loader_directory() {
     assert!(app::library_allowed("/usr/compat/debian/bin/libfoo.so", ls));
 }
 
+const PT_GNU_RELRO: u32 = 0x6474e552;
+const PT_TLS: u32 = 7;
+
+/// The Stage 3 programs' PT_TLS shape: zig static-pie puts the TLS block in
+/// the hole between two LOAD segments, and with only a .tbss the segment has
+/// p_filesz = 0, p_memsz = sizeof(int) (the __errno of musl's errno module).
+/// musl's __init_tls re-homes the block beside its own TCB and reads
+/// base + p_vaddr only when p_filesz is nonzero, so a loader that ignores
+/// PT_TLS loads these correctly. The slot is rewritten into the shape; the
+/// GNU_RELRO one is picked because the loader already ignores it, so the
+/// mutation changes nothing the loader looks at. A program whose TLS carries
+/// initialised bytes (p_filesz > 0) in such a hole is the shape this loader
+/// does not yet map - Linux maps the segment's file and bss for static
+/// programs - and no Stage 3 program is of that shape.
+#[test]
+fn a_tls_block_in_the_hole_between_loads_is_accepted() {
+    let file = mine().next().expect("no program of this build's architecture");
+    let mut data = file.to_vec();
+    let (phoff, phnum) = (u64_at(&data, 32) as usize, u16_at(&data, 56) as usize);
+    let loads: Vec<(u64, u64)> = (0..phnum)
+        .filter_map(|i| {
+            let h = phoff + i * 56;
+            (u32_at(&data, h) == PT_LOAD).then(|| (u64_at(&data, h + 16), u64_at(&data, h + 16) + u64_at(&data, h + 40)))
+        })
+        .collect();
+    // The middle of the first gap between consecutive LOAD ranges is where a
+    // TLS origin sits in the corpus; any address in the gap is one.
+    let gap = loads.iter().zip(loads.iter().skip(1)).find_map(|((_, loe), (hi, _))| (*loe < *hi).then(|| (*loe + 1, *hi))).expect("zig static-pie leaves a gap between loads");
+    let slot = (0..phnum).find(|i| u32_at(&data, phoff + i * 56) == PT_GNU_RELRO).expect("the test program is zig static-pie and carries a GNU_RELRO slot");
+    let h = phoff + slot * 56;
+    data[h..h + 4].copy_from_slice(&PT_TLS.to_le_bytes());
+    let v = (gap.0 + gap.1) / 2;
+    data[h + 16..h + 16 + 8].copy_from_slice(&(v - (v % 4)).to_le_bytes());
+    data[h + 32..h + 32 + 8].copy_from_slice(&0u64.to_le_bytes());
+    data[h + 40..h + 40 + 8].copy_from_slice(&4u64.to_le_bytes());
+    data[h + 48..h + 48 + 8].copy_from_slice(&4u64.to_le_bytes());
+    let prog = Program::whole(data);
+    let app = app::open(&prog, 0).unwrap_or_else(|why| panic!("{}: refused a program whose only new segment is a hole TLS block: {why}", name(file)));
+    assert!(app.interp.is_none(), "the shape is still a static program");
+}
+
 /// Follow-up 3: x86 has no alignment requirement on an entry point - a jump
 /// lands where it lands - so an Intel program starting at an odd byte is a
 /// whole program. The arm64 check stays, because there the branch cannot.

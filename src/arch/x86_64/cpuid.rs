@@ -1,8 +1,8 @@
 //! Processor identification and feature enumeration.
 //!
 //! CPUID runs on the calling core in a handful of instructions: no lock, no
-//! wait, no core 0. The pure helpers (`decode_version`, `features_from`,
-//! `tsc_hz_from`) are testable on the host.
+//! wait, no core 0. The pure helpers (`decode_version`, `tsc_hz_from`) are
+//! testable on the host.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
@@ -140,99 +140,6 @@ pub fn brand() -> [u8; 48] {
 #[must_use]
 pub fn brand_len(brand: &[u8]) -> usize {
     brand.iter().position(|&b| b == 0).unwrap_or(brand.len())
-}
-
-/// Processor feature flags, from the feature leaves.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Features {
-    /// SSE 4.2 (leaf 1 `ecx` bit 20).
-    pub sse42: bool,
-    /// XSAVE/XRSTOR (leaf 1 `ecx` bit 26).
-    pub xsave: bool,
-    /// OSXSAVE (leaf 1 `ecx` bit 27); the OS must set CR4.OSXSAVE.
-    pub osxsave: bool,
-    /// AVX (leaf 1 `ecx` bit 28).
-    pub avx: bool,
-    /// AVX2 (leaf 7 subleaf 0 `ecx` bit 5).
-    pub avx2: bool,
-    /// x2APIC (leaf 1 `ecx` bit 21).
-    pub x2apic: bool,
-    /// TSC deadline mode for the local APIC timer (leaf 1 `ecx` bit 22).
-    pub tsc_deadline: bool,
-    /// Invariant TSC: runs at a constant rate, any C-state (leaf 0x80000007 `edx` bit 8).
-    pub invariant_tsc: bool,
-    /// RDRAND (leaf 1 `ecx` bit 30).
-    pub rdrand: bool,
-    /// RDSEED (leaf 1 `ecx` bit 18).
-    pub rdseed: bool,
-    /// RDFSBASE/WRFSBASE and the GS variants (leaf 1 `ecx` bit 0).
-    pub fsgsbase: bool,
-    /// PCID: process-context identifiers in CR4 (leaf 1 `ecx` bit 17).
-    pub pcid: bool,
-    /// INVPCID (leaf 1 `ecx` bit 10).
-    pub invpcid: bool,
-    /// SMEP (leaf 1 `ecx` bit 9).
-    pub smep: bool,
-    /// SMAP (leaf 1 `ecx` bit 20).
-    pub smap: bool,
-    /// UMIp: suppress user-mode I/O instructions (leaf 7 subleaf 0 `ecx` bit 10).
-    pub umip: bool,
-    /// 1 GiB pages (leaf 1 `edx` bit 26).
-    pub large_1gb: bool,
-    /// NX bit (leaf 1 `edx` bit 11).
-    pub nx: bool,
-    /// SYSCALL/SYSRET (leaf 0x80000001 `ecx` bit 0).
-    pub syscall: bool,
-    /// RDTSCP (leaf 0x80000001 `edx` bit 27); also gates WRMSR of IA32_TSC_AUX.
-    pub rdtscp: bool,
-    /// RDPID (leaf 1 `edx` bit 12).
-    pub rdpid: bool,
-}
-
-/// Compute the feature flags from raw leaf values (host-testable).
-#[must_use]
-pub fn features_from(
-    leaf1_ecx: u32,
-    leaf1_edx: u32,
-    leaf7_ecx: u32,
-    leaf80000001_ecx: u32,
-    leaf80000001_edx: u32,
-    leaf80000007_edx: u32,
-) -> Features {
-    Features {
-        sse42: leaf1_ecx & (1 << 20) != 0,
-        xsave: leaf1_ecx & (1 << 26) != 0,
-        osxsave: leaf1_ecx & (1 << 27) != 0,
-        avx: leaf1_ecx & (1 << 28) != 0,
-        avx2: leaf7_ecx & (1 << 5) != 0,
-        x2apic: leaf1_ecx & (1 << 21) != 0,
-        tsc_deadline: leaf1_ecx & (1 << 22) != 0,
-        invariant_tsc: leaf80000007_edx & (1 << 8) != 0,
-        rdrand: leaf1_ecx & (1 << 30) != 0,
-        rdseed: leaf1_ecx & (1 << 18) != 0,
-        fsgsbase: leaf1_ecx & 1 != 0,
-        pcid: leaf1_ecx & (1 << 17) != 0,
-        invpcid: leaf1_ecx & (1 << 10) != 0,
-        smep: leaf1_ecx & (1 << 9) != 0,
-        smap: leaf1_ecx & (1 << 20) != 0,
-        umip: leaf7_ecx & (1 << 10) != 0,
-        large_1gb: leaf1_edx & (1 << 26) != 0,
-        nx: leaf1_edx & (1 << 11) != 0,
-        syscall: leaf80000001_ecx & 1 != 0,
-        rdtscp: leaf80000001_edx & (1 << 27) != 0,
-        rdpid: leaf1_edx & (1 << 12) != 0,
-    }
-}
-
-/// The feature flags of this core.
-#[cfg(target_arch = "x86_64")]
-#[must_use]
-pub fn features() -> Features {
-    let l1 = cpuid(1);
-    let l7 = cpuid_count(7, 0);
-    let h1 = cpuid_count(0x80000001, 0);
-    let h7 = cpuid_count(0x80000007, 0);
-    features_from(l1.2, l1.3, l7.2, h1.2, h1.3, h7.3)
 }
 
 /// The initial APIC id of this core, leaf 1 `ebx[31:24]`.

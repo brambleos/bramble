@@ -190,11 +190,16 @@ fn pci_setup_programs_each_queue() {
     let dev = virtio::complete(t, &n, String::from("eth0"), 2, Some(&vectors)).unwrap();
     assert_eq!(dev.mac(), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
     let s = st.lock().unwrap();
-    assert_eq!(s.queues[0].size, 64);
-    assert_eq!(s.queues[1].size, 32);
-    assert_eq!(s.queues[2].size, 64);
-    assert_eq!(s.queues[3].size, 32);
-    assert_eq!(s.queues[4].size, 16);
+    // Every ring is the depth the *device* advertises. There is no QueueNum on a
+    // PCI transport (4.1.4.3), so a driver cannot pick a smaller one and index
+    // modulo what it picked: the device would keep counting modulo its own number
+    // and the two would disagree about which entry is next. This driver used to ask
+    // for 64 here against a device offering 256, which is why a download died at
+    // exactly one ring of frames with QEMU reporting `bogus descriptor`. The request
+    // in `RX_SLOTS` bounds what we *post*, not what the ring is.
+    for (i, q) in s.queues.iter().enumerate().take(5) {
+        assert_eq!(q.size as u32, s.queue_max, "queue {i} is not the device's ring depth");
+    }
     let msix: Vec<u32> = s.log.iter().filter(|(off, _)| *off == 0x01a).map(|(_, v)| *v).collect();
     assert_eq!(msix, vec![7, 8, 9, 10]);
     assert_eq!(s.status, 15);
@@ -292,12 +297,12 @@ fn transmit_queue_fills_and_wraps() {
     let mut dev = virtio::complete(t, &n, String::from("eth0"), 1, None).unwrap();
     cpu::set_core(0);
     for i in 0..32u8 {
-        assert!(dev.transmit(&[i]));
+        assert!(dev.transmit(&[i]), "transmit {i} should have found a buffer");
     }
-    assert!(!dev.transmit(&[99])); // all 32 slots offered
-    fake::step(&st, 1); // the device consumes all 32
+    assert!(!dev.transmit(&[99])); // every transmit buffer is on the ring
+    fake::step(&st, 1); // the device consumes what was on the transmit queue
     dev.poll(0);
-    assert!(dev.transmit(&[99])); // slot 0 reused, ring wrapped
+    assert!(dev.transmit(&[99])); // a buffer came back, so the ring is in use again
     fake::step(&st, 1);
     let s = st.lock().unwrap();
     assert_eq!(s.tx.len(), 33);

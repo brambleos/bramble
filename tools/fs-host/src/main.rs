@@ -76,6 +76,9 @@ fn main() {
         println!("read: macOS-written images");
         suites::make_images(&work, &mut rng, &mut rep, false);
     }
+    if what == "saved" {
+        parts::saved_suite(&mut rep);
+    }
     if all || what == "part" {
         println!("part: partition tables and odd layouts");
         parts::part_suite(&work, &mut rep);

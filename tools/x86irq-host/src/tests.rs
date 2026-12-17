@@ -606,3 +606,17 @@ fn the_trap_path_takes_an_interrupt_end_to_end() {
     let mine: Vec<(u8, u8)> = GIPIS.lock().unwrap()[sent..].to_vec();
     assert_eq!(mine, vec![(IDS[0], x86::VEC_WAKE), (IDS[3], x86::VEC_WAKE), (IDS[2], x86::VEC_CALL_FUNC)]);
 }
+
+#[test]
+fn a_vector_on_a_secondary_core_marks_that_core_as_serving() {
+    // Cores 1-3 idle with interrupts masked unless marked; a vector handed out
+    // there without the mark is never taken (the Wyse virtio NIC, 13 Dec).
+    fn h(_: usize) {}
+    let before = crate::smp::serving_mask();
+    let v = crate::irq::x86::alloc(2, crate::irq::x86::Handler::Entry(h, 0));
+    assert!(v.is_some(), "core 2 has free vectors");
+    assert_ne!(crate::smp::serving_mask() & (1 << 2), 0, "core 2 is marked as serving");
+    let v0 = crate::irq::x86::alloc(0, crate::irq::x86::Handler::Entry(h, 0));
+    assert!(v0.is_some());
+    assert_eq!(crate::smp::serving_mask() & 1, before & 1, "core 0 is never marked: its idle takes interrupts already");
+}

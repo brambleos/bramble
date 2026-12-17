@@ -20,6 +20,75 @@ struct Spare {
     next: *mut Spare,
 }
 
+// A frame on the frames list is unowned, so the list uses its first eight bytes for
+// the link and these two words after it for the frame's own account of who let it
+// go. The mark is what says "nobody owns this page, it is on the free list": a frame
+// that comes back off the list without it has been written to since it was freed,
+// and a frame that goes on with it already there was given back twice. Both cases
+// end with a wild pointer coming out of the list and a 4 KiB `rep stosq` into it,
+// which is a general protection fault on whatever core drew the allocation and no
+// clue at all as to who did the writing. Cost: two stores per frame freed, one load
+// and three comparisons per frame taken, against a page copy that costs a hundred
+// times that - so it is always on, not a debug build only, because the thing worth
+// catching happens on machines nobody has a debugger attached to.
+const MARK: u64 = 0x8000_0000_5f46_5231;
+const MARK_AT: usize = 8;
+const SITE_AT: usize = 16;
+
+/// Who let a frame go. The release paths say so with [`free_site`] before they hand
+/// frames over; the word is advisory and one shared cell, so a race between two
+/// cores freeing at once blurs the report and costs nothing else.
+pub mod site {
+    pub const TASK_RELEASE: u64 = 1; // quarantined removals being given back
+    pub const QUARANTINE: u64 = 2; // the context engine handing a held frame over
+    pub const FRAME_FREE: u64 = 3; // task::free_frame, a frame nobody had mapped
+    pub const FRAME_ARRAY: u64 = 4; // task::free_frames and heap::free_all
+    pub const DEALLOC: u64 = 5; // GlobalAlloc::dealloc, so a Vec, Box or String
+    pub const EVICT: u64 = 6; // the reclaim and page-cache paths
+}
+/// Whatever was last said, said again: the low byte is the path and the next one the
+/// core, and the frame keeps a copy of both with the running count of frees in the
+/// high bits. Advisory and blurred by a race between two cores, which is the right
+/// trade for a diagnostic - the frame number and the path are the two things an
+/// operator cannot otherwise get, and a page dump of the broken frame gives the rest.
+pub fn free_site(which: u64) {
+    FREE_SITE.store(which | (crate::smp::core_id() as u64) << 8, Ordering::Relaxed);
+}
+
+static FREE_SITE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(site::FRAME_ARRAY);
+static FREED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What went wrong with the frames list, oldest first, for the kernel thread to
+/// print. Latched under the heap lock and read without it, because printing takes
+/// memory and the reporter must not be the code holding the allocator.
+#[derive(Clone, Copy)]
+pub struct Smash {
+    pub frame: u64,
+    pub mark: u64,
+    pub site: u64,
+    pub freed: u64,
+    pub double: bool,
+}
+
+static SMASHED: SpinLock<[Option<Smash>; 8]> = SpinLock::new([None; 8]);
+pub static BROKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DOUBLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The worst thing so far, for whoever is asked about memory. Takes the lock only to
+/// copy two words out, and never prints: a caller inside the allocator must not
+/// reach the console, which allocates.
+pub fn smashed() -> Option<Smash> {
+    let all = SMASHED.lock();
+    (0..8).find_map(|i| all[i])
+}
+
+/// How many damaged frames have been found and how many double frees refused, for the
+/// panel. The first record says what happened; the counts say whether it keeps
+/// happening, which is the difference between one bad driver and a rule nobody keeps.
+pub fn break_count() -> (u64, u64) {
+    (BROKEN.load(Ordering::Relaxed), DOUBLED.load(Ordering::Relaxed))
+}
+
 #[derive(Clone, Copy)]
 struct Quick {
     head: *mut Spare,
@@ -90,11 +159,20 @@ pub fn add(start: u64, end: u64) -> usize {
 }
 
 pub fn free_all(addrs: &mut [u64], layout: Layout) {
+    free_site(site::FRAME_ARRAY);
     addrs.sort_unstable();
     let (size, align) = size_of_request(layout);
     let mut heap = HEAP.0.lock();
     let mut prev = null_mut();
     for &a in addrs.iter() {
+        // A zero in the array is a caller that lost a page, not a page. Planting a
+        // hole at address 0 makes the next first-fit allocation return null while
+        // real memory sits free, and it coalesces with the true first hole, so one
+        // lost page turns into spurious out-of-memory everywhere. Refusing it costs
+        // a compare on a path that is already walking a lock and a list.
+        if a == 0 {
+            continue;
+        }
         heap.used -= size;
         if !heap.keep(a as usize, size, align) {
             prev = heap.insert_from(prev, a as usize, size);
@@ -140,6 +218,92 @@ impl Quick {
         self.head = spare;
         self.len += 1;
     }
+
+    /// A frame onto the list, marked. Returns false, and drops the frame on the
+    /// floor, when it was already there: giving a page back twice would put the same
+    /// address on the list twice, which hands one page to two owners and is the far
+    /// worse of the two mistakes to get wrong.
+    fn push_frame(&mut self, bounds: (usize, usize), addr: usize) -> bool {
+        let words = addr as *mut u64;
+        let was = unsafe { core::ptr::read_unaligned(words) };
+        let at = unsafe { core::ptr::read_unaligned(words.wrapping_add(MARK_AT / 8)) };
+        if at == MARK {
+            let n = DOUBLED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                latch(Smash { frame: addr as u64, mark: was, site: unsafe { core::ptr::read_unaligned(words.wrapping_add(SITE_AT / 8) as *const u64) }, freed: 0, double: true });
+            }
+            return false;
+        }
+        let spare = addr as *mut Spare;
+        unsafe {
+            spare.write(Spare { next: self.head });
+            core::ptr::write_unaligned(words.wrapping_add(MARK_AT / 8), MARK);
+            core::ptr::write_unaligned(
+                words.wrapping_add(SITE_AT / 8),
+                FREE_SITE.load(Ordering::Relaxed) | (FREED.load(Ordering::Relaxed) << 16),
+            );
+        }
+        FREED.fetch_add(1, Ordering::Relaxed);
+        let _ = bounds;
+        self.head = spare;
+        self.len += 1;
+        true
+    }
+
+    /// A frame off the list, checked. A bad one means the chain past it cannot be
+    /// trusted at all, so the rest of the list is abandoned rather than walked: the
+    /// frames after a smashed link are unreachable either way, and handing out one
+    /// more of them is how a leaked page becomes a corrupted one.
+    fn pop_frame(&mut self, bounds: (usize, usize)) -> *mut u8 {
+        let top = match self.head as usize {
+            0 => return null_mut(),
+            a => a,
+        };
+        // The address is judged before it is read through. A head that is somebody's
+        // data would otherwise fault here - inside the allocator, with its lock held,
+        // which is the same crash this check exists to turn into a line on a panel.
+        if top % FRAME != 0 || top < bounds.0 || top >= bounds.1 {
+            report(top as u64, 0, 0);
+            self.head = null_mut();
+            self.len = 0;
+            return null_mut();
+        }
+        let words = top as *mut u64;
+        let mark = unsafe { core::ptr::read_unaligned(words.wrapping_add(MARK_AT / 8)) };
+        let site = unsafe { core::ptr::read_unaligned(words.wrapping_add(SITE_AT / 8)) };
+        if mark != MARK {
+            report(top as u64, mark, site);
+            self.head = null_mut();
+            self.len = 0;
+            return null_mut();
+        }
+        self.head = unsafe { (*(top as *const Spare)).next };
+        self.len -= 1;
+        unsafe {
+            core::ptr::write_unaligned(words.wrapping_add(MARK_AT / 8), 0);
+            core::ptr::write_unaligned(words.wrapping_add(SITE_AT / 8), 0);
+        }
+        top as *mut u8
+    }
+}
+
+/// One damaged frame more, with the first one kept in detail. The frames past it are
+/// unreachable either way, so the count is the only thing that can still grow.
+fn report(frame: u64, mark: u64, site: u64) {
+    let n = BROKEN.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        latch(Smash { frame, mark, site, freed: FREED.load(Ordering::Relaxed), double: false });
+    }
+}
+
+fn latch(s: Smash) {
+    let mut all = SMASHED.lock();
+    for slot in all.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(s);
+            return;
+        }
+    }
 }
 
 impl Heap {
@@ -151,10 +315,16 @@ impl Heap {
     }
 
     fn keep(&mut self, addr: usize, size: usize, align: usize) -> bool {
+        let frame = size == FRAME && align == FRAME;
+        let bounds = (self.start, self.end);
         match self.quick(size, align) {
             Some((q, most)) if q.len < most => {
-                q.push(addr);
-                true
+                if frame {
+                    q.push_frame(bounds, addr)
+                } else {
+                    q.push(addr);
+                    true
+                }
             }
             _ => false,
         }
@@ -165,8 +335,9 @@ impl Heap {
         for class in 0..=CLASSES {
             let size = if class == CLASSES { FRAME } else { (class + 1) * UNIT };
             loop {
+                let bounds = (self.start, self.end);
                 let q = if class == CLASSES { &mut self.frames } else { &mut self.quick[class] };
-                let p = q.pop();
+                let p = if class == CLASSES { q.pop_frame(bounds) } else { q.pop() };
                 if p.is_null() {
                     break;
                 }
@@ -184,8 +355,9 @@ impl Heap {
 
     fn alloc(&mut self, layout: Layout) -> *mut u8 {
         let (size, align) = size_of_request(layout);
+        let bounds = (self.start, self.end);
         if let Some((q, _)) = self.quick(size, align) {
-            let p = q.pop();
+            let p = if size == FRAME && align == FRAME { q.pop_frame(bounds) } else { q.pop() };
             if !p.is_null() {
                 self.used += size;
                 return p;
@@ -226,7 +398,13 @@ impl Heap {
     }
 
     fn free(&mut self, ptr: *mut u8, layout: Layout) {
+        // As in `free_all`: a null free is a caller that lost something, and a hole
+        // at address 0 would make the heap report and then hand back failures.
+        if ptr.is_null() {
+            return;
+        }
         let (size, align) = size_of_request(layout);
+        free_site(site::DEALLOC);
         self.used -= size;
         if !self.keep(ptr as usize, size, align) {
             self.insert(ptr as usize, size);

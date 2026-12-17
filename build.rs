@@ -16,6 +16,30 @@ fn main() {
         println!("cargo:rerun-if-changed=src/arch/aarch64/boot.s");
     }
 
+    // The vDSO page is a build product of `make vdso`, and a clean checkout - or
+    // a bare `cargo build`, or `cargo clippy` - does not have it. Point the
+    // include at the real file when there is one, and at an empty stand-in in
+    // OUT_DIR when there is not, so the crate always compiles and an absent page
+    // is a complete answer: the kernel reads the image, sees nothing to map, and
+    // lets every program make the system call it made before.
+    //
+    // The stand-in deliberately lives in OUT_DIR and not at
+    // `build/<arch>/vdso.bin`. Writing an empty file there would leave a fresh,
+    // empty artifact that `make` would consider newer than its sources, and the
+    // next image build would embed nothing without a word of complaint.
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let real = Path::new(&dir).join("build").join(&arch).join("vdso.bin");
+    println!("cargo:rerun-if-changed={}", real.display());
+    let out = env::var("OUT_DIR").unwrap();
+    let image = if real.as_path().exists() && real.metadata().is_ok_and(|m| m.len() > 0) {
+        real
+    } else {
+        let placeholder = Path::new(&out).join("vdso-empty.bin");
+        let _ = fs::write(&placeholder, b"");
+        placeholder
+    };
+    println!("cargo:rustc-env=VDSO_IMAGE={}", image.display());
+
     println!("cargo:rerun-if-changed=accounts");
     println!("cargo:rerun-if-changed=scripts/default-accounts");
     let own = Path::new(&dir).join("accounts");

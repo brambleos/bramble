@@ -9,8 +9,17 @@ use super::{Kind, M, art, decoder};
 use crate::gfx::Surface;
 
 const SETTLE_MS: u64 = 120;
+// The numbers are per architecture, and on x86_64 these two are msync and
+// mincore: asked for by these numbers the Desktop set no watch at all, failed
+// every add that followed, and stopped watching the app folders.
+#[cfg(target_arch = "aarch64")]
 const INOTIFY_INIT1: u64 = 26;
+#[cfg(target_arch = "x86_64")]
+const INOTIFY_INIT1: u64 = 294;
+#[cfg(target_arch = "aarch64")]
 const INOTIFY_ADD_WATCH: u64 = 27;
+#[cfg(target_arch = "x86_64")]
+const INOTIFY_ADD_WATCH: u64 = 254;
 const IN_CLOEXEC: u64 = 0o2_000_000;
 const WATCH_MASK: u64 = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200;
 const BUILTIN: [(&str, Kind, Option<&str>); 1] = [("Disk Utility", Kind::Disks, Some("Utilities"))];

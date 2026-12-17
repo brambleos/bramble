@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use elf::{Elf, PF_R, PF_W, PF_X};
 
-const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--launchpad yes|no] [--group NAME] [--removable yes|no] [--icon ICON.png] [--stack SIZE] [--arch aarch64|x86_64]\n       pack --kind files DIR OUTPUT.pkg --name NAME --version V [--depends a,b]";
+const USAGE: &str = "usage: pack INPUT.elf OUTPUT.app --name NAME --version V [--title TITLE] [--permissions a,b] [--opens png,jpg] [--instances one|many] [--launchpad yes|no] [--group NAME] [--removable yes|no] [--icon ICON.png] [--stack SIZE] [--arch aarch64|x86_64]\n       pack --kind files DIR OUTPUT.pkg --name NAME --version V [--depends a,b] [--arch aarch64|x86_64]";
 const MAGIC: &[u8; 8] = b"BRAMBLE\0";
 const VERSION: u16 = 1;
 const FILES_VERSION: u16 = 2;
@@ -132,6 +132,11 @@ fn manifest(o: &Options) -> Result<String, String> {
         return Err(format!("unknown permission '{p}' (known: {})", PERMISSIONS.join(", ")));
     }
     let mut text = format!("name = {}\nversion = {}\n", o.name, o.version);
+    // The machine the package runs on: aarch64 is every package published
+    // before the key existed, so it stays out of the manifest.
+    if o.arch == elf::EM_X86_64 {
+        text += "arch = x86_64\n";
+    }
     if !o.permissions.is_empty() {
         text += &format!("permissions = {}\n", o.permissions.join(", "));
     }
@@ -309,11 +314,21 @@ fn build(o: &Options, elf: &Elf, base: u64, image: u64, manifest: &str, segments
 }
 
 fn pack(o: &Options) -> Result<String, String> {
+    if !good_name(&o.name) {
+        return Err(format!("{} is not a package name (lowercase letters, digits and '-')", o.name));
+    }
+    if !good_version(&o.version) {
+        return Err(format!("{}: version {} is not a version this kernel reads (1 to 4 parts, at most 9 digits each)", o.name, o.version));
+    }
     let manifest = manifest(o)?;
     let data = std::fs::read(&o.input).map_err(|e| format!("cannot read it: {e}"))?;
     let elf = elf::parse(&data)?;
     if elf.machine != o.arch {
-        return Err(format!("it is a {} program, but this build packs {}", elf::machine_name(elf.machine), elf::machine_name(o.arch)));
+        // A package that holds a program for one machine cannot go to the
+        // other: the x86_64 one names the machine with the arch key, and the
+        // kernel reads a package without the key as aarch64, so an x86_64
+        // program packed without the key would never install.
+        return Err(format!("{}: it is a {} program, but this pack writes packages for {}; repack it with --arch {}", o.name, elf::machine_name(elf.machine), elf::machine_name(o.arch), elf::machine_name(elf.machine)));
     }
     let base = elf.loads.iter().map(|l| l.vaddr & !(PAGE - 1)).min().unwrap();
     let mut segments = segments(&elf, &data, base)?;
@@ -375,9 +390,21 @@ fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<(String, u32, Vec<u8>)>
     Ok(())
 }
 
+fn elf_machine(data: &[u8]) -> Option<u16> {
+    let head = data.get(0..20)?;
+    if &head[0..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 {
+        return None;
+    }
+    let machine = u16::from_le_bytes([head[18], head[19]]);
+    (machine == elf::EM_AARCH64 || machine == elf::EM_X86_64).then_some(machine)
+}
+
 fn pack_files(o: &Options) -> Result<String, String> {
-    if !good_name(&o.name) || !good_version(&o.version) {
-        return Err(String::from("--name must be lowercase letters, digits and '-', and --version up to four numbers"));
+    if !good_name(&o.name) {
+        return Err(format!("{} is not a package name (lowercase letters, digits and '-')", o.name));
+    }
+    if !good_version(&o.version) {
+        return Err(format!("{}: version {} is not a version this kernel reads (1 to 4 parts, at most 9 digits each)", o.name, o.version));
     }
     if let Some(d) = o.depends.iter().find(|d| !good_name(d) || **d == o.name) {
         return Err(format!("--depends: '{d}' is not another package name"));
@@ -387,7 +414,24 @@ fn pack_files(o: &Options) -> Result<String, String> {
     if files.is_empty() || files.len() > FILES_MAX {
         return Err(format!("{} files; a package holds 1 to {FILES_MAX}", files.len()));
     }
-    let mut manifest = format!("name = {}\nversion = {}\nkind = files\n", o.name, o.version);
+    // A files package can hold programs: every ELF it holds must be for the
+    // machine the package is packed for. The kernel reads a package without
+    // the arch key as aarch64, so an x86_64 program in such a package would
+    // never run; refuse the mix instead of shipping it.
+    for (path, _, data) in &files {
+        if let Some(m) = elf_machine(data) {
+            if m != o.arch {
+                return Err(format!("{path} is a {} program, but this package is packed for {}; repack it with --arch {}", elf::machine_name(m), elf::machine_name(o.arch), elf::machine_name(m)));
+            }
+        }
+    }
+    let mut manifest = format!("name = {}\nversion = {}\n", o.name, o.version);
+    // The machine the package was packed for: aarch64 is what a package
+    // packed before the key existed means, so it stays out of the manifest.
+    if o.arch == elf::EM_X86_64 {
+        manifest += "arch = x86_64\n";
+    }
+    manifest += "kind = files\n";
     if !o.depends.is_empty() {
         manifest += &format!("depends = {}\n", o.depends.join(", "));
     }
@@ -450,7 +494,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{manifest, options};
+    use super::{manifest, options, pack, pack_files, Options, elf::test_elf};
 
     fn packed(extra: &[&str]) -> Result<String, String> {
         let args: Vec<String> = ["a.elf", "b.app", "--name", "x", "--version", "1.0"]
@@ -551,5 +595,123 @@ mod tests {
         let text = packed(&[]).unwrap();
         assert!(has_line(&text, "name = x"));
         assert!(has_line(&text, "version = 1.0"));
+    }
+
+    fn elf_file(dir: &std::path::Path, machine: u16) -> std::path::PathBuf {
+        // No relocations: a relocation inside the one RX segment would be
+        // refused by pack's segment check, and this test is about the machine.
+        let path = dir.join(format!("elf-{machine}"));
+        std::fs::write(&path, test_elf(machine, None)).unwrap();
+        path
+    }
+
+    fn files_options(dir: &std::path::Path, out: &std::path::Path, extra: &[&str]) -> Result<Options, String> {
+        let args: Vec<String> = ["--kind", "files", dir.to_str().unwrap(), out.to_str().unwrap(), "--name", "x", "--version", "1.2"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect();
+        options(&args)
+    }
+
+    #[test]
+    fn a_version_with_letters_is_rejected_and_named() {
+        let args: Vec<String> = ["a.elf", "b.app", "--name", "tmux", "--version", "3.8a"].into_iter().map(String::from).collect();
+        let e = pack(&options(&args).unwrap()).unwrap_err();
+        assert!(e.contains("tmux") && e.contains("3.8a") && e.contains("not a version this kernel reads"), "got: {e}");
+        let dir = std::env::temp_dir().join(format!("pack-ver-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share")).unwrap();
+        std::fs::write(dir.join("usr/share/a.txt"), b"a\n").unwrap();
+        let out = dir.with_extension("pkg");
+        let e = pack_files(&files_options(&dir, &out, &["--version", "3.8a"]).unwrap()).unwrap_err();
+        assert!(e.contains("x") && e.contains("3.8a") && e.contains("not a version this kernel reads"), "got: {e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_with_five_parts_or_long_parts_is_rejected() {
+        for v in ["1.2.3.4.5", "1234567890", "1.1234567890"] {
+            let args: Vec<String> = ["a.elf", "b.app", "--name", "x", "--version", v].into_iter().map(String::from).collect();
+            let e = pack(&options(&args).unwrap()).unwrap_err();
+            assert!(e.contains(v), "version {v} was not named: {e}");
+        }
+    }
+
+    #[test]
+    fn an_x86_64_elf_is_refused_for_aarch64_and_packed_only_with_the_key() {
+        let dir = std::env::temp_dir().join(format!("pack-x86-elf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let elf = elf_file(&dir, super::elf::EM_X86_64);
+        let out = dir.join("x.app");
+        let base: Vec<String> = [elf.to_str().unwrap(), out.to_str().unwrap(), "--name", "x", "--version", "1.0", "--arch", "aarch64"].into_iter().map(String::from).collect();
+        let e = pack(&options(&base).unwrap()).unwrap_err();
+        assert!(e.contains("x86_64") && e.contains("aarch64") && e.contains("--arch"), "got: {e}");
+        let with: Vec<String> = base.iter().cloned().chain(["--arch".to_string(), "x86_64".to_string()]).collect();
+        pack(&options(&with).unwrap()).unwrap();
+        let data = std::fs::read(&out).unwrap();
+        let (m_at, m_len) = {
+            let (a, b) = (u32::from_le_bytes(data[44..48].try_into().unwrap()), u32::from_le_bytes(data[48..52].try_into().unwrap()));
+            (a as usize, b as usize)
+        };
+        let text = String::from_utf8_lossy(&data[m_at..m_at + m_len]);
+        assert!(has_line(&text, "arch = x86_64"), "the x86_64 app does not name its machine: {text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_files_package_refuses_an_elf_of_the_other_machine() {
+        let dir = std::env::temp_dir().join(format!("pack-files-elf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("usr/include")).unwrap();
+        std::fs::write(dir.join("usr/include/a.h"), b"int a;\n").unwrap();
+        let out = dir.with_extension("pkg");
+        std::fs::write(dir.join("usr/bin/tool"), test_elf(super::elf::EM_X86_64, None)).unwrap();
+        let e = pack_files(&files_options(&dir, &out, &[]).unwrap()).unwrap_err();
+        assert!(e.contains("usr/bin/tool") && e.contains("x86_64") && e.contains("aarch64"), "got: {e}");
+        let e = pack_files(&files_options(&dir, &out, &["--arch", "x86_64"]).unwrap()).unwrap();
+        assert!(e.contains("2 files"), "got: {e}");
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(dir.join("usr/bin/tool"), test_elf(super::elf::EM_AARCH64, None)).unwrap();
+        let e = pack_files(&files_options(&dir, &out, &["--arch", "x86_64"]).unwrap()).unwrap_err();
+        assert!(e.contains("usr/bin/tool") && e.contains("aarch64") && e.contains("x86_64"), "got: {e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_files_package_with_only_data_files_is_untouched_by_the_elf_check() {
+        let dir = std::env::temp_dir().join(format!("pack-files-data-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/share")).unwrap();
+        std::fs::write(dir.join("usr/share/plain.txt"), b"plain\n").unwrap();
+        std::fs::write(dir.join("usr/share/blob.bin"), vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 0]).unwrap();
+        let out = dir.with_extension("pkg");
+        pack_files(&files_options(&dir, &out, &[]).unwrap()).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_manifest_names_the_machine_only_when_it_is_not_aarch64() {
+        // aarch64 is what a package packed before the key existed means, so it
+        // stays out of the manifest; x86_64 names itself.
+        let aarch = packed(&[]).unwrap();
+        assert!(!aarch.lines().any(|l| l.starts_with("arch")));
+        let x86 = packed(&["--arch", "x86_64"]).unwrap();
+        assert!(has_line(&x86, "arch = x86_64"));
+        let dir = std::env::temp_dir().join(format!("pack-files-arch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("usr/include")).unwrap();
+        std::fs::write(dir.join("usr/include/a.h"), b"int a;\n").unwrap();
+        let plain = dir.with_extension("aarch64.pkg");
+        let args: Vec<String> = ["--kind", "files", dir.to_str().unwrap(), plain.to_str().unwrap(), "--name", "x", "--version", "1.2"].into_iter().map(String::from).collect();
+        super::pack_files(&options(&args).unwrap()).unwrap();
+        let aarch_text = String::from_utf8_lossy(&std::fs::read(&plain).unwrap()).into_owned();
+        assert!(!aarch_text.contains("arch = "));
+        let marked = dir.with_extension("x86_64.pkg");
+        let args: Vec<String> = ["--kind", "files", dir.to_str().unwrap(), marked.to_str().unwrap(), "--name", "x", "--version", "1.2", "--arch", "x86_64"].into_iter().map(String::from).collect();
+        super::pack_files(&options(&args).unwrap()).unwrap();
+        let x86_text = String::from_utf8_lossy(&std::fs::read(&marked).unwrap()).into_owned();
+        assert!(x86_text.contains("arch = x86_64\nkind = files\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        std::fs::remove_file(&marked).unwrap();
     }
 }

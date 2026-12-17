@@ -43,6 +43,7 @@ const WPA2_PSK: u32 = 0x80;
 const PASSPHRASE: u16 = 1;
 const PMK_SIZE: usize = 132;
 const CLM_CHUNK: usize = 1400;
+const CLM_CHUNK_43430: usize = 256;
 const JOIN_TIMEOUT_US: u64 = 20_000_000;
 const SCAN_TIMEOUT_US: u64 = 15_000_000;
 const RETRY_US: u64 = 30_000_000;
@@ -62,6 +63,7 @@ const IDLE_WAKES_PER_SECOND: u32 = 2000;
 static WIFI: Owned<Option<Wifi>> = Owned::new(None);
 static FAILURE: SpinLock<Option<String>> = SpinLock::new(None);
 static LINK: AtomicBool = AtomicBool::new(false);
+static CONSOLE_SHOWN: AtomicBool = AtomicBool::new(false);
 static MAC: AtomicU64 = AtomicU64::new(0);
 static MORE: AtomicBool = AtomicBool::new(false);
 static WOKEN: AtomicBool = AtomicBool::new(false);
@@ -225,11 +227,11 @@ impl Wifi {
         Ok(())
     }
 
-    fn load_clm(&mut self, blob: &[u8]) -> Result<()> {
+    fn load_clm(&mut self, blob: &[u8], chunk: usize) -> Result<()> {
         let mut off = 0;
         let mut flag: u16 = 2 | 1 << 12;
         loop {
-            let n = (blob.len() - off).min(CLM_CHUNK);
+            let n = (blob.len() - off).min(chunk);
             if off + n == blob.len() {
                 flag |= 4;
             }
@@ -247,6 +249,27 @@ impl Wifi {
             off += n;
             if off >= blob.len() {
                 return Ok(());
+            }
+        }
+    }
+
+    fn country(&mut self) -> Option<(String, i32, String)> {
+        let c = self.link.get_var("country", 12).ok().filter(|c| c.len() >= 12)?;
+        let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())]).into_owned();
+        Some((text(&c[..4]), le32(&c, 4) as i32, text(&c[8..12])))
+    }
+
+    fn check_country(&mut self) {
+        match self.country() {
+            Some((asked, rev, code)) if !code.is_empty() && code != "#n" => println!("wifi: country {code} rev {rev} (asked for {asked})"),
+            before => {
+                let mut p = [0u8; 12];
+                p[..2].copy_from_slice(b"XX");
+                p[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+                p[8..10].copy_from_slice(b"XX");
+                let set = self.link.set_var("country", &p);
+                let after = self.country();
+                println!("wifi: country was {before:?}, which allows no channels; setting the worldwide XX: {set:?}, now {after:?}");
             }
         }
     }
@@ -390,7 +413,22 @@ impl Wifi {
         }
     }
 
+    fn show_chip_log(&mut self) {
+        match self.link.bus.console() {
+            Ok((flags, text)) => {
+                println!("wifi: the chip's own log (flags {flags:#x}):");
+                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    println!("wifi: chip: {line}");
+                }
+            }
+            Err(e) => println!("wifi: could not read the chip's own log: {e}"),
+        }
+    }
+
     fn fail(&mut self, why: String) {
+        if !CONSOLE_SHOWN.swap(true, Ordering::Relaxed) {
+            self.show_chip_log();
+        }
         if !self.announce {
             self.wanted = None;
         } else if self.wanted.is_some() {
@@ -673,9 +711,9 @@ impl Wifi {
 fn bring_up() -> Result<Wifi> {
     let host = sdio::open().map_err(|e| format!("{e}"))?;
     let mut bus = Bus::attach(host)?;
-    let (file, name) = match bus.chip {
-        chip::CHIP_43430 => ("brcmfmac43430-sdio", "CYW43438"),
-        chip::CHIP_4345 => ("brcmfmac43455-sdio", "CYW43455"),
+    let (file, name, clm_chunk) = match bus.chip {
+        chip::CHIP_43430 => ("brcmfmac43430-sdio", "CYW43438", CLM_CHUNK_43430),
+        chip::CHIP_4345 => ("brcmfmac43455-sdio", "CYW43455", CLM_CHUNK),
         other => return Err(format!("chip {other:x} is not supported")),
     };
     let missing = |ext: &str| format!("/lib/firmware/{file}.{ext} is missing (copy bramble-firmware.cpio to the SD card)");
@@ -723,12 +761,16 @@ fn bring_up() -> Result<Wifi> {
         idle_wakes: (0, 0),
     };
     match firmware(&format!("{file}.clm_blob")) {
-        Some(blob) => {
-            wifi.load_clm(blob)?;
-            println!("wifi: CLM blob loaded ({} bytes)", blob.len());
-        }
+        Some(blob) => match wifi.load_clm(blob, clm_chunk) {
+            Ok(()) => println!("wifi: CLM blob loaded ({} bytes in pieces of {clm_chunk})", blob.len()),
+            Err(e) => {
+                println!("wifi: could not load the CLM blob: {e}");
+                wifi.show_chip_log();
+            }
+        },
         None => println!("wifi: no CLM blob, some channels may be missing"),
     }
+    wifi.check_country();
     wifi.up()?;
     #[cfg(feature = "pi5")]
     wifi.start_irq();
@@ -888,7 +930,16 @@ pub fn tune(args: &[&str]) -> core::result::Result<String, String> {
         #[cfg(feature = "pi5")]
         ["dma", v] => sdio::pause_dma(!on(v)?),
         ["reset"] => with(|w| w.link.counts = Default::default())?,
-        _ => return Err(String::from("expected dma on|off, guess on|off or reset")),
+        ["log"] => {
+            return with(|w| match w.link.bus.console() {
+                Ok((flags, text)) => {
+                    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                    format!("the chip's own log (flags {flags:#x}):\n{}", lines.join("\n"))
+                }
+                Err(e) => format!("could not read the chip's own log: {e}"),
+            });
+        }
+        _ => return Err(String::from("expected dma on|off, guess on|off, reset or log")),
     }
     with(|w| settings(w))
 }

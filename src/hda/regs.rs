@@ -105,13 +105,18 @@ pub const GSTS_FSTS: u16 = 1 << 1;
 pub const INTCTL_GIE: u32 = 1 << 31;
 /// Controller Interrupt Enable (spec 3.3.14).
 pub const INTCTL_CIE: u32 = 1 << 30;
-/// Stream Interrupt Enable mask, bits 29:0 (spec 3.3.14).
+/// Stream Interrupt Enable mask, bits 29:0 (spec 3.3.14): one bit per stream
+/// descriptor, in descriptor order, input streams first, then output, then
+/// bidirectional - a controller with thirty descriptors has thirty enables. The
+/// field is where it sits, not shifted up from bit 16.
 pub const INTCTL_SIE: u32 = 0x3FFF_FFFF;
 /// Global Interrupt Status (spec 3.3.15).
 pub const INTSTS_GIS: u32 = 1 << 31;
 /// Controller Interrupt Status (spec 3.3.15).
 pub const INTSTS_CIS: u32 = 1 << 30;
-/// Stream Interrupt Status mask, bits 29:0 (spec 3.3.15).
+/// Stream Interrupt Status mask, bits 29:0, same order and same width as
+/// `INTCTL_SIE` (spec 3.3.15). Read-only; a stream's bit is cleared by writing 1 to
+/// its SDnSTS status, not to this register alone.
 pub const INTSTS_SIS: u32 = 0x3FFF_FFFF;
 
 // --- CORBCTL / CORBSTS bits (spec 3.3.22, 3.3.23) ------------------------

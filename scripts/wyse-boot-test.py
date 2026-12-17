@@ -12,8 +12,14 @@ line, echoes it, and checks the stage 1 goal lines (kernel entry, board or
 processor, memory, SMP cores, self-tests, ready time). Exits 0 only when
 every check is found and no fatal line was seen.
 
---selftest runs the checker against canned transcripts without QEMU and
-asserts the verdicts.
+--login types root/root at the login prompt, and each --send CMD is typed at
+the shell prompt once the login is in. The kernel's prompts are not newline
+terminated ("bramble login: ", "Password: ", "root@bramble:~# "), so the
+talk is matched on the raw stream with a mark, never on complete lines;
+--selftest covers that path against a canned stream.
+
+--selftest runs the checker and the talk machine against canned transcripts
+without QEMU and asserts the verdicts.
 """
 
 import argparse
@@ -33,6 +39,11 @@ VARS_FD = "/opt/homebrew/share/qemu/edk2-i386-vars.fd"
 
 # Firmware console output carries ANSI escapes; strip them before matching
 # and echoing so the goal-line regexes see plain text.
+# QEMU's user-mode networking hands out 10.0.2.15 by default; the check looks for
+# the address the kernel printed, and asking for it by name keeps the two honest.
+DHCP_LEASE = "10.0.2.15"
+NIC_MAC = "52:54:00:12:34:56"
+
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z=]")
 
 ENTRY_RE = re.compile(r"^bramble: x86_64 entry")
@@ -191,6 +202,45 @@ def run_transcript(lines, expect_cores=4):
     return c
 
 
+class Talk:
+    """Keystroke delivery for --login/--send, against the RAW serial stream.
+
+    The kernel's prompts are not newline-terminated - "bramble login: ",
+    "Password: " and "root@bramble:~# " are printed and then the kernel waits
+    for input on the same line - so a trigger looked for in complete lines
+    never fires: the line is only completed by the echo of what is typed at
+    it. This matches the trigger in the raw stream instead and walks the
+    stream with a mark: each trigger is searched only after the previous
+    one, so the echo of a typed command cannot re-trigger the prompt it was
+    typed at, and a trigger split across two reads is still found.
+    """
+
+    def __init__(self, steps, write):
+        self.steps = [(t.encode() if isinstance(t, str) else t,
+                       x.encode() if isinstance(x, str) else x) for t, x in steps]
+        self.write = write        # fn(bytes): one write per step, in order
+        self.mark = 0             # search offset in buf, after the last trigger
+        self.i = 0
+        self.buf = b""
+        self.written = []
+
+    @property
+    def finished(self):
+        return self.i >= len(self.steps)
+
+    def feed(self, chunk):
+        self.buf += chunk
+        while not self.finished:
+            trigger, text = self.steps[self.i]
+            pos = self.buf.find(trigger, self.mark)
+            if pos < 0:
+                break
+            self.mark = pos + len(trigger)
+            self.written.append(text)
+            self.write(text)
+            self.i += 1
+
+
 def terminate(proc):
     if proc.poll() is not None:
         return
@@ -214,7 +264,7 @@ def preflight():
             sys.exit(f"wyse-boot-test: {QEMU} has no {device} device; cannot boot the stick")
 
 
-def run_boot(stick, timeout, smp, expect_cores, keep_log):
+def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0, login=False, send=()):
     preflight()
     if not os.path.exists(stick):
         sys.exit(f"wyse-boot-test: no such stick image: {stick}")
@@ -231,6 +281,12 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log):
         "-device", "usb-storage,drive=stick,bootindex=0",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]
+    # QEMU emulates no RTL8111, so the NIC for the sim is virtio-net-pci: the
+    # driver is a real PCI one, the vectors are real MSI-X ones, and the user
+    # mode stack answers DHCP at 10.0.2.15. Off by default, because every other
+    # agent's run must keep seeing the machine this test was written for.
+    if nic == "virtio":
+        cmd += ["-netdev", f"user,id=n0,dhcpstart={DHCP_LEASE}", "-device", f"virtio-net-pci,netdev=n0,mac={NIC_MAC}"]
     log = None
     if keep_log:
         try:
@@ -253,6 +309,19 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log):
 
     checker = Checker(expect_cores)
     buf = ""
+    # Talking to the login prompt, when asked: the serial line is a console like
+    # any other, and a network that is only proved up to `bramble login:` is proved
+    # up to the point where nothing polls it any more (see the note on --linger).
+    # What to type, and what in the stream has to appear before it is typed:
+    # the login name at the login prompt, the password at its prompt, then the
+    # commands in order at a root shell. The prompts are not newline terminated,
+    # so the talk runs on the raw stream (Talk), not on the split lines below.
+    talk = None
+    if login:
+        steps = [("login: ", "root\n"), ("Password: ", "root\n")]
+        steps += [("~# ", line + "\n") for line in send]
+        talk = Talk(steps, lambda t: (proc.stdin.write(t), proc.stdin.flush()))
+
     why = f"timeout after {timeout:g} s"
 
     def handle(line):
@@ -263,26 +332,65 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log):
             log.flush()
         return checker.feed(line)
 
+    # How long the stream may sit quiet after the LAST keystroke was typed
+    # before the guest is assumed to have finished printing its answer. A
+    # command whose output has quieter gaps than this (a ping with one reply
+    # a second apart) wants a longer --linger instead.
+    TALK_SETTLE = 0.5
     try:
         deadline = time.monotonic() + timeout
+        linger_deadline = 0.0
+        settling = False
+        settle_window = TALK_SETTLE
+        quiet_since = 0.0
         while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
+            now = time.monotonic()
+            left = deadline - now
+            if linger_deadline:
+                left = max(left, linger_deadline - now)
+            if left <= 0 and (not linger_deadline or now >= linger_deadline):
                 break
+            if settling:
+                # Wait for the rest of the quiet window only: a guest with nothing
+                # more to say would otherwise hold the run until its time limit.
+                left = min(left, quiet_since + settle_window - now)
+                if left <= 0:
+                    break
             ready, _, _ = select.select([proc.stdout], [], [], left)
+            if settling and time.monotonic() - quiet_since >= settle_window:
+                break
             if not ready:
                 continue
             chunk = os.read(proc.stdout.fileno(), 65536)
             if not chunk:
                 why = f"QEMU exited with status {proc.poll()} before PASS"
                 break
+            if talk is not None:
+                talk.feed(chunk)
+            quiet_since = time.monotonic() if settling else quiet_since
             buf += chunk.decode(errors="replace")
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
                 if handle(line) is not None:
                     break
             if checker.done is not None:
-                break
+                if not settling and talk is not None and talk.finished:
+                    # The last keystroke is in the pipe: the checks are done and
+                    # no more typing is coming, so break on the settle window,
+                    # not on the write - otherwise the answer is cut off.
+                    settling = True
+                    settle_window = max(TALK_SETTLE, linger,
+                                        max(0.0, linger_deadline - time.monotonic()))
+                    quiet_since = time.monotonic()
+                    linger = 0.0
+                elif linger > 0:
+                    # The checks are done, but the interesting lines - a DHCP
+                    # lease, an SNTP answer - come after the ready line, so keep
+                    # the pipe open and the machine running a little longer.
+                    linger_deadline = max(linger_deadline, time.monotonic() + linger)
+                    linger = 0.0
+                elif talk is None:
+                    break
         if buf:
             handle(buf)
     finally:
@@ -297,6 +405,10 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log):
 
     verdict = checker.finish()
     print()
+    if talk is not None:
+        state = "logged in, commands typed" if talk.finished \
+            else f"stalled after {talk.i} of {len(talk.steps)} steps"
+        print(f"  {'talk':<20} {state}")
     for name, state, detail in checker.rows():
         print(f"  {name:<20} {state:<8} {detail}")
     ready = f"ready in {checker.ready_us} us" if checker.ready_us is not None else "ready: not reached"
@@ -374,6 +486,28 @@ def selftest():
         print(f"selftest: expect-cores override: FAIL (verdict {c.done}, missing {c.missing()})")
     else:
         print("selftest: expect-cores override: ok")
+    # Keystroke delivery, without QEMU: the canned stream is the byte-for-byte
+    # shape of a real session - prompts with no newline, the echo of each typed
+    # byte - cut at awkward boundaries, with the "login: " trigger split across
+    # two reads. The talk machine must type exactly the four steps, in order,
+    # and the second "~# " (after the date output) must start the second command,
+    # not re-trigger the first.
+    talk = Talk([("login: ", "root\n"), ("Password: ", "root\n"),
+                 ("~# ", "date\n"), ("~# ", "uptime\n")],
+                lambda t: None)
+    for chunk in [
+        b"Bramble 0.133.0 on Wyse 5070\r\n\r\nbramble log",
+        b"in: root\r\nPassword: ****\r\nWelcome to Bramble 0.133.0.\r\nroot@bramble:~# da",
+        b"te\r\nSun Dec 13 12:16:24 UTC 2026\r\nroot@bramble:~# up",
+        b"time\r\n 12:16:24 up 1 min,  1 user\r\nroot@bramble:~# ",
+    ]:
+        talk.feed(chunk)
+    want = [b"root\n", b"root\n", b"date\n", b"uptime\n"]
+    if not talk.finished or talk.written != want:
+        ok = False
+        print(f"selftest: keystroke delivery: FAIL (finished={talk.finished}, written={talk.written})")
+    else:
+        print("selftest: keystroke delivery: ok")
     print(f"selftest: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
@@ -385,6 +519,10 @@ def main():
     ap.add_argument("--smp", type=int, default=4, help="SMP cores for QEMU (default 4)")
     ap.add_argument("--expect-cores", type=int, default=None, help="cores the SMP line must report (default: --smp)")
     ap.add_argument("--keep-log", metavar="FILE", help="write the serial transcript to FILE")
+    ap.add_argument("--login", action="store_true", help="log in as root at the login prompt (with --send commands)")
+    ap.add_argument("--send", action="append", default=[], metavar="CMD", help="type a shell command once the root prompt is up (repeatable, needs --login)")
+    ap.add_argument("--linger", type=float, default=0.0, help="keep reading the serial this long after the checks (for a DHCP lease or an SNTP answer)")
+    ap.add_argument("--nic", choices=("none", "virtio"), default="none", help="add a PCI Ethernet controller to the sim (default none)")
     ap.add_argument("--selftest", action="store_true", help="run the checker against canned transcripts")
     args = ap.parse_args()
     if args.selftest:
@@ -392,7 +530,7 @@ def main():
     if not args.stick:
         ap.error("STICK.img is required unless --selftest is given")
     expect = args.expect_cores if args.expect_cores is not None else args.smp
-    sys.exit(run_boot(args.stick, args.timeout, args.smp, expect, args.keep_log))
+    sys.exit(run_boot(args.stick, args.timeout, args.smp, expect, args.keep_log, args.nic, args.linger, args.login, tuple(args.send)))
 
 
 if __name__ == "__main__":

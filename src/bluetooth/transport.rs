@@ -42,6 +42,8 @@ mod board {
     #[cfg(not(feature = "qemu"))]
     const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
     #[cfg(not(feature = "qemu"))]
+    const TAG_GET_GPIO_STATE: u32 = 0x0003_0041;
+    #[cfg(not(feature = "qemu"))]
     const TAG_GET_GPIO_CONFIG: u32 = 0x0003_0043;
     #[cfg(not(feature = "qemu"))]
     const TAG_SET_GPIO_CONFIG: u32 = 0x0003_8043;
@@ -77,14 +79,12 @@ mod board {
     #[cfg(not(feature = "qemu"))]
     pub fn power(on: bool) -> Result<(), &'static str> {
         let polarity = status(TAG_GET_GPIO_CONFIG, &[BT_ON], 5).filter(|c| c[0] == 0).map_or(0, |c| c[2]);
-        match status(TAG_SET_GPIO_CONFIG, &[BT_ON, 1, polarity, 0, 0, on as u32], 6) {
-            Some(r) if r[0] == 0 => {}
-            _ => return Err("the firmware would not make BT_ON (expander GPIO 0) an output"),
+        let made = matches!(status(TAG_SET_GPIO_CONFIG, &[BT_ON, 1, polarity, 0, 0, on as u32], 6), Some(r) if r[0] == 0);
+        let set = matches!(status(TAG_SET_GPIO_STATE, &[BT_ON, on as u32], 2), Some(r) if r[0] == 0);
+        if set || status(TAG_GET_GPIO_STATE, &[BT_ON], 2).is_some_and(|s| s[0] == 0 && (s[1] != 0) == on) {
+            return Ok(());
         }
-        match status(TAG_SET_GPIO_STATE, &[BT_ON, on as u32], 2) {
-            Some(r) if r[0] == 0 => Ok(()),
-            _ => Err("the firmware would not switch BT_ON (expander GPIO 0)"),
-        }
+        Err(if made { "the firmware would not switch BT_ON (expander GPIO 0)" } else { "the firmware would not make BT_ON (expander GPIO 0) an output" })
     }
 
     #[cfg(feature = "qemu")]
@@ -340,7 +340,7 @@ pub fn open() -> Result<Port, &'static str> {
     if !board::reachable() {
         return Err("the Bluetooth UART registers do not answer");
     }
-    board::power(false)?;
+    let _ = board::power(false);
     crate::timer::delay_ms(10);
     board::power(true)?;
     let mut port = Port { tx: VecDeque::new(), attempt: 0, lost: 0 };

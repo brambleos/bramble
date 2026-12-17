@@ -58,6 +58,12 @@ const HIDDEN: &str = ".bramble-unlinked";
 const STORE_MAX: u64 = 4092 << 20;
 const STORE_MIN: u64 = 32 << 20;
 const STORE_SPARE: u64 = 48 << 20;
+
+/// What the user calls the boot volume the store lives on: the card builds
+/// keep it on the SD card, the Wyse on its own disk.
+fn media_word() -> &'static str {
+    if cfg!(feature = "wyse") { "disk" } else { "card" }
+}
 const RAM_FILE_MAX: u64 = 64 << 20;
 const S_IFIFO: u32 = 0o010000;
 const S_IFSOCK: u32 = 0o140000;
@@ -262,6 +268,18 @@ struct System {
     read_only: bool,
 }
 
+/// A path on a raw file system, followed from that file system's own root.
+/// Used for the payload on the volume this machine started from, which is not
+/// mounted under its path on the Wyse.
+#[cfg(feature = "wyse")]
+fn follow(fs: &mut dyn FileSystem, root: Ino, path: &str) -> Option<Ino> {
+    let mut at = root;
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        at = fs.lookup(at, part).ok()?;
+    }
+    Some(at)
+}
+
 fn ensure_dir(fs: &mut dyn FileSystem, dir: Ino, name: &str, read_only: bool) -> Result<Ino, Error> {
     match fs.lookup(dir, name) {
         Ok(ino) if fs.meta(ino)?.dir => Ok(ino),
@@ -407,7 +425,7 @@ fn make_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
     if bytes < STORE_MIN {
         return Err(Error::NoSpace);
     }
-    println!("mount: {device}: making {SYSTEM_DIR}/{STORE} ({}) to keep every folder on the card", human(bytes));
+    println!("mount: {device}: making {SYSTEM_DIR}/{STORE} ({}) to keep every folder on the {}", human(bytes), media_word());
     let ino = fat.reserve(dir, STORE_NEW, bytes)?;
     let built = (|| {
         let ext = fat.extents(ino)?;
@@ -448,6 +466,7 @@ fn open_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
         let _ = fat.remove(dir, STORE_NEW);
         let _ = fat.sync();
     }
+    let media = media_word();
     let mut made = false;
     let ino = match fat.lookup(dir, STORE) {
         Ok(ino) => ino,
@@ -457,7 +476,7 @@ fn open_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
                 ino
             }
             Err(e) => {
-                println!("mount: {device}: no store could be made ({}), so only home folders are kept on the card", e.text());
+                println!("mount: {device}: no store could be made ({}), so only home folders are kept on the {media}", e.text());
                 return None;
             }
         },
@@ -475,7 +494,7 @@ fn open_store(fat: &mut dyn FileSystem, dir: Ino, homes: Option<Ino>, dev: &bloc
     match opened {
         Ok(f) => Some(f),
         Err(e) => {
-            println!("mount: {device}: {SYSTEM_DIR}/{STORE} could not be opened ({}); it is left as it is and only home folders are kept on the card", e.text());
+            println!("mount: {device}: {SYSTEM_DIR}/{STORE} could not be opened ({}); it is left as it is and only home folders are kept on the {media}", e.text());
             None
         }
     }
@@ -1162,7 +1181,7 @@ impl Vfs {
                 });
                 match extra {
                     Ok(e) => out.extend(e.into_iter().map(|k| self.listed(k))),
-                    Err(e) => println!("vfs: the root of the card store could not be listed: {}", e.text()),
+                    Err(e) => println!("vfs: the root of the {} store could not be listed: {}", media_word(), e.text()),
                 }
             }
             self.merge_below(dir, &mut out);
@@ -2423,7 +2442,34 @@ impl Vfs {
             println!("mount: {}: no partitions found", info.name);
         }
         #[cfg(feature = "wyse")]
-        if let Some(p) = Self::boot_partition(&info, &parts) {
+        {
+            let matched = Self::boot_partition(&info, &parts);
+            // The one-line decision log: this line says, for every device
+            // that reaches the attach, whether its boot partition was
+            // claimed and, when it was not, why - so a log that shows the
+            // device's partitions but no `mount:` line for it is explained
+            // instead of guessed at. One line per attach, boot-time only.
+            let why = match (&matched, crate::saved::known()) {
+                (Some(p), _) => alloc::format!(
+                    "matched partition {} at {} for {} blocks",
+                    p.index,
+                    p.start,
+                    p.blocks
+                ),
+                (None, true) => alloc::format!(
+                    "record kind {} number {} at {} for {} not in the table",
+                    crate::saved::kind(),
+                    crate::saved::number(),
+                    crate::saved::range().0,
+                    crate::saved::range().1
+                ),
+                (None, false) => alloc::format!(
+                    "no boot record{}",
+                    if info.removable { "" } else { ", and the device is not removable" }
+                ),
+            };
+            crate::println!("mount: {}: boot decision: {}", info.name, why);
+            if let Some(p) = matched {
             // The stick is the saved volume. Either the firmware's record
             // named this exact partition, or the table says the loader
             // booted from it (the ESP, or an MBR stick's first FAT
@@ -2439,9 +2485,18 @@ impl Vfs {
                     self.finish_system(dev, &info, f);
                     return;
                 }
-                Err(e) => println!("mount: {}: boot partition {}: {}", info.name, p.index, e.text()),
+                Err(e) => {
+                    println!("mount: {}: boot partition {}: {}", info.name, p.index, e.text());
+                    crate::accounts::settle();
+                }
+            }
             }
         }
+        // Only the partition the firmware started from is the system volume on the
+        // Wyse (above). Any other disk in the machine is somebody's data: it is
+        // mounted like a USB disk, never claimed, so no folder, account file or
+        // swap file of Bramble's is written to it.
+        #[cfg(not(feature = "wyse"))]
         if info.system {
             self.attach_system(dev, &info, parts);
             return;
@@ -2531,6 +2586,7 @@ impl Vfs {
                 println!("mount: {}: {n} sudo users from {SYSTEM_DIR}/{}", info.name, crate::accounts::SUDOERS);
             }
         }
+        crate::accounts::settle();
         let store = match &homes {
             Ok((d, h)) => open_store(&mut *fs, *d, Some(*h), &dev, &info.name, read_only),
             Err(_) => None,
@@ -2574,24 +2630,96 @@ impl Vfs {
         if self.persistent() {
             let (total, free) = self.on(self.store_root().unwrap_or(0), |m| m.fs.usage()).unwrap_or((0, 0));
             println!(
-                "mount: {} ({kind}, {}{}) keeps every folder on the card: store {} with {} free; homes {}",
+                "mount: {} ({kind}, {}{}) keeps every folder on the {}: store {} with {} free; homes {}",
                 info.name,
                 human(size),
                 if read_only { ", read-only" } else { "" },
+                media_word(),
                 human(total),
                 human(free),
                 if kept.is_empty() { "none".to_string() } else { kept.join(", ") }
             );
         } else {
             println!(
-                "mount: {} ({kind}, {}{}) keeps settings and {} on the card",
+                "mount: {} ({kind}, {}{}) keeps settings and {} on the {}",
                 info.name,
                 human(size),
                 if read_only { ", read-only" } else { "" },
-                if kept.is_empty() { "no home folders".to_string() } else { kept.join(", ") }
+                if kept.is_empty() { "no home folders".to_string() } else { kept.join(", ") },
+                media_word()
             );
         }
+        // The Wyse settings load, the persistence proof and the boot-log
+        // save ride on the claim, but AFTER the claim's own VFS token is
+        // back: this whole function runs with the file system in use on
+        // the claiming core, so a `with`-based call made here would see
+        // the token as taken and silently skip (the "found the file
+        // system in use" line, no load, no save). The claim sets the
+        // flag; `poll` runs the hook once the token is released, in the
+        // same loop iteration. The stick enumerates from the run loop,
+        // so it may be claimed long after `after_ready` ran, and the
+        // proof must fire the moment the volume comes up, whichever
+        // loop iteration that is. A read-only claim has nothing to
+        // write, so it stays quiet. Pi boards load their settings in
+        // the winserver, as before.
+        #[cfg(feature = "wyse")]
+        if !read_only {
+            WYSE_POST_CLAIM.store(true, Ordering::Release);
+        }
         GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // The post-claim hook: the settings load, the persistence proof and
+    // the boot-log save, run by `poll` after the claim's VFS token has
+    // been released, so the `with` calls inside see a free file system
+    // instead of the claim's own token.
+    #[cfg(feature = "wyse")]
+    fn post_claim() {
+        crate::prefs::load();
+        crate::idle::set_deep(crate::prefs::get().deep_idle);
+        // The stick is claimed from the run loop, after the boot path's own
+        // restore_packages call (shell/wyse.rs) has already found no packs
+        // open, so the preinstalled /usr package was never laid. Laying it
+        // here, once the claim has opened bramble-packages.cpio, is metadata
+        // only (the package mounts by FAT extent) and idempotent: a layer
+        // that already exists returns at once.
+        crate::shell::restore_packages();
+        #[cfg(feature = "wyse-savetest")]
+        {
+            // The persistence check, in two phases on the serial line.
+            // First this boot reports the value the load above read
+            // from the stick (on the second boot of the check that is
+            // the value the first boot wrote). Then it changes the
+            // setting, saves it, forces the layer commit the clean
+            // shutdown path takes (`sync_everything`, the same call
+            // `power::poweroff` runs), and reads the file back through
+            // the VFS before saying it is on the stick — so the line
+            // is a durability proof, and a power cut right after it
+            // cannot leave a half-written file being reported as saved.
+            crate::println!("savetest: after load, dock_size {}",
+                            crate::prefs::get().dock_size);
+            crate::prefs::update(|p| p.dock_size = 0.8);
+            crate::prefs::save_at_exit();
+            let committed =
+                with(|v| v.sync_everything()).is_some_and(|r| r.is_ok());
+            // "settings.txt" is the prefs module's private FILE.
+            let readback = with(|v| v.load_saved("settings.txt", |d| {
+                core::str::from_utf8(d).is_ok_and(|t| {
+                    t.lines().any(|l| l.trim() == "end")
+                })
+            }))
+            .flatten()
+            .and_then(|d| {
+                let t = core::str::from_utf8(&d).ok()?;
+                Some(crate::prefs::from_text(t).0.dock_size)
+            });
+            if committed && readback.is_some_and(|v| (v - 0.8).abs() < f32::EPSILON) {
+                crate::println!("savetest: dock_size 0.8 written to the stick");
+            } else {
+                crate::println!("savetest: save FAILED (commit or readback)");
+            }
+        }
+        crate::save_log();
     }
 
     fn bind_devtools(&self, fs: Box<dyn FileSystem>, info: &block::Info) {
@@ -2848,6 +2976,91 @@ impl Vfs {
         };
         self.after_raw();
         r
+    }
+
+    /// The size of a file on the volume this machine started from, in bytes.
+    /// The install engine asks for each payload file before planning a volume
+    /// around it, and never has the mount for the stick under its path.
+    #[cfg(feature = "wyse")]
+    pub fn boot_size(&self, path: &str) -> Result<Option<u64>, ()> {
+        let sys = self.system.borrow();
+        let Some(s) = sys.as_ref() else { return Ok(None) };
+        let Some(mut fs) = s.fs.take() else { return Err(()) };
+        let root = fs.root();
+        let ino = follow(&mut **fs, root, path);
+        let size = ino.and_then(|i| fs.meta(i).ok()).map(|m| m.size);
+        Ok(size)
+    }
+
+    /// Read part of a file on the volume this machine started from. The read is
+    /// bounded by the FAT driver's own maximum, so one call is one device
+    /// command; the install engine calls it once per pass.
+    #[cfg(feature = "wyse")]
+    pub fn boot_read(&self, path: &str, off: u64, buf: &mut [u8]) -> Result<Result<usize, String>, ()> {
+        let sys = self.system.borrow();
+        let Some(s) = sys.as_ref() else {
+            return Ok(Err(String::from("the volume this machine started from is gone")));
+        };
+        let Some(mut fs) = s.fs.take() else { return Err(()) };
+        let root = fs.root();
+        let r = follow(&mut **fs, root, path)
+            .ok_or_else(|| String::from("no such file on the volume this machine started from"))
+            .and_then(|ino| fs.read(ino, off, buf).map_err(|e| e.text().to_string()));
+        drop(fs);
+        match r {
+            Err(e) => Ok(Err(e)),
+            Ok(got) if got < buf.len() => Ok(Err(String::from("the file ended in the middle of a read"))),
+            Ok(got) => Ok(Ok(got)),
+        }
+    }
+
+    /// The block device the volume this machine started from is on.
+    #[cfg(feature = "wyse")]
+    pub fn boot_block(&self) -> Option<u32> {
+        self.system.borrow().as_ref().map(|s| s.block)
+    }
+
+    /// The label of the volume this machine started from, for the log line.
+    #[cfg(feature = "wyse")]
+    pub fn boot_label(&self) -> String {
+        self.system.borrow().as_ref().map(|s| s.label.clone()).unwrap_or_default()
+    }
+
+    /// Eject every volume on one disk, for an install that is about to erase it.
+    /// Refused if the system keeps files on any of them.
+    #[cfg(feature = "wyse")]
+    pub fn release_disk(&self, block_id: u32) -> Result<(), Error> {
+        let here: Vec<(Id, bool)> = {
+            let mounts = self.mounts.borrow();
+            mounts.iter().filter(|m| m.block == block_id).map(|m| (m.root(), m.system || Some(m.vol) == self.store.get())).collect()
+        };
+        if self.boot_block() == Some(block_id) || here.iter().any(|&(_, held)| held) {
+            return Err(Error::Busy);
+        }
+        // `eject` takes all the volumes of a disk together.
+        here.first().map_or(Ok(()), |&(id, _)| self.eject(id).map(|_| ()))
+    }
+
+    /// Every mounted volume: the block device it is on, where it is mounted,
+    /// and whether the system itself keeps files on it.
+    #[cfg(feature = "wyse")]
+    pub fn disk_mounts(&self) -> Vec<DiskMount> {
+        let mut out = Vec::new();
+        let mounts = self.mounts.borrow();
+        for m in mounts.iter() {
+            let path = if vol_of(m.point) == 0 {
+                ramfs::with(|fs| fs.path(m.point)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(DiskMount {
+                block: m.block,
+                path: if path.starts_with('/') { path } else { format!("/{path}") },
+                held: m.system || Some(m.vol) == self.store.get(),
+            });
+        }
+        drop(mounts);
+        out
     }
 
     pub fn boot_files<R>(&self, f: impl FnOnce(&mut dyn FileSystem, Ino, bool) -> R) -> Option<R> {
@@ -3318,58 +3531,76 @@ pub fn init() {
 }
 
 /// The Wyse storage slot, called from `devices::after_ready` on core 0
-/// once, after the ready line. `shell::wyse::ready` has already brought
-/// the shared file roots up (`ramfs::init`, `vfs::init`) and has not
-/// loaded the settings yet, so this slot only: processes the queued
-/// block events, which mounts the stick's boot partition as the system
-/// volume through `Vfs::attach` (the stick is a block device with a
-/// queued `Added` event when present), then loads the settings and
-/// saves the boot log if a system volume came up.
+/// once, after the ready line. It processes the block events queued up
+/// to the ready line: a stick that enumerated during the device phase
+/// is claimed here, and its claim (`finish_system`) runs the settings
+/// load, the persistence proof and the boot-log save. A stick that
+/// enumerates later, from the run loop, is claimed by the run loop's
+/// `poll` the same way - this slot exists for the early case only.
 ///
-/// Cost: the partition scan (a handful of sector reads), the mount and
-/// the first BFS-store touch, once per boot, all after the ready line;
-/// a boot with no stick does one scan per device and mounts nothing.
+/// Cost: the partition scan (a handful of sector reads), once per boot
+/// per device that was present at the ready line; a boot with no stick
+/// does one scan per device and mounts nothing.
 #[cfg(feature = "wyse")]
 pub fn after_ready() {
     poll();
-    if with(|v| v.can_save()).unwrap_or(false) {
-        crate::prefs::load();
-        #[cfg(feature = "wyse-savetest")]
-        {
-            // The persistence check, in two phases on the serial line.
-            // First this boot reports the value the load above read from
-            // the stick (on the second boot of the check that is the value
-            // the first boot wrote). Then it changes the setting, saves it,
-            // forces the layer commit the clean-shutdown path takes
-            // (`sync_everything`, the same call `power::poweroff` runs),
-            // and reads the file back through the VFS before saying it is
-            // on the stick — so the line is a durability proof, and a
-            // power cut right after it cannot leave a half-written file
-            // being reported as saved.
-            crate::println!("savetest: after load, dock_size {}",
-                            crate::prefs::get().dock_size);
-            crate::prefs::update(|p| p.dock_size = 0.8);
-            crate::prefs::save_at_exit();
-            let committed =
-                with(|v| v.sync_everything()).is_some_and(|r| r.is_ok());
-            // "settings.txt" is the prefs module's private FILE.
-            let readback = with(|v| v.load_saved("settings.txt", |d| {
-                core::str::from_utf8(d).is_ok_and(|t| {
-                    t.lines().any(|l| l.trim() == "end")
-                })
-            }))
-            .flatten()
-            .and_then(|d| {
-                let t = core::str::from_utf8(&d).ok()?;
-                Some(crate::prefs::from_text(t).0.dock_size)
-            });
-            if committed && readback.is_some_and(|v| (v - 0.8).abs() < f32::EPSILON) {
-                crate::println!("savetest: dock_size 0.8 written to the stick");
-            } else {
-                crate::println!("savetest: save FAILED (commit or readback)");
-            }
-        }
-        crate::save_log();
+}
+
+// Set by the system claim (finish_system) and consumed by poll: the
+// post-claim work (the settings load, the savetest proof, the boot-log
+// save) runs here, after the claim's VFS token is released, because a
+// with-based call made while the claim still holds the token sees the
+// file system as in use and skips (no load, no save).
+#[cfg(feature = "wyse")]
+static WYSE_POST_CLAIM: AtomicBool = AtomicBool::new(false);
+
+/// The size of a file on the volume this machine started from. The install
+/// engine plans a volume around the payload before it has any of it open.
+#[cfg(feature = "wyse")]
+pub fn boot_size(path: &str) -> Result<Option<u64>, ()> {
+    VFS.take().map(|vfs| vfs.boot_size(path)).unwrap_or(Err(()))
+}
+
+/// Read part of a file on the volume this machine started from. Bounded by the
+/// file system driver's own maximum, so one call is one device request.
+#[cfg(feature = "wyse")]
+pub fn boot_read(path: &str, off: u64, buf: &mut [u8]) -> Result<Result<usize, String>, ()> {
+    VFS.take().map(|vfs| vfs.boot_read(path, off, buf)).unwrap_or(Err(()))
+}
+
+/// The block device the volume this machine started from is on.
+#[cfg(feature = "wyse")]
+pub fn boot_block() -> Option<u32> {
+    VFS.take().and_then(|vfs| vfs.boot_block())
+}
+
+/// The label of the volume this machine started from, trimmed.
+#[cfg(feature = "wyse")]
+pub fn boot_label() -> String {
+    VFS.take().map(|vfs| vfs.boot_label()).unwrap_or_default()
+}
+
+/// One mounted volume, as an install sees it.
+#[cfg(feature = "wyse")]
+pub struct DiskMount {
+    pub block: u32,
+    pub path: String,
+    /// The system keeps files on it, so it cannot be ejected.
+    pub held: bool,
+}
+
+/// Every mounted volume of every disk.
+#[cfg(feature = "wyse")]
+pub fn disk_mounts() -> Vec<DiskMount> {
+    VFS.take().map(|vfs| vfs.disk_mounts()).unwrap_or_default()
+}
+
+/// Eject every volume on one disk, for an install that is about to erase it.
+#[cfg(feature = "wyse")]
+pub fn release_disk(block: u32) -> Result<(), &'static str> {
+    match VFS.take() {
+        Some(vfs) => vfs.release_disk(block).map_err(|e| e.text()),
+        None => Err("the file system is busy; try again"),
     }
 }
 
@@ -3380,26 +3611,33 @@ pub fn poll() {
     crate::swap::poll();
     task::trim_files();
     let t = ppart(1, t);
-    let Some(v) = VFS.take() else { return };
-    for e in block::take_events() {
-        match e {
-            block::Event::Added(id) => v.attach(id),
-            block::Event::Removed(id) => v.detach(id, false),
+    {
+        let Some(v) = VFS.take() else { return };
+        for e in block::take_events() {
+            match e {
+                block::Event::Added(id) => v.attach(id),
+                block::Event::Removed(id) => v.detach(id, false),
+            }
         }
+        v.drop_orphans();
+        v.sweep_layers();
+        let t = ppart(2, t);
+        if timer::now() >= NEXT_FLUSH.load(Ordering::Relaxed) {
+            v.apply_touched();
+        }
+        let t = ppart(3, t);
+        v.commit_wanted();
+        let t = ppart(4, t);
+        v.writeback();
+        let t = ppart(5, t);
+        v.check();
+        ppart(6, t);
     }
-    v.drop_orphans();
-    v.sweep_layers();
-    let t = ppart(2, t);
-    if timer::now() >= NEXT_FLUSH.load(Ordering::Relaxed) {
-        v.apply_touched();
+    // The token is released here; the claim's post work can use it.
+    #[cfg(feature = "wyse")]
+    if WYSE_POST_CLAIM.swap(false, Ordering::AcqRel) {
+        Vfs::post_claim();
     }
-    let t = ppart(3, t);
-    v.commit_wanted();
-    let t = ppart(4, t);
-    v.writeback();
-    let t = ppart(5, t);
-    v.check();
-    ppart(6, t);
 }
 
 type Inside = (Id, Vec<(String, bool)>);

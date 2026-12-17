@@ -59,16 +59,14 @@ fn put(ctx: &mut Ctx, out: &mut Out, table: &mut Table, fd: u64, data: &[u8], at
                 Err(e) => files::code(e),
             }
         }
+        Desc::Pidfd(_) => EBADF,
         Desc::Pty(p) => match p.write(data) {
             Ok(n) => n as i64,
             Err(e) if e == syscall::EAGAIN && !p.nonblock && !nonblock => BLOCK,
             Err(e) => e,
         },
         Desc::Device(dv) => dv.write(data.len()),
-        #[cfg(not(feature = "wyse"))]
         Desc::Socket(_) | Desc::Terminal | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) | Desc::Sound(_) => EINVAL,
-        #[cfg(feature = "wyse")]
-        Desc::Socket(_) | Desc::Terminal | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => EINVAL,
     }
 }
 

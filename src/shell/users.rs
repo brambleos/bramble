@@ -100,7 +100,11 @@ fn saved(cmd: &str, what: &str, how: Result<Saved, String>) -> i32 {
             0
         }
         Ok(Saved::Memory) => {
-            println!("{cmd}: {what} (there is no SD card, so this lasts until the next restart)");
+            if cfg!(feature = "wyse") {
+                println!("{cmd}: {what} (there is no disk, so this lasts until the next restart)");
+            } else {
+                println!("{cmd}: {what} (there is no SD card, so this lasts until the next restart)");
+            }
             0
         }
         Err(e) => {

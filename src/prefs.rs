@@ -52,6 +52,10 @@ pub struct Prefs {
     pub startup_sound: bool,
     pub alert: usize,
     pub scale: u16,
+    /// Deep sleep for cores with nothing to do, see `idle`. Off: it saves power
+    /// and has not been measured on the real processor yet. Only the Wyse uses
+    /// it; the key stays in the file on both boards.
+    pub deep_idle: bool,
 }
 
 
@@ -95,6 +99,7 @@ const DEFAULT: Prefs = Prefs {
     startup_sound: true,
     alert: 0,
     scale: 0,
+    deep_idle: false,
 };
 
 static PREFS: SpinLock<Prefs> = SpinLock::new(DEFAULT);
@@ -208,6 +213,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
          startup sound = {}\n\
          alert sound = {}\n\
          interface scale = {}\n\
+         deep idle = {}\n\
          {}\
          {dock_order}{dock_keep}{dock_hidden}{dock_items}{launchpad}         last time = {now}\n\
          end\n",
@@ -230,6 +236,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
         on(p.startup_sound),
         alert_bank::ALERTS[p.alert.min(alert_bank::ALERTS.len() - 1)].to_ascii_lowercase(),
         if p.scale == 0 { String::from("default") } else { format!("{}", p.scale) },
+        on(p.deep_idle),
         p.open_with.iter().filter(|(e, a)| !e.is_empty() && a.starts_with('/') && !a.contains(['\n', '\r'])).map(|(e, a)| format!("open with {e} = {a}\n")).collect::<String>(),
     )
 }
@@ -294,6 +301,7 @@ pub fn from_text(text: &str) -> (Prefs, Option<u64>) {
         ("show date", &mut p.show_date),
         ("mute", &mut p.muted),
         ("startup sound", &mut p.startup_sound),
+        ("deep idle", &mut p.deep_idle),
     ] {
         if let Some(v) = flag(k) {
             *slot = v;
@@ -360,7 +368,8 @@ pub fn load() {
     let mut s = SAVE.lock();
     s.saved = generation();
     s.seen = s.saved;
-    println!("settings: loaded from the SD card");
+    // The Wyse loads its settings from its own disk, not from an SD card.
+    println!("settings: loaded from the {}", if cfg!(feature = "wyse") { "disk" } else { "SD card" });
 }
 
 pub fn autosave(now: u64) {
@@ -412,7 +421,7 @@ fn save(always: bool) {
         }
         Err(e) => {
             if !s.failed {
-                println!("settings: could not save to the SD card: {}", e.text());
+                println!("settings: could not save to the {}: {}", if cfg!(feature = "wyse") { "disk" } else { "SD card" }, e.text());
             }
             s.failed = true;
         }

@@ -21,6 +21,7 @@ use crate::pci::{self, Config, Function, Message, Mmio};
 use alloc::string::String;
 
 use super::xhci::{self, Bus, Dma, Kernel};
+use super::Host;
 
 /// Class code of an xHCI controller: class 0x0C, subclass 0x03, programming
 /// interface 0x30 (PCI Code and ID Assignment Specification, base class 0x0C,
@@ -204,7 +205,14 @@ pub fn attach(
         return Err(Refusal::NoRegisters);
     }
     let wanted = interrupter_count(base, f, cores, &mut probe);
-    let mut hc = super::xhci::Xhci::open(base, Bus::DIRECT, Kernel, wanted as usize).map_err(|_| Refusal::NoRegisters)?;
+    let mut hc = super::xhci::Xhci::open(base, Bus::DIRECT, Kernel, wanted as usize).map_err(|reason| {
+        // The controller answered reads at the BAR and still did not come up, so
+        // "the BAR does not answer" would be a lie: say what the handshake
+        // refused to do, because the fix differs completely between a part that
+        // will not reset and one that will not start.
+        crate::println!("usb: xHCI {:02x}:{:02x}.{:x} at {base:#x} did not come up: {reason}", f.bus, f.dev, f.func);
+        Refusal::NoRegisters
+    })?;
     let mut programmed = 0;
     if let Some(table) = table {
         programmed = hc.interrupters();
@@ -271,6 +279,7 @@ use crate::pci::Claim;
 /// slots is what the bus layer can hold, so two of each.
 #[cfg(target_os = "none")]
 mod irq_counters {
+    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
     /// Interrupts taken on this controller's messages.
@@ -282,14 +291,36 @@ mod irq_counters {
     /// Bit set of the cores that ran this controller's handler, which is the
     /// number that says whether the vectors really went where they were told.
     pub static CORES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    /// The same two numbers per interrupter, because one controller with four
+    /// rings and four vectors on four cores is only proved by the ring that took
+    /// the event: a total says the bus is talking, a line each says which vector
+    /// answered and on which core, which is the thing that breaks first.
+    pub static IRQ_BY: [[AtomicU64; super::xhci::MAX_INTERRUPTERS]; 2] =
+        [const { [const { AtomicU64::new(0) }; super::xhci::MAX_INTERRUPTERS] }; 2];
+    pub static CORES_BY: [[AtomicU32; super::xhci::MAX_INTERRUPTERS]; 2] =
+        [const { [const { AtomicU32::new(0) }; super::xhci::MAX_INTERRUPTERS] }; 2];
 
-    pub fn add(bus: usize, core: usize, events: u64) {
+    pub fn add(bus: usize, interrupter: u8, core: usize, events: u64) {
         let (Some(irq), Some(event)) = (IRQ.get(bus), EVENT.get(bus)) else {
             return;
         };
         irq.fetch_add(1, Relaxed);
         event.fetch_add(events.max(1), Relaxed);
         CORES[bus].fetch_or(1u32 << core.min(31), Relaxed);
+        if let (Some(by), Some(cores)) = (IRQ_BY.get(bus), CORES_BY.get(bus))
+            && let (Some(n), Some(mask)) = (by.get(usize::from(interrupter)), cores.get(usize::from(interrupter)))
+        {
+            n.fetch_add(1, Relaxed);
+            mask.fetch_or(1u32 << core.min(31), Relaxed);
+        }
+    }
+
+    /// Interrupts answered per interrupter and the mask of cores that answered
+    /// it, for the boot and shell report.
+    pub fn by_interrupter(bus: usize) -> Vec<(u8, u64, u32)> {
+        let Some(by) = IRQ_BY.get(bus) else { return Vec::new() };
+        let Some(cores) = CORES_BY.get(bus) else { return Vec::new() };
+        (0..by.len()).map(|n| (n as u8, by[n].load(Relaxed), cores[n].load(Relaxed))).collect()
     }
 
     pub fn skip(bus: usize) {
@@ -338,8 +369,8 @@ pub struct Served {
     pub core: usize,
     /// Events that came off the ring.
     pub events: u64,
-    /// Whether an endpoint that polls - a keyboard, a mouse, a hub's status pipe
-    /// - completed. The only reason to bother the core that runs the bus layer
+    /// Whether an endpoint that polls (a keyboard, a mouse, a hub's status pipe)
+    /// completed. The only reason to bother the core that runs the bus layer
     /// right now: bulk completions are taken the next time round anyway, and a
     /// storage transfer does not care about the few hundred microseconds that
     /// costs it. A keystroke does.
@@ -363,15 +394,16 @@ pub fn on_interrupt(cookie: usize) {
     // skip a pass, and an interrupt that found the controller locked on another
     // core is exactly the case where the next pass must not be skipped.
     xhci::note_work(id.interrupter);
-    match crate::usb::service_interrupter(id.bus, id.interrupter) {
-        Some(served) => {
-            irq_counters::add(id.bus, served.core, served.events);
-            if served.input {
-                crate::irq::wake_main();
-            }
-        }
-        None => irq_counters::skip(id.bus),
-    }
+    // The ring is drained by core 0's next bus pass, not here: this handler
+    // only wakes it. Draining on this core (the 17:24 design) contends for the
+    // global BUSES lock with core 0's block ops and bus pass: with interrupts
+    // actually reaching cores 1-3 (the 20:20 APIC-id fix), the keyboard login
+    // lost every key (0 of 3 boots) and stick writes failed with EBUSY/EIO.
+    // Waking core 0 instead: 3 of 3 logins. Cost: one wake IPI per interrupt
+    // and the event drain on core 0's pass (microseconds per event); a later
+    // design can move the drain back off core 0 with per-interrupter locks.
+    irq_counters::add(id.bus, id.interrupter, crate::cpu::core_id(), 0);
+    crate::irq::wake_main();
 }
 
 /// Interrupts, events drained by them, interrupts that found the controller
@@ -381,6 +413,17 @@ pub fn interrupts(bus: usize) -> (u64, u64, u64, u32) {
     irq_counters::read(bus)
 }
 
+/// The same count ring by ring, with the mask of the cores that answered each
+/// one. A controller that took four vectors and answered all of them from one
+/// core has not done what it was told, and only these lines say so.
+#[cfg(target_os = "none")]
+pub fn interrupts_by_ring(bus: usize) -> alloc::vec::Vec<(u8, u64, u32)> {
+    irq_counters::by_interrupter(bus)
+}
+
+
+/// The MSI-X table as the controller has it, kept from bring-up for `usb`. See
+/// the readback in `bring_up`, which says why it is kept rather than printed.
 /// A vector this front end took: the core it names, and the message that carries
 /// both the vector and that core.
 #[cfg(target_os = "none")]
@@ -484,23 +527,22 @@ fn bring_up(claim: &Claim, bus: usize, cores: usize) -> Result<xhci::Xhci, Refus
     // Vectors first, and open with however many were actually taken: a vector is
     // a slot in a core's IDT and can fail for reasons this driver cannot see, and
     // an interrupter with no message behind it is a ring nothing would ever
-    // report. `enable_msix_any` picks the destination core, which weights core 0
-    // at two vectors against every other core, so a keyboard's interrupt lands
-    // somewhere other than the core running the shell unless all four are
-    // equally loaded.
+    // report. The destination is the PCI step's choice (`_any`), which weighs
+    // core 0 at two vectors against every other core and so sends a controller's
+    // four messages to the run cores - the core that runs the shell is the one
+    // core this driver must not add to.
     let mut vectors = [None; xhci::MAX_INTERRUPTERS];
     let mut taken = 0usize;
-    for n in 0..wanted as usize {
+    for (n, slot) in vectors.iter_mut().enumerate().take(wanted as usize) {
         let handler = crate::irq::Handler::Entry(on_interrupt, IrqId { bus, interrupter: n as u8 }.pack());
         let vector = match claim.msix_entries() {
-            0 => pci::enable_msi(f, 0, handler),
-            entries if n < entries => pci::enable_msix(f, n, 0, handler),
+            0 => pci::enable_msi_any(f, handler),
+            entries if n < entries => pci::enable_msix_any(f, n, handler),
             _ => None,
-        }
-        .map(|message| (0usize, message));
+        };
         match vector {
             Some(v) => {
-                vectors[n] = Some(Vector { core: v.0, message: v.1 });
+                *slot = Some(Vector { core: v.0, message: v.1 });
                 taken = n + 1;
             }
             None => break,
@@ -511,7 +553,12 @@ fn bring_up(claim: &Claim, bus: usize, cores: usize) -> Result<xhci::Xhci, Refus
     }
     let mut hc = match xhci::Xhci::open(base, Bus::DIRECT, Kernel, taken) {
         Ok(hc) => hc,
-        Err(_) => {
+        Err(reason) => {
+            // The controller answered reads at the BAR and the vectors are
+            // taken, so "no registers" would blame the window while the truth
+            // is a handshake the part refused. Name it, and give the vectors
+            // back on the way out.
+            crate::println!("usb: xHCI {:02x}:{:02x}.{:x} at {base:#x} did not come up: {reason}", f.bus, f.dev, f.func);
             free_vectors(&vectors);
             return Err(Refusal::NoRegisters);
         }
@@ -522,15 +569,50 @@ fn bring_up(claim: &Claim, bus: usize, cores: usize) -> Result<xhci::Xhci, Refus
     // Interrupter 0 answers a person and is never held; the rest carry bulk
     // transfers and are held, which is the whole point of having more than one.
     hc.program_interrupters();
+    // Read the table back through the same window the PCI step wrote it through.
+    // Nothing else in the kernel can tell "the message was never written" from
+    // "the message was written and nothing delivered it", and the two belong to
+    // different steps: the entry contents are the PCI step's, the counter the
+    // handler moves is this driver's. The readback is still done - a controller
+    // that took a driver and answers nothing is answered by these four numbers -
+    // but it is kept for `usb` instead of printed: four lines of it is 456
+    // characters, 40 ms of the boot before `ready` on the box, and five lines of
+    // what is really one fact about the machine. The summary line says that fact,
+    // and the readback is a command away.
+    // A `?` on the window instead of a second `if let`, because the window's address
+    // comes out of the capability the outer arm binds: there is no shape in which
+    // both are named and the reading stays one step.
+    let table = f.caps.msix.and_then(|msix| {
+        let window = claim.window(msix.table_bar as usize)?;
+        let control = pci::with_config(|cfg| cfg.read16(f.bus, f.dev, f.func, msix.offset as u16 + 2));
+        let mut table = alloc::format!("  message control {control:#06x}, command {:04x}\n", claim.command());
+        for n in 0..taken {
+            let at = msix.entry(n);
+            table += &alloc::format!(
+                "  entry {n}: address {:x}{:08x} data {:#010x} vector control {:#06x}\n",
+                window.read32(at + 4),
+                window.read32(at),
+                window.read32(at + 8),
+                window.read32(at + 12)
+            );
+        }
+        Some(table)
+    });
+    if let Some(table) = table {
+        hc.set_vector_table(table);
+    }
+    hc.program_interrupters();
     crate::println!(
-        "usb: xHCI {:02x}:{:02x}.{:x} {:04x}:{:04x} at {base:#x}, {taken} interrupter(s), {}, cores {}",
+        "usb: xHCI {:02x}:{:02x}.{:x} {:04x}:{:04x} at {base:#x}, {taken} interrupter(s), {}, cores {}, {} port(s){}",
         f.bus,
         f.dev,
         f.func,
         f.vendor,
         f.device,
         claim.interrupt(),
-        core_list(&vectors, taken)
+        core_list(&vectors, taken),
+        hc.root_ports(),
+        if xhci::dma_narrow() { ", 32-bit addresses only" } else { "" }
     );
     hc.enable_interrupts();
     Ok(hc)

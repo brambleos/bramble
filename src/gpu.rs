@@ -463,6 +463,7 @@ pub fn status(out: &mut String) -> bool {
     if let Some(fb) = fb {
         out.push_str(&format!("framebuffer from the firmware: bus 0x{:08X} {}x{} pitch {}\n", fb.bus, fb.width, fb.height, fb.pitch));
     }
+    #[cfg(not(feature = "wyse"))]
     if let Some(r) = crate::display::report() {
         out.push_str(&r.line());
         out.push('\n');

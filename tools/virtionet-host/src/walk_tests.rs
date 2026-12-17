@@ -220,3 +220,64 @@ fn attach_reports_not_found() {
     };
     assert_eq!(err, virtio_pci::Refusal::NotFound);
 }
+
+/// 4.1.5.1.2: the device has to be told which of its MSI-X entries carries a
+/// configuration change, and the write has to be read back - a device left at the
+/// reset value of `NO_VECTOR` sends configuration changes as though MSI-X were not
+/// enabled, and this front end has already switched INTx off, so the change is
+/// lost rather than delayed. `signal_addrs` and `arm` cover the queue half of the
+/// same contract; this is the device half.
+#[test]
+fn the_config_vector_is_written_and_read_back() {
+    let (t, st) = fake::device(2, 2);
+    // A device that takes the entry echoes it.
+    assert_eq!(virtio::set_config_vector(t.as_ref(), 5), Some((5, 5)));
+    let common = st.lock().unwrap().common;
+    assert_eq!(u16::from_le_bytes([common[0x10], common[0x11]]), 5, "the write should reach offset 0x10");
+    // A device that refuses it answers NO_VECTOR, which the caller has to see.
+    st.lock().unwrap().no_vector = true;
+    assert_eq!(virtio::set_config_vector(t.as_ref(), 6), Some((6, 0xFFFF)));
+    // The virt board's MMIO window has no such register at all, and the driver
+    // must not report a vector it never wrote.
+    let m = unsafe { crate::mmio::Mmio::new(0) };
+    let mmio = virtio::MmioTransport { m, legacy: false };
+    assert_eq!(virtio::set_config_vector(&mmio, 1), None);
+}
+
+/// 6.8.2: enabling the MSI-X capability is a write to the message-control word at
+/// the capability's offset plus two, which is the *upper* half of a dword whose
+/// lower half is the capability id and its next pointer. A 32-bit write there
+/// would rewrite the capability chain, and one that forgot to merge would drop the
+/// read-only table-size field that shares the word. So: half-word access,
+/// read-modify-write, neighbours intact.
+#[test]
+fn enabling_msix_leaves_the_capability_chain_alone() {
+    let mut cfg = CfgSpace::new();
+    virtio_caps(&mut cfg, 0x80);
+    // The MSI-X capability at 0x90: id 0x11, next 0, control 0x4003 (function
+    // masked, four entries), and the table offset / BIR dword behind it.
+    cfg.dword(0x90, 0x4003_0011);
+    cfg.dword(0x94, 0x0000_3003);
+    let f = function(&cfg, 0x100, BarKind::Mem32);
+    let after = virtio_pci::enable_msix_capability(&f, &mut cfg).expect("the function has MSI-X");
+    assert_eq!(after, 0xC003, "enable set, function mask left where it was, entry count preserved");
+    let dword = cfg.dword_at(0x90);
+    assert_eq!(dword & 0xFFFF, 0x0011, "capability id and next pointer must survive a control write");
+    assert_eq!(dword >> 16, 0xC003);
+    assert_eq!(cfg.dword_at(0x94), 0x0000_3003, "the table offset / BIR dword is not ours to touch");
+}
+
+/// The idle wake decision: `pending` is the flag the interrupt path sets,
+/// so it answers now (the interrupt already caused the wake); a quiet
+/// device with nothing pending asks for no timer at all, because a virtio
+/// ring has no deadline it meets by polling - the used descriptor is
+/// announced by the interrupt, and a quiet one is one the stack has fully
+/// drained.
+#[test]
+fn idle_wake_is_event_driven() {
+    let now = 1_000_000;
+    assert_eq!(virtio::wake(true, true, now), now, "pending wins");
+    assert_eq!(virtio::wake(true, false, now), now, "pending beats quiet");
+    assert_eq!(virtio::wake(false, false, now), now, "moderation behind a mask keeps coming back");
+    assert_eq!(virtio::wake(false, true, now), u64::MAX, "quiet with nothing pending asks for nothing");
+}

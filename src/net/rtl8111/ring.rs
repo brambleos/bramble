@@ -57,6 +57,12 @@ pub struct TxRing {
     buf: usize,
     buf_phys: u64,
     buf_size: usize,
+    /// Slots posted since the last doorbell, and the slot the last one went into.
+    /// Together they are the batch: `end_batch` stamps EOR on that slot, which is
+    /// what tells the chip to emit everything posted and to raise one TX_OK for
+    /// the whole run rather than one per frame.
+    batch: usize,
+    last: usize,
 }
 
 impl TxRing {
@@ -79,6 +85,8 @@ impl TxRing {
             buf,
             buf_phys: bphys as u64,
             buf_size,
+            batch: 0,
+            last: 0,
         })
     }
 
@@ -105,7 +113,16 @@ impl TxRing {
             return false;
         }
         let slot = self.next;
-        dma.write(self.desc_virt(slot), frame);
+        // The frame goes in the buffer block, and only the 16-byte descriptor
+        // goes in the ring. Writing the frame at `desc_virt` - which this line
+        // did - puts up to 1.5 KB of packet over the descriptor array: the
+        // descriptor for this slot is then stored on top of it, so the slot
+        // itself looks right, and the *next three* descriptors have been
+        // overwritten with payload and are only repaired when they are
+        // themselves transmitted. A four-descriptor TX ring therefore worked and
+        // every real ring did not, and what it did when it did not work was hand
+        // the chip descriptors whose addresses and lengths were payload bytes.
+        dma.write(self.buf_virt(slot), frame);
         store(
             dma,
             self.desc_virt(slot),
@@ -114,13 +131,48 @@ impl TxRing {
         dma.fence();
         self.next = (slot + 1) & (self.count - 1);
         self.free -= 1;
+        self.batch += 1;
+        self.last = slot;
         true
+    }
+
+    /// Close the batch: set EOR on the last descriptor posted, so the chip knows
+    /// this is where the frames it has been handed stop, and say whether anything
+    /// is worth a doorbell.
+    ///
+    /// EOR belongs here and not on every descriptor. `desc::tx_desc` deliberately
+    /// posts without it: a descriptor with EOR set is an instruction to emit what
+    /// it holds and stop looking, so stamping it on each frame turns a batch back
+    /// into one doorbell-less transmit per packet and one TX_OK interrupt apiece,
+    /// which is the thing the batch exists to avoid. It belongs on the *last
+    /// descriptor of the batch* - and it has to be on it at all, because a
+    /// descriptor posted without EOR and without a later batch reaching that slot
+    /// leaves the frame sitting in the chip with no reason to ever go out. Earlier
+    /// versions of this file set the flag when the slot index happened to be the
+    /// last of the ring, which is a wrap, not a batch boundary: 1023 frames in
+    /// every 1024 went out only when the ring came around and collected them.
+    pub fn end_batch(&mut self, dma: &mut dyn Dma) -> usize {
+        let n = self.batch;
+        if n == 0 {
+            return 0;
+        }
+        self.batch = 0;
+        let mut w = load(dma, self.desc, self.last);
+        w[0] |= desc::EOR;
+        store(dma, self.desc_virt(self.last), w);
+        dma.fence();
+        n
     }
 
     /// The TPPoll doorbell: one write per batch, not per frame (8169 1.21
     /// section 6.6). The caller decides the batch boundary.
     pub fn flush(&self, regs: &mut dyn Regs) {
         regs.write32(r::TP_POLL, 0);
+    }
+
+    /// Slots posted and not yet doorbelled.
+    pub fn batched(&self) -> usize {
+        self.batch
     }
 
     /// Reclaim completed descriptors (OWN cleared by the NIC). Returns how
@@ -162,6 +214,11 @@ impl TxRing {
         self.buf_phys + (i * self.buf_size) as u64
     }
 }
+
+/// How many receive lines the trace in `RxRing::receive` has printed. Bounded so
+/// a boot that misbehaves cannot fill the console with it, mirroring the virtio
+/// driver's read-back trace (8 lines per boot).
+static RX_TRACE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// The receive ring: `count` pre-armed 16-byte descriptors and `count` frame
 /// buffers. RX buffers must be 8-byte aligned and a multiple of 8 bytes
@@ -237,6 +294,29 @@ impl RxRing {
             }
             let len = (info.len as usize).min(self.buf_size).min(out.len());
             dma.read(self.buf_virt(slot), &mut out[..len]);
+            // Eight lines' worth of the ring's own view, taken by the first good
+            // completions of a boot: the status word the NIC echoed, the buffer it
+            // was given, the length it reported, and the first four bytes before
+            // and after the copy, which separates a buffer that was never written
+            // from a copy that looked in the wrong place.
+            if RX_TRACE.load(core::sync::atomic::Ordering::Relaxed) < 8 {
+                RX_TRACE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let mut head = [0u8; 4];
+                head[..len.min(4)].copy_from_slice(&out[..len.min(4)]);
+                let mut after = [0u8; 4];
+                let gap = (self.buf_size - len).min(4);
+                if gap > 0 {
+                    dma.read(self.buf_virt(slot) + len, &mut after[..gap]);
+                }
+                // Kernel log only: a bring-up trace, not something the screen needs.
+                crate::console::log_line(&alloc::format!(
+                    "rtl8111 rx: slot {slot} desc {:#010x} buf {:#x} len {len} head {:?} after {:?}",
+                    w[0],
+                    self.slot_phys(slot),
+                    &head[..],
+                    &after[..],
+                ));
+            }
             self.rearm(dma, slot);
             dma.fence();
             self.next = (slot + 1) & (self.count - 1);

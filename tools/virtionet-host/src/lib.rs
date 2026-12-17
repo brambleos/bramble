@@ -48,6 +48,10 @@ pub mod dma {
         unsafe { (addr as *const u32).read_volatile() }
     }
 
+    pub fn write16(addr: usize, value: u16) {
+        unsafe { (addr as *mut u16).write_volatile(value) };
+    }
+
     pub fn write32(addr: usize, value: u32) {
         unsafe { (addr as *mut u32).write_volatile(value) }
     }
@@ -110,8 +114,16 @@ pub mod dma {
             });
         }
 
+        /// Start a new test's allocation log.
+        ///
+        /// Deliberately does *not* drop the pages earlier tests were handed. Tests
+        /// run in parallel and every one of them dereferences these addresses as
+        /// Volatile memory, so freeing a finished test's rings would hand a live
+        /// test's receive ring back to the allocator - which shows up as a driver
+        /// whose available index reads back zero in one test and not in another, and
+        /// is a property of the model, not of the driver.
         pub fn reset() {
-            ARENA.with(|a| *a.borrow_mut() = Arena { next: 0x1_0000_0000, kept: Vec::new(), log: Vec::new() });
+            ARENA.with(|a| a.borrow_mut().log.clear());
         }
 
         pub fn alloc(size: usize, align: usize) -> Option<usize> {
@@ -202,5 +214,7 @@ pub mod net;
 mod fake;
 #[cfg(test)]
 mod walk_tests;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod queue_tests;

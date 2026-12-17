@@ -38,11 +38,56 @@ pub mod chip;
 pub mod desc;
 pub mod irq;
 pub mod regs;
+/// The PCI front end: find the function, take its BAR, program its interrupt.
+/// wyse only, and only since Stage 5 step 1 put it in the kernel image.
+#[cfg(feature = "wyse")]
+pub mod pci;
 pub mod ring;
 
 use super::mii;
 use chip::{PhyOp, Rev, Reset};
 use ring::{RxRing, TxRing};
+
+/// The run-loop wake of an idle RTL8111 device, as a decision over its three
+/// observable facts so the host tests can hold each branch.
+///
+/// Event-driven first: `pending` is the flag the interrupt path sets when a
+/// frame or a link change arrives, so it answers `now` - the interrupt already
+/// caused the wake, and this keeps the next pass from sleeping on work it
+/// owns. A not-ready device is in its reset pipeline, which `poll` advances
+/// one bounded step per pass; it asks for the next instant because the
+/// pipeline's waits (the 10 ms reset, the 2.5 ms PHY access) are short and
+/// boot-only, and a tight loop for a few hundred milliseconds at attach is
+/// cheaper than the machinery to schedule it.
+///
+/// A ready device with link down keeps one wake a second: the link can come
+/// back with nothing to send, and a per-second check is the cheapest cadence
+/// that still notices, a thousand times cheaper than the old per-millisecond
+/// one.
+///
+/// A ready device with link up and nothing pending needs no timer in the
+/// end: both things that used to need a rhythm arrive by interrupt, a frame
+/// by the RX status bit and a link change by the LinkChg bit in the same
+/// status word, on the same line. Until a card run on the 5070 shows that
+/// interrupt path holding over a long idle, it keeps the same one-wake-a-
+/// second check as a safety net: the MSI path has only been exercised in
+/// QEMU, and one lost interrupt on the real chip would otherwise stall the
+/// network until something unrelated woke core 0. The cost is one wake a
+/// second against the ~180 the rest of the idle path leaves. When that card
+/// run passes, only the link-up return goes back to `u64::MAX`; the
+/// constant stays for the link-down check.
+const LINK_CHECK_US: u64 = 1_000_000;
+
+pub fn next_wake(ready: bool, link_up: bool, pending: bool, now: u64) -> u64 {
+    if pending || !ready {
+        return now;
+    }
+    if !link_up {
+        return now.saturating_add(crate::timer::us_to_ticks(LINK_CHECK_US));
+    }
+    // The safety net described above; `u64::MAX` once the card run passes.
+    now.saturating_add(crate::timer::us_to_ticks(LINK_CHECK_US))
+}
 
 /// MMIO register access over BAR0. Offsets are bytes; the access width must
 /// match the register (C+CR is word-only, RDSAR/TNPDS are 64-bit pairs of
@@ -273,10 +318,22 @@ impl Nic {
         self.tx.transmit(dma, frame)
     }
 
-    /// Ring the TPPoll doorbell: one write for the whole batch queued since
-    /// the last flush.
-    pub fn flush(&self, regs: &mut dyn Regs) {
-        self.tx.flush(regs);
+    /// Close the batch and ring the TPPoll doorbell: one EOR stamp and one write
+    /// for everything queued since the last call. Returns the number of frames
+    /// that just became the chip's problem, zero when nothing was waiting, which
+    /// is the common case and costs no register write.
+    ///
+    /// Someone has to call this after posting. A descriptor the chip has been told
+    /// about only by memory, with no doorbell and no EOR, is a frame that never
+    /// leaves: the transmit engine is started at init and then waits for
+    /// TPPoll, so a driver that only writes descriptors looks healthy, accepts
+    /// every frame, reclaims its ring on the wrap, and sends nothing.
+    pub fn flush(&mut self, dma: &mut dyn Dma, regs: &mut dyn Regs) -> usize {
+        let n = self.tx.end_batch(dma);
+        if n != 0 {
+            self.tx.flush(regs);
+        }
+        n
     }
 
     /// Take the next received frame into `out`. Returns the length (FCS

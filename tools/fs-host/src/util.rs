@@ -185,7 +185,15 @@ pub fn host_check(root: &Path, want: &Tree) -> Result<(), String> {
     let mut kids: BTreeMap<String, usize> = BTreeMap::new();
     kids.insert(String::new(), 0);
     for (k, v) in want {
-        *kids.entry(split(k).0.to_string()).or_default() += 1;
+        let name = k.rsplit('/').next().unwrap_or("");
+        let dir = split(k).0.to_string();
+        // Mirror the macOS-side filter below: junk names (AppleDouble `._`
+        // shadows the driver leaves on FAT volumes, .DS_Store, ...) are
+        // neither counted nor checked, on either side.
+        if name.starts_with("._") || (dir.is_empty() && hidden(name)) {
+            continue;
+        }
+        *kids.entry(dir).or_default() += 1;
         if matches!(v, Item::Dir) {
             kids.entry(k.clone()).or_default();
         }

@@ -103,6 +103,11 @@ pub fn start_periodic(hz: u64) {
     arm_deadline(now() + period);
 }
 
+/// Whether the periodic beat is running: [`wake_at`] and [`stop`] end it.
+pub fn periodic() -> bool {
+    PERIOD.load(Ordering::Relaxed) != 0
+}
+
 pub fn deadline_us(us: u64) -> u64 {
     now().saturating_add(us_to_ticks(us))
 }

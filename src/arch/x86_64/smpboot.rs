@@ -118,10 +118,19 @@ pub const P_ENTRY: usize = 0x108;
 /// 0x110: the 6-byte lgdt operand: 16-bit limit, 32-bit base. Written by
 /// [`patch`].
 pub const P_GDT_PTR: usize = 0x110;
-/// 0x118: 6-byte far-jump scratch, written by the code itself.
+/// 0x118: 6-byte far-jump scratch of the 16-bit leg, written by the code itself.
+/// Every core writes the same bytes here, and nothing else ever does: the
+/// 32-bit leg has its own, [`P_FAR2`]. The cores run these legs at the same
+/// time, and a pointer shared by both legs let one core's second-leg write
+/// (selector 0x18, the 64-bit entry) land between another core's write and its
+/// far jump; that core then ran the 64-bit leg as 32-bit code, took #UD on the
+/// `lock` of a register operand, and the machine triple-faulted (one start in
+/// about forty in QEMU).
 pub const P_FAR: usize = 0x118;
 /// 0x120: the atomic claim counter for kernel indexes.
 pub const P_NEXT: usize = 0x120;
+/// 0x140: 6-byte far-jump scratch of the 32-bit leg (see [`P_FAR`]).
+pub const P_FAR2: usize = 0x140;
 /// 0x180: stack tops, one u64 per claimable index, 64 slots to 0x380.
 pub const P_STACKS: usize = 0x180;
 /// 0x380: ready flags, one u64 per claimable index, 64 slots to 0x580; the
@@ -244,9 +253,12 @@ tramp32:
     // reads the kernel entry once this core has a stack.
     movl $(tramp64 - x86_tramp_entry), %eax
     addl %ebx, %eax
-    movl %eax, (0x118)(%ebx)
-    movw $0x18, (0x11C)(%ebx)
-    ljmp *(0x118)(%ebx)
+    // Its own pointer, not the 16-bit leg's: the cores are in the two legs at
+    // once, and a write here to the first leg's pointer redirects a core that
+    // has built its own and not yet jumped.
+    movl %eax, (0x140)(%ebx)
+    movw $0x18, (0x144)(%ebx)
+    ljmp *(0x140)(%ebx)
 
 .code64
 tramp64:

@@ -146,12 +146,7 @@ const ENXIO: i64 = -6;
 const EBUSY: i64 = -16;
 const ECONNREFUSED: i64 = -111;
 const EADDRINUSE: i64 = -98;
-#[cfg(not(feature = "wyse"))]
 const DEVICES: [&str; 11] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log", super::oss::DSP, super::oss::MIXER];
-// The Wyse has no sound hardware yet, so the two /dev/sound nodes are
-// out of this build's device list; opening them answers ENOENT.
-#[cfg(feature = "wyse")]
-const DEVICES: [&str; 9] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log"];
 pub const PIPE_SIZE: usize = 64 << 10;
 const PIPE_BUF: usize = 4096;
 
@@ -298,15 +293,10 @@ impl Stirs {
                     return;
                 }
             },
+            Desc::Pidfd(h) => ([super::pidfd::key(h), 0], u64::MAX, Wakes::Keyed),
             Desc::File(_) | Desc::Device(_) | Desc::Proc(_) | Desc::Shm(_) => ([0, 0], u64::MAX, Wakes::Keyed),
             Desc::Pty(end) => ([end.key(), 0], u64::MAX, Wakes::Keyless),
-            #[cfg(not(feature = "wyse"))]
             Desc::Terminal | Desc::Sound(_) => {
-                *this = None;
-                return;
-            }
-            #[cfg(feature = "wyse")]
-            Desc::Terminal => {
                 *this = None;
                 return;
             }
@@ -614,10 +604,10 @@ pub enum Desc {
     Proc(super::procfs::Open),
     Event(super::event::Event),
     Shm(super::shm::Shm),
-    // The sound descriptor is out of the wyse build until the machine
-    // has a sound device; every arm that matches it is cfg'd to match.
-    #[cfg(not(feature = "wyse"))]
     Sound(super::oss::Sound),
+    /// A process, named by a descriptor instead of by its number: see
+    /// `pidfd.rs`. Readable once the process has ended, writable never.
+    Pidfd(super::pidfd::PidFd),
 }
 
 impl Desc {
@@ -666,6 +656,10 @@ pub enum Quick {
     Udp(crate::net::UdpRef),
     Packet(Arc<super::sock::PacketView>),
     Notify(crate::notify::HandleRef),
+    /// A process, by descriptor: readable once it has ended, writable never. Its
+    /// own variant rather than `Counter`, because a process descriptor has no
+    /// second side to it and `poll` must not answer POLLOUT for one.
+    Pidfd(Arc<super::event::Counter>),
 }
 
 pub type Mirror = Arc<SpinLock<Vec<Option<Quick>>>>;
@@ -689,6 +683,7 @@ impl Desc {
 
 pub fn quick_desc(desc: &Desc) -> Option<Quick> {
     match desc {
+        Desc::Pidfd(h) => Some(Quick::Pidfd(h.counter())),
         Desc::Pipe(end) => Some(end.quick()),
         Desc::Event(e) => e.quick(),
         Desc::Socket(s) => s.quick(),
@@ -723,6 +718,10 @@ impl Quick {
             Quick::Udp(u) => u.poll()?,
             Quick::Packet(p) => p.state()?,
             Quick::Notify(h) => (h.ready()?, false, false),
+            Quick::Pidfd(c) => {
+                let (readable, _, _) = c.state();
+                (readable, false, false)
+            }
             _ => return None,
         })
     }
@@ -741,6 +740,10 @@ impl Quick {
             Quick::Counter(c) => {
                 let (r, w, _) = c.state();
                 (r, w, false, false)
+            }
+            Quick::Pidfd(c) => {
+                let (r, _, _) = c.state();
+                (r, false, false, false)
             }
             Quick::File(_) | Quick::Ready => (true, true, false, false),
             Quick::Epoll(_) => return None,
@@ -807,6 +810,10 @@ impl Quick {
                 ((r || hup, w, hup), None)
             }
             Quick::Counter(c) => (c.state(), None),
+            Quick::Pidfd(c) => {
+                let (readable, _, _) = c.state();
+                ((readable, false, false), None)
+            }
             Quick::File(_) | Quick::Ready => return Some(events & (POLLIN | POLLOUT)),
             Quick::Epoll(_) => return None,
             Quick::Tcp(_) | Quick::Listen(_) | Quick::Backlog(_) | Quick::Udp(_) | Quick::Packet(_) | Quick::Notify(_) => (self.waiting()?, None),
@@ -1134,9 +1141,6 @@ pub struct Table {
     pub groups: Vec<u32>,
     pub ctty: Option<usize>,
     pub detached: bool,
-    // The per-process sound handles are out of the wyse build; the
-    // Call::Sound and /dev/sound paths that used them are cfg'd too.
-    #[cfg(not(feature = "wyse"))]
     pub sound: crate::sound::Handles,
     pub exe: String,
     paths: RefCell<Option<Arc<Paths>>>,
@@ -1166,7 +1170,6 @@ impl Table {
             groups: alloc::vec![ctx.user.gid],
             ctty: None,
             detached: false,
-            #[cfg(not(feature = "wyse"))]
             sound: crate::sound::Handles::default(),
             exe: String::new(),
             paths: RefCell::new(None),
@@ -1195,7 +1198,6 @@ impl Table {
             groups: self.groups.clone(),
             ctty: self.ctty,
             detached: self.detached,
-            #[cfg(not(feature = "wyse"))]
             sound: crate::sound::Handles::default(),
             exe: self.exe.clone(),
             paths: RefCell::new(None),
@@ -1880,8 +1882,10 @@ pub fn code(e: Error) -> i64 {
     }
 }
 
-// The 3D GPU and the sound nodes are the only device paths outside the
-// shared list; they exist only where their subsystem is in the build.
+// The 3D GPU is the only device path outside the shared list that exists on
+// some boards only; it lives in the Pi's GPU driver, so the Wyse answers ENOENT
+// for it. The two sound nodes are open on every board: where the machine has no
+// output the mixer still runs and drops what it renders.
 #[cfg(not(feature = "wyse"))]
 fn special(table: &Table, path: &str, flags: u64) -> Option<Result<Desc, i64>> {
     if path == "/dev/dri/card0" {
@@ -1895,10 +1899,16 @@ fn special(table: &Table, path: &str, flags: u64) -> Option<Result<Desc, i64>> {
         Err(e) => Err(e),
     })
 }
-// The Wyse has neither subsystem yet, so the paths answer ENOENT.
+// Same file, with the GPU path answered before the sound paths are tried.
 #[cfg(feature = "wyse")]
-fn special(_table: &Table, path: &str, _flags: u64) -> Option<Result<Desc, i64>> {
-    (path == "/dev/dri/card0" || path == "/dev/dsp" || path == "/dev/mixer").then_some(Err(syscall::ENOENT))
+fn special(table: &Table, path: &str, flags: u64) -> Option<Result<Desc, i64>> {
+    if path == "/dev/dri/card0" {
+        return Some(Err(syscall::ENOENT));
+    }
+    super::oss::open(path, flags, table.permissions & PERM_SEALED != 0).map(|s| match s {
+        Ok(s) => Ok(Desc::Sound(s)),
+        Err(e) => Err(e),
+    })
 }
 
 fn open_device(table: &mut Table, path: &str, flags: u64) -> Option<i64> {
@@ -2256,10 +2266,9 @@ pub fn take_input(desc: &Rc<RefCell<Desc>>, max: usize) -> Got {
             Got::Data(data)
         }
         Desc::Socket(sk) => super::sock::take_stdio(sk, max),
-        #[cfg(not(feature = "wyse"))]
-        Desc::Pipe(_) | Desc::Event(_) | Desc::Sound(_) => Got::End,
-        #[cfg(feature = "wyse")]
-        Desc::Pipe(_) | Desc::Event(_) => Got::End,
+        // A process descriptor holds no bytes and reading one is refused outright,
+        // so there is nothing here for a stdio copy to take.
+        Desc::Pipe(_) | Desc::Event(_) | Desc::Sound(_) | Desc::Pidfd(_) => Got::End,
         Desc::Terminal => Got::Empty,
     }
 }
@@ -2364,8 +2373,8 @@ pub fn read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, fd: u64, ptr: u64
             return if task.write(ptr, &data) { data.len() as i64 } else { EFAULT };
         }
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_read(task, p, ptr, len.min(READ_MAX)) },
-        #[cfg(not(feature = "wyse"))]
         Desc::Sound(_) => return EINVAL,
+        Desc::Pidfd(_) => return EINVAL,
         Desc::File(_) | Desc::Socket(_) | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => {}
     }
     let Some(file) = table.get(fd) else { return EBADF };
@@ -2460,7 +2469,6 @@ fn write_any(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table, f
     if let Desc::Shm(m) = &mut *desc.borrow_mut() {
         return super::shm::write(task, m, ptr, len, None);
     }
-    #[cfg(not(feature = "wyse"))]
     if let Desc::Sound(s) = &mut *desc.borrow_mut() {
         return super::oss::write(task, s, ptr, len);
     }
@@ -2473,12 +2481,9 @@ fn write_any(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table, f
         Desc::Pipe(end) => return if len == 0 { 0 } else { pipe_write(task, end, ptr, len.min(READ_MAX)) },
         Desc::Device(d) => return d.write(len as usize),
         Desc::Proc(o) => return task.read(ptr, len.min(PIPE_BUF as u64)).map_or(EFAULT, |d| super::ownproc::write(o, &d).unwrap_or(EBADF)),
-        Desc::Event(_) => return EBADF,
+        Desc::Event(_) | Desc::Pidfd(_) => return EBADF,
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_write(task, p, ptr, len.min(READ_MAX)) },
-        #[cfg(not(feature = "wyse"))]
         Desc::File(_) | Desc::Socket(_) | Desc::Shm(_) | Desc::Sound(_) => {}
-        #[cfg(feature = "wyse")]
-        Desc::File(_) | Desc::Socket(_) | Desc::Shm(_) => {}
     }
     let Some(file) = table.get(fd) else { return EBADF };
     if !file.writable {
@@ -2631,7 +2636,6 @@ pub fn stat(table: &Table, task: &mut Task, fd: u64, ptr: u64) -> i64 {
     if let Desc::Shm(m) = &*desc.borrow() {
         return if task.write(ptr, &super::shm::fstat(m)) { 0 } else { EFAULT };
     }
-    #[cfg(not(feature = "wyse"))]
     if let Desc::Sound(s) = &*desc.borrow() {
         return if task.write(ptr, &s.stat()) { 0 } else { EFAULT };
     }
@@ -3064,8 +3068,8 @@ fn fd_name(table: &Table, fd: u64) -> Option<String> {
         Desc::Proc(o) => o.path.clone(),
         Desc::Event(e) => e.name(),
         Desc::Shm(m) => m.name.clone(),
-        #[cfg(not(feature = "wyse"))]
         Desc::Sound(s) => String::from(s.path()),
+        Desc::Pidfd(h) => super::pidfd::path(h),
         Desc::Terminal => String::from("/dev/tty1"),
     })
 }

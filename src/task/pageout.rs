@@ -5,7 +5,7 @@ use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::{BLOCK, DIRTY, ENTRIES, FILES, Fault, GIB, Mm, MmCell, MmMut, Object, PAGE, PROT_EXEC, SWAPPED, Space, entry_for, frame_of, free_frame, free_frames, index, new_frame, page_bytes, publish, table};
+use super::{BLOCK, DIRTY, ENTRIES, FILES, Fault, GIB, Mm, MmCell, MmMut, Object, PAGE, PROT_EXEC, SWAPPED, Space, entry_for, frame_of, free_frame, free_frames, index, live_page, new_frame, page_bytes, publish, table};
 use crate::sync::SpinLock;
 use crate::{cache, mmu, swap, timer};
 
@@ -119,6 +119,8 @@ struct Victim {
     slot: u64,
     how: How,
     mm: *mut Mm,
+    /// The write is in flight: the frame belongs to the request, which frees it.
+    charged: bool,
 }
 
 struct Gone {
@@ -388,6 +390,16 @@ fn scan(mm: &mut Mm, want: usize, take: bool, victims: &mut Vec<Victim>, scanned
             while let Some((p, pte)) = next_entry(&mm.space, at, end) {
                 at = p + PAGE;
                 *scanned += 1;
+                if *scanned & 255 == 0 {
+                    let until = SCAN_UNTIL.load(Ordering::Relaxed);
+                    if until != 0 && crate::cpu::core_id() == 0 && timer::now() >= until {
+                        // Out of time, not out of pages: say that something was done so
+                        // the caller does not take this for a scan that found nothing.
+                        mm.cursor = at;
+                        *aged = true;
+                        return false;
+                    }
+                }
                 let e = unsafe { *pte };
                 if e & mmu::SW_OWNED != 0
                     && let Some(f) = mmu::page_frame(e)
@@ -397,7 +409,7 @@ fn scan(mm: &mut Mm, want: usize, take: bool, victims: &mut Vec<Victim>, scanned
                         unsafe { *pte = mmu::old(e) };
                         *aged = true;
                     } else if take {
-                        victims.push(Victim { pte, entry: e, frame: f, slot: 0, how: How::Skip, mm: mm as *mut Mm });
+                        victims.push(Victim { pte, entry: e, frame: f, slot: 0, how: How::Skip, mm: mm as *mut Mm, charged: false });
                     }
                 }
                 if victims.len() >= want || *scanned >= SCAN {
@@ -412,6 +424,16 @@ fn scan(mm: &mut Mm, want: usize, take: bool, victims: &mut Vec<Victim>, scanned
     mm.cursor = 0;
     mm.swept = timer::now();
     true
+}
+
+/// Ticks after which the page scan hands the core back, or 0 for no limit. Core 0's
+/// background reclaim sets it for the length of one poll: a scan over a large,
+/// recently used address space ran for 20 ms or more in one go, which is a run of
+/// dropped frames, and the cursor it leaves behind lets the next poll carry on.
+static SCAN_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn scan_budget(us: u64) {
+    SCAN_UNTIL.store(if us == 0 { 0 } else { timer::deadline_us(us) }, Ordering::Relaxed);
 }
 
 fn private(want: usize, mms: &[*mut Mm], hot: Option<*mut Mm>) -> (usize, bool) {
@@ -466,6 +488,18 @@ fn private(want: usize, mms: &[*mut Mm], hot: Option<*mut Mm>) -> (usize, bool) 
         victims[i].how = how;
         victims[i].slot = slot;
     }
+    // A page that other programs still map (How::Share) is written once and its slot
+    // kept as a swap cache for all of them; the frame stays, so nothing here could
+    // serve a fault on the slot from RAM while the write is in flight, and a read
+    // that went to the device would see the old contents. The background poll
+    // leaves those pages alone: reclaim for a fault, which waits for its frames
+    // anyway, takes them, and writes them synchronously as before.
+    if swap::background() {
+        for v in victims.iter_mut().filter(|v| v.how == How::Share) {
+            unsafe { *v.pte = v.entry };
+            v.how = How::Skip;
+        }
+    }
     let writes = |v: &Victim| matches!(v.how, How::Write | How::Share);
     let need = victims.iter().filter(|v| writes(v)).count();
     let mut slots = Vec::new();
@@ -491,8 +525,38 @@ fn private(want: usize, mms: &[*mut Mm], hot: Option<*mut Mm>) -> (usize, bool) 
             v.how = How::Skip;
         }
     }
-    if got > 0 && !swap::write(&slots[..got], &frames) {
-        for v in victims.iter_mut().filter(|v| writes(v)) {
+    // Core 0's background reclaim hands the private pages to the device and goes
+    // on; the frames stay with the
+    // request until the write lands. Everything the device did not take, and every
+    // page when a thread reclaims for itself, is written here and now, as before.
+    // How::Write on a copy-on-write entry is a page nobody else maps any more
+    // (the shared and cached cases are classified above), so it goes to the device
+    // like any private page; `put` below still settles its count.
+    let plain = |v: &Victim| v.how == How::Write && v.slot != 0;
+    let pairs: Vec<(u64, u64)> = victims.iter().filter(|v| plain(v)).map(|v| (v.slot, v.frame)).collect();
+    if !pairs.is_empty() {
+        let issued = swap::write_async(&pairs);
+        for (v, &ok) in victims.iter_mut().filter(|v| plain(v)).zip(&issued) {
+            v.charged = ok;
+        }
+    }
+    let direct = |v: &Victim| writes(v) && !v.charged;
+    let (mut slots, mut frames): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    if slots.try_reserve(need).is_err() || frames.try_reserve(need).is_err() {
+        // No room to list the rest: put every page the device did not take back.
+        for v in victims.iter_mut().filter(|v| direct(v) && v.slot != 0) {
+            unsafe { *v.pte = v.entry };
+            swap::free(v.slot);
+            v.how = How::Skip;
+        }
+    } else {
+        for v in victims.iter().filter(|v| direct(v) && v.slot != 0) {
+            slots.push(v.slot);
+            frames.push(v.frame);
+        }
+    }
+    if !slots.is_empty() && !swap::write(&slots, &frames) {
+        for v in victims.iter_mut().filter(|v| direct(v) && v.slot != 0) {
             unsafe { *v.pte = v.entry };
             swap::free(v.slot);
             v.how = How::Skip;
@@ -530,6 +594,11 @@ fn private(want: usize, mms: &[*mut Mm], hot: Option<*mut Mm>) -> (usize, bool) 
             }
         };
         unsafe { *v.pte = swap_entry(v.slot) };
+        if v.charged {
+            // The request owns the frame now and frees it when the write lands.
+            freed += 1;
+            continue;
+        }
         if gone && batch {
             frames.push(v.frame);
         } else if gone {
@@ -703,13 +772,23 @@ fn write_back(o: &Object, i: usize) -> bool {
     o.file.get().is_some() && o.writeback(at, at + PAGE)
 }
 
+/// Give a frame back that a finished swap write held. Called by the swap layer.
+pub fn release_frame(frame: u64) {
+    free_frame(frame);
+}
+
 pub(super) fn peek(entry: u64, out: &mut [u8]) -> bool {
     let slot = slot_of(entry);
     match cached_frame(slot) {
-        Some(f) => {
-            out.copy_from_slice(page_bytes(f));
-            true
-        }
+        // A cached frame is a frame a slot names, and a slot can name a swapped-out
+        // page: this reads the contents to hand to a caller, so it asks first.
+        Some(f) => match live_page(f) {
+            Some(p) => {
+                out.copy_from_slice(p);
+                true
+            }
+            None => false,
+        },
         None => out.len() == PAGE as usize && swap::read(slot, out.as_mut_ptr() as u64),
     }
 }
@@ -724,6 +803,23 @@ pub(super) fn swap_in(mm: &mut Mm, page: u64, e: u64, prot: u64, write: bool) ->
         let _ = mm.space.map(page, cow(entry_for(f, prot)) | mmu::SW_OWNED);
         publish();
         return Fault::Done;
+    }
+    // A slot whose write is still in flight (or failed) has no valid copy on the
+    // device: the page is read from the frame the write was made from. The page is
+    // mapped as the process's own copy and this reference to the slot is dropped;
+    // it is never kept in the swap cache, which would claim the device holds it.
+    if swap::inflight_any() && swap::held(slot) {
+        let Some(f) = frame(Some(mm)) else { return Fault::NoMemory };
+        if swap::copy_held(slot, page_bytes(f)) {
+            if prot & PROT_EXEC != 0 {
+                cache::sync_code(f as usize, PAGE as usize);
+            }
+            swap::free(slot);
+            let _ = mm.space.map(page, entry_for(f, prot) | mmu::SW_OWNED);
+            publish();
+            return Fault::Done;
+        }
+        free_frame(f);
     }
     let fwd = neighbours(mm, page, slot, 1, AHEAD - 1);
     let back = neighbours(mm, page, slot, -1, AHEAD - 1 - fwd);
@@ -814,7 +910,7 @@ fn neighbours(mm: &Mm, page: u64, slot: u64, step: i64, room: usize) -> usize {
         let k = (n as i64 + 1) * step;
         let (va, s) = (page.wrapping_add_signed(k * PAGE as i64), slot.wrapping_add_signed(k));
         let next = mm.space.entry(va).filter(|&e| e & mmu::SW_SWAP != 0 && slot_of(e) == s);
-        if va < start || va >= end || next.is_none() || swap::count(s) != 1 || cached_frame(s).is_some() {
+        if va < start || va >= end || next.is_none() || swap::count(s) != 1 || cached_frame(s).is_some() || swap::held(s) {
             break;
         }
         n += 1;
@@ -829,12 +925,23 @@ pub(super) fn unshare(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
         let copy = frame(Some(mm));
         mm.pin = 0;
         let Some(n) = copy else { return Fault::NoMemory };
-        page_bytes(n).copy_from_slice(page_bytes(f));
+        // The source is an entry we just read; the destination is this call's own
+        // allocation. One check, on the half that came from somebody's page table.
+        match live_page(f) {
+            Some(p) => page_bytes(n).copy_from_slice(p),
+            None => return Fault::Denied,
+        }
         mm.space.take(page);
         mmu::flush_tlb_range(page, PAGE);
         let _ = mm.space.map(page, entry_for(n, prot) | mmu::SW_OWNED);
         if put(f) {
-            free_frame(f);
+            // The old shared page is no longer mapped here and this fault held the last
+            // reference to it. It went out of a live mapping, so it waits for the answer
+            // of the address space it came out of rather than going straight to the heap,
+            // where another core's stale translation would write into it.
+            let mut one = [f, 0];
+            crate::heap::free_site(crate::heap::site::EVICT);
+            mmu::reclaim(&mut one[..1]);
         }
     } else {
         if let Some(s) = uncache(f) {
@@ -845,6 +952,38 @@ pub(super) fn unshare(mm: &mut Mm, page: u64, e: u64, prot: u64) -> Fault {
     }
     publish();
     Fault::Done
+}
+
+/// [`unshare`] for a core other than 0: a plain frame, no reclaim, no waiting.
+/// False when memory is short, and the copy then answers as it did before.
+pub(super) fn quick_unshare(mm: &mut Mm, page: u64, e: u64, prot: u64) -> bool {
+    let Some(f) = mmu::page_frame(e) else { return false };
+    if shared(f) {
+        if crate::swap::free_memory() < crate::swap::marks().1 {
+            return false;
+        }
+        let Some(from) = live_page(f) else { return false };
+        let Some(n) = super::raw_frame() else { return false };
+        page_bytes(n).copy_from_slice(from);
+        mm.space.take(page);
+        mmu::flush_tlb_range(page, PAGE);
+        let _ = mm.space.map(page, entry_for(n, prot) | mmu::SW_OWNED);
+        if put(f) {
+            // As in `unshare`: another core running this program may still
+            // read the old page through a stale translation.
+            let mut one = [f];
+            crate::heap::free_site(crate::heap::site::EVICT);
+            mmu::reclaim(&mut one);
+        }
+    } else {
+        if let Some(s) = uncache(f) {
+            swap::free(s);
+        }
+        let _ = mm.space.map(page, entry_for(f, prot) | mmu::SW_OWNED);
+        mmu::flush_tlb_range(page, PAGE);
+    }
+    publish();
+    true
 }
 
 pub fn swap_off(area: usize) -> Result<(), &'static str> {

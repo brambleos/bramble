@@ -27,6 +27,12 @@
 #define SELF "/Applications/cposix.app"
 #define MOVED 1000000
 
+/* Bramble's own call, not a Linux number: src/syscall.rs:417 maps 1024 to Call::BrambleRun
+   on both architectures, so nothing arch-specific hides here. Named because
+   <sys/syscall.h> has no name for it and a bare 1024 in a file full of SYS_ names
+   reads like a number somebody forgot to name. */
+#define SYS_BRAMBLE_RUN 1024
+
 extern char **environ;
 static int failures;
 static volatile sig_atomic_t usr1, chld;
@@ -37,13 +43,28 @@ static long counter;
 static int turn;
 static __thread int local_value;
 
+/* Which call of a chained check was attempted last. `&&` short-circuits, so the term that
+   fails is the one whose name is left in `step`: one verdict line over four system calls
+   then says which of the four it died on, instead of blaming an errno an earlier step left
+   behind. */
+static const char *step;
+
+static const char *step_at(const char *name) {
+    step = name;
+    return name;
+}
+
+#define STEP(name, expr) (step_at(name), (expr))
+
 static void check(int ok, const char *what) {
     if (ok) {
         printf("%s ok\n", what);
     } else {
-        printf("%s FAILED (errno %d %s)\n", what, errno, strerror(errno));
+        printf("%s FAILED (errno %d %s)%s%s\n", what, errno, strerror(errno),
+               step ? " at " : "", step ? step : "");
         failures++;
     }
+    step = 0;
 }
 
 static void on_usr1(int sig) {
@@ -159,7 +180,8 @@ static int exec_child(int argc, char **argv) {
 }
 
 static void ids(void) {
-    check(getpid() > 1 && getppid() > 0 && getpgid(0) > 0 && getsid(0) > 0, "process ids");
+    check(STEP("getpid", getpid() > 1) && STEP("getppid", getppid() > 0)
+          && STEP("getpgid", getpgid(0) > 0) && STEP("getsid", getsid(0) > 0), "process ids");
     check(tcgetpgrp(1) == getpgid(0), "foreground group");
 }
 
@@ -342,15 +364,24 @@ static void pair_test(void) {
     waitpid(sh, &shs, 0);
     char out[16];
     errno = 0;
-    long ran = syscall(1024, "ls", 2L, out, 16L, 0L);
-    check(WIFEXITED(shs) && WEXITSTATUS(shs) == 0 && ran == -1 && errno == EPERM, "the shell needs the shell permission");
+    long ran = syscall(SYS_BRAMBLE_RUN, "ls", 2L, out, 16L, 0L);
+    check(STEP("the shell child", WIFEXITED(shs) && WEXITSTATUS(shs) == 0)
+          && STEP("run_command refused", ran == -1 && errno == EPERM),
+          "the shell needs the shell permission");
     errno = 0;
     check(open("/etc/shadow", O_RDONLY) == -1 && errno == EACCES, "/etc/shadow needs the accounts permission");
     struct sysinfo si;
     memset(&si, 0xff, sizeof si);
-    check(sysinfo(&si) == 0 && si.mem_unit == 1 && si.totalram > (16UL << 20) && si.freeram <= si.totalram && si.procs >= 1 && si.uptime < (1L << 40) && sysconf(_SC_PHYS_PAGES) > 4096, "sysinfo");
-    int tf = open("/tmp/cposix-tmp", O_CREAT | O_RDWR | O_TRUNC, 0600);
-    check(tf >= 0 && write(tf, "t", 1) == 1 && close(tf) == 0 && unlink("/tmp/cposix-tmp") == 0, "a file in /tmp");
+    errno = 0;
+    check(STEP("sysinfo", sysinfo(&si) == 0) && STEP("mem_unit", si.mem_unit == 1)
+          && STEP("totalram", si.totalram > (16UL << 20))
+          && STEP("freeram", si.freeram <= si.totalram)
+          && STEP("procs", si.procs >= 1) && STEP("uptime", si.uptime < (1L << 40))
+          && STEP("sysconf(_SC_PHYS_PAGES)", sysconf(_SC_PHYS_PAGES) > 4096), "sysinfo");
+    errno = 0;
+    int tf = STEP("open /tmp/cposix-tmp", open("/tmp/cposix-tmp", O_CREAT | O_RDWR | O_TRUNC, 0600));
+    check(STEP("write", tf >= 0 && write(tf, "t", 1) == 1) && STEP("close", close(tf) == 0)
+          && STEP("unlink", unlink("/tmp/cposix-tmp") == 0), "a file in /tmp");
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return check(0, "socketpair between processes");
     pid_t pid = fork();
@@ -522,7 +553,10 @@ static void gaps_test(const char *home) {
     umask(022);
     rmdir(dir);
     char z = 1;
-    check(ftruncate(fd, 100000) == 0 && fstat(fd, &st) == 0 && st.st_size == 100000 && pread(fd, &z, 1, 99999) == 1 && z == 0, "truncate grows a file");
+    errno = 0;
+    check(STEP("ftruncate", ftruncate(fd, 100000) == 0) && STEP("fstat", fstat(fd, &st) == 0)
+          && STEP("the new size", st.st_size == 100000)
+          && STEP("pread at the end", pread(fd, &z, 1, 99999) == 1 && z == 0), "truncate grows a file");
     check(posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0, "fadvise");
     pwrite(fd, "mapped data", 11, 0);
     char *map = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -538,10 +572,18 @@ static void gaps_test(const char *home) {
     int other = open(path, O_RDONLY);
     close(other);
     check(child_status(lock_free, path) == 0, "close drops record locks");
-    check(flock(fd, LOCK_EX) == 0 && child_status(flock_busy, path) == 0 && flock(fd, LOCK_UN) == 0 && child_status(flock_free, path) == 0, "flock");
+    errno = 0;
+    check(STEP("flock LOCK_EX", flock(fd, LOCK_EX) == 0)
+          && STEP("a second LOCK_EX would block", child_status(flock_busy, path) == 0)
+          && STEP("flock LOCK_UN", flock(fd, LOCK_UN) == 0)
+          && STEP("a LOCK_EX now succeeds", child_status(flock_free, path) == 0), "flock");
     int out = open("/tmp/cposix-copy", O_CREAT | O_RDWR | O_TRUNC, 0600);
     char cp[16] = {0};
-    check(out >= 0 && copy_file_range(fd, &(off_t){0}, out, NULL, 11, 0) == 11 && pread(out, cp, 11, 0) == 11 && strcmp(cp, "mapped data") == 0, "copy_file_range");
+    errno = 0;
+    check(STEP("open the copy", out >= 0)
+          && STEP("copy_file_range", copy_file_range(fd, &(off_t){0}, out, NULL, 11, 0) == 11)
+          && STEP("pread the copy", pread(out, cp, 11, 0) == 11)
+          && STEP("the bytes match", strcmp(cp, "mapped data") == 0), "copy_file_range");
     close(out);
     unlink("/tmp/cposix-copy");
     close(fd);

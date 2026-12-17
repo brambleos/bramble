@@ -277,7 +277,9 @@ impl SimHba {
         // BOHC 0x28.
         h.reg[0] = cap;
         h.reg[2] = 0; // IS
-        h.reg[3] = 1; // PI: port 0 implemented
+        // PI: every port CAP.NP counts is implemented, as on q35's ICH9
+        // (six ports, PI 0x3f); the disk, if any, is on port 0.
+        h.reg[3] = ((1u64 << nports) - 1) as u32;
         h.reg[4] = match version {
             Version::V3 | Version::V332 => 0x0001_0301, // 1.3.1
             Version::Classic => 0x0001_0200, // 1.2: old BOHC layout
@@ -470,11 +472,20 @@ impl SimHba {
                 port.reg[6] = v;
             }
             11 => {
+                let was = port.reg[11] & 3;
                 let det = v & 3;
                 port.reg[11] = v;
                 match det {
                     0 => {
                         port.reg[10] &= !3;
+                        // COMRESET released (DET=1 held it): the device
+                        // answers with COMINIT and the link trains; a port
+                        // with nothing plugged in stays at DET=0.
+                        if was == 1 && port.disk.is_some() {
+                            port.reg[10] |= 3;
+                            port.reg[9] = 0x0000_0101; // SIG: SATA device
+                            port.reg[8] = 0; // TFD: BSY/DRQ clear
+                        }
                     }
                     1 => {
                         port.reg[10] = (port.reg[10] & !3) | 1;
@@ -806,6 +817,33 @@ fn no_device() {
     assert!(matches!(Ahci::new(hba, &dma), Err(Error::NoDevice)));
 }
 
+/// The firmware left a port with a device in exactly the state QEMU's
+/// OVMF (SataControllerDxe) and the 5070 BIOS leave behind: PCLB/PxFB
+/// programmed, TFES pending, the command engine stopped (ST=0), the
+/// drive idle with its task file reporting NS=2 | SR (TFD 0x50).  The
+/// kernel must take the port over and identify the disk.  This is the
+/// "start without the stick" failure: the old TFD mask (DRQ 0x02,
+/// BSY 0x40) read that idle state as busy forever, the wait in
+/// `start` timed out, and the controller reported no disk on any port.
+#[test]
+fn takeover_firmware_leftover() {
+    let hba = HbaRef::new(Version::V3, Some(ncq_disk(4096)), 2);
+    let p = &mut hba.get_mut().ports[0].reg;
+    p[0] = 0x7e8a_e000; // PCLB: the firmware's stale command list
+    p[2] = 0x7e8a_f000; // PxFB: the firmware's stale FIS buffer
+    p[4] = 1 << 30; // PxIS: TFES pending from the firmware's FIS
+    p[6] = 0x6; // PxCMD: SUD|POD, engine stopped
+    p[8] = 0x50; // TFD: NS=2 | SR - idle, as on QEMU and the 5070
+    p[9] = 0x0000_0101; // SIG: SATA device
+    p[10] = 0x113; // SSTS: DET=3, Gen1 (the QEMU value)
+    p[11] = 0x300; // SCTL: IPM active
+    let dma = hba.get().dma.clone();
+    let a = Ahci::new(hba.clone(), &dma).expect("bringup");
+    assert_eq!(a.active_ports(), &[0]);
+    let id = a.identify(0).expect("identity");
+    assert_eq!(id.sectors, 4096);
+}
+
 /// Expected on-disk byte for the simulator's seed pattern.
 fn seed(i: u64, j: usize) -> u8 {
     ((i >> (j % 4)) ^ (j as u64)) as u8
@@ -935,6 +973,34 @@ fn ncq_error_recovers() {
 fn flush_completes() {
     let (hba, dma, mut a) = up(Version::V3, Some(ncq_disk(4096)), Some(true));
     assert!(a.port(0).unwrap().flush(&hba, &dma).is_ok());
+}
+
+/// A flush goes out alone: not while reads are with the disk, and no read
+/// goes out beside it. It is answered once, through `progress`.
+#[test]
+fn queued_flush_goes_alone() {
+    let (hba, dma, mut a) = up(Version::V3, Some(ncq_disk(65536)), Some(true));
+    let b = dma.arena.alloc(4096).expect("alloc").0 as u64;
+    hba.get_mut().set_defer(true);
+    assert!(a.port(0).unwrap().queue(&hba, &dma, 1, &[(0, 8, b)], false));
+    assert_eq!(a.port(0).unwrap().queue_flush(&hba, &dma, 2), crate::block::Flush::Busy);
+    let mut got = std::vec::Vec::new();
+    hba.get_mut().service();
+    a.progress(0, &dma, &mut |r, ok| got.push((r, ok)));
+    assert_eq!(got, [(1, true)]);
+
+    assert_eq!(a.port(0).unwrap().queue_flush(&hba, &dma, 3), crate::block::Flush::Queued(3));
+    assert!(!a.port(0).unwrap().queue(&hba, &dma, 4, &[(0, 8, b)], false));
+    assert_eq!(a.port(0).unwrap().queue_flush(&hba, &dma, 5), crate::block::Flush::Busy);
+    got.clear();
+    a.progress(0, &dma, &mut |r, ok| got.push((r, ok)));
+    assert!(got.is_empty());
+    hba.get_mut().service();
+    a.progress(0, &dma, &mut |r, ok| got.push((r, ok)));
+    a.progress(0, &dma, &mut |r, ok| got.push((r, ok)));
+    assert_eq!(got, [(3, true)]);
+
+    assert!(a.port(0).unwrap().queue(&hba, &dma, 6, &[(0, 8, b)], false));
 }
 
 #[test]
@@ -1309,4 +1375,45 @@ fn large_sync_read_is_one_command() {
     let clb = (hba.get().ports[0].reg[1] as u64) << 32 | hba.get().ports[0].reg[0] as u64;
     assert_eq!(hba.get().dma.arena.read32(clb as usize + 4), 65536, "PRDBC is the whole 64 KiB");
     assert_eq!((hba.get().dma.arena.read32(clb as usize) >> 16) & 0xffff, 1, "one PRDT entry");
+}
+
+/// A port with nothing plugged in never leaves DET=0, so the COMRESET wait
+/// fails on it. That is the state of most ports on any controller - q35's
+/// AHCI has six, and one disk sits on port 0 - so a failed reset means "no
+/// disk here", and the controller must still come up with the port that has
+/// one. It used to fail the whole probe with NoDevice.
+#[test]
+fn a_port_with_no_link_does_not_take_the_controller_down() {
+    let hba = HbaRef::new(Version::V3, Some(ncq_disk(4096)), 6);
+    // Ports 1..5 have no disk: the model leaves them at SIG 0xffff_ffff and
+    // they never reach DET=3.
+    let dma = hba.get().dma.clone();
+    let ctl = Ahci::new(hba, &dma).expect("the controller comes up with the one disk it has");
+    assert_eq!(ctl.active_ports(), &[0], "only port 0 has a disk");
+    assert_eq!(ctl.slots(), 16, "and the command slots are still the HBA's");
+}
+
+/// Every empty port's COMRESET is released (SCTL.DET back to 0) even though
+/// no device answered: a port left at DET=1 stays in reset for the boot, and
+/// a drive fitted later could never train on it. The empty ports are probed
+/// together, so their cost is one shared window, not one per port.
+#[test]
+fn an_empty_port_is_not_left_in_reset() {
+    let hba = HbaRef::new(Version::V3, Some(ncq_disk(4096)), 6);
+    let dma = hba.get().dma.clone();
+    let ctl = Ahci::new(hba.clone(), &dma).expect("the controller comes up with the one disk it has");
+    assert_eq!(ctl.active_ports(), &[0]);
+    for n in 1..6 {
+        assert_eq!(hba.get().ports[n].reg[11] & 0xf, 0, "port {n}: SCTL.DET released");
+        assert_eq!(hba.get().ports[n].reg[10] & 3, 0, "port {n}: still no link");
+    }
+}
+
+/// The same controller with nothing at all plugged in is NoDevice, which is
+/// what the boot line says: no disk, not no controller.
+#[test]
+fn every_port_empty_is_no_device() {
+    let hba = HbaRef::new(Version::V3, None, 6);
+    let dma = hba.get().dma.clone();
+    assert_eq!(Ahci::new(hba, &dma).err(), Some(Error::NoDevice));
 }

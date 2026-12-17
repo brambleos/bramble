@@ -36,7 +36,7 @@ fn checks() -> [(&'static str, i64, i64); 12] {
 
 fn fds_and_futex() -> bool {
     let mut ok = true;
-    let mut report = |what: &str, got: i64, want: i64, ok: &mut bool| {
+    let report = |what: &str, got: i64, want: i64, ok: &mut bool| {
         if got != want {
             rt::println!("sys: {what} returned {got}, expected {want}");
             *ok = false;

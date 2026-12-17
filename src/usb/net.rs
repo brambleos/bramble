@@ -30,7 +30,7 @@ static BUFFERS: AtomicUsize = AtomicUsize::new(0);
 fn buffers() -> Option<(usize, usize)> {
     let mut at = BUFFERS.load(Ordering::Relaxed);
     if at == 0 {
-        at = dma::alloc(RX_BUF + TX_BUF, 64)?;
+        at = super::dma_buffer(RX_BUF + TX_BUF, 64)?;
         BUFFERS.store(at, Ordering::Relaxed);
     }
     Some((at, at + RX_BUF))

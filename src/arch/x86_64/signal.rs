@@ -182,7 +182,13 @@ pub struct Bad;
 /// and mod 64: the FP end is 64-aligned, the sizes above sum to 0 mod 16,
 /// so ucontext is 16-aligned and the pretcode position is always 8 mod 16.
 pub fn layout(base: u64, on_altstack: bool, altstack: AltStack) -> Placement {
-    let top = if on_altstack {
+    // SA_ONSTACK only names the alternate stack when the thread has one:
+    // a thread that never called sigaltstack (the leader of a process
+    // whose worker threads did, or any program that sets the flag and does
+    // not arm one) takes the frame on its own stack, as Linux does. The
+    // caller's base is that stack's top; the recorded altstack is
+    // {sp 0, size 0} then and would place the frame at address zero.
+    let top = if on_altstack && altstack.size != 0 {
         altstack.sp.wrapping_add(altstack.size)
     } else {
         base
@@ -375,4 +381,257 @@ pub fn sigreturn(bytes: &[u8]) -> Result<(X86Regs, [u8; FPSTATE_SIZE], u64), Bad
         cr2: g(REG_CR2),
     };
     Ok((regs, fx, rd(UC_SIGMASK)))
+}
+
+// --------------------------------------------------------------------
+// The wyse board's delivery path (kernel build only; the host test
+// build compiles the pure half above).
+//
+// The shared delivery in src/shell/group.rs pushes an arm64-shaped
+// frame, which an x86_64 handler cannot return from: its `ret` would
+// pop the first word of siginfo as the return address, and the
+// rt_sigreturn it raises would be misread as a frame base. This module
+// is the x86_64 replacement: it builds the frame the x86_64 musl
+// expects (precode at RSP, ucontext 8 bytes on, the rest as above) and
+// reads the same layout back in rt_sigreturn. The shared code only
+// passes it bytes and the task; the arm64 path is untouched.
+// --------------------------------------------------------------------
+#[cfg(feature = "wyse")]
+pub mod wyse {
+    use super::*;
+    use crate::task::Task;
+    use super::super::user;
+
+    const SA_RESTORER: u32 = 0x0400_0000;
+    const SA_ONSTACK: u32 = 0x0800_0000;
+    /// linux/signal.h and linux/seccomp.h. The seccomp trap is the only
+    /// delivery that interrupts a SYSCALL before the dispatcher ran it.
+    const SIGSYS: u32 = 31;
+    const SYS_SECCOMP: u32 = 1;
+    /// The same numbers as in `shell::group`. 1 is SA_NOCLDSTOP: while this said 1,
+    /// a SIGCHLD handler with that flag, PostgreSQL's for one, ran only once.
+    const SA_RESETHAND: u32 = 0x8000_0000;
+    /// The RFLAGS a fresh handler starts with: the reserved bit one,
+    /// IF on, nothing else (TF, DF and AC off, as the ucontext doc says).
+    const HANDLER_RFLAGS: u64 = 0x0202;
+    /// XMM0 in the _fpstate image (compiled against the musl header).
+    const XMM0: usize = 160;
+
+    /// The task's memory through its own tables, for a fixup run while
+    /// another address space may be loaded (signal delivery runs in the
+    /// scheduler, not on the way into the task).
+    struct ViaTask<'a>(&'a mut Task);
+
+    impl super::super::syscall_adapter::UserMem for ViaTask<'_> {
+        fn load(&mut self, addr: u64, out: &mut [u8]) -> bool {
+            match self.0.read(addr, out.len() as u64) {
+                Some(b) if b.len() == out.len() => {
+                    out.copy_from_slice(&b);
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn store(&mut self, addr: u64, in_: &[u8]) -> bool {
+            self.0.write(addr, in_)
+        }
+        fn copy(&mut self, dst: u64, src: u64, n: u64) -> bool {
+            match self.0.read(src, n) {
+                Some(b) if b.len() as u64 == n => self.0.write(dst, &b),
+                _ => false,
+            }
+        }
+    }
+
+    #[inline]
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    #[inline]
+    fn u64_at(b: &[u8], o: usize) -> u64 {
+        u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+    }
+
+    /// Build and write the x86_64 delivery frame for `sig`. `top` and
+    /// `stack` are what the caller's alt-stack bookkeeping produced for
+    /// the handler flags; `saved` is the mask the interrupted task had
+    /// before the delivery (it lands in uc_sigmask and comes back out of
+    /// rt_sigreturn). Returns the SA_RESETHAND reset flag for the
+    /// caller, or None when the frame could not be written (the caller
+    /// then kills the task as it does for any failed arm64 push).
+    pub fn push_frame(
+        task: &mut Task,
+        top: u64,
+        stack: &[u8; 24],
+        sig: u32,
+        info: &[u8; 128],
+        act: &[u8; 32],
+        saved: [u8; 8],
+    ) -> Option<bool> {
+        let flags = u32_at(act, 8);
+        let handler = u64_at(act, 0);
+        let restorer = u64_at(act, 16);
+        // A frame without a restorer cannot be returned from on
+        // x86_64; the kernel's own push faults in that case too.
+        if flags & SA_RESTORER == 0 {
+            return None;
+        }
+        // A SYSCALL that is ending (or rewound for a restart) hands the
+        // program its registers back before they are saved: the handler's
+        // frame, and so its rt_sigreturn, must hold the program's view,
+        // not the arm64 argument order the dispatcher worked in. The
+        // seccomp trap is the one delivery for a call the dispatcher
+        // never ran: its frame holds the number the program wrote, and
+        // no fixup runs, because no answer came back.
+        if sig == SIGSYS && u32_at(info, 8) == SYS_SECCOMP {
+            user::trap_unexecuted(task.regs());
+        } else if let Some(post) = user::finish_syscall(task.regs()) {
+            let ret = task.regs().x[8] as i64;
+            let v = super::super::syscall_adapter::post(post, ret, &mut ViaTask(task));
+            task.regs().x[8] = v as u64;
+        }
+        let altstack = AltStack {
+            sp: u64_at(stack, 0),
+            flags: u32_at(stack, 8),
+            size: u64_at(stack, 16),
+        };
+        // The 512-byte FP image the frame carries: the task's copy is the
+        // hardware FXSAVE kept current at every switch, and the MXCSR word
+        // in it is the task's own mirror (`fpcr`, lifted from the hardware
+        // at every entry and stored back at every return). The entry path
+        // has already saved the FPU and cleared the loaded flag, so the
+        // flag says nothing about the MXCSR here: patching the reset word
+        // into the frame would wipe the program's rounding mode and masks
+        // on every signal it took.
+        let r0 = task.regs();
+        let mut fx = *r0.x86_fxsave();
+        fx[FP_MXCSR..FP_MXCSR + 4].copy_from_slice(&(r0.fpcr as u32).to_le_bytes());
+        let regs = X86Regs {
+            rax: r0.x[8],
+            rcx: r0.x[9],
+            r11: r0.x[10],
+            rbx: r0.x[11],
+            rbp: r0.x[12],
+            r12: r0.x[13],
+            r13: r0.x[14],
+            r14: r0.x[15],
+            r15: r0.x[16],
+            rdi: r0.x[0],
+            rsi: r0.x[1],
+            rdx: r0.x[2],
+            r10: r0.x[3],
+            r8: r0.x[4],
+            r9: r0.x[5],
+            rsp: r0.sp,
+            rip: r0.pc,
+            rflags: r0.x86_rflags(),
+            cs: r0.x86_cs(),
+            ss: r0.x86_ss(),
+            fs_base: r0.x86_fs_base(),
+            err: 0,
+            trapno: 0,
+            cr2: r0.far,
+        };
+        let frame = Frame {
+            regs: &regs,
+            fx: &fx,
+            mask: u64::from_le_bytes(saved),
+            info,
+            altstack,
+            restorer,
+        };
+        let p = layout(top, flags & SA_ONSTACK != 0, altstack);
+        if p.rsp < 0x1000 {
+            return None;
+        }
+        let mut bytes = [0u8; FRAME_SIZE];
+        write(
+            &frame,
+            &Placement {
+                rsp: p.rsp,
+                ucontext: p.ucontext,
+                siginfo: p.siginfo,
+                fpstate: p.fpstate,
+                size: FRAME_SIZE,
+            },
+            &mut bytes,
+        );
+        if !task.write(p.rsp, &bytes) {
+            return None;
+        }
+        // The interrupted task now resumes at the handler: the three
+        // arguments in RDI, RSI and RDX, RSP on the precode, and the
+        // flag word a fresh handler starts with.
+        let r = task.regs();
+        r.x[0] = u64::from(sig);
+        r.x[1] = p.siginfo;
+        r.x[2] = p.ucontext;
+        for i in 3..8 {
+            r.x[i] = 0;
+        }
+        r.x[8] = 0;
+        r.sp = p.rsp;
+        r.pc = handler;
+        r.x86_set_rflags(HANDLER_RFLAGS);
+        r.spsr = user::rflags_to_spsr(HANDLER_RFLAGS);
+        Some(flags & SA_RESETHAND != 0)
+    }
+
+    /// The rt_sigreturn half: read the frame the restorer left RSP on,
+    /// restore the interrupted state, and hand back the alt-stack bytes
+    /// and the address to arm the caller's alt-stack bookkeeping with.
+    pub fn pop_frame(task: &mut Task, sigmask: &mut [u8; 8]) -> Option<([u8; 24], u64)> {
+        let uctx = task.regs().sp;
+        let bytes = task.read(uctx, (FRAME_SIZE - OFF_UCONTEXT) as u64)?;
+        let (regs, fx, mask) = sigreturn(&bytes).ok()?;
+        // The alt-stack record the interrupted stack had: the same 24
+        // bytes the push parked at uc_stack, sp first.
+        let mut stack = [0u8; 24];
+        stack.copy_from_slice(&bytes[UC_STACK..UC_STACK + 24]);
+        let r = task.regs();
+        r.x[0] = regs.rdi;
+        r.x[1] = regs.rsi;
+        r.x[2] = regs.rdx;
+        r.x[3] = regs.r10;
+        r.x[4] = regs.r8;
+        r.x[5] = regs.r9;
+        r.x[8] = regs.rax;
+        r.x[9] = regs.rcx;
+        r.x[10] = regs.r11;
+        r.x[11] = regs.rbx;
+        r.x[12] = regs.rbp;
+        r.x[13] = regs.r12;
+        r.x[14] = regs.r13;
+        r.x[15] = regs.r14;
+        r.x[16] = regs.r15;
+        r.sp = regs.rsp;
+        r.pc = regs.rip;
+        r.spsr = user::rflags_to_spsr(regs.rflags);
+        r.x86_set_rflags(regs.rflags);
+        // The FP mirrors the next enter lifts, and the flag that says
+        // the hardware does not yet hold this image: the first
+        // floating-point instruction after the return faults into the
+        // lazy loader, which restores the image this frame carried.
+        r.fpcr = u64::from(u32_at(&fx, FP_MXCSR));
+        // The x87 status word sits at byte 2 of the image; the module
+        // write path parks a copy at 4, which is where the ftw/fop pair
+        // lives, so the mirror comes from the real slot.
+        r.fpsr = u64::from(u16::from_le_bytes([fx[2], fx[3]]));
+        // The 128-bit lanes: low and high 64-bit halves, each little
+        // endian.
+        for i in 0..16 {
+            let o = XMM0 + i * 16;
+            let lo = u64_at(&fx, o);
+            let hi = u64_at(&fx, o + 8);
+            r.q[i] = ((hi as u128) << 64) | lo as u128;
+        }
+        r.x86_set_fxsave(&fx);
+        r.x86_clear_fpu_loaded();
+        r.x86_after_sigreturn();
+        // The old mask the frame carries comes back with the
+        // kernel-owned bits (SIGKILL, SIGSTOP) cleared, as the arm64
+        // pop does.
+        *sigmask = (mask & !(1u64 << 8) & !(1u64 << 18)).to_le_bytes();
+        Some((stack, uctx - 8))
+    }
 }

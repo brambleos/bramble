@@ -155,3 +155,97 @@ pass end-to-end if the x86_64 kernel layer provides the matching feature:
   it as AT_HWCAP2 bit 1, like Linux).
 
 Everything else runs on the existing `src/arch/x86_64/linux_abi.rs` translation layer.
+
+## 5. Stage-3 re-check (14 Dec): the Pi 5 image vs the wyse archive
+
+Every fix in sections 1-2 was verified still in place (re-read, rebuilt); nothing
+was assumed. The arch-paired `#[cfg(target_arch)]` blocks are all landed in
+user/rt, the apps, system/ and sdk/crates, and both triples build clean.
+
+### What the Pi 5 image contains (build/sdcard/bramble-firmware.cpio, CARD_CPIO)
+
+| Part | Contents |
+|---|---|
+| apps/ (card-apps) | calculator textedit preview sketch mines notes console characters grapher clock diskmap player, dropbear, nano, zsh, awk toybox less bc bzip2 xz mandoc, vim lua sqlite jq make |
+| system/ | decode, wayland, windowserver, glancehat, launchd, launchctl, log, logger, sshd, plutil |
+| sysapps/ | about activity calendar files glance packages settings sysinfo terminal |
+| daemons/ | com.bramble.windowserver / glance-hat / sshd (Disabled) / nginx plists |
+| usr/ | the ports' /usr tree (PORTS_USR) |
+| other | docs, boot/firmware, ld-musl-aarch64.so.1 (BASE_LIB) |
+
+### What BOARD=wyse builds and packs today
+
+`make BOARD=wyse usbstick` builds the kernel, the UEFI loader, and the firmware
+cpio with four directories: apps/ (the 30 user/ + user/linux programs),
+system/ (10), sysapps/ (9), daemons/ (4 plists) - 49 binaries, every one
+verified `x86-64` with `file`/ELF-header scan after packing. sysapps are the
+SDK apps (Settings, Files, Glance, Terminal, and the rest); system/ carries the
+window server, the Wayland bridge, decode and the launchd tools.
+
+Gaps closed this round (Makefile):
+
+- the `apps` rule built and packed the bare-metal user apps as aarch64 on every
+  board (hard-coded `user/target/aarch64-unknown-none/release` and
+  `PACK_ARCH=aarch64`), so the wyse cpio carried aarch64 ELFs; it now uses
+  `NONE_TRIPLE_$(BOARD)` (aarch64-unknown-none on the Pis - identical paths and
+  bytes, x86_64-unknown-none on wyse) and the board's PACK_ARCH;
+- the wyse cpio carried only `apps=`; the usbstick recipe now also runs
+  BOARD=wyse system-apps and packs system=, sysapps= and daemons=, and pins
+  BOARD=wyse on its sub-makes so the archive is always wyse-consistent.
+
+Still open:
+
+- the debian/glibc desktop packages are Pi (aarch64 glibc) artifacts by design.
+
+Closed since the first stage-3 report (same round, on the orchestrator's
+follow-up):
+
+- the ports' usr/ tree is NOT in the boot archive. Measured on QEMU (TCG, min
+  of three boots each): the loader window (`bramble-uefi: starting` to the
+  kernel's first line) was 0.17 s with the 19.9 MiB system archive, 0.37 s with
+  the 43 MiB one that carried usr/ - about 190 ms for 25 MiB, over the 100 ms
+  the orchestrator set, and worse on the Wyse's real USB 2.0. So the stick now
+  carries two archives: bramble-firmware.cpio keeps the system set (apps,
+  system, sysapps, daemons; 19 910 656 bytes) and is the only thing the loader
+  reads (loader window back to 0.18 s), while the usr tree ships as
+  bramble-packages.cpio on the stick's FAT partition (23 744 512 bytes). That
+  file is the existing post-ready package path: packs.rs opens it by FAT extent
+  (no boot-time copy) and pkg::restore - already called on the wyse boot path
+  (src/shell/wyse.rs:49) - lays /usr from the preinstall/wyse-usr-1.0.0.app
+  files-tree package (pack --kind files over the usr tree, nginx's staged tree
+  merged in; the git-core symlinks and git man pages are deleted exactly as the
+  Pi's card-apps rule does, and any symlink escaping the tree fails the build).
+  No kernel change was needed beyond the ordering fix the orchestrator landed
+  (vfs post_claim calls restore_packages after the stick claim completes; the
+  call in shell/wyse.rs:49 stays as a harmless no-op).
+
+  Verified on a clean boot (14 Dec): boot 1 prints "pkg: installing 1 packages"
+  -> "installed 1 of 1" -> "1 packages are read in place from the card (2463
+  files in /usr, 22.6 MB not copied into memory)" about 130 ms of wall time
+  (TCG, loaded host) after the claim; boot 2 of a writable stick repeats only
+  the read-in-place line - no reinstall, no extra time. The bulk data is never
+  copied on any boot: files are read from the stick by extent, on demand, per
+  file. The shell stayed responsive throughout (typed commands echoed with no
+  delay). And on that boot the kernel's service loop started launchd from the
+  x86_64 archive: `ps ax` shows launchd as pid 4 - the dispatch/exec path
+  works; the four daemons are the remaining gap (launchd starts them, but they
+  do not stay up yet; their failures land in launchd's own log, not on serial).
+
+### make test-wyse-launchd (new)
+
+New rule plus scripts/wyse-launchd-test.py (no other rule touched): rebuilds
+the stick, boots it in QEMU the Stage 2 way (q35, EDK2, snapshot=on so the
+stick is never written, -display none, killed in finally), types the login and
+`ps ax` one key at a time through the monitor's sendkey (the serial line stays
+read-only, exactly as wyse-stage2-test.py drives it), and prints one line per
+service. PASS only when boot reached ready, launchd is running and every
+daemon not marked Disabled is seen (ps row or a kernel spawn line).
+
+Honest output (14 Dec, 01:05, after the mmu.rs fixes): the boot reaches ready,
+the USB keyboard enumerates, the login goes through and `ps ax` runs - it
+lists only kernel (pid 1) and sh (pid 3). launchd is not started yet: the
+x86_64 system-call dispatch that runs its first exec is still landing. The
+test reports `launchd: NOT running` and every service `NOT up`, and exits 1 -
+the honest answer until the dispatch works. Everything the test needs is now
+proven on the wyse: keyboard, login, shell, ps.
+- Stage-4 item 1 (the desktop on the Wyse): the backend/composite analysis and the kernel-needs list are in [wyse-desktop.md](wyse-desktop.md).

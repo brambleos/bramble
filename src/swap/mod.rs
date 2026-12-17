@@ -1,10 +1,11 @@
 mod area;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub use area::{Kind, MIN_PAGES, PAGE, header};
 use area::Area;
@@ -21,11 +22,16 @@ const LOW_SHIFT: u64 = 7;
 const MIN_FLOOR: u64 = 2 << 20;
 const MIN_CEILING: u64 = 16 << 20;
 const DYING_US: u64 = 3_000_000;
+/// How long one background poll may spend looking for pages to evict.
+const SCAN_BUDGET_US: u64 = 1_200;
 const FUTILE_US: u64 = 50_000;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const SMALLEST: u64 = 64 << 20;
 const YIELD_US: u64 = 10_000_000;
+/// How long a synchronous transfer waits for a device another core is inside, before
+/// it reports the failure. A device that is merely busy is not a failed area.
+const BUSY_US: u64 = 1_000_000;
 
 struct Areas {
     list: [Option<Area>; AREAS],
@@ -34,6 +40,31 @@ struct Areas {
 
 static LIST: SpinLock<Areas> = SpinLock::new(Areas { list: [const { None }; AREAS], next: -1 });
 static STAGE: Owned<Vec<u8>> = Owned::new(Vec::new());
+/// Staging buffers for asynchronous writes: a pool of two, each one batch. A write
+/// takes one into its block request and the completion returns it, so at most two
+/// batches (64 pages) are ever in flight and the pool is the bound on the queue.
+static STAGES: SpinLock<Vec<block::Buffer>> = SpinLock::new(Vec::new());
+static STAGES_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// A slot whose data is also in RAM: the frame it was written from. While `writing`
+/// the write is in flight and the frame belongs to that request, which frees it on
+/// completion; a fault on the slot copies from the frame, never from the device,
+/// which has not got the data yet. After a failed write `writing` is false and the
+/// frame is the slot's only copy: it stays until the slot's last reference goes.
+struct Held {
+    frame: u64,
+    writing: bool,
+}
+
+/// Lock order: `LIST` (the slot table), then `HELD`. `FLIGHTS` is taken first, around
+/// the submit, and nothing takes it inside either of the other two.
+static HELD: SpinLock<BTreeMap<u64, Held>> = SpinLock::new(BTreeMap::new());
+static HELD_N: AtomicUsize = AtomicUsize::new(0);
+/// Writes in flight, by block request id: the slots each carries.
+static FLIGHTS: SpinLock<BTreeMap<u64, Vec<u64>>> = SpinLock::new(BTreeMap::new());
+/// Set by `poll` while core 0 reclaims in the background. Only then may a write be
+/// handed to the device and left in flight: a thread that is short of memory
+/// itself needs the frames back now, so it writes and waits, as before.
+static ASYNC_OK: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static FUTILE: AtomicU64 = AtomicU64::new(0);
 static DYING: SpinLock<Option<(u32, u64)>> = SpinLock::new(None);
@@ -146,8 +177,23 @@ pub fn dup(slot: u64) {
 pub fn free(slot: u64) {
     crate::task::pagein::forget_swap(slot);
     let (i, p) = split(slot);
+    let mut frame = None;
+    // The slot table's lock is held across the look at HELD, so a completion cannot
+    // run between the read of `writing` and the count change: it needs the same lock
+    // to settle the slot.
     if let Some(Some(a)) = LIST.lock().list.get_mut(i) {
-        a.put(p);
+        let held = HELD_N.load(Ordering::Relaxed) > 0;
+        let writing = held && HELD.lock().get(&slot).is_some_and(|h| h.writing);
+        a.put(p, writing);
+        if held && !writing && a.is_free(p) {
+            frame = HELD.lock().remove(&slot).map(|h| h.frame);
+            if frame.is_some() {
+                HELD_N.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(f) = frame {
+        crate::task::release_frame(f);
     }
 }
 
@@ -191,11 +237,69 @@ fn page_mut(frame: u64) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE as usize) }
 }
 
+fn retry<T>(mut f: impl FnMut() -> Result<T, block::Error>) -> Result<T, block::Error> {
+    // The Wyse's USB stack hands a device to one core at a time, so a transfer that
+    // meets another core inside it is told it is busy. That is not a failed area.
+    // The Pi boards keep their one try.
+    if !cfg!(feature = "wyse") {
+        return f();
+    }
+    let until = timer::deadline_us(BUSY_US);
+    loop {
+        match f() {
+            Err(block::Error::Busy) if timer::now() < until => core::hint::spin_loop(),
+            r => return r,
+        }
+    }
+}
+
 fn timed<T>(f: impl FnOnce() -> T) -> T {
+    timed_as(0, f)
+}
+
+/// `kind` 0 is a write, 1 a read: only for the counters below.
+fn timed_as<T>(kind: usize, f: impl FnOnce() -> T) -> T {
     let began = timer::now();
     let r = f();
-    IO.fetch_add(timer::now().saturating_sub(began), Ordering::Relaxed);
+    let spent = timer::now().saturating_sub(began);
+    IO.fetch_add(spent, Ordering::Relaxed);
+    if crate::cpu::core_id() == 0 {
+        // Writes made by the background reclaim in `poll` are counted apart from
+        // the ones a thread on core 0 makes because it is short of memory itself.
+        let bucket = if kind == 1 { 2 } else { usize::from(IN_POLL.load(Ordering::Relaxed)) ^ 1 };
+        WAIT0[bucket].fetch_add(spent, Ordering::Relaxed);
+        WAIT0[3 + bucket].fetch_max(spent, Ordering::Relaxed);
+    }
     r
+}
+
+/// Core 0's swap cost, for `/proc/bramble/speed`: ticks core 0 spent inside
+/// `poll` once it decided to reclaim, the worst single pass, and the pages reclaim
+/// handed back; then the ticks core 0 spent waiting for the swap device in a
+/// synchronous call, by kind (a write inside `poll`, a write by a thread that is
+/// short of memory, a read), and the worst single wait of each. Counted only when
+/// reclaim runs or a swap transfer is made, so an idle machine pays nothing.
+static POLL0: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WAIT0: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static IN_POLL: AtomicBool = AtomicBool::new(false);
+
+/// `(polls, poll_us, worst_poll_us, pages)` then `(sum_us, worst_us)` for a write in
+/// `poll`, a demand write, and a read.
+pub fn core0_cost() -> [u64; 10] {
+    let us = timer::ticks_to_us;
+    let w = |i: usize| us(WAIT0[i].load(Ordering::Relaxed));
+    [
+        POLL0[0].load(Ordering::Relaxed),
+        us(POLL0[1].load(Ordering::Relaxed)),
+        us(POLL0[2].load(Ordering::Relaxed)),
+        POLL0[3].load(Ordering::Relaxed),
+        w(0),
+        w(3),
+        w(1),
+        w(4),
+        w(2),
+        w(5),
+    ]
 }
 
 pub fn io_ticks() -> u64 {
@@ -240,9 +344,9 @@ fn write_runs(slots: &[u64], frames: &[u64]) -> bool {
                 for k in 0..n {
                     buf[k * PAGE as usize..(k + 1) * PAGE as usize].copy_from_slice(page(frames[i + k]));
                 }
-                dev.write(lba, &buf[..n * PAGE as usize])
+                retry(|| dev.write(lba, &buf[..n * PAGE as usize]))
             }
-            None => (0..n).try_for_each(|k| dev.write(lba + k as u64 * spp, page(frames[i + k]))),
+            None => (0..n).try_for_each(|k| retry(|| dev.write(lba + k as u64 * spp, page(frames[i + k])))),
         };
         if let Err(e) = r {
             failed(slots[i], e);
@@ -254,12 +358,15 @@ fn write_runs(slots: &[u64], frames: &[u64]) -> bool {
 }
 
 pub fn read(slot: u64, frame: u64) -> bool {
-    timed(|| read_one(slot, frame))
+    timed_as(1, || read_one(slot, frame))
 }
 
 fn read_one(slot: u64, frame: u64) -> bool {
+    if copy_held(slot, page_mut(frame)) {
+        return true;
+    }
     let Some((dev, lba, _, _)) = place(slot) else { return false };
-    match dev.read(lba, page_mut(frame)) {
+    match retry(|| dev.read(lba, page_mut(frame))) {
         Ok(()) => true,
         Err(e) => {
             failed(slot, e);
@@ -269,17 +376,29 @@ fn read_one(slot: u64, frame: u64) -> bool {
 }
 
 pub fn read_many(slot: u64, frames: &[u64]) -> usize {
-    timed(|| read_run(slot, frames))
+    timed_as(1, || read_run(slot, frames))
 }
 
 fn read_run(slot: u64, frames: &[u64]) -> usize {
+    // A page of the run that is still in RAM (its write is in flight, or failed) is
+    // not on the device yet: take the run one page at a time, each from its own source.
+    if HELD_N.load(Ordering::Relaxed) > 0 && (0..frames.len() as u64).any(|k| held(slot + k)) {
+        let mut got = 0;
+        for (k, &f) in frames.iter().enumerate() {
+            if !read_one(slot + k as u64, f) {
+                break;
+            }
+            got += 1;
+        }
+        return got;
+    }
     let Some((dev, lba, left, _)) = place(slot) else { return 0 };
     let mut stage = STAGE.take();
     let Some(buf) = stage.as_mut().filter(|s| frames.len() > 1 && left > 1 && s.len() >= 2 * PAGE as usize) else {
         return read_one(slot, frames[0]) as usize;
     };
     let n = frames.len().min(left as usize).min(buf.len() / PAGE as usize);
-    match dev.read(lba, &mut buf[..n * PAGE as usize]) {
+    match retry(|| dev.read(lba, &mut buf[..n * PAGE as usize])) {
         Ok(()) => {
             for (k, &f) in frames[..n].iter().enumerate() {
                 page_mut(f).copy_from_slice(&buf[k * PAGE as usize..(k + 1) * PAGE as usize]);
@@ -293,7 +412,165 @@ fn read_run(slot: u64, frames: &[u64]) -> usize {
     }
 }
 
+/// Whether any slot's data is in RAM right now: one relaxed load, so the ordinary
+/// swap-in path pays nothing when no write is in flight.
+pub fn inflight_any() -> bool {
+    HELD_N.load(Ordering::Relaxed) > 0
+}
+
+/// The slot's data is in RAM (write in flight, or failed and parked).
+pub fn held(slot: u64) -> bool {
+    HELD_N.load(Ordering::Relaxed) > 0 && HELD.lock().contains_key(&slot)
+}
+
+/// Copy the slot's page from its RAM frame. The copy is made under the lock that
+/// the frame's release also needs, so the frame cannot go away mid-copy.
+pub fn copy_held(slot: u64, out: &mut [u8]) -> bool {
+    if HELD_N.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let h = HELD.lock();
+    let Some(e) = h.get(&slot) else { return false };
+    out.copy_from_slice(page(e.frame));
+    true
+}
+
+/// Nothing more can be handed to the device: both stage buffers are out, or its queue
+/// is full. Reclaiming then would take victims it has nowhere to put.
+fn stalled() -> bool {
+    if STAGES_TOTAL.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if STAGES.lock().is_empty() {
+        return true;
+    }
+    LIST.lock().list.iter().flatten().any(|a| a.usable() && a.dev.queues() && a.dev.room() == 0)
+}
+
+/// Issue plain private pages as asynchronous writes: stage them, queue the request
+/// and return, leaving the frames charged to the request. Returns, per pair, whether
+/// it was issued; the caller writes the rest synchronously, as before. Only core 0's
+/// background reclaim issues (`ASYNC_OK`): its job is to keep the loop turning.
+/// Cost on core 0: one copy of the batch into the stage buffer (about 10 to 20
+/// microseconds per 128 KiB) and one queue call, against a transfer of milliseconds.
+/// Core 0's background poll is reclaiming, and may hand writes to the device.
+pub fn background() -> bool {
+    cfg!(feature = "wyse") && ASYNC_OK.load(Ordering::Relaxed) && crate::cpu::core_id() == 0
+}
+
+pub fn write_async(pairs: &[(u64, u64)]) -> Vec<bool> {
+    let mut issued = alloc::vec![false; pairs.len()];
+    if !cfg!(feature = "wyse") || !ASYNC_OK.load(Ordering::Relaxed) || crate::cpu::core_id() != 0 {
+        return issued;
+    }
+    let mut i = 0;
+    while i < pairs.len() {
+        let Some((dev, lba, left, spp)) = place(pairs[i].0) else {
+            i += 1;
+            continue;
+        };
+        let mut n = 1;
+        while i + n < pairs.len() && (n as u64) < left && pairs[i + n].0 == pairs[i].0 + n as u64 && n < BATCH {
+            n += 1;
+        }
+        if dev.queues() && dev.room() > 0 {
+            let Some(mut buf) = STAGES.lock().pop() else { break };
+            if buf.len() < n * PAGE as usize {
+                STAGES.lock().push(buf);
+                break;
+            }
+            for k in 0..n {
+                buf.bytes_mut()[k * PAGE as usize..(k + 1) * PAGE as usize].copy_from_slice(page(pairs[i + k].1));
+            }
+            // The slots are marked held before the request exists, and the flight is
+            // entered under the same lock the completion takes, so a completion that
+            // beats this thread to it finds both.
+            let mut flights = FLIGHTS.lock();
+            {
+                let mut h = HELD.lock();
+                for k in 0..n {
+                    h.insert(pairs[i + k].0, Held { frame: pairs[i + k].1, writing: true });
+                }
+                HELD_N.fetch_add(n, Ordering::Relaxed);
+            }
+            match dev.swap_write_async(&[(lba, n as u64 * spp)], buf) {
+                Ok(id) => {
+                    flights.insert(id, (0..n).map(|k| pairs[i + k].0).collect());
+                    for k in 0..n {
+                        issued[i + k] = true;
+                    }
+                }
+                Err(buf) => {
+                    let mut h = HELD.lock();
+                    for k in 0..n {
+                        h.remove(&pairs[i + k].0);
+                    }
+                    HELD_N.fetch_sub(n, Ordering::Relaxed);
+                    STAGES.lock().push(buf);
+                }
+            }
+        }
+        i += n;
+    }
+    issued
+}
+
+/// The block layer hands back a finished swap write, with its buffer. Per slot, in
+/// one critical section on the slot table so a racing last reference is either seen
+/// here or settles the slot itself:
+///  - the write landed: the frame is released; a slot that waited for it is free.
+///  - the write failed and the slot is still referenced: the frame is the only copy,
+///    so it stays as the slot's (parked) data and is freed with the slot.
+///  - the write failed and nothing references the slot: nobody will read it, so the
+///    frame is released and the slot freed.
+pub fn on_finished(id: u64, buf: block::Buffer, ok: bool) {
+    STAGES.lock().push(buf);
+    let Some(slots) = FLIGHTS.lock().remove(&id) else { return };
+    if !ok {
+        failed(slots[0], block::Error::Io);
+    }
+    let mut frames: Vec<u64> = Vec::with_capacity(slots.len());
+    for &slot in &slots {
+        let (i, p) = split(slot);
+        let mut list = LIST.lock();
+        let dead = match list.list.get_mut(i) {
+            Some(Some(a)) => {
+                let dead = a.is_free_on_done(p);
+                if dead {
+                    a.settle(p);
+                }
+                dead
+            }
+            _ => true,
+        };
+        let mut h = HELD.lock();
+        if ok || dead {
+            if let Some(e) = h.remove(&slot) {
+                HELD_N.fetch_sub(1, Ordering::Relaxed);
+                frames.push(e.frame);
+            }
+        } else if let Some(e) = h.get_mut(&slot) {
+            e.writing = false;
+        }
+    }
+    for f in frames {
+        crate::task::release_frame(f);
+    }
+}
+
+/// Pageout pushed free memory below its mark. On the Wyse, wake the run
+/// loop too, so the first reclaim does not wait for the loop's own deadline.
+/// Every frame allocated below the mark lands here, so only the edge that
+/// sets BUSY sends the IPI, and core 0 never sends one to itself: one IPI
+/// per reclaim episode, not one per page.
 pub fn wake() {
+    #[cfg(feature = "wyse")]
+    {
+        if !BUSY.swap(true, Ordering::Relaxed) && crate::cpu::core_id() != 0 {
+            crate::irq::wake_main();
+        }
+    }
+    #[cfg(not(feature = "wyse"))]
     BUSY.store(true, Ordering::Relaxed);
 }
 
@@ -321,12 +598,29 @@ pub fn poll() {
         BUSY.store(false, Ordering::Relaxed);
         return;
     }
-    if gate().is_some() {
+    if gate().is_some() || stalled() {
+        // Both stage buffers are out, or the desktop is in use: nothing more can be
+        // handed to the device until a write lands, and reclaiming now would only
+        // find victims it has nowhere to put.
         BUSY.store(true, Ordering::Relaxed);
         return;
     }
     let io = io_ticks();
+    let began = timer::now();
+    IN_POLL.store(true, Ordering::Relaxed);
+    ASYNC_OK.store(true, Ordering::Relaxed);
+    if cfg!(feature = "wyse") {
+        crate::task::scan_budget(SCAN_BUDGET_US);
+    }
     let done = crate::task::reclaim(BATCH);
+    crate::task::scan_budget(0);
+    ASYNC_OK.store(false, Ordering::Relaxed);
+    IN_POLL.store(false, Ordering::Relaxed);
+    let spent = timer::now().saturating_sub(began);
+    POLL0[0].fetch_add(1, Ordering::Relaxed);
+    POLL0[1].fetch_add(spent, Ordering::Relaxed);
+    POLL0[2].fetch_max(spent, Ordering::Relaxed);
+    POLL0[3].fetch_add(done.0 as u64, Ordering::Relaxed);
     paged(io_ticks() - io);
     if done == (0, false) {
         found_nothing();
@@ -342,6 +636,14 @@ pub fn on(mut area: Area, priority: Option<i32>) -> Result<u64, String> {
         && s.try_reserve_exact(BATCH * PAGE as usize).is_ok()
     {
         s.resize(BATCH * PAGE as usize, 0);
+    }
+    if cfg!(feature = "wyse") && area.dev.queues() {
+        let mut st = STAGES.lock();
+        while STAGES_TOTAL.load(Ordering::Relaxed) < 2 {
+            let Some(b) = block::Buffer::new(BATCH * PAGE as usize) else { break };
+            st.push(b);
+            STAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let mut l = LIST.lock();
     if l.list.iter().flatten().any(|a| a.name == area.name || (a.dev.info.id == area.dev.info.id && a.first_lba() == area.first_lba())) {
@@ -479,7 +781,7 @@ pub fn boot() {
         let (dev, ext, name) = match made {
             Some(Ok(found)) => found,
             Some(Err(e)) => {
-                println!("swap: no swap file on the card ({})", e.text());
+                println!("swap: no swap file on the {} ({})", if cfg!(feature = "wyse") { "disk" } else { "card" }, e.text());
                 return;
             }
             None => return,
@@ -550,7 +852,11 @@ pub fn oom(own: u64, exe: &str) -> bool {
     let now = timer::now();
     let pending = *DYING.lock();
     if let Some((pid, until)) = pending {
-        if now < until && process::exists(pid) {
+        // The victim leaves the list before its address space is torn down, and
+        // frames held for writes in flight are still counted as used. Until the
+        // memory it held is back (or the window is over) the asking program waits
+        // and asks again, instead of being killed for memory that is on its way.
+        if now < until && (process::exists(pid) || HELD_N.load(Ordering::Relaxed) > 0 || free_memory() < marks().0) {
             return true;
         }
         *DYING.lock() = None;
@@ -573,7 +879,12 @@ pub fn oom(own: u64, exe: &str) -> bool {
     let name = name.strip_suffix(".app").filter(|n| !n.is_empty()).unwrap_or(name);
     let asking = ASKING.load(Ordering::Relaxed);
     match all.iter().find(|p| p.pid == asking && p.name == name) {
-        Some(p) => println!("swap: out of memory: killed {} ({name}), {} MiB", p.pid, own.div_ceil(MIB)),
+        Some(p) => {
+            println!("swap: out of memory: killed {} ({name}), {} MiB", p.pid, own.div_ceil(MIB));
+            // The asker is the victim here, and its memory comes back only after it is
+            // gone: the next program to ask must wait for that, not be killed in turn.
+            *DYING.lock() = Some((p.pid, timer::deadline_us(DYING_US)));
+        }
         None => println!("swap: out of memory: killed {name}, {} MiB", own.div_ceil(MIB)),
     }
     if totals().0 == 0 && !WARNED.swap(true, Ordering::Relaxed) {

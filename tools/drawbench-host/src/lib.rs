@@ -247,11 +247,19 @@ pub mod server {
             let (blur, _, dy) = layers[0];
             let pad = blur * 2;
             let k = ceil(radius) as i32 + pad + 2;
-            let size = 2 * k;
+            // 2 * half, not 2 * k: the draw path repeats column half - 1
+            // through the middle of wide windows, so that column must sit
+            // at the middle of the rounded-rect region (a straight edge),
+            // where it carries the real edge coverage.  Sized 2 * k it
+            // lands 2 * pad past the centre, in the faded-out shadow
+            // margin, and the whole straight edge renders invisible.
+            let size = 2 * (k + pad);
             let inner = size - 2 * pad;
             let mut mask = Mask::new(size, size);
             for &(b, strength, ldy) in layers {
                 let layer = Mask::shadow(inner, inner, radius, b, strength);
+                // The layer's inner box (Mask::shadow pads by 2 * blur) must
+                // land at (pad, pad + ldy - dy), the inner region of the mask.
                 let (ox, oy) = (pad - 2 * b, pad + ldy - dy - 2 * b);
                 for y in 0..layer.h {
                     let ty = y + oy;
@@ -878,6 +886,72 @@ mod tests {
         }
     }
 
+    /// The repeated middle column (half - 1) carries the entire straight
+    /// edge of a wide window, so it must hold real shadow coverage just
+    /// outside the inner box, in the bottom margin band.  A mask sized
+    /// 2 * k instead of 2 * half puts that column in the faded side margin
+    /// and the whole straight edge renders with zero coverage.
+    /// The draw path repeats one column of the mask through the middle of
+    /// wide windows and one row through the middle of tall ones, so the mask
+    /// must be 2 * half (not 2 * k): the repeated column must sit at the
+    /// middle of the inner box, on the straight edge, where it carries real
+    /// coverage.  Sized 2 * k it lands pad past the centre, in the faded
+    /// side margin, and the whole straight edge renders with zero coverage.
+    #[test]
+    fn shadow_mask_shape_and_coverage() {
+        let m = crate::server::Shadow::new(16.0, &[(20, 105, 14), (3, 80, 1)]);
+        let sz = m.mask.w as i32;
+        let half = m.half;
+        assert_eq!(sz, 2 * half, "mask must be 2 * half so the repeated middle column sits at the centre");
+        let get = |x: i32, y: i32| m.mask.a[(y * sz + x) as usize];
+        // Real edge coverage just inside the top edge of the inner box.
+        for (dy, min) in [(4, 30), (8, 40), (12, 50)] {
+            let a = get(half - 1, m.pad + dy);
+            assert!(a > min, "no coverage in the middle column {dy} below the edge: {a}");
+        }
+        // Past the bottom shadow reach the column is clear again.
+        assert!(get(half - 1, sz - 12) < 10, "shadow must fade out before the mask edge");
+        // The side margins are near-mirror profiles (the mask is a symmetric
+        // rounded rect plus a vertical offset); a large divergence means the
+        // placement drifted.
+        for dx in [4, 8, 12, 20, 30] {
+            let l = get(dx, half - 1);
+            let r = get(sz - dx, half - 1);
+            assert!(l.max(r) - l.min(r) <= 15, "left/right shadow asymmetry at dx {dx}: {l} vs {r}");
+        }
+    }
+
+    /// `Shadow::draw` must visibly darken the wallpaper on all four sides of
+    /// the frame (the drop shadow), the bottom strongest, the left and right
+    /// equal, and nothing outside the shadow reach.  The old half-size mask
+    /// passed every pixel-exact test while rendering the straight edges
+    /// invisible, which only a visible-shape test catches.
+    #[test]
+    fn shadow_draw_visible_on_all_sides() {
+        use bramble_draw::{Rect, Surface, rgb};
+        let sh = crate::server::Shadow::new(16.0, &[(20, 105, 14), (3, 80, 1)]);
+        let base = rgb(120, 120, 140);
+        let mut s = Surface::new(1920, 1200, base);
+        let frame = Rect::new(480, 186, 780, 600);
+        sh.draw(&mut s, frame, Rect::new(0, 0, 1920, 1200), 16, true);
+        let r = |x: i32, y: i32| ((s.px[((y as usize) * s.w as usize) + x as usize] >> 16) & 0xFF) as i32;
+        // The drop: strong below, weak above, medium on the sides.
+        let below = 120 - r(870, frame.bottom() + 2);
+        let below_far = 120 - r(870, frame.bottom() + 16);
+        let above = 120 - r(870, frame.y - 2);
+        let left = 120 - r(frame.x - 4, 486);
+        let right = 120 - r(frame.right() + 4, 486);
+        assert!(below >= 30, "bottom shadow too faint: {below} darker");
+        assert!(below_far >= 15, "bottom shadow fades too fast: {below_far} at +16");
+        assert!(above >= 2, "top shadow missing: {above} darker");
+        assert!(below > above, "drop shadow must fall down: below {below} vs above {above}");
+        assert!(left >= 10 && right >= 10, "side shadows missing: {left} / {right}");
+        assert!(left.max(right) - left.min(right) <= 10, "left/right asymmetric: {left} vs {right}");
+        assert_eq!(r(870, frame.bottom() + 48), 120, "bottom shadow leaks past its reach");
+        assert_eq!(r(frame.x - 32, 486), 120, "left shadow leaks past its reach");
+        assert_eq!(r(870, frame.y - 12), 120, "top shadow leaks past its reach");
+    }
+
     /// A band that starts mid-row is the common case for a partial damage
     /// rectangle, and the row kernels see a slice that is not word aligned in
     /// the surface.
@@ -953,6 +1027,98 @@ mod tests {
                 unsafe { server::swap_row(src.as_ptr().add(off), got.as_mut_ptr().add(off), n) };
                 assert_eq!(&got[off..off + n], &want[..], "swap row n {n} at {off}");
             }
+        }
+    }
+
+    /// Icons and labels on a clear grid, premultiplied.
+    fn pad_grid(w: i32, h: i32) -> Surface {
+        let mut g = Surface::new(w, h, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let (cx, cy) = (x % 240 - 120, y % 180 - 90);
+                if cx * cx + cy * cy < 40 * 40 {
+                    g.px[(y * w + x) as usize] = with_alpha(0xFF20_80E0 + (x as u32 % 16), if (x + y) % 7 == 0 { 90 } else { 255 });
+                }
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn zoom_at_scale_one_is_the_source() {
+        let (w, h) = (480, 360);
+        let g = pad_grid(w, h);
+        let spans = veil::spans(&g);
+        let mut a = Surface::new(w, h, 0xFF40_5060);
+        let mut b = Surface::new(w, h, 0xFF40_5060);
+        veil::zoom_into(&mut a, &g, &spans, (0.0, 0.0, w as f32, h as f32), 255, Rect::new(0, 0, w, h));
+        b.blit(&g, 0, 0, Rect::new(0, 0, w, h));
+        assert!(a.px == b.px);
+    }
+
+    #[test]
+    fn zoom_does_not_depend_on_the_bands() {
+        let (w, h) = (480, 360);
+        let g = pad_grid(w, h);
+        let spans = veil::spans(&g);
+        let at = (-13.4, -9.7, w as f32 + 13.4, h as f32 + 9.7);
+        let mut a = Surface::new(w, h, 0xFF40_5060);
+        let mut b = Surface::new(w, h, 0xFF40_5060);
+        veil::zoom_into(&mut a, &g, &spans, at, 170, Rect::new(0, 0, w, h));
+        for y in (0..h).step_by(37) {
+            veil::zoom_into(&mut b, &g, &spans, at, 170, Rect::new(0, y, w, 37));
+        }
+        assert!(a.px == b.px);
+    }
+
+    #[test]
+    fn zoom_moves_less_than_a_pixel_at_a_time() {
+        // A one-pixel white line, zoomed by slightly different amounts: its
+        // centre of light must follow the scale, not jump from pixel to pixel.
+        let (w, h) = (1920, 4);
+        let mut g = Surface::new(w, h, 0);
+        for y in 0..h {
+            g.px[(y * w + 1500) as usize] = 0xFFFF_FFFF;
+        }
+        let spans = veil::spans(&g);
+        for i in 1..40 {
+            let k = 1.0 + 0.1 * i as f32 / 40.0;
+            let (nw, l) = (w as f32 * k, (w as f32 - w as f32 * k) / 2.0);
+            let mut o = Surface::new(w, h, 0xFF00_0000);
+            veil::zoom_into(&mut o, &g, &spans, (l, 0.0, l + nw, h as f32), 255, Rect::new(0, 0, w, h));
+            let (mut sum, mut at) = (0.0f64, 0.0f64);
+            for x in 0..w {
+                let v = (o.px[(2 * w + x) as usize] & 0xFF) as f64;
+                sum += v;
+                at += v * (x as f64 + 0.5);
+            }
+            let want = l as f64 + 1500.5 * k as f64;
+            // Two taps on a line one pixel wide lean by up to a quarter pixel.
+            assert!(sum > 0.0 && (at / sum - want).abs() < 0.3, "scale {k}: {} want {want}", at / sum);
+        }
+    }
+
+    #[test]
+    fn zoom_row_matches_the_scalar_row() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let n = 512;
+        for round in 0..400u32 {
+            let mut row = |_: u32| -> Vec<u32> {
+                (0..n).map(|_| match rnd() % 4 { 0 => 0, 1 => rnd() | 0xFF00_0000, _ => with_alpha(rnd() | 0xFF00_0000, rnd() & 0xFF) }).collect()
+            };
+            let (r0, r1, dst) = (row(0), row(1), row(2).iter().map(|p| p | 0xFF00_0000).collect::<Vec<u32>>());
+            let cols: Vec<(u32, u32)> = (0..n).map(|_| (rnd() % (n as u32 - 1), rnd() % 65)).collect();
+            let (a, wy) = (if round == 0 { 256 } else { 1 + rnd() % 256 }, rnd() % 65);
+            let (mut x, mut y) = (dst.clone(), dst);
+            veil::zoom_row(&mut x, &cols, &r0, &r1, ((64 - wy) * a, wy * a));
+            veil::zoom_row_plain(&mut y, &cols, &r0, &r1, ((64 - wy) * a, wy * a));
+            assert!(x == y, "round {round}");
         }
     }
 }

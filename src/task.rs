@@ -23,7 +23,10 @@ mod pages;
 
 use pagecache::FILES;
 pub use pagecache::{cache_bytes, cache_fits, forget_files, relieve, trim_files};
-pub use pageout::{reclaim, swap_cached, swap_off};
+pub use pageout::{reclaim, release_frame, swap_cached, swap_off};
+pub fn scan_budget(us: u64) {
+    pageout::scan_budget(us)
+}
 pub use pages::{Pages, take_touched, touched_any};
 
 pub const PAGE: u64 = 4096;
@@ -33,7 +36,13 @@ pub const MIN_LIMIT: u64 = 1 << 20;
 const OVERCOMMIT: u64 = 8;
 pub const STACK_TOP: u64 = mmu::USER_BASE + mmu::USER_SIZE;
 pub const OBJECT_MAX: u64 = 1 << 36;
-const USER_END: u64 = mmu::USER_BASE + mmu::USER_SPAN;
+/// The top two pages of the window are the kernel's: the vDSO code page and the
+/// data page it reads (plan 3.3). Search for free space stops below them,
+/// because a high `mmap` that lands on the time page is a bug that shows up as
+/// the clock silently going back through the system call - the mapping is
+/// overwritten, the program reads zeroes, and the image answers -ENOSYS.
+const USER_END: u64 = mmu::USER_BASE + mmu::USER_SPAN - 2 * PAGE;
+const _: () = assert!(crate::vdso::BASE >= USER_END, "the vDSO sits at the top of the window, which is reserved for it");
 const GUARD: u64 = 64 << 10;
 static CURRENT: [AtomicU64; crate::smp::MAX_CORES] = [const { AtomicU64::new(0) }; crate::smp::MAX_CORES];
 static STEPPING: [AtomicBool; crate::smp::MAX_CORES] = [const { AtomicBool::new(false) }; crate::smp::MAX_CORES];
@@ -79,6 +88,21 @@ const MAP_NORESERVE: u64 = 0x4000;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const EC_SVC64: u64 = 0x15;
+
+/// The child of a fork or clone sees 0 from the call, in the result
+/// register: x0 on arm64, RAX (x[8]) on x86-64, the same split as
+/// `group::store_result`. (Writing x[0] on x86 gave the child its RDI
+/// zeroed and RAX still holding the call number, so it ran as the parent.)
+fn child_returns_zero(regs: &mut crate::exception::Regs) {
+    #[cfg(feature = "wyse")]
+    {
+        regs.x[8] = 0;
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
+        regs.x[0] = 0;
+    }
+}
 const EC_INSTRUCTION_ABORT: u64 = 0x20;
 const EC_DATA_ABORT: u64 = 0x24;
 const ISS_WRITE: u64 = 1 << 6;
@@ -137,15 +161,36 @@ fn raw_frame() -> Option<u64> {
 }
 
 fn free_frame(addr: u64) {
+    crate::heap::free_site(crate::heap::site::FRAME_FREE);
     unsafe { dealloc(addr as *mut u8, FRAME) }
 }
 
 fn free_frames(frames: &mut [u64]) {
+    crate::heap::free_site(crate::heap::site::FRAME_ARRAY);
     crate::heap::free_all(frames, FRAME);
 }
 
+/// The bytes of a frame this code holds a claim on: one that came out of
+/// [`new_frame`], [`raw_frame`] or the swap machinery in this same expression.
+/// Anything else goes through [`live_page`], which can say no.
 fn page_bytes(frame: u64) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE as usize) }
+}
+
+/// A frame's bytes, or nothing when the number names no frame. Frames reach here
+/// from page table entries and page cache slots, and either can name nothing: a
+/// slot that went out to swap holds a swap index in the words a frame lives in,
+/// index 0 is a real index, and the address it masks to is 0. Every copy that
+/// went through such a number took a supervisor page fault at address 0 on
+/// whichever core drew it, which on core 0 is the desktop going black. The fault
+/// itself named nothing: a raw copy through a number has no line in it to say
+/// where the number came from. A caller that gets None fails the way it already
+/// knows how - EFAULT, a zero fill, a writeback that retries - so the number is
+/// checked here, once, where every copy in the machine goes through. The check is one test against a value the
+/// caller just loaded, and it is not on any path that runs more than a page at a
+/// time, which is a page copy that costs hundreds of cycles anyway.
+fn live_page(frame: u64) -> Option<&'static mut [u8]> {
+    (frame != 0).then(|| page_bytes(frame))
 }
 
 pub struct Contiguous {
@@ -195,10 +240,21 @@ enum Fetch {
     No,
 }
 const PENDING_MOST: u64 = 1024;
+/// The system call adapter's staging window: two pages for each thread that
+/// has made a call which needs them. Empty on a machine without the adapter.
+const SCRATCH_SLOTS: usize = 1024;
+const SCRATCH_SLOT_BYTES: u64 = 2 * PAGE;
 const GAP: u64 = 8;
 
 fn frame_of(slot: u64) -> u64 {
-    slot & !(PAGE - 1)
+    // A slot that is swapped out holds a swap index in the same words the frame
+    // lives in, and index 0 is a perfectly ordinary index - so masking it would
+    // hand back address 0 and the next copy would read the kernel's own null. A
+    // swapped slot has no frame, and the honest answer for "no frame" is 0, which
+    // every caller already fails on. Without this the only thing between a missed
+    // SWAPPED test and a fault on core 0 is the discipline of whoever wrote the
+    // caller, and one of them had not.
+    if slot & SWAPPED == 0 { slot & !(PAGE - 1) } else { 0 }
 }
 
 fn load_page(id: usize, offset: u64, page: &mut [u8]) -> bool {
@@ -495,7 +551,9 @@ impl Object {
                 } else if slot & SWAPPED != 0 {
                     partial = Some((i, off, n));
                 } else if slot != 0 {
-                    page_bytes(frame_of(slot))[off..off + n].fill(0);
+                    if let Some(p) = live_page(frame_of(slot)) {
+                        p[off..off + n].fill(0);
+                    }
                     if off == 0 {
                         st.slots[i] &= !DIRTY;
                     }
@@ -506,8 +564,9 @@ impl Object {
         };
         if let Some((i, off, n)) = partial
             && let Some(f) = self.frame(i as u64)
+            && let Some(p) = live_page(f)
         {
-            page_bytes(f)[off..off + n].fill(0);
+            p[off..off + n].fill(0);
         }
     }
 
@@ -570,7 +629,10 @@ impl Object {
             let s = st.slots[i];
             drop(st);
             free_frame(f);
-            return Some(frame_of(s));
+            // Another thread won the race, and what it wrote may be a swapped slot
+            // rather than a frame: say there is no frame here and let the caller
+            // fetch it again, as the same race one branch above already does.
+            return (s & SWAPPED == 0).then(|| frame_of(s)).filter(|&f| f != 0);
         }
         st.slots[i] = f;
         st.resident += 1;
@@ -676,8 +738,8 @@ impl Object {
             let k = (PAGE as usize - off).min(n - done);
             let slot = self.pages.lock().slot(i as u64);
             let slot = if slot & SWAPPED != 0 { self.frame(i as u64).unwrap_or(0) } else { slot };
-            match Some(slot).filter(|&f| f != 0) {
-                Some(f) => out[done..done + k].copy_from_slice(&page_bytes(frame_of(f))[off..off + k]),
+            match live_page(frame_of(slot)) {
+                Some(p) => out[done..done + k].copy_from_slice(&p[off..off + k]),
                 None => out[done..done + k].fill(0),
             }
             done += k;
@@ -733,7 +795,8 @@ impl Object {
             if !st.present(i) {
                 return None;
             }
-            out[done..done + k].copy_from_slice(&page_bytes(frame_of(st.slot(i)))[off..off + k]);
+            let p = live_page(frame_of(st.slot(i)))?;
+            out[done..done + k].copy_from_slice(&p[off..off + k]);
             done += k;
         }
         Some(Ok(n))
@@ -865,7 +928,7 @@ impl Object {
             return None;
         }
         let span = &mut st.slots[first as usize..=last as usize];
-        if span.iter().any(|&s| s & SWAPPED != 0) || [first, last].iter().any(|&j| part(j) && span[(j - first) as usize] == 0) {
+        if span.iter().any(|&s| s & SWAPPED != 0 || (s != 0 && frame_of(s) == 0)) || [first, last].iter().any(|&j| part(j) && span[(j - first) as usize] == 0) {
             return None;
         }
         let missing = span.iter().filter(|&&s| s == 0).count();
@@ -924,7 +987,8 @@ impl Object {
             let off = (at % PAGE) as usize;
             let k = (PAGE as usize - off).min(data.len() - done);
             let Some(f) = self.frame(at / PAGE) else { return false };
-            page_bytes(f)[off..off + k].copy_from_slice(&data[done..done + k]);
+            let Some(p) = live_page(f) else { return false };
+            p[off..off + k].copy_from_slice(&data[done..done + k]);
             done += k;
         }
         true
@@ -937,8 +1001,10 @@ impl Object {
             let at = offset + done as u64;
             let (i, off) = ((at / PAGE) as usize, (at % PAGE) as usize);
             let k = (PAGE as usize - off).min(len - done);
-            if let Some(&slot) = st.slots.get(i).filter(|&&s| s != 0 && s & SWAPPED == 0 && (!dirty_only || s & DIRTY != 0)) {
-                f(&mut page_bytes(frame_of(slot))[off..off + k], done);
+            if let Some(&slot) = st.slots.get(i).filter(|&&s| s != 0 && s & SWAPPED == 0 && (!dirty_only || s & DIRTY != 0))
+                && let Some(p) = live_page(frame_of(slot))
+            {
+                f(&mut p[off..off + k], done);
             }
             done += k;
         }
@@ -983,7 +1049,8 @@ impl Object {
                     let (pages, sums) = (&st.slots, &st.sums);
                     let wants = |j: u64| {
                         let slot = pages[j as usize];
-                        slot & DIRTY != 0 && !(changed && sums.get(j as usize).is_some_and(|&h| h == page_sum(page_bytes(frame_of(slot)))))
+                        slot & DIRTY != 0
+                            && !(changed && sums.get(j as usize).is_some_and(|&h| live_page(frame_of(slot)).is_some_and(|p| h == page_sum(p))))
                     };
                     while index < stop && (run.len() as u64) < WRITEBACK_PAGES {
                         let slot = pages[index as usize];
@@ -1026,7 +1093,8 @@ impl Object {
                         return false;
                     }
                     for &k in &run {
-                        buf.extend_from_slice(page_bytes(frame_of(st.slots[k as usize])));
+                        let Some(p) = live_page(frame_of(st.slots[k as usize])) else { return false };
+                        buf.extend_from_slice(p);
                     }
                 }
                 (run, st.stamp)
@@ -1053,7 +1121,9 @@ impl Object {
                     *h = sum;
                 }
                 let s = st.slot(k);
-                if clean && s != 0 && s & SWAPPED == 0 && s & DIRTY != 0 && (still || page_sum(page_bytes(frame_of(s))) == sum) {
+                if clean && s != 0 && s & SWAPPED == 0 && s & DIRTY != 0
+                    && (still || live_page(frame_of(s)).is_some_and(|p| page_sum(p) == sum))
+                {
                     st.slots[k as usize] &= !DIRTY;
                     st.pending = st.pending.saturating_sub(1);
                 }
@@ -1254,8 +1324,14 @@ fn allows(entry: u64, write: bool, exec: bool) -> bool {
 }
 
 fn drop_entry(entry: u64) -> u64 {
+    // One frame, and no batch to put it in because the caller is out of memory for one.
+    // It still went out of a live mapping, so it still waits for the answer: this is the
+    // path taken when there was no memory for a batch, and the whole-window flush the
+    // caller already paid for is the announcement this release keys on.
     if let Some(f) = unmapped(entry) {
-        free_frame(f);
+        let mut one = [f, 0];
+        crate::heap::free_site(crate::heap::site::TASK_RELEASE);
+        mmu::reclaim(&mut one[..1]);
     }
     PAGE
 }
@@ -1265,7 +1341,14 @@ fn unmapped(entry: u64) -> Option<u64> {
         crate::swap::free(pageout::slot_of(entry));
         return None;
     }
-    mmu::page_frame(entry).filter(|&f| entry & mmu::SW_OWNED != 0 && (entry & mmu::SW_COW == 0 || pageout::put(f)))
+    // A present entry naming frame 0 is not a page anybody owns: it came from a
+    // mapping installed with no frame behind it. Handing 0 to the allocator would
+    // plant a hole at address 0, after which every first-fit allocation returns
+    // null while real memory sits unused - a bug that looks like an empty machine.
+    // Let the page go rather than poison the heap with it.
+    mmu::page_frame(entry)
+        .filter(|&f| f != 0)
+        .filter(|&f| entry & mmu::SW_OWNED != 0 && (entry & mmu::SW_COW == 0 || pageout::put(f)))
 }
 
 fn release(gone: &mut Vec<u64>, span: &mut Option<(u64, u64)>) -> u64 {
@@ -1284,7 +1367,13 @@ fn release(gone: &mut Vec<u64>, span: &mut Option<(u64, u64)>) -> u64 {
             k += 1;
         }
     }
-    free_frames(&mut gone[..k]);
+    // The arch decides whether these can go back now: on Intel, another core
+    // may hold a translation into them and has to be told first.
+    crate::heap::free_site(crate::heap::site::TASK_RELEASE);
+    // The flush above was an announcement about this core's own window, which is the
+    // directory these entries came out of, so the key the engine reads back is the right
+    // one for them. Handing the key down instead is a separate change; see the notes.
+    mmu::reclaim(&mut gone[..k]);
     gone.clear();
     n as u64 * PAGE
 }
@@ -1385,6 +1474,13 @@ impl Space {
 
     fn map(&mut self, va: u64, entry: u64) -> Result<(), String> {
         let (_, _, i3) = index(va).ok_or("address outside the app window")?;
+        // Refuse a mapping that is present and names no frame. Every install of
+        // user page table state goes through here, so this is the door: an entry
+        // like that is not a page, it is a promise of a read from address 0, and
+        // the fault lands on whichever core copies through it next.
+        if mmu::page_frame(entry) == Some(0) {
+            return Err(format!("not enough memory ({} KiB needed)", PAGE / 1024));
+        }
         self.leaf(va)?[i3] = entry;
         Ok(())
     }
@@ -1523,21 +1619,32 @@ impl Space {
 
 impl Drop for Space {
     fn drop(&mut self) {
-        let mut frames = Vec::new();
+        // Frames go back in batches held on the stack. A growing list needs a
+        // bigger contiguous block each time it doubles, and a program killed for
+        // lack of memory dies exactly when none is to be had: the list stopped
+        // at its last size and every frame after that was freed one at a time,
+        // each after a failed search for room, which took tens of seconds for a
+        // 2 GiB program while the memory it held stayed out of reach.
+        const BATCH_FRAMES: usize = 512;
+        let mut frames = [0u64; BATCH_FRAMES];
+        let mut n = 0;
         for &d in table(self.dir.addr()).iter().take(mmu::USER_SLOTS) {
             let Some(l2) = mmu::next_table(d) else { continue };
             for &e2 in table(l2).iter() {
                 let Some(l3) = mmu::next_table(e2) else { continue };
                 for &e in table(l3).iter().filter(|&&e| e & (mmu::SW_OWNED | mmu::SW_SWAP) != 0) {
-                    match unmapped(e) {
-                        Some(f) if frames.try_reserve(1).is_ok() => frames.push(f),
-                        Some(f) => free_frame(f),
-                        None => {}
+                    if let Some(f) = unmapped(e) {
+                        frames[n] = f;
+                        n += 1;
+                        if n == BATCH_FRAMES {
+                            free_frames(&mut frames);
+                            n = 0;
+                        }
                     }
                 }
             }
         }
-        free_frames(&mut frames);
+        free_frames(&mut frames[..n]);
     }
 }
 
@@ -1553,6 +1660,12 @@ pub struct Start<'a> {
 struct Mm {
     space: core::mem::ManuallyDrop<Space>,
     vmas: Vec<Vma>,
+    /// Staging slot bookkeeping for `adapter_scratch`: an open-addressed
+    /// owner map, a 64-per-word slot bitmap, and the word the last
+    /// allocate or free touched.
+    scratch_map: Vec<(u64, u32)>,
+    scratch_bits: [u64; 16],
+    scratch_hint: u16,
     _image: Image,
     stack_bottom: u64,
     brk_start: u64,
@@ -1578,7 +1691,33 @@ const GATE_FREE: u32 = 0;
 const GATE_MAIN: u32 = 1;
 const GATE_CORE: u32 = 2;
 const GATE_SPINS: u32 = 4096;
+/// CAS attempts `try_enter` makes before it gives up (~3-5 us of pause).
+const GATE_TRY: u32 = 64;
+/// How long a deferred gate wait asks for before the retry; the session
+/// re-runs the slot on its next tick either way.
+const GATE_RETRY_US: u64 = 2_000;
 const QUICK_DISCARD_MAX: u64 = 16 << 20;
+
+// A1 measurement counters: every one is relaxed and only touched after the
+// first CAS has failed, so the uncontended path stays one CAS. The ticks
+// are raw `timer::now()` readings; the shell converts them to microseconds.
+static ENTER_SPINS: AtomicU64 = AtomicU64::new(0); // enter() calls that had to spin
+static ENTER_SPIN_ITERS: AtomicU64 = AtomicU64::new(0); // total spin iterations
+static ENTER_SPIN_TICKS: AtomicU64 = AtomicU64::new(0); // total spin time, ticks
+static ENTER_SPIN_MAX: AtomicU64 = AtomicU64::new(0); // longest single wait, ticks
+static AWAY_SEE_MAIN: AtomicU64 = AtomicU64::new(0); // away() gave at once: core 0 held
+static AWAY_RAN_OUT: AtomicU64 = AtomicU64::new(0); // away() gave after GATE_SPINS
+
+pub fn gate_counters() -> [u64; 6] {
+    [
+        ENTER_SPINS.load(Ordering::Relaxed),
+        ENTER_SPIN_ITERS.load(Ordering::Relaxed),
+        ENTER_SPIN_TICKS.load(Ordering::Relaxed),
+        ENTER_SPIN_MAX.load(Ordering::Relaxed),
+        AWAY_SEE_MAIN.load(Ordering::Relaxed),
+        AWAY_RAN_OUT.load(Ordering::Relaxed),
+    ]
+}
 
 static FORK_TIME: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
@@ -1645,13 +1784,51 @@ impl MmCell {
 
     fn enter(&self) -> Held<'_> {
         let depth = self.depth.get();
-        if depth == 0 {
+        if depth == 0
+            && self
+                .gate
+                .compare_exchange_weak(GATE_FREE, GATE_MAIN, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            // Contended. Only the core-0 path enters here, so the holder is
+            // a posted core inside an away() section; measure the wait.
+            let start = crate::timer::now();
+            let mut spins = 0u64;
             while self.gate.compare_exchange_weak(GATE_FREE, GATE_MAIN, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                spins += 1;
                 core::hint::spin_loop();
             }
+            let waited = crate::timer::now().saturating_sub(start);
+            ENTER_SPINS.fetch_add(1, Ordering::Relaxed);
+            ENTER_SPIN_ITERS.fetch_add(spins, Ordering::Relaxed);
+            ENTER_SPIN_TICKS.fetch_add(waited, Ordering::Relaxed);
+            ENTER_SPIN_MAX.fetch_max(waited, Ordering::Relaxed);
         }
         self.depth.set(depth + 1);
         Held(self)
+    }
+
+    /// Bounded sibling of `enter`: at most `GATE_TRY` CAS attempts, then
+    /// `Err` without touching depth and without holding a `Held`. The
+    /// core-0 fault path defers instead of spinning here while a posted
+    /// core is inside an away() section (design item 1, A1).
+    fn try_enter(&self) -> Result<Held<'_>, ()> {
+        let depth = self.depth.get();
+        if depth == 0 {
+            let mut got = false;
+            for _ in 0..GATE_TRY {
+                if self.gate.compare_exchange_weak(GATE_FREE, GATE_MAIN, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                    got = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !got {
+                return Err(());
+            }
+        }
+        self.depth.set(depth + 1);
+        Ok(Held(self))
     }
 
     fn leave(&self) {
@@ -1677,6 +1854,14 @@ impl MmCell {
         Ok(MmMut { inner: self.cell.try_borrow_mut()?, _held: held })
     }
 
+    /// `borrow_mut` with the bounded gate: `Err` when the gate stayed
+    /// busy through `GATE_TRY` attempts. The caller must not touch depth
+    /// and must not hold a `Held` on that path.
+    fn try_borrow_fault(&self) -> Result<MmMut<'_>, ()> {
+        let held = self.try_enter()?;
+        Ok(MmMut { inner: self.cell.borrow_mut(), _held: held })
+    }
+
     fn as_ptr(&self) -> *mut Mm {
         self.cell.as_ptr()
     }
@@ -1685,10 +1870,14 @@ impl MmCell {
         for _ in 0..GATE_SPINS {
             match self.gate.compare_exchange_weak(GATE_FREE, GATE_CORE, Ordering::Acquire, Ordering::Relaxed) {
                 Ok(_) => return Some(Away(self)),
-                Err(GATE_MAIN) => return None,
+                Err(GATE_MAIN) => {
+                    AWAY_SEE_MAIN.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 Err(_) => core::hint::spin_loop(),
             }
         }
+        AWAY_RAN_OUT.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -1696,6 +1885,20 @@ impl MmCell {
         let Some(_away) = self.away() else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_fault(va, write, exec)
+    }
+
+    /// [`MmGate::fault_away`] for a kernel copy, which can come back later.
+    #[cfg(target_arch = "x86_64")]
+    fn touch_away(&self, va: u64, write: bool) -> Touch {
+        let Some(_away) = self.away() else { return Touch::Busy };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        if mm.quick_fault(va, write, false) {
+            Touch::Done
+        } else if mm.may_reach(va, write) {
+            Touch::Slow
+        } else {
+            Touch::No
+        }
     }
 
     fn discard_away(&self, at: u64, len: u64) -> bool {
@@ -1721,8 +1924,120 @@ impl MmCell {
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_mprotect(at, len, prot).is_some()
     }
+
+    /// The adapter staging entry, on the gate rather than the RefCell:
+    /// the caller can fire while this core holds the cell borrowed
+    /// elsewhere, and a nested `borrow_mut` panics whatever the depth
+    /// gate says. The away-gate plus raw cell is the pattern every live
+    /// table edit here already uses. `Busy` is transient (a sibling is
+    /// in the address space) and the caller restarts the instruction;
+    /// `Gone` is real failure, answered -ENOSYS once, which is what
+    /// that word means. The away window is also where deferred slot
+    /// releases get drained.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn adapter_scratch_gate(self: &Rc<Self>, owner: u64) -> Scratch {
+        let Some(_away) = self.away() else { return Scratch::Busy };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        drain_pending(mm, self);
+        match mm.adapter_scratch(owner) {
+            Some(at) => Scratch::Ready(at),
+            None => Scratch::Gone,
+        }
+    }
+
+    fn adapter_scratch_release_gate(&self, owner: u64) -> bool {
+        let Some(_away) = self.away() else { return false };
+        let mm = unsafe { &mut *self.cell.as_ptr() };
+        mm.adapter_scratch_release(owner);
+        true
+    }
 }
 
+/// The outcome of [`Task::touch`].
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    Done,
+    /// The address space is briefly held elsewhere; ask again in a moment.
+    Busy,
+    /// The program may reach it, but the page needs the full fault path: it is
+    /// in swap, in a file, or memory is short.
+    Slow,
+    /// Not the program's to reach.
+    No,
+}
+
+/// The outcome of claiming an adapter staging slot.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub enum Scratch {
+    Ready(u64),
+    /// The address space is briefly held elsewhere. Transient: restart
+    /// the system call, which costs the program one slice.
+    Busy,
+    /// Slots exhausted or the mapping failed. Permanent, answered as
+    /// -ENOSYS, which is what that word means.
+    Gone,
+}
+
+/// Releases deferred by `Task::drop` when the gate was held: dropping a
+/// thread is exactly when siblings are alive, and core 0 must never
+/// spin waiting for them (CLAUDE.md). Drop parks (weak, key) here; the
+/// next trap entry or release that wins this cell's away-gate drains
+/// it. Bounded at 64; when that fills a slot leaks with a printed
+/// warning, and the per-process 1024-slot cap bounds the harm.
+const PENDING_SLOTS: usize = 64;
+struct SendWeak(Weak<MmCell>);
+// The same cross-core sharing envelope the `Rc<MmCell>` clones between a
+// process's threads already live under; entries are only pushed by the
+// dropping owner and drained inside the referenced cell's own gate.
+unsafe impl Send for SendWeak {}
+
+static PENDING_REL: crate::sync::SpinLock<Vec<(SendWeak, u64)>> =
+    crate::sync::SpinLock::new(Vec::new());
+static PENDING_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PENDING_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn defer_release(mm: &Rc<MmCell>, owner: u64) {
+    if PENDING_N.load(Ordering::Relaxed) >= PENDING_SLOTS {
+        if !PENDING_WARNED.swap(true, Ordering::Relaxed) {
+            crate::println!("task: staging release backlog full; a slot leaks (1024 per process at most)");
+        }
+        return;
+    }
+    let mut list = PENDING_REL.lock();
+    list.retain(|(w, _)| w.0.strong_count() > 0);
+    if list.len() < PENDING_SLOTS {
+        list.push((SendWeak(Rc::downgrade(mm)), owner));
+        PENDING_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Drain the releases deferred for one cell, from inside its away-gate.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn drain_pending(mm: &mut Mm, cell: &Rc<MmCell>) {
+    if PENDING_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mine: Vec<u64> = {
+        let mut list = PENDING_REL.lock();
+        let mine: Vec<u64> = list
+            .iter()
+            .filter(|(w, _)| w.0.upgrade().is_some_and(|r| Rc::ptr_eq(&r, cell)))
+            .map(|(_, key)| *key)
+            .collect();
+        list.retain(|(w, key)| !mine.contains(key) || w.0.upgrade().map_or(true, |r| !Rc::ptr_eq(&r, cell)));
+        PENDING_N.store(list.len(), Ordering::Relaxed);
+        mine
+    };
+    for key in mine {
+        mm.adapter_scratch_release(key);
+    }
+}
+
+// `#[repr(C)]` fixes `regs` at offset zero, which is the contract the
+// x86-64 SYSCALL entry depends on: the per-core slot names the frame,
+// and the frame address is then the task address for `adapter_scratch`.
+#[repr(C)]
 pub struct Task {
     regs: Regs,
     tls: u64,
@@ -1735,6 +2050,24 @@ pub struct Task {
     core: usize,
     affinity: u64,
     synced: Option<([u64; 6], i64, bool, u64)>,
+    /// The binary speaks the Linux x86-64 syscall convention: numbers,
+    /// argument order, result in RAX. The loader derives it from the
+    /// brand on the Pi and from the machine word on x86-64, where every
+    /// ELF program is a Linux binary; fork and clone inherit it. The
+    /// dispatch and the fast path key on it: native programs, the shell
+    /// included, keep the arm64 calling convention on every board, and
+    /// running the translation on one corrupts the caller's answer.
+    pub abi_x86: bool,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        // The last reference: nobody can hold the cell borrowed, and a
+        // thread that never staged is a map miss, free of charge. Without
+        // this, a thread pool would drain the 1024 slots and the
+        // process's staging system calls would start answering -ENOSYS.
+        self.release_adapter_scratch();
+    }
 }
 
 pub enum Kept {
@@ -1754,6 +2087,11 @@ pub struct Region {
 }
 
 impl Task {
+    // The offset-zero contract the frame cast relies on, checked at build
+    // time on every board rather than trusted.
+    #[allow(dead_code)]
+    const REGS_AT_ZERO: () = assert!(core::mem::offset_of!(Task, regs) == 0);
+
     pub fn load(app: &App, file: &crate::app::Program, start: &Start, random: [u8; 16], limit: u64) -> Result<Self, String> {
         let compat = crate::compat::brand(file, app.interp.as_ref().map(|i| i.path.as_str()));
         let mut image = Image::zeroed(app.image_size + app.interp.as_ref().map_or(0, |i| i.image_size) + if compat { PAGE } else { 0 })?;
@@ -1772,11 +2110,26 @@ impl Task {
                 }
             }
         }
+        // plan 3.3: the vDSO. Two pages every task gets at the same address,
+        // the kernel's own copies: code read-only and executable, data
+        // read-only and never executable. They are mapped before the program
+        // runs and stay for the life of the task; the frames belong to the
+        // kernel, not to this address space, so none of it is copied or freed
+        // here. Recording them as VMAs is what stops mmap from taking them.
+        let vdso = crate::vdso::frames();
+        if let Some((code, data)) = vdso {
+            space.map(crate::vdso::BASE, entry_for(code, PROT_READ | PROT_EXEC))?;
+            space.map(crate::vdso::DATA, entry_for(data, PROT_READ))?;
+        }
         let trampoline = if compat { trampoline(&mut image, &mut space)? } else { 0 };
         let stack_bottom = STACK_TOP - app.stack_size;
         space.used = image.len();
         let entry = app.interp.as_ref().map_or(IMAGE_AT + app.entry, |i| interp_at + i.entry);
         let mut regs = Regs::new(entry, STACK_TOP);
+        // Linux-ABI status is not the same question as compat-branding
+        // (the trampoline below only ever serves arm32): on x86-64 the
+        // machine word decides, elsewhere the branding does.
+        let abi_x86 = compat || (cfg!(feature = "wyse") && crate::compat::machine_x86(file));
         let hwcap = if compat { crate::compat::hwcap() } else { crate::cpu::hwcap() };
         let (sp, auxv, args) = initial_stack(&mut space, app, start, (random, hwcap), app.interp.as_ref().map_or(0, |_| interp_at))?;
         regs.sp = sp;
@@ -1788,11 +2141,18 @@ impl Task {
         let brk = IMAGE_AT + image.len();
         let dir = space.id();
         let mut vmas = Vec::new();
-        vmas.try_reserve(1).map_err(|_| String::from("not enough memory"))?;
+        vmas.try_reserve(3).map_err(|_| String::from("not enough memory"))?;
         vmas.push(Vma { va: stack_bottom, len: app.stack_size, prot: PROT_READ | PROT_WRITE, noreserve: false, writable: true, object: None, offset: 0, file: Some(Rc::from("")), locked: false });
+        if vdso.is_some() {
+            // Above the stack, so ordered last. No backing object: these are
+            // the kernel's pages, and a program that unmaps them gets the same
+            // fault it would get on any other system for unmapping its vDSO.
+            vmas.push(Vma { va: crate::vdso::BASE, len: PAGE, prot: PROT_READ | PROT_EXEC, noreserve: false, writable: false, object: None, offset: 0, file: Some(Rc::from("[vdso]")), locked: false });
+            vmas.push(Vma { va: crate::vdso::DATA, len: PAGE, prot: PROT_READ, noreserve: false, writable: false, object: None, offset: 0, file: Some(Rc::from("[vdso_data]")), locked: false });
+        }
         let mm = Mm {
             space: core::mem::ManuallyDrop::new(space),
-            vmas,
+            vmas, scratch_map: Vec::new(), scratch_bits: [0; 16], scratch_hint: 0,
             _image: image,
             stack_bottom,
             brk_start: brk,
@@ -1815,7 +2175,7 @@ impl Task {
         };
         let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: 0, affinity: u64::MAX, synced: None })
+        Ok(Self { regs, tls: 0, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: 0, affinity: u64::MAX, synced: None, abi_x86 })
     }
 
     pub fn resume(&mut self) -> Trap {
@@ -1861,6 +2221,16 @@ impl Task {
     }
 
     pub fn resolve(&mut self, kind: u64) -> bool {
+        let fixed = self.resolve_fault(kind);
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::user::settle_touch(&mut self.regs, fixed) {
+            self.starved = false;
+            return true;
+        }
+        fixed
+    }
+
+    fn resolve_fault(&mut self, kind: u64) -> bool {
         self.starved = false;
         let (esr, far) = (self.regs.esr, self.regs.far);
         let ec = esr >> 26;
@@ -1868,8 +2238,21 @@ impl Task {
             return false;
         }
         let write = ec == EC_DATA_ABORT && esr & ISS_WRITE != 0 && esr & ISS_CM == 0;
+        // Bounded gate wait: core 0 must not spin unboundedly while a
+        // posted core is inside an away() section. Give up after GATE_TRY
+        // CAS attempts and defer the fault through the existing deferred
+        // path; the slot re-runs the instruction on its next tick.
+        let mm = match self.mm.try_borrow_fault() {
+            Ok(mm) => mm,
+            Err(()) => {
+                self.deferred = (crate::timer::deadline_us(GATE_RETRY_US), crate::block::completions());
+                return true;
+            }
+        };
+        // The borrow ends with this block: the arms below (the OOM check
+        // reads the memory size and the program name) borrow the cell again.
         let found = {
-            let mut mm = self.mm.borrow_mut();
+            let mut mm = mm;
             if let Some(t) = mm.io_wait(far) {
                 self.deferred = (t, crate::block::completions());
                 return true;
@@ -1908,6 +2291,35 @@ impl Task {
 
     pub fn quick_mprotect(&self, at: u64, len: u64, prot: u64) -> bool {
         self.mm.protect_away(at, len, prot)
+    }
+
+    /// The x86-64 syscall-adapter staging area for this thread: two
+    /// zeroed read-write pages in the reserved region, mapped on first
+    /// use, idempotent. See `Mm::adapter_scratch` for the placement and
+    /// the slot rules.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn adapter_scratch(&mut self, owner: u64) -> Scratch {
+        self.mm.adapter_scratch_gate(owner)
+    }
+
+    /// Hand back this thread's staging slot, which the drop below does.
+    /// One gate try is the whole cost: a thread dies while its siblings
+    /// run, so missing the gate is the normal case, and the release
+    /// rides `defer_release` to the next away-gate win. No spinning —
+    /// this runs on core 0 too, where a synchronous wait is forbidden.
+    fn release_adapter_scratch(&mut self) {
+        let key = &raw mut self.regs as u64;
+        if !self.mm.adapter_scratch_release_gate(key) {
+            defer_release(&self.mm, key);
+        }
+    }
+
+    /// Bring in a page the program has not touched yet, for a copy the x86_64
+    /// system call adapter is making on whichever core the call came in on.
+    /// Only what a core other than 0 may do about a fault: no disk, no waiting.
+    #[cfg(target_arch = "x86_64")]
+    pub fn touch(&self, va: u64, write: bool) -> Touch {
+        self.mm.touch_away(va, write)
     }
 
     pub fn quick_fault(&mut self, kind: u64) -> bool {
@@ -1961,8 +2373,11 @@ impl Task {
 
     pub fn fork(&self, stack: u64) -> Result<Task, String> {
         let mm = self.mm.borrow().copy()?;
+        // `clone`, not a copy: `Regs` is `Copy` on x86_64 but only `Clone` on
+        // aarch64, so a plain copy breaks every Pi build (E0507).
+        #[allow(clippy::clone_on_copy)]
         let mut regs = self.regs.clone();
-        regs.x[0] = 0;
+        child_returns_zero(&mut regs);
         if stack != 0 {
             regs.sp = stack;
         }
@@ -1970,7 +2385,7 @@ impl Task {
         regs.spsr &= !SPSR_SS;
         let mm = Rc::new(MmCell::new(mm));
         pageout::track(&mm);
-        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None })
+        Ok(Task { regs, tls: self.tls, dir, mm, tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 })
     }
 
     pub fn thread(&self, stack: u64) -> Task {
@@ -1980,13 +2395,16 @@ impl Task {
     }
 
     pub fn borrowed(&self, stack: u64) -> Task {
+        // `clone`, not a copy: `Regs` is `Copy` on x86_64 but only `Clone` on
+        // aarch64, so a plain copy breaks every Pi build (E0507).
+        #[allow(clippy::clone_on_copy)]
         let mut regs = self.regs.clone();
-        regs.x[0] = 0;
+        child_returns_zero(&mut regs);
         if stack != 0 {
             regs.sp = stack;
         }
         regs.spsr &= !SPSR_SS;
-        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None }
+        Task { regs, tls: self.tls, dir: self.dir, mm: self.mm.clone(), tid_address: 0, starved: false, deferred: (0, 0), step: false, core: self.core, affinity: self.affinity, synced: None, abi_x86: self.abi_x86 }
     }
 
     pub fn set_step(&mut self, on: bool) {
@@ -2286,7 +2704,172 @@ impl Task {
     }
 }
 
+/// The home slot of an adapter staging owner. The frame address is
+/// page-aligned and ordered, so the useful bits sit high; the same hash has to
+/// answer in `scratch_probe`, `scratch_claim` and the repair in
+/// `scratch_release`, because that repair moves entries by how far each one
+/// sits from home.
+fn scratch_home(owner: u64, mask: usize) -> usize {
+    (((owner >> 12) ^ (owner >> 24)) as usize) & mask
+}
+
 impl Mm {
+    /// The x86-64 syscall-adapter staging area, per thread. One fixed
+    /// VMA of 1024 two-page slots sits at the middle of the window, far
+    /// below any stack and recorded so no mapping request can take it
+    /// (`MAP_FIXED_NOREPLACE`: a surprise tenant fails the allocation,
+    /// never displaces one). The VMA is address space: a thread's two
+    /// pages appear on first use and stay mapped for the life of the
+    /// address space, which bounds the process at one slot per thread it
+    /// ever ran, and a reused slot answers from its own old pages. The
+    /// adapter always writes a structure before handing its pointer to a
+    /// handler, so recycled contents are never read. Slots are claimed
+    /// through an open-addressed map keyed by the owner's frame address
+    /// and a bitmap cursor, so a hundred-thread process pays two probes,
+    /// not a scan. Exit frees the slot (see `Drop for Task`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn adapter_scratch(&mut self, owner: u64) -> Option<u64> {
+        const SLOTS: usize = SCRATCH_SLOTS;
+        const SLOT_BYTES: u64 = SCRATCH_SLOT_BYTES;
+        let base = mmu::USER_BASE.checked_add(mmu::USER_SPAN / 2)?;
+        if self.vma(base).is_none()
+            && self
+                .mmap(base, SLOTS as u64 * SLOT_BYTES, PROT_READ | PROT_WRITE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, None)
+                .is_err()
+        {
+            return None;
+        }
+        if let Some(idx) = self.scratch_probe(owner) {
+            return Some(base + idx as u64 * SLOT_BYTES);
+        }
+        let idx = self.scratch_claim(owner)?;
+        let at = base + idx as u64 * SLOT_BYTES;
+        for i in 0..2 {
+            let va = at + i * PAGE;
+            if self.space.mapped(va).is_none() {
+                let f = new_frame()?;
+                if self.space.map(va, entry_for(f, PROT_READ | PROT_WRITE)).is_err() {
+                    free_frame(f);
+                    self.scratch_release(owner);
+                    return None;
+                }
+            }
+        }
+        Some(at)
+    }
+
+    /// Give up the owner's slot. The pages stay mapped for reuse; the
+    /// point is that 1024 slots cannot be consumed by a thread pool that
+    /// never stages, only by threads that did and have since exited.
+    pub fn adapter_scratch_release(&mut self, owner: u64) {
+        self.scratch_release(owner);
+    }
+
+    /// Open-addressed lookup: two probes for a healthy load. The frame
+    /// address is page-aligned and ordered, so the useful bits sit high.
+    fn scratch_probe(&self, owner: u64) -> Option<u32> {
+        if owner == 0 || self.scratch_map.is_empty() {
+            return None;
+        }
+        let mask = self.scratch_map.len() - 1;
+        let mut i = scratch_home(owner, mask);
+        loop {
+            let (key, idx) = self.scratch_map[i];
+            if key == owner {
+                return Some(idx);
+            }
+            if key == 0 {
+                return None;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn scratch_claim(&mut self, owner: u64) -> Option<u32> {
+        // 32 KiB, so only for a program that makes a call which needs it.
+        if self.scratch_map.is_empty() {
+            self.scratch_map.try_reserve_exact(2 * SCRATCH_SLOTS).ok()?;
+            self.scratch_map.resize(2 * SCRATCH_SLOTS, (0, 0));
+        }
+        let bit = self.scratch_take_bit()?;
+        let mask = self.scratch_map.len() - 1;
+        let mut i = scratch_home(owner, mask);
+        loop {
+            if self.scratch_map[i].0 == 0 {
+                self.scratch_map[i] = (owner, bit);
+                return Some(bit);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn scratch_release(&mut self, owner: u64) {
+        // `scratch_home` is the one hash: probe, claim and the repair below
+        // must agree on it, or a moved entry becomes unfindable.
+        let Some(idx) = self.scratch_probe(owner) else { return };
+        let mask = self.scratch_map.len() - 1;
+        let mut i = scratch_home(owner, mask);
+        while self.scratch_map[i].0 != owner {
+            i = (i + 1) & mask;
+        }
+        // Fill the hole this leaves. Every later entry whose probe run covers
+        // the hole moves down to it, in probe order, and the hole travels with
+        // the scan until an empty slot ends the cluster - which one must, since
+        // at most 1024 of these 2048 slots can be live. An entry sitting on its
+        // own home does not end the walk either: a third entry can depend on
+        // the hole through it, and stopping there loses it. The walk is a
+        // counted `for` rather than a `loop` so that a map wedged full by any
+        // other fault costs one bounded pass: this runs with this address
+        // space's gate held, on whatever core the thread died on, and a thread
+        // exit must never be able to park a core. `smpstress` is the test that
+        // builds probe chains long enough to exercise this.
+        let mut hole = i;
+        for _ in 0..=mask {
+            i = (i + 1) & mask;
+            let (key, idx2) = self.scratch_map[i];
+            if key == 0 {
+                break;
+            }
+            // In the hole's debt if the hole lies on this entry's run from its
+            // home up to the slot it holds, both distances measured forwards.
+            let to_home = (i + mask + 1 - scratch_home(key, mask)) & mask;
+            let to_hole = (i + mask + 1 - hole) & mask;
+            if to_hole <= to_home {
+                self.scratch_map[hole] = (key, idx2);
+                hole = i;
+            }
+        }
+        self.scratch_map[hole].0 = 0;
+        self.scratch_put_bit(idx);
+    }
+
+    /// 64 slots to a word, one hint word so the common case scans one
+    /// word, and a wrap that checks every word once.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn scratch_take_bit(&mut self) -> Option<u32> {
+        let n = self.scratch_bits.len();
+        let start = self.scratch_hint as usize;
+        for w in 0..n {
+            let i = (start + w) % n;
+            let word = self.scratch_bits[i];
+            if word != u64::MAX {
+                let b = (!word).trailing_zeros();
+                self.scratch_bits[i] = word | 1 << b;
+                self.scratch_hint = (i + (b as usize / 64)) .try_into().unwrap_or(0);
+                return Some((i * 64 + b as usize) as u32);
+            }
+        }
+        None
+    }
+
+    fn scratch_put_bit(&mut self, idx: u32) {
+        let i = idx as usize / 64;
+        self.scratch_bits[i] &= !(1 << (idx as usize % 64));
+        self.scratch_hint = i.min(self.scratch_bits.len() - 1) as u16;
+    }
+
+
     fn copy(&self) -> Result<Mm, String> {
         let began = crate::timer::now();
         let image = Image::copy_of(&self._image)?;
@@ -2305,6 +2888,17 @@ impl Mm {
             }
             vmas.push(v.clone());
         }
+        // The two clock pages are shared and not owned, so the walk above left
+        // them out exactly as it leaves out the program's own text - which is
+        // why the image is put back by `mirror` and these have to be put back
+        // here. Copying them would be worse than skipping them: a child whose
+        // page is a snapshot of the data page reads a clock that stops at the
+        // moment of the fork, and a child whose code page is a copy is a child
+        // that faults on a page nobody will ever write to again.
+        if let Some((code, data)) = crate::vdso::frames() {
+            space.map(crate::vdso::BASE, entry_for(code, PROT_READ | PROT_EXEC))?;
+            space.map(crate::vdso::DATA, entry_for(data, PROT_READ))?;
+        }
         mmu::flush_tlb();
         cache::invalidate_icache();
         let now = crate::timer::now();
@@ -2313,7 +2907,7 @@ impl Mm {
         }
         Ok(Mm {
             space: core::mem::ManuallyDrop::new(space),
-            vmas,
+            vmas, scratch_map: Vec::new(), scratch_bits: [0; 16], scratch_hint: 0,
             _image: image,
             stack_bottom: self.stack_bottom,
             brk_start: self.brk_start,
@@ -2468,13 +3062,16 @@ impl Mm {
             }
             if mmu::page_young(e) {
                 if !allows(e, write, exec) {
-                    return false;
+                    return self.quick_unshare(page, e, write, exec);
                 }
                 mmu::flush_tlb_local(page);
                 return true;
             }
             let e = mmu::young(e);
-            if !allows(e, write, exec) || self.space.map(page, e).is_err() {
+            if !allows(e, write, exec) {
+                return self.quick_unshare(page, e, write, exec);
+            }
+            if self.space.map(page, e).is_err() {
                 return false;
             }
             publish();
@@ -2500,6 +3097,35 @@ impl Mm {
         }
         publish();
         true
+    }
+
+    /// The copy-on-write break the quick path can do on any core: a write to a
+    /// page a fork left shared. Without it a kernel copy into such a page (epoll,
+    /// stat and getdents answers on the x86_64 adapter) found no way to make the
+    /// page writable and answered EFAULT, which libevent in a forked Firefox
+    /// child logged as "epoll_wait: Bad address" in a loop. Costs one frame
+    /// copy, only when the page is still shared; no disk, no waiting.
+    fn quick_unshare(&mut self, page: u64, e: u64, write: bool, exec: bool) -> bool {
+        if !write || exec || e & mmu::SW_COW == 0 || !mmu::page_readable(e) {
+            return false;
+        }
+        let Some(i) = self.vma(page) else { return false };
+        let prot = self.vmas[i].prot;
+        // A page that can also be run needs its copy made visible to instruction
+        // fetch; the full path keeps that rare case.
+        if prot & PROT_WRITE == 0 || prot & PROT_EXEC != 0 {
+            return false;
+        }
+        pageout::quick_unshare(self, page, e, prot)
+    }
+
+    /// Whether the program's own map allows this access, resident or not.
+    #[cfg(target_arch = "x86_64")]
+    fn may_reach(&self, va: u64, write: bool) -> bool {
+        self.vma(va & !(PAGE - 1)).is_some_and(|i| {
+            let prot = self.vmas[i].prot;
+            prot & PROT_ALL != 0 && (!write || prot & PROT_WRITE != 0)
+        })
     }
 
     fn fault(&mut self, va: u64, write: bool, exec: bool) -> Fault {
@@ -2568,7 +3194,14 @@ impl Mm {
             Some((o, index)) if private => match o.frame_for(*index, Some(self)) {
                 Some(f) if write => match pageout::frame(Some(self)) {
                     Some(own) => {
-                        page_bytes(own).copy_from_slice(page_bytes(f));
+                        match live_page(f) {
+                            Some(p) => page_bytes(own).copy_from_slice(p),
+                            // The object's page went out from under the copy: there
+                            // is no page to break on copy-on-write, so this mapping is
+                            // broken and the program is sent the signal a missing page
+                            // means.
+                            None => return Fault::Denied,
+                        }
                         (own, mmu::SW_OWNED)
                     }
                     None => return Fault::NoMemory,
@@ -2637,17 +3270,7 @@ impl Mm {
         }
         if v.private() {
             let prot = v.prot;
-            let Some(own) = pageout::frame(Some(self)) else { return Fault::NoMemory };
-            page_bytes(own).copy_from_slice(page_bytes(frame));
-            if self.space.map(page, entry_for(own, prot) | mmu::SW_OWNED).is_err() {
-                free_frame(own);
-                return Fault::NoMemory;
-            }
-            mmu::flush_tlb_range(page, PAGE);
-            if prot & PROT_EXEC != 0 {
-                cache::sync_code(own as usize, PAGE as usize);
-            }
-            return Fault::Done;
+            return self.detach(page, frame, prot);
         }
         o.mark((v.offset + page - v.va) / PAGE);
         let entry = entry_like(frame, v.prot, e) | mmu::SW_SHARED;
@@ -2656,6 +3279,60 @@ impl Mm {
         }
         mmu::flush_tlb_range(page, PAGE);
         Fault::Done
+    }
+
+    /// Puts a copy of a file's page, which everybody who maps that file shares,
+    /// in this program's own map.
+    fn detach(&mut self, page: u64, frame: u64, prot: u64) -> Fault {
+        let Some(own) = pageout::frame(Some(self)) else { return Fault::NoMemory };
+        match live_page(frame) {
+            Some(p) => page_bytes(own).copy_from_slice(p),
+            None => {
+                free_frame(own);
+                return Fault::Denied;
+            }
+        }
+        if self.space.map(page, entry_for(own, prot) | mmu::SW_OWNED).is_err() {
+            free_frame(own);
+            return Fault::NoMemory;
+        }
+        mmu::flush_tlb_range(page, PAGE);
+        if prot & PROT_EXEC != 0 {
+            cache::sync_code(own as usize, PAGE as usize);
+        }
+        Fault::Done
+    }
+
+    /// Makes `page` one that only this program has, so that what a debugger writes
+    /// there reaches nobody else: not the other users of the file, not the other
+    /// side of a fork, not the kernel's own clock pages. What the program itself
+    /// may do with the page does not count, because breakpoints go into code it
+    /// cannot write. Costs one page copy, the first time a page is written.
+    fn own_page(&mut self, page: u64) -> bool {
+        let Some(e) = self.space.entry(page) else { return false };
+        if e & SOFT == 0 {
+            return (IMAGE_AT..IMAGE_AT + self._image.len()).contains(&page);
+        }
+        if e & (mmu::SW_COW | mmu::SW_SHARED) == 0 {
+            return true;
+        }
+        let (Some(i), Some(frame)) = (self.vma(page), mmu::page_frame(e)) else { return false };
+        let prot = self.vmas[i].prot;
+        if e & mmu::SW_COW != 0 {
+            if !matches!(pageout::unshare(self, page, e, prot), Fault::Done) {
+                return false;
+            }
+            if prot & PROT_EXEC != 0
+                && let Some(own) = self.space.entry(page).and_then(mmu::page_frame)
+            {
+                cache::sync_code(own as usize, PAGE as usize);
+            }
+            return true;
+        }
+        if self.vmas[i].private() {
+            return matches!(self.detach(page, frame, prot), Fault::Done);
+        }
+        mmu::page_writable(e) || matches!(self.upgrade(page, e, true, false), Fault::Done)
     }
 
     fn populate(&mut self, va: u64, len: u64, write: bool) -> bool {
@@ -3091,6 +3768,13 @@ impl Mm {
         while at < end {
             let page = at & !(PAGE - 1);
             let Some(frame) = self.space.entry(page).and_then(|e| mmu::user_frame(e, write)) else { return false };
+            if frame == 0 {
+                // Same reason as `Space::map`: a present entry with no frame behind
+                // it is not user memory. Fail the access - the caller answers EFAULT
+                // - rather than copying through address 0 and taking a supervisor
+                // page fault at address 0, which is how this read once died.
+                return false;
+            }
             let n = (page + PAGE).min(end) - at;
             f(frame + at - page, n as usize);
             at += n;
@@ -3104,13 +3788,12 @@ impl Mm {
             return false;
         }
         let Some(end) = va.checked_add(len) else { return false };
-        let mut page = va & !(PAGE - 1);
-        while page < end {
-            let e = self.space.entry(page).unwrap_or(0);
-            if e & mmu::SW_SHARED != 0 && !mmu::page_writable(e) && !matches!(self.upgrade(page, e, true, false), Fault::Done) {
-                return false;
-            }
-            page += PAGE;
+        let first = va & !(PAGE - 1);
+        let held = core::mem::replace(&mut self.hold, (first, end));
+        let owned = (first..end).step_by(PAGE as usize).all(|page| self.own_page(page));
+        self.hold = held;
+        if !owned {
+            return false;
         }
         let mut done = 0;
         let mut code = false;
@@ -3164,7 +3847,10 @@ impl Mm {
             return pageout::peek(e, out) && out.iter().any(|&b| b != 0);
         }
         if let Some(frame) = self.space.entry(va).and_then(|e| mmu::user_frame(e, false)) {
-            out.copy_from_slice(page_bytes(frame));
+            match live_page(frame) {
+                Some(p) => out.copy_from_slice(p),
+                None => return false,
+            }
             return out.iter().any(|&b| b != 0);
         }
         let Some(i) = self.vma(va) else { return false };
@@ -3229,7 +3915,7 @@ fn initial_stack(space: &mut Space, app: &App, start: &Start, (random, hwcap): (
     // headroom for the red zone and the return address, the 2048 Linux gives
     // a frame that holds no extended state.
     #[cfg(feature = "wyse")]
-    const MINSTKSZ: [(u64, u64); 1] = [(51, (1592 + 63) / 64 * 64 + 448)];
+    const MINSTKSZ: [(u64, u64); 1] = [(51, 1592_u64.div_ceil(64) * 64 + 448)];
     #[cfg(not(feature = "wyse"))]
     const MINSTKSZ: [(u64, u64); 0] = [];
     // AT_HWCAP2: on Intel this is the constant beside the loader, and it says
@@ -3285,7 +3971,20 @@ fn initial_stack(space: &mut Space, app: &App, start: &Start, (random, hwcap): (
     strings.extend_from_slice(b"x86_64");
     strings.push(0);
     let random_at = strings.len().next_multiple_of(8) as u64;
-    let words = 3 + argv_at.len() + env_at.len() + 2 * (auxv.len() + MINSTKSZ.len() + 4);
+    // plan 3.3: the fast time call, offered only when the kernel actually has
+    // the pages. Chained rather than added to the table above because a C
+    // library should not have to decide what a zero address means: the entry
+    // is there when there is something to point at and absent when not, which
+    // is what the auxiliary vector is specified to allow.
+    // One value on both arches: the generic auxiliary vector enum in the public
+    // ABI puts AT_SYSINFO_EHDR at 33, and it is worth saying so because 16 is
+    // AT_HWCAP here, so a guess that the key is arch-specific produces a table
+    // with two entries for 16, a C library that stops at the first one, and a
+    // clock that goes through a trap with the fast path mapped and idle.
+    const AT_SYSINFO_EHDR: u64 = 33;
+    const VDSO_AUX: [(u64, u64); 1] = [(AT_SYSINFO_EHDR, crate::vdso::BASE)];
+    let vdso_auxv: &[(u64, u64)] = if crate::vdso::frames().is_some() { &VDSO_AUX } else { &[] };
+    let words = 3 + argv_at.len() + env_at.len() + 2 * (auxv.len() + MINSTKSZ.len() + vdso_auxv.len() + 4);
     let strings_at = words * 8;
     let total = (strings_at as u64 + random_at + 16).next_multiple_of(SP_ALIGN);
     let size = app.stack_size;
@@ -3307,7 +4006,7 @@ fn initial_stack(space: &mut Space, app: &App, start: &Start, (random, hwcap): (
     }
     image.extend_from_slice(&0u64.to_le_bytes());
     let vector = image.len();
-    for &(key, value) in auxv.iter().chain(MINSTKSZ.iter()) {
+    for &(key, value) in auxv.iter().chain(MINSTKSZ.iter()).chain(vdso_auxv) {
         image.extend_from_slice(&key.to_le_bytes());
         image.extend_from_slice(&value.to_le_bytes());
     }
@@ -3347,6 +4046,15 @@ pub fn window(core: usize) -> u64 {
     CURRENT[core].load(Ordering::Acquire)
 }
 
+/// Note that a core has stopped running the program whose directory is
+/// in its window slot, so a pending release of that directory can be
+/// answered without waking the core: the paging engine has already
+/// stepped its row back onto the kernel root. The next `Task::resume`
+/// on that core sees a stale slot, reloads, and stores the fresh one.
+pub fn clear_window(core: usize) {
+    CURRENT[core].store(0, Ordering::Release);
+}
+
 pub fn release_window(dir: u64) {
     let current = &CURRENT[crate::smp::core_id()];
     if current.load(Ordering::Relaxed) == dir {
@@ -3355,12 +4063,99 @@ pub fn release_window(dir: u64) {
     }
 }
 
+/// Address spaces whose tables at least one core has not stepped off
+/// yet. `smp::release` never waits, so a space that got the `false`
+/// answer parks here; the core holding the claim consumes its release
+/// slot, drains its parked teardown, and pops the space from this list
+/// (`smp::release_window` -> `task::free_deferred`). Bounded: the
+/// backlog can only grow while cores sit inside a single program
+/// slice with an IPI already on the way, and a full list leaks one
+/// directory's tables rather than stall anybody.
+struct SendSpace(Space);
+// The space is a bundle of table page numbers, and the boot-slab free
+// that returns them is locked, so the core that consumes the release
+// can be any core.
+unsafe impl Send for SendSpace {}
+
+static DEFERRED: crate::sync::SpinLock<Vec<(SendSpace, u16)>> = crate::sync::SpinLock::new(Vec::new());
+
+/// Called by a core that consumed its release request for `dir` and
+/// has already drained its parked teardown: this core's bit clears,
+/// and the space drops only when no asked core still parks the page.
+/// Dropping is what frees the directory page, so any core consuming
+/// first must not pop it for a slower sibling - the mask is the only
+/// thing that knows how many consumers are still owed.
+pub fn free_deferred(core: usize) {
+    let bit = 1u16 << core;
+    let mut list = DEFERRED.lock();
+    for (space, mask) in list.iter_mut() {
+        // This core's own row, read by this core after its drain: a row
+        // that no longer claims, runs or parks the directory never will
+        // again, because nothing switches to a dead space.
+        if *mask & bit != 0 && crate::mmu::held_by(space.0.id()) & (1 << core) == 0 {
+            *mask &= !bit;
+        }
+    }
+    let before = list.len();
+    list.retain(|(space, mask)| {
+        if *mask == 0 {
+            // Last asked core: retire this row's reference (idempotent
+            // if this core already drained the directory, which is the
+            // case whenever it was running it) and free the space.
+            crate::mmu::forget_root(space.0.id());
+            false
+        } else {
+            true
+        }
+    });
+    debug_assert!(list.len() <= before);
+}
+
 impl Drop for Mm {
     fn drop(&mut self) {
+        // The adapter's staging pages carry no owner while the program lives, so
+        // that a fork does not share them and swap does not take them. `Space`
+        // frees owned pages only, and nothing will look at these again.
+        #[cfg(target_arch = "x86_64")]
+        if !self.scratch_map.is_empty() {
+            self.space.each(mmu::USER_BASE + mmu::USER_SPAN / 2, SCRATCH_SLOTS as u64 * SCRATCH_SLOT_BYTES, |_, e| {
+                if *e != 0 {
+                    *e |= mmu::SW_OWNED;
+                }
+            });
+        }
         let dir = self.space.id();
         release_window(dir);
-        if crate::smp::release(dir) {
+        let mask = crate::smp::release_prepare(dir);
+        if mask == 0 {
+            // Nobody parks it and this core's row is done with it, so
+            // tear the root down here - Space::drop frees the tables
+            // under the directory and the directory page, but not the
+            // root, and the window cache entries must go with it.
+            // `forget_root` is idempotent once torn down, which is
+            // what makes the deferred route's use of it safe too.
+            crate::mmu::forget_root(dir);
             unsafe { core::mem::ManuallyDrop::drop(&mut self.space) };
+        } else {
+            // Hand the space itself to the deferred list, not a copy
+            // of the number: whoever pops it must run the same Drop,
+            // and only when the last asked core has cleared its bit.
+            let moved = unsafe { core::ptr::read(&self.space) };
+            {
+                let mut list = DEFERRED.lock();
+                if list.len() < 64 {
+                    list.push((SendSpace(core::mem::ManuallyDrop::into_inner(moved)), mask));
+                } else {
+                    static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                        crate::println!("task: release backlog full; a dead address space's tables stay claimed");
+                    }
+                    core::mem::forget(moved);
+                }
+            }
+            // Listed first, asked second: an answer that came before the
+            // listing would find nothing to clear.
+            crate::smp::release_ask(dir, mask);
         }
     }
 }

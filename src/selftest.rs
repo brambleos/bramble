@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{cpu, crypt, ed25519, exception, heap, mmu, println, sha512, timer};
 
@@ -7,15 +8,24 @@ const TICKS_TO_COUNT: u64 = 100;
 const TIMER_TIMEOUT_US: u64 = 2_000_000;
 
 pub fn run() -> bool {
+    // The timer check counts 100 ticks at 1000 Hz. It used to be a 100 ms wait
+    // of its own on the boot core before the other checks (100,002 us of a
+    // 773 ms ready on the real Wyse). Interrupts are on here - both boards
+    // enable them before the self-tests - so the beat starts first, the ticks
+    // arrive while the CPU-bound checks run, and the timer check at the end
+    // only waits out whatever is left of its 100 ms.
+    // The beat may already be running: the Wyse arms it before its device
+    // bring-up (`arm_timer_check`), so the ticks arrive under that work too.
+    let ticking = TimerCheck::start();
     let results = [
         check("MMU and caches", mmu_on()),
         check("exception vectors", breakpoint()),
         check("memory protection", protection()),
-        check("timer interrupts", timer_interrupts()),
         check("password hashing", hashing()),
         check("package signatures", signatures()),
         check("Wi-Fi key derivation", wifi_keys()),
         check("memory allocator", allocator()),
+        check("timer interrupts", ticking.finish()),
     ];
     results.iter().all(|&ok| ok)
 }
@@ -134,23 +144,66 @@ fn breakpoint() -> Result<(), &'static str> {
     if exception::breakpoints() == before + 1 { Ok(()) } else { Err("breakpoint was not handled") }
 }
 
-fn timer_interrupts() -> Result<(), &'static str> {
-    let start_ticks = timer::ticks();
-    let start = timer::now();
-    let deadline = start + timer::us_to_ticks(TIMER_TIMEOUT_US);
+/// The timer check, split so the beat runs underneath the other checks.
+struct TimerCheck {
+    start_ticks: u64,
+    start: u64,
+}
+
+/// The window an early [`arm_timer_check`] opened: start tick count and start
+/// time, with `ARMED` saying they are set. Core 0 alone writes and reads them.
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ARMED_TICKS: AtomicU64 = AtomicU64::new(0);
+static ARMED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Start the timer check's 1000 Hz beat now, on the boot core, so its 100
+/// ticks arrive under whatever the boot does before the self-tests (on the
+/// Wyse, the device bring-up). Interrupts must already be on. `run` picks up
+/// the window; without this call it opens its own, as before.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn arm_timer_check() {
+    if ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    ARMED_TICKS.store(timer::ticks(), Ordering::Relaxed);
+    ARMED_AT.store(timer::now(), Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
     timer::start_periodic(TICK_HZ);
-    while timer::ticks() < start_ticks + TICKS_TO_COUNT {
-        if timer::now() > deadline {
-            timer::stop();
-            return Err("no timer interrupts within 2 s");
+}
+
+impl TimerCheck {
+    fn start() -> Self {
+        arm_timer_check();
+        TimerCheck { start_ticks: ARMED_TICKS.load(Ordering::Relaxed), start: ARMED_AT.load(Ordering::Relaxed) }
+    }
+
+    /// Wait for whatever is left of the 100 ticks, then judge the rate over the
+    /// whole window: more ticks than the elapsed time allows means the timer
+    /// runs fast. Fewer is not a failure - a check that runs with interrupts
+    /// masked delays a tick, and the deadline timer re-arms from the late one.
+    fn finish(self) -> Result<(), &'static str> {
+        let deadline = self.start + timer::us_to_ticks(TIMER_TIMEOUT_US);
+        while timer::ticks() < self.start_ticks + TICKS_TO_COUNT {
+            if timer::now() > deadline {
+                timer::stop();
+                return Err("no timer interrupts within 2 s");
+            }
+            // A one-shot wake on this core since the window opened (an idle
+            // nap through `timer::wake_at`) ends the beat; start it again.
+            // Ticks lost in the gap only lengthen the wait, and the rate check
+            // below allows for fewer, never more.
+            if !timer::periodic() {
+                timer::start_periodic(TICK_HZ);
+            }
+            crate::cpu::wfi();
         }
-        crate::cpu::wfi();
+        timer::stop();
+        let counted = timer::ticks() - self.start_ticks;
+        let elapsed_us = timer::ticks_to_us(timer::now() - self.start);
+        println!("        {counted} ticks at {TICK_HZ} Hz in {elapsed_us} us");
+        if counted * 1_000_000 / TICK_HZ * 9 / 10 > elapsed_us {
+            return Err("ticks arrived faster than programmed");
+        }
+        Ok(())
     }
-    timer::stop();
-    let elapsed_us = timer::ticks_to_us(timer::now() - start);
-    println!("        {TICKS_TO_COUNT} ticks at {TICK_HZ} Hz took {} us", elapsed_us);
-    if elapsed_us < TICKS_TO_COUNT * 1_000_000 / TICK_HZ * 9 / 10 {
-        return Err("ticks arrived faster than programmed");
-    }
-    Ok(())
 }

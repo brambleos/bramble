@@ -54,6 +54,18 @@ fn main() {
         println!("windowserver: there is no screen");
         std::process::exit(0);
     }
+    if info.get("presented") != "1" {
+        // The text console keeps the screen and the keyboard until the user
+        // asks for the desktop (`desktop` on the console). Park until then:
+        // the kernel rings the bell on present, which wakes the wait early.
+        println!("windowserver: the text console has the screen; run the desktop command to hand it over");
+        loop {
+            sys::wait_until(crate::timer::deadline_us(3_600_000_000));
+            if sys::call(sys::WS_HELLO, [sys::H_PRESENT, 0, 0, 0, 0, 0]) == 1 {
+                break;
+            }
+        }
+    }
     if !fonts() {
         std::process::exit(1);
     }

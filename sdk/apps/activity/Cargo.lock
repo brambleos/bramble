@@ -6,8 +6,13 @@ version = 4
 name = "activity"
 version = "1.0.0"
 dependencies = [
+ "bramble-draw",
  "bramble-gui",
 ]
+
+[[package]]
+name = "bramble-draw"
+version = "1.0.0"
 
 [[package]]
 name = "bramble-gui"

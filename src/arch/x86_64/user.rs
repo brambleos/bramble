@@ -25,12 +25,19 @@
 //! that [`enter`] parked in the task's tail and `ret` into it.
 //!
 //! CR4.FSGSBASE is on: every switch saves and restores the thread's FS
-//! base with `rdfsbase`/`wrfsbase`. The user's GS base is never trusted;
-//! the per-core area is read only through the kernel GS, which both
-//! entry points establish with an explicit `swapgs` as their first
-//! register operation. NMI/#MC/#DB arrive on IST stacks without any
-//! swap state and must reach per-core data from the IST or from
-//! `IA32_KERNEL_GS_BASE`, never from a guessed GS.
+//! base with `rdfsbase`/`wrfsbase`, and ring 3 may also write its GS base
+//! (`wrgsbase`) to any value it likes. That value is the task's own state
+//! and the kernel never trusts it: it is held in the frame's `gs_base`
+//! field and only ever occupies the inactive MSR slot while the task is in
+//! ring 3. Both ring-3 entry points open with an explicit `swapgs` as their
+//! first register operation, and the kernel stays in kernel view from that
+//! swap until the one final `swapgs` in `x86_task_enter`, after which the
+//! exiting task's own base is loaded with `wrgsbase`. Interrupts are off in
+//! both swap windows, so only an NMI, #DB, #DF or #MC can arrive where CS
+//! names ring 0 but GS does not name the kernel's area; the IDT's entry for
+//! those (idt.rs, `x86_ist_trap_common`) decides the swap by comparing
+//! GS_BASE with the interrupted core's recorded area instead of testing CS.
+//! A fresh task's own base is zero.
 //!
 //! # Cost
 //!
@@ -43,10 +50,15 @@
 //! frame is not a syscall return): a few cycles. The `fxsave`/`fxrstor`
 //! is per switch, not per instruction, because the kernel cannot tell
 //! when the user's floating-point state next changes; it is the price of
-//! owning the FP registers lazily.
+//! owning the FP registers lazily. The task's own GS base costs `rdgsbase`
+//! between two `swapgs` on every ring-3 entry the scheduler sees, and one
+//! `wrgsbase` on the way out, less the one `swapgs` the exit to the
+//! scheduler used to need. No model-specific register is read or written on
+//! either path: those instructions are microcoded and cost far more.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 
 #[cfg(target_arch = "x86_64")]
 use super::cr;
@@ -93,7 +105,6 @@ const ESR_WRITE: u64 = 1 << 6;
 /// RFLAGS bits (Intel SDM vol. 3, 7.1/7.2).
 const F_CF: u64 = 1 << 0;
 const F_BIT1: u64 = 1 << 1;
-const F_PF: u64 = 1 << 2;
 const F_AF: u64 = 1 << 4;
 const F_ZF: u64 = 1 << 6;
 const F_SF: u64 = 1 << 7;
@@ -138,14 +149,35 @@ pub const OFF_K_R13: usize = 48;
 pub const OFF_K_R14: usize = 56;
 pub const OFF_K_R15: usize = 64;
 pub const OFF_FXSAVE: usize = 80;
+/// The SYSCALL bookkeeping after the FXSAVE image: the user's six
+/// argument registers, RAX and the return address as the SYSCALL left
+/// them, then the answer fixup the adapter registered.
+pub const OFF_SYS_ARGS: usize = 592;
+/// The task's own GS base sits past the post fixup; the exit asm loads
+/// it by this offset after its `swapgs`.
+pub const OFF_GS_BASE: usize = 688;
 /// Bytes from the public prefix to the end of the struct.
-pub const TAIL_SIZE: usize = 592;
+pub const TAIL_SIZE: usize = 696;
+
+/// The SYSCALL instruction's length: a call rewound for a retry from user
+/// mode sits this far before the address the SYSCALL returns to.
+pub const SYSCALL_LEN: u64 = 2;
 
 /// bit 0: the last return to user went by SYSRET, so the next return
 /// may. bit 1: the FPU/SSE hardware holds the task's current state
 /// (CR0.TS is clear and it has been used since the last switch).
 pub const FLAG_FROM_SYSCALL: u64 = 1;
 pub const FLAG_FPU_LOADED: u64 = 2;
+/// bit 2: the adapter rewrote the argument registers of a SYSCALL that
+/// has not yet gone back to user mode; `sys_args`, `sys_nr`, `sys_ret`
+/// and `post` hold what [`finish_syscall`] puts back.
+pub const FLAG_SYS_SAVED: u64 = 4;
+/// bit 3: the fault this frame reports is the adapter's, for a page of the
+/// program's that a call has to reach; the program itself did not fault. bit
+/// 4: the full fault path refused that page (its address is in `far`), so the
+/// call answers EFAULT instead of asking again.
+pub const FLAG_TOUCH: u64 = 8;
+pub const FLAG_TOUCH_REFUSED: u64 = 16;
 
 /// The entry and exit assembly hardcode these offsets; this assert
 /// keeps the struct and the assembly in step in every build.
@@ -170,10 +202,64 @@ const _REGS_LAYOUT: () = {
     assert!(core::mem::offset_of!(Regs, k_r13) == 864);
     assert!(core::mem::offset_of!(Regs, k_r14) == 872);
     assert!(core::mem::offset_of!(Regs, k_r15) == 880);
+    assert!(core::mem::offset_of!(Regs, k_rbx) == 888);
     assert!(core::mem::offset_of!(Regs, fxsave) == 896);
-    assert!(core::mem::size_of::<Regs>() == 1408);
-    assert!(core::mem::size_of::<Regs>().is_multiple_of(16));
+    assert!(core::mem::offset_of!(Regs, sys_args) == PUB_SIZE + OFF_SYS_ARGS);
+    assert!(core::mem::offset_of!(Regs, gs_base) == PUB_SIZE + OFF_GS_BASE);
+    // The tail is 696 bytes of fields; the struct's alignment is 16 (the
+    // u128 lanes), so it pads by one word to 1520.
+    assert!(TAIL_SIZE == OFF_GS_BASE + 8);
+    assert!(core::mem::size_of::<Regs>() == 1520);
+    assert!(core::mem::size_of::<Regs>() % 16 == 0);
 };
+
+// Tail accessors for the x86_64 signal path (src/arch/x86_64/signal.rs):
+// the shared code treats the private tail as opaque, and the signal
+// writer/reader is the only other party that needs it.
+impl Regs {
+    pub fn x86_rflags(&self) -> u64 { self.rflags }
+    pub fn x86_set_rflags(&mut self, v: u64) { self.rflags = v; }
+    pub fn x86_cs(&self) -> u16 { self.cs }
+    pub fn x86_ss(&self) -> u16 { self.ss }
+    pub fn x86_fs_base(&self) -> u64 { self.fs_base }
+    pub fn x86_set_fs_base(&mut self, v: u64) { self.fs_base = v; }
+    /// The task's own GS base as the last ring-3 entry saw it.
+    pub fn x86_gs_base(&self) -> u64 { self.gs_base }
+    pub fn x86_set_gs_base(&mut self, v: u64) { self.gs_base = v; }
+    pub fn x86_fpu_loaded(&self) -> bool { self.flags & FLAG_FPU_LOADED as u8 != 0 }
+    pub fn x86_clear_fpu_loaded(&mut self) { self.flags &= !FLAG_FPU_LOADED as u8; }
+    pub fn x86_fxsave(&self) -> &[u8; 512] { &self.fxsave }
+    pub fn x86_set_fxsave(&mut self, v: &[u8; 512]) { self.fxsave = *v; }
+    /// After rt_sigreturn has put the interrupted state back: nothing of
+    /// the rt_sigreturn call itself may be restored over it, and the
+    /// return must be IRETQ, since SYSRET would overwrite the RCX and R11
+    /// the frame carried.
+    /// Keep what the adapter's rewrite of this SYSCALL takes from the
+    /// program: the six argument registers, RAX and the return address.
+    /// [`finish_syscall`] puts them back on the way out.
+    pub fn note_syscall(&mut self) {
+        self.sys_args = [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]];
+        self.sys_nr = self.x[8];
+        self.sys_ret = self.pc;
+        self.flags |= FLAG_SYS_SAVED as u8;
+    }
+    /// The answer fixup for the call in flight: tag (0 for none) and its
+    /// three words, in the order [`finish_syscall`] decodes.
+    pub fn set_post(&mut self, post: [u64; 4]) {
+        self.post = post;
+    }
+    /// The call as the program made it - its x86_64 number and its six
+    /// argument registers - while the dispatcher works on the rewritten
+    /// frame; `None` for a frame not inside such a call. What seccomp
+    /// filters, written against the x86_64 table, must be shown.
+    pub fn x86_syscall_view(&self) -> Option<(u64, [u64; 6])> {
+        (self.flags & FLAG_SYS_SAVED as u8 != 0).then_some((self.sys_nr, self.sys_args))
+    }
+    pub fn x86_after_sigreturn(&mut self) {
+        self.flags &= !((FLAG_SYS_SAVED | FLAG_FROM_SYSCALL) as u8);
+        self.post = [0; 4];
+    }
+}
 
 /// The saved user state, as the shared code sees it.
 ///
@@ -211,7 +297,7 @@ pub struct Regs {
     rflags: u64,
     cs: u16,
     ss: u16,
-    flags: u8,
+    pub flags: u8,
     pad: [u8; 3],
     /// The scheduler's stack pointer at the last [`enter`], so the
     /// SYSCALL and trap epilogues can return into it.
@@ -223,12 +309,38 @@ pub struct Regs {
     k_r13: u64,
     k_r14: u64,
     k_r15: u64,
-    pad2: [u8; 8],
+    /// The scheduler's RBX. Callee-saved like the five above; without it
+    /// the SYSCALL exit returned into `Task::resume` with the user's RBX,
+    /// and resume keeps `self` there (14 Dec: every program died at its
+    /// first system call with a misread syndrome).
+    k_rbx: u64,
     /// The 512-byte FXSAVE image, the FPU state as the processor holds
     /// it. Kept current at every switch and every first use; signal
     /// handlers only ever rewrite the public mirrors, which the next
     /// [`enter`] copies back here.
     fxsave: [u8; 512],
+    /// The user's RDI, RSI, RDX, R10, R8 and R9 at the last SYSCALL. The
+    /// adapter rewrites `x[0..6]` into the arm64 argument order the
+    /// dispatcher reads, and x86_64 promises the program every register
+    /// back but RAX, RCX and R11 (musl's clone keeps the thread function
+    /// in R9 across the call; 14 Dec: every new thread jumped to 0).
+    sys_args: [u64; 6],
+    /// RAX at the last SYSCALL: the x86_64 number, which a call rewound
+    /// for a retry from user mode must carry again.
+    sys_nr: u64,
+    /// Where the last SYSCALL returns to (RCX at entry).
+    sys_ret: u64,
+    /// The answer fixup the adapter registered for this call: tag, then
+    /// its three words. Per task, so a call parked on one core keeps its
+    /// fixup while other cores run theirs.
+    post: [u64; 4],
+    /// The task's own GS base, captured from the inactive slot on every
+    /// ring-3 entry and loaded by `x86_task_enter` after its exit
+    /// `swapgs`. The value is the task's to choose (WRGSBASE is enabled for
+    /// ring 3); the kernel only carries it, never trusts it. It only ever
+    /// comes from a register that held it, so it is always canonical and
+    /// the load cannot fault.
+    pub gs_base: u64,
 }
 
 impl Regs {
@@ -258,9 +370,19 @@ impl Regs {
             k_r13: 0,
             k_r14: 0,
             k_r15: 0,
-            pad2: [0; 8],
+            k_rbx: 0,
             fxsave: [0; 512],
+            sys_args: [0; 6],
+            sys_nr: 0,
+            sys_ret: 0,
+            post: [0; 4],
+            gs_base: 0,
         };
+        // The x87 control word a new process starts with; MXCSR comes from
+        // `fpcr` at every `enter`. A zero word unmasks every x87 exception.
+        let fcw = FCW_DEFAULT.to_le_bytes();
+        r.fxsave[FXSW_FCW] = fcw[0];
+        r.fxsave[FXSW_FCW + 1] = fcw[1];
         r.pc = pc;
         r.sp = sp;
         r.fpcr = MXCSR_DEFAULT;
@@ -297,8 +419,8 @@ pub fn rflags_to_spsr(rflags: u64) -> u64 {
 /// SPSR to the RFLAGS a task resumes with. The shared code's NZCV and
 /// SS are applied over the flags saved at the last entry, and the
 /// result is normalised for CPL 3: the reserved bit stays one, IF is
-/// forced on (a ring 3 task cannot clear it), PF is one, IOPL and VM
-/// are zero, and DF, AC, VF and ID come back as saved.
+/// forced on (a ring 3 task cannot clear it), IOPL and VM are zero, and
+/// PF, AF, DF, AC, VF and ID come back as saved.
 pub fn spsr_to_rflags(spsr: u64, saved: u64) -> u64 {
     let mut f = saved & !(F_CF | F_ZF | F_SF | F_OF | F_TF);
     if spsr & (1 << 31) != 0 {
@@ -319,10 +441,12 @@ pub fn spsr_to_rflags(spsr: u64, saved: u64) -> u64 {
         f |= F_TF;
     }
     // Normalise the privileged bits for CPL 3: the reserved bit stays
-    // one, IF is forced on, PF is one, IOPL, NT, RF and VM are zero,
-    // and AC survives only if the task set it.
+    // one, IF is forced on, IOPL, NT, RF and VM are zero, and AC survives
+    // only if the task set it. PF and AF are the task's own, like NZCV: an
+    // interrupt can fall between a floating-point comparison, which uses PF
+    // for "not a number", and the branch on it.
     f &= !(F_IOPL | F_NT | F_RF | F_VM | F_AC);
-    f |= F_BIT1 | F_IF | F_PF | (saved & F_AC);
+    f |= F_BIT1 | F_IF | (saved & F_AC);
     f
 }
 
@@ -382,8 +506,9 @@ pub fn synthesize_esr_far(vector: u8, error: u64, cr2: u64, dr6: u64) -> (u64, u
 }
 
 /// True of the addresses SYSRET is allowed to restore: the top sixteen
-/// bits all zero or all one. A non-canonical return address falls back
-/// to IRETQ, which tolerates any value.
+/// bits all zero or all one. Neither SYSRET nor IRETQ may be given any
+/// other: both raise #GP in ring 0, before the return (SDM vol. 2, IRET
+/// and SYSRET). [`enter`] answers such an address itself.
 pub fn canonical(a: u64) -> bool {
     // Canonical: the 16 top bits (63:48) all equal bit 47 - the
     // signed 48-bit address range, SDM vol. 2, 4.4.3.
@@ -455,6 +580,21 @@ unsafe fn rdfsbase() -> u64 {
     v
 }
 
+/// The task's own GS base, out of the inactive slot the entry `swapgs` parked
+/// it in. Two swaps around RDGSBASE rather than an RDMSR of that slot, which
+/// costs several times as much.
+///
+/// # Safety
+/// Only in kernel view with interrupts off. An NMI or a machine check between
+/// the swaps finds the task's base live, which `x86_ist_trap_common` sees.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn parked_gs_base() -> u64 {
+    let v: u64;
+    unsafe { asm!("swapgs", "rdgsbase {v}", "swapgs", v = out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn wrfsbase(v: u64) {
     unsafe { asm!("wrfsbase {v}", v = in(reg) v, options(nomem, nostack, preserves_flags)) };
@@ -500,6 +640,13 @@ unsafe fn per_core_task() -> *mut Regs {
     t as *mut Regs
 }
 
+/// The frame this core is running, as `x86_task_enter` claimed it. Null
+/// when the core runs the idle; callers must check.
+#[cfg(target_arch = "x86_64")]
+pub fn running_task() -> *mut Regs {
+    unsafe { per_core_task() }
+}
+
 /// The user RSP the SYSCALL entry parked in the per-core scratch.
 #[cfg(target_arch = "x86_64")]
 unsafe fn per_core_scratch() -> u64 {
@@ -515,25 +662,32 @@ unsafe fn per_core_scratch() -> u64 {
     v
 }
 
-/// The 512-byte FXSAVE image as offsets inside it, per the SDM
-/// table for 64-bit mode: the x87 status word at 4, MXCSR at 160,
-/// MXCSR_STATUS at 164, XMM0 at 168.
-const FXSW_SWD: usize = 4;
-const FXSW_MXCSR: usize = 160;
-const FXSW_MXCSR_STATUS: usize = 164;
-const FXSW_XMM0: usize = 168;
+/// The 512-byte FXSAVE image as offsets inside it (Intel SDM vol. 1,
+/// table 10-2, the same in 64-bit mode): the x87 control word (16 bits)
+/// at 0, the x87 status word (16 bits) at 2, MXCSR at 24, MXCSR_MASK at
+/// 28, ST0-ST7 at 32, XMM0-XMM15 at 160. (Until 14 Dec these said status
+/// at 4, MXCSR at 160 and XMM0 at 168: every task started with MXCSR 0
+/// and an x87 control word of 0, all floating-point exceptions unmasked,
+/// and the first inexact x87 result in printf killed the program.)
+pub const FXSW_FCW: usize = 0;
+pub const FXSW_SWD: usize = 2;
+pub const FXSW_MXCSR: usize = 24;
+pub const FXSW_XMM0: usize = 160;
+/// The x87 control word at reset (FNINIT): every exception masked,
+/// 64-bit precision, round to nearest. What the SysV ABI gives a process.
+const FCW_DEFAULT: u16 = 0x037F;
 
-/// Copy the public mirrors (MXCSR, the x87 word, XMM0..15) into the
-/// FXSAVE image. The image is the state the next `fpu_activate` will
-/// restore, so a signal handler's rewrite of the mirrors reaches the
-/// hardware on the next first use. MXCSR_STATUS is left as the image
-/// holds it; it has no public mirror.
+/// Copy the public mirrors (MXCSR in `fpcr`, the x87 status word in
+/// `fpsr`, XMM0..15) into the FXSAVE image. The image is the state the
+/// next `fpu_activate` will restore, so a signal handler's rewrite of the
+/// mirrors reaches the hardware on the next first use. The x87 control
+/// word, tags and registers have no mirror and stay as the image holds them.
 #[cfg(target_arch = "x86_64")]
 unsafe fn store_fpu_area(r: &mut Regs) {
     unsafe {
         let area = (r as *mut Regs as *mut u8).add(PUB_SIZE + OFF_FXSAVE);
         core::ptr::write(area.add(FXSW_MXCSR) as *mut u32, r.fpcr as u32);
-        core::ptr::write(area.add(FXSW_SWD) as *mut u32, r.fpsr as u32);
+        core::ptr::write_unaligned(area.add(FXSW_SWD) as *mut u16, r.fpsr as u16);
         for (i, q) in r.q.iter().enumerate().take(16) {
             core::ptr::write(
                 area.add(FXSW_XMM0 + 16 * i) as *mut u64,
@@ -552,7 +706,7 @@ unsafe fn lift_fpu_area(r: &mut Regs) {
     unsafe {
         let area = (r as *mut Regs as *mut u8).add(PUB_SIZE + OFF_FXSAVE);
         r.fpcr = core::ptr::read(area.add(FXSW_MXCSR) as *const u32) as u64;
-        r.fpsr = core::ptr::read(area.add(FXSW_SWD) as *const u32) as u64;
+        r.fpsr = core::ptr::read_unaligned(area.add(FXSW_SWD) as *const u16) as u64;
         for (i, q) in r.q.iter_mut().enumerate() {
             if i < 16 {
                 let lo = core::ptr::read(area.add(FXSW_XMM0 + 16 * i) as *const u64);
@@ -565,8 +719,10 @@ unsafe fn lift_fpu_area(r: &mut Regs) {
     }
 }
 
-/// The last word of a user trap: if the FPU hardware is loaded, keep
-/// the image and the mirrors current with what the task ran.
+/// The first word of every entry from ring 3: if the FPU hardware holds
+/// the task's state (it used FP since the last `enter`), save it before
+/// any kernel code runs, because the kernel is built with SSE and its own
+/// copies and arithmetic use the vector registers. Then lift the mirrors.
 #[cfg(target_arch = "x86_64")]
 unsafe fn save_fpu(r: &mut Regs) {
     if (r.flags & (FLAG_FPU_LOADED as u8)) == 0 {
@@ -591,10 +747,18 @@ unsafe fn save_fpu(r: &mut Regs) {
 pub unsafe fn fpu_activate(r: *mut Regs) {
     unsafe {
         let area = (r as *mut u8).add(PUB_SIZE + OFF_FXSAVE);
-        asm!("fxrstor [{}]", in(reg) area, options(nostack, preserves_flags));
+        // TS first, then the restore: FXRSTOR itself takes #NM while
+        // CR0.TS is set, so restoring before clearing the flag re-enters
+        // this handler from its own first instruction, and the loop ends
+        // in a double fault, not in a live FPU. The core's lazy window
+        // guarantees no other FP owner between clearing and restoring.
         cr0_clear_ts();
+        asm!("fxrstor [{}]", in(reg) area, options(nostack, preserves_flags));
         (*r).flags |= FLAG_FPU_LOADED as u8;
-        lift_fpu_area(&mut *r);
+        // No mirror lift here: `enter` wrote the mirrors into this image,
+        // so they already agree, and any Rust code between the restore
+        // and the return to ring 3 may use vector registers (the kernel is
+        // built with SSE) and would hand the task clobbered XMM state.
     }
 }
 
@@ -610,6 +774,8 @@ pub unsafe fn fpu_activate(r: *mut Regs) {
 pub unsafe fn user_trap(frame: &idt::TrapFrame) -> u64 {
     unsafe {
         let r = per_core_task();
+        // Before anything else: the register copies below may be vector code.
+        save_fpu(&mut *r);
         let x = &mut (*r).x;
         x[0] = frame.rdi;
         x[1] = frame.rsi;
@@ -629,6 +795,11 @@ pub unsafe fn user_trap(frame: &idt::TrapFrame) -> u64 {
         x[15] = frame.r14;
         x[16] = frame.r15;
         (*r).sp = frame.rsp;
+        // The frame keeps the rip the hardware saved, INT3 included: after a
+        // #BP that is one past the INT3 byte, as it is for a SIGTRAP handler
+        // the program installed itself (a rewind would make the handler
+        // return to the same int3 and loop for ever). A tracer subtracts one
+        // for its own breakpoint bookkeeping, as gdb does on x86.
         (*r).pc = frame.rip;
         let rflags = frame.rflags;
         (*r).spsr = rflags_to_spsr(rflags);
@@ -636,6 +807,11 @@ pub unsafe fn user_trap(frame: &idt::TrapFrame) -> u64 {
         (*r).cs = (frame.cs & 7) as u16;
         (*r).ss = (frame.ss & 7) as u16;
         (*r).fs_base = rdfsbase();
+        // The entry stub's swapgs parked the task's own GS base in the
+        // inactive slot; take it before anything else writes there. It is
+        // the task's value, not the kernel's: the stub only swapped
+        // because the CS it arrived on named ring 3.
+        (*r).gs_base = parked_gs_base();
         // DR6 is not read here: the assemblers this kernel builds with
         // do not accept the `rdr6` mnemonic, and the byte encoding
         // `0F 30 /b` is overloaded with WRMSR, so it cannot be emitted
@@ -651,8 +827,7 @@ pub unsafe fn user_trap(frame: &idt::TrapFrame) -> u64 {
         (*r).far = far;
         // The next return to user goes by IRETQ, however the task got
         // here; the SYSRET return is consumed by the fault.
-        (*r).flags &= !(FLAG_FROM_SYSCALL as u8);
-        save_fpu(&mut *r);
+        (*r).flags &= !((FLAG_FROM_SYSCALL | FLAG_TOUCH | FLAG_TOUCH_REFUSED) as u8);
         if frame.vector == 2 || frame.vector >= 32 {
             KIND_IRQ_EL0
         } else {
@@ -691,6 +866,11 @@ pub unsafe fn from_syscall(frame: *const u64) -> u64 {
         x[14] = n(12);
         x[15] = n(11);
         x[16] = n(10);
+        // The original x86_64 number survives in the orig slot (x[30]); the
+        // adapter below rewrites x[8] to the arm64 number. NT_PRSTATUS's
+        // orig_rax and SIGSYS's si_syscall both report this x86 number, and
+        // the x86 return path never reads x[30], so the slot is free.
+        x[30] = n(0);
         (*r).sp = per_core_scratch();
         (*r).pc = n(1);
         // R11 is RFLAGS already masked by IA32_FMASK; the re-mask keeps
@@ -701,9 +881,120 @@ pub unsafe fn from_syscall(frame: *const u64) -> u64 {
         (*r).cs = 0x2B;
         (*r).ss = 0x23;
         (*r).fs_base = rdfsbase();
+        // Same capture as the trap entry: the entry swapgs parked the
+        // task's own GS base in the inactive slot.
+        (*r).gs_base = parked_gs_base();
         (*r).esr = EC_SVC64 << 26;
-        (*r).far = 0;
+        if (*r).flags & FLAG_TOUCH_REFUSED as u8 == 0 {
+            (*r).far = 0;
+        }
         (*r).flags |= FLAG_FROM_SYSCALL as u8;
+        // Every Linux SYSCALL goes through the adapter first: it rewrites the
+        // frame for the arm64 dispatcher, answers the calls the kernel
+        // has no arm64 twin for, and registers the post-fixups the x86
+        // answer layout needs. `Call`-level translation lives below for
+        // the one native the adapter defers to us.
+        // Two staging pages, mapped on first use and idempotent after.
+        // The frame pointer names the task: `Task` is `#[repr(C)]` with
+        // `regs` first, checked by a build-time assert where it is
+        // declared. A busy address space (a sibling thread is inside a
+        // syscall) is not the program's problem: nothing has run yet, so
+        // the call restarts by rewinding the two-byte SYSCALL with RAX
+        // still holding the number, on the kind that does not dispatch.
+        // Exhausted slots answer -ENOSYS, which is a real answer.
+        let scratch = match (&mut *(r.cast::<crate::task::Task>())).adapter_scratch(r as u64) {
+            crate::task::Scratch::Ready(at) => at,
+            crate::task::Scratch::Gone => 0,
+            crate::task::Scratch::Busy => {
+                (*r.cast::<Regs>()).pc -= 2;
+                return KIND_IRQ_EL0;
+            }
+        };
+        let mut af = super::syscall_adapter::Frame {
+            nr: x[8],
+            a: [x[0], x[1], x[2], x[3], x[4], x[5]],
+            scratch,
+        };
+        let mut mem = TaskMem::of(r);
+        let pre = super::syscall_adapter::pre(&mut af, &mut mem);
+        if mem.busy {
+            // As for a busy slot above: nothing has run, so start again.
+            (*r).pc -= SYSCALL_LEN;
+            return mem.wait(&mut *r);
+        }
+        (*r).flags &= !(FLAG_TOUCH_REFUSED as u8);
+        let post = match pre {
+            super::syscall_adapter::Pre::Run { post } => {
+                // What the program gets back: its own registers, whatever
+                // the rewrite below does to them (see `finish_syscall`).
+                (*r).note_syscall();
+                let x = &mut (*r).x;
+                x[8] = af.nr;
+                x[0..6].copy_from_slice(&af.a);
+                post
+            }
+            super::syscall_adapter::Pre::Done(super::syscall_adapter::ADAPTER_NATIVE) => {
+                // The adapter's (d) class: the frame still holds the
+                // x86_64 number, and these two are the kernel's to
+                // answer inline.
+                match super::linux_abi::translate(x[8], [x[0], x[1], x[2], x[3], x[4], x[5]]) {
+                    super::linux_abi::Call::Special(super::linux_abi::Special::ArchPrctl(code, arg)) => {
+                        match code {
+                            0x1002 => {
+                                // ARCH_SET_FS
+                                wrfsbase(arg);
+                                (*r).fs_base = rdfsbase();
+                                x[8] = 0;
+                            }
+                            0x1003 => {
+                                // ARCH_GET_FS: the thread pointer, into the
+                                // program's own memory through the loaded
+                                // address space.
+                                let fs = rdfsbase();
+                                let ok = super::syscall_adapter::UserMem::store(&mut mem, arg, &fs.to_le_bytes());
+                                x[8] = if ok { 0 } else { (-14i64) as u64 };
+                            }
+                            _ => x[8] = (-95i64) as u64,
+                        }
+                    }
+                    _ => {
+                        x[8] = (-38i64) as u64;
+                    }
+                }
+                (*r).esr = 0;
+                save_fpu(&mut *r);
+                return KIND_IRQ_EL0;
+            }
+            super::syscall_adapter::Pre::Done(ret) => {
+                x[8] = ret as u64;
+                (*r).esr = 0;
+                save_fpu(&mut *r);
+                return KIND_IRQ_EL0;
+            }
+            super::syscall_adapter::Pre::NoSys => {
+                x[8] = (-38i64) as u64;
+                (*r).esr = 0;
+                save_fpu(&mut *r);
+                return KIND_IRQ_EL0;
+            }
+        };
+        // The fixup travels with the task, so a call that parks and
+        // finishes later, on any core, still finds its own.
+        (*r).set_post([0; 4]);
+        if let Some(p) = post {
+            let (tag, a, b, c) = match p {
+                super::syscall_adapter::Post::Stat { buf } => (1, buf, 0, 0),
+                super::syscall_adapter::Post::Getfl => (2, 0, 0, 0),
+                super::syscall_adapter::Post::Time { tloc, scratch } => (3, tloc, scratch, 0),
+                super::syscall_adapter::Post::Alarm { scratch } => (4, scratch, 0, 0),
+                super::syscall_adapter::Post::Semctl { buf, cmd, scratch } => (5, buf, cmd | scratch << 32, 0),
+                super::syscall_adapter::Post::Epoll { events, scratch } => (6, events, scratch, 0),
+                super::syscall_adapter::Post::Getdents { buf, scratch, count } => (7, buf, scratch, count),
+                super::syscall_adapter::Post::Gettimeofday { ts, tz } => (8, ts, tz, 0),
+                super::syscall_adapter::Post::Dup2Same { fd } => (9, fd, 0, 0),
+            };
+            (*r).set_post([tag, a, b, c]);
+        }
         save_fpu(&mut *r);
         KIND_SYNC_EL0
     }
@@ -715,7 +1006,7 @@ pub unsafe fn from_syscall(frame: *const u64) -> u64 {
 /// and gets out of the way.
 ///
 /// The frame goes back by SYSRET when the last user entry was a
-/// SYSCALL and the next address is canonical, and by IRETQ otherwise
+/// SYSCALL, and by IRETQ otherwise
 /// (the IRETQ path builds its frame on the per-core stack, so the
 /// switch never writes into user memory).
 ///
@@ -723,15 +1014,39 @@ pub unsafe fn from_syscall(frame: *const u64) -> u64 {
 /// `r` is the live frame of the task this core is about to run.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn enter(r: &mut Regs) -> u64 {
+    // All Rust work first: the post fixup and the image move are vector
+    // code, and CR0.TS must be clear while the kernel touches SSE
+    // registers. TS goes set last, just before the jump to ring 3, which
+    // is where the lazy contract begins; nothing between it and ring 3 may
+    // touch a vector register (a #NM there would load the task's image
+    // and the kernel would then clobber it).
+    r.rflags = spsr_to_rflags(r.spsr, r.rflags);
+    if let Some(kind) = unsafe { finish_into_user(r) } {
+        // Back to the scheduler before the first instruction.
+        return kind;
+    }
+    let sysret = (r.flags & (FLAG_FROM_SYSCALL as u8)) != 0;
+    r.flags &= !(FLAG_FROM_SYSCALL as u8);
+    if !canonical(r.pc) {
+        // A program chooses this address: a signal handler, a thread's entry, a
+        // debugger's register write. Returning to it would fault in the kernel,
+        // so the program gets the fault its own jump there would have earned.
+        // Cost: one compare on each return to ring 3.
+        r.esr = EC_INSTRUCTION_ABORT << 26 | FSC_NOTPRESENT;
+        r.far = r.pc;
+        return KIND_SYNC_EL0;
+    }
     unsafe {
-        cr0_set_ts();
+        // Off from here to ring 3. An interrupt after TS is set and before this
+        // core is claimed for `r` would find TS set and load the registers of
+        // the task that ran here last, and `r` would go on with those. The entry
+        // below turns them off in any case; this is the same CLI a little sooner.
+        asm!("cli", options(nomem, nostack));
         r.flags &= !(FLAG_FPU_LOADED as u8);
         store_fpu_area(r);
+        cr0_set_ts();
+        x86_task_enter(r as *mut Regs, sysret as u8)
     }
-    r.rflags = spsr_to_rflags(r.spsr, r.rflags);
-    let sysret = (r.flags & (FLAG_FROM_SYSCALL as u8)) != 0 && canonical(r.pc);
-    r.flags &= !(FLAG_FROM_SYSCALL as u8);
-    unsafe { x86_task_enter(r as *mut Regs, sysret as u8) }
 }
 
 /// The host build has no ring 3; the stub exists so the dispatch table
@@ -745,28 +1060,29 @@ pub unsafe fn enter(_r: &mut Regs) -> u64 {
     KIND_SYNC_EL0
 }
 
-/// CPUID leaf 1, `ECX`: the feature word that gates FSGSBASE (bit 0),
-/// SMEP (bit 9) and SMAP (bit 20). `rbx` is a callee-saved register
-/// LLVM keeps for itself, so it is parked in a scratch register around
-/// the call, as `cpuid.rs` does.
+/// CPUID leaf 7 sub-leaf 0, `EBX`: the structured feature word that
+/// gates FSGSBASE (bit 0), SMEP (bit 7) and SMAP (bit 20), SDM vol. 2A,
+/// CPUID. (Until 14 Dec this read leaf 1 `ECX`, whose bits 0 and 9 are
+/// SSE3 and SSSE3: right on the J5005 only because it has all four.)
+/// `rbx` is a callee-saved register LLVM keeps for itself, so it is
+/// parked in a scratch register around the call, as `cpuid.rs` does.
 #[cfg(target_arch = "x86_64")]
-unsafe fn cpuid1_ecx() -> u32 {
+unsafe fn cpuid7_ebx() -> u32 {
     let _eax: u32;
-    let ecx: u32;
-    let _rbx: u64;
+    let rbx: u64;
     unsafe {
         asm!(
             "mov {t}, rbx",
             "cpuid",
             "xchg {t}, rbx",
-            t = out(reg) _rbx,
-            inout("eax") 1u32 => _eax,
-            inout("ecx") 0u32 => ecx,
+            t = out(reg) rbx,
+            inout("eax") 7u32 => _eax,
+            inout("ecx") 0u32 => _,
             out("edx") _,
             options(nomem, nostack, preserves_flags),
         );
     }
-    ecx
+    rbx as u32
 }
 
 /// Turn ring 3 on for this core: SYSCALL and SYSRET through the GDT's
@@ -775,17 +1091,16 @@ unsafe fn cpuid1_ecx() -> u32 {
 /// the first user window is set up on a core.
 #[cfg(target_arch = "x86_64")]
 pub fn init_user() {
-    let f = unsafe { cpuid1_ecx() };
+    let f = unsafe { cpuid7_ebx() };
     let mut want = 0u64;
     if f & 1 != 0 {
         want |= cr::CR4_FSGSBASE;
     }
-    if f & (1 << 9) != 0 {
+    if f & (1 << 7) != 0 {
         want |= cr::CR4_SMEP;
     }
-    if f & (1 << 20) != 0 {
-        want |= cr::CR4_SMAP;
-    }
+    // SMAP deliberately not enabled: see init() here — the kernel touches
+    // user pages with plain loads and stores on both architectures.
     unsafe {
         msr::wrmsr(msr::IA32_EFER, msr::rdmsr(msr::IA32_EFER) | msr::EFER_SCE);
         msr::wrmsr(msr::IA32_LSTAR, x86_syscall_entry as *const () as usize as u64);
@@ -793,13 +1108,14 @@ pub fn init_user() {
         msr::wrmsr(msr::IA32_FMASK, FMASK);
         cr4_or(want);
         cr::write_cr4(cr::cr4() & !CR4_TSD);
-        // A fresh thread starts with no user GS base. The user's value
-        // belongs in the *inactive* slot: SYSCALL and the trap stubs open
-        // with swapgs, which exchanges it into GS_BASE for the kernel's
-        // per-core reads, so zeroing GS_BASE here would blind the kernel
-        // to its own area. IA32_KERNEL_GS_BASE holds the other side of
-        // that swap, and it is this slot the exit swapgs leaves active.
-        msr::wrmsr(msr::IA32_KERNEL_GS_BASE, 0);
+        // Both slots start on this core's per-core area. GS_BASE must,
+        // because ring 0 reads the area through it and no entry has swapped
+        // yet. The other must hold a canonical address until the first exit
+        // `swapgs` of `x86_task_enter` parks the area there; from then on the
+        // entry and exit own the pair.
+        let base: u64;
+        core::arch::asm!("swapgs", "rdgsbase {base}", "swapgs", base = out(reg) base, options(nomem, nostack));
+        msr::wrmsr(msr::IA32_KERNEL_GS_BASE, base);
     }
 }
 
@@ -813,6 +1129,7 @@ pub fn init_user() {
 /// earn their DPL 3: #BP (a debugger's INT3 is the whole point) and #OF
 /// (`INTO`, legacy but part of the ABI). Everything else stays CPL 0 and
 /// software calls to them take a #GP instead.
+#[allow(clippy::doc_lazy_continuation)] // tab 2 owns this ring-3 gate prose; not reflowing it
 pub const fn exception_gate_dpl(vector: usize) -> u8 {
     match vector {
         3 | 4 => 3,
@@ -837,10 +1154,14 @@ core::arch::global_asm!(
 x86_syscall_entry:
     # SYSCALL swaps nothing: it sets CS and SS from STAR[47:32], masks
     # RFLAGS, and puts the return RIP in RCX and the RFLAGS in R11. The
-    # RSP is still the user's, and GS still points at the user's base.
-    # swapgs first: from here to the last swapgs on the exit path,
-    # %gs names the kernel's per-core area.
+    # RSP is still the user's, and GS still names the task's own base
+    # (ring 3 may write it with wrgsbase). swapgs first: the task's base
+    # moves into the inactive slot (from_syscall captures it there) and
+    # the per-core area goes live in GS_BASE. From here to the exit
+    # swapgs before the return into the scheduler, %gs names the kernel's
+    # per-core area and nothing swaps again until then.
     swapgs
+    clts    # CR0.TS off before any kernel SSE; the copy in task::resume moves Regs with movups
     # Park the user RSP in the per-core scratch and move to the
     # per-core kernel stack.
     movq  %rsp, %gs:24
@@ -866,6 +1187,9 @@ x86_syscall_entry:
     movq  %rsp, %rdi
     andq  $-16, %rsp
     call  x86_syscall_frame
+    # Stay in kernel view: the frame builder has taken the task's own base
+    # out of the inactive slot, so nothing there is needed any more, and
+    # x86_task_enter swaps back when it next returns to ring 3.
     # Back to the scheduler: restore its stack pointer and its
     # callee-saved registers. RAX holds the kind from the call.
     movq  %gs:32, %rdi
@@ -875,14 +1199,20 @@ x86_syscall_entry:
     movq  864(%rdi), %r13
     movq  872(%rdi), %r14
     movq  880(%rdi), %r15
+    movq  888(%rdi), %rbx
     sti
     ret
+
 
 .p2align 4
 .globl x86_task_enter
 x86_task_enter:
     # RDI = &Regs (the frame), RSI = the sysret flag.
     cli
+    # Claim this core for the frame: gs:32 is the scheduler's "who is
+    # running" word, and from the store below until the trap handler can
+    # ask, it is this frame. Nothing between here and ring 3 reads gs:0.
+    movq  %rdi, %gs:32
     # Park the scheduler's stack pointer and callee-saved registers
     # before any of them are clobbered.
     movq  %rsp, 832(%rdi)
@@ -891,9 +1221,28 @@ x86_task_enter:
     movq  %r13, 864(%rdi)
     movq  %r14, 872(%rdi)
     movq  %r15, 880(%rdi)
-    # The thread's FS base.
-    movq  840(%rdi), %rcx
-    wrfsbase %rcx
+    movq  %rbx, 888(%rdi)
+    # The last reads through %gs, then the one exit swap: the per-core area
+    # goes to the inactive slot, where the next entry's swapgs finds it, and
+    # the task's own base goes live with WRGSBASE, which needs no MSR write.
+    # Interrupts are off from the cli above to ring 3, and an NMI or a
+    # machine check from here on finds a base that is not this core's area,
+    # which is what x86_ist_trap_common tests. The stack is the entry stack
+    # for the IRETQ frame; the SYSRET path loads the user's over it.
+    movq  %gs:16, %rsp
+    movq  1504(%rdi), %r8
+    swapgs
+    wrgsbase %r8
+    # The FS base is not loaded here: `Task::resume` has just set it from
+    # the task's own thread pointer (`set_thread_pointer(self.tls)`), the
+    # one source of truth. Loading the frame's copy here overrode it with
+    # whatever the frame was cloned from, so CLONE_SETTLS never took.
+    # Choose the return before RSI, which carries the choice, is
+    # overwritten with the user's own value: the MOVs below leave the
+    # flags alone, so the jump further down still sees this test. (Testing
+    # after the loads let the user's RSI pick SYSRET for a faulted task,
+    # which put RIP into its RCX.)
+    testb %sil, %sil
     # Load the user's registers, keeping RDI as the frame pointer
     # until the very end.
     movq  8(%rdi), %rsi
@@ -910,44 +1259,371 @@ x86_task_enter:
     movq  112(%rdi), %r13
     movq  120(%rdi), %r14
     movq  128(%rdi), %r15
-    testb %sil, %sil
     jz 1f
     # SYSRET in 64-bit mode: RIP <- RCX, RFLAGS <- R11, CS <-
     # STAR[63:48]+16, SS <- STAR[63:48]+8, and it does not touch RSP,
     # so the user stack is loaded here first. The general register
     # loads above already hold the user's RAX (x[8]) and RDX (x[2]);
     # override RCX and R11 with the return address and the flags, and
-    # restore the user's RDI last, before swapgs.
+    # restore the user's RDI last.
     movq  248(%rdi), %rsp
     movq  256(%rdi), %rcx
     movq  816(%rdi), %r11
     movq  0(%rdi), %rdi
-    swapgs
     sysretq
 1:
     # IRETQ return: build the five-word frame on the per-core stack.
     # Popped by IRETQ as RIP, CS, RFLAGS, RSP, SS.
-    movq  %gs:16, %rsp
     pushq $0x23
     pushq 248(%rdi)
     pushq 816(%rdi)
     pushq $0x2B
     pushq 256(%rdi)
     movq  0(%rdi), %rdi
-    swapgs
     iretq
 "#,
     options(att_syntax)
 );
+
+// The IDT epilogue for a ring-3 trap the resumer must see (x86_trap
+// returned a kind): the user's state is already in the frame
+// (`user_trap`), so the trap frame on the entry stack is dropped and the
+// core returns into the scheduler exactly as the SYSCALL exit does. A
+// device interrupt taken in ring 3 is answered here, on the scheduler's
+// stack rather than the 8 KiB entry stack, before the resumer sees the
+// kind. RAX holds the kind throughout.
+// Its own block, so the host tests that read the SYSCALL entry and the
+// enter path as text see exactly those.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+.text
+.p2align 4
+.globl x86_user_trap_exit
+x86_user_trap_exit:
+    # Every ring-3 entry stub has already swapped once (the common stub by
+    # its RPL test, x86_ist_trap_common by its GS compare), so the per-core
+    # area is live here and stays live until the next x86_task_enter.
+    movq  %gs:32, %rdi
+    movq  832(%rdi), %rsp
+    movq  848(%rdi), %rbp
+    movq  856(%rdi), %r12
+    movq  864(%rdi), %r13
+    movq  872(%rdi), %r14
+    movq  880(%rdi), %r15
+    movq  888(%rdi), %rbx
+    # The parked RSP is the scheduler's at the call into x86_task_enter
+    # (8 mod 16); one push makes the call below ABI-aligned.
+    pushq %rax
+    call  x86_user_irq_drain
+    popq  %rax
+    sti
+    ret
+"#,
+    options(att_syntax)
+);
+
+/// The calling task's memory, seen through the page tables the CPU is
+/// running right now. Since every process has its own root, CR3 *is* the
+/// task's address space: the walk needs no argument, and a buffer the
+/// task cannot reach faults the copy instead of reading kernel memory.
+///
+/// A page enters the tables on the program's first touch, not at mmap, so a
+/// buffer it has allocated and never written is not in them yet. Only when the
+/// walk misses is the page asked for and the walk tried again: a copy that
+/// finds its pages, which is nearly all of them, pays nothing for this.
+#[cfg(target_arch = "x86_64")]
+struct TaskMem {
+    /// The running task, whose first field the frame is.
+    task: *const crate::task::Task,
+    /// A miss found the address space held by another core. The copy failed,
+    /// but the program's pointer may be good: run it again, do not answer.
+    busy: bool,
+    /// The page the copy stopped at, when only the full fault path can bring it.
+    slow: Option<(u64, bool)>,
+    /// The page that path has just refused; `u64::MAX` for none.
+    refused: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl TaskMem {
+    /// # Safety
+    /// `r` is the frame of a `Task`, and that task's address space is loaded.
+    unsafe fn of(r: *const Regs) -> TaskMem {
+        let refused = if unsafe { (*r).flags } & FLAG_TOUCH_REFUSED as u8 != 0 { (unsafe { (*r).far }) >> 12 } else { u64::MAX };
+        TaskMem { task: r.cast(), busy: false, slow: None, refused }
+    }
+
+    /// The kind to hand the scheduler when the copy could not finish: run the
+    /// task again, or first bring the page it stopped at, exactly as if the
+    /// program had touched that page itself. Nothing waits here.
+    fn wait(&self, r: &mut Regs) -> u64 {
+        let Some((va, write)) = self.slow else { return KIND_IRQ_EL0 };
+        r.esr = EC_DATA_ABORT << 26 | FSC_NOTPRESENT | if write { ESR_WRITE } else { 0 };
+        r.far = va;
+        r.flags = r.flags & !(FLAG_TOUCH_REFUSED as u8) | FLAG_TOUCH as u8;
+        KIND_SYNC_EL0
+    }
+
+    /// [`leaf_run`] for an access of one kind; a length of 0 is a fault.
+    #[inline]
+    fn run(&mut self, va: u64, want: usize, write: bool) -> (u64, usize) {
+        match leaf_run(va, want) {
+            (at, n, writable) if n != 0 && (writable || !write) => (at, n),
+            _ => self.run_untouched(va, want, write),
+        }
+    }
+
+    #[cold]
+    fn run_untouched(&mut self, va: u64, want: usize, write: bool) -> (u64, usize) {
+        if va >> 47 != 0 {
+            return (0, 0);
+        }
+        match unsafe { (*self.task).touch(va, write) } {
+            crate::task::Touch::Done => match leaf_run(va, want) {
+                (at, n, writable) if n != 0 && (writable || !write) => (at, n),
+                _ => (0, 0),
+            },
+            crate::task::Touch::Busy => {
+                self.busy = true;
+                (0, 0)
+            }
+            crate::task::Touch::Slow if va >> 12 != self.refused => {
+                self.busy = true;
+                self.slow = Some((va, write));
+                (0, 0)
+            }
+            crate::task::Touch::Slow | crate::task::Touch::No => (0, 0),
+        }
+    }
+}
+
+/// Walk `va` in the loaded address space. Returns the frame and the
+/// leaf's writable bit, or None for anything the task itself could not
+/// reach: not present, not user, not canonical, reserved.
+#[cfg(target_arch = "x86_64")]
+fn cur_translate(va: u64) -> Option<(u64, bool)> {
+    let cr3: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    let mut e = cr3 & super::paging::FRAME;
+    for level in 0..3 {
+        let idx = ((va >> (39 - level * 9)) & 511) as usize;
+        let next = unsafe { core::ptr::read_volatile((e as *const u64).add(idx)) };
+        if next & super::paging::PRESENT == 0 || next & super::paging::USER == 0 {
+            return None;
+        }
+        if next & super::paging::LARGE != 0 {
+            // A 1 GiB (level 1) or 2 MiB (level 2) leaf; the caller's
+            // span may not cross it, which the copy loop below respects.
+            let low = if level == 1 { (1 << 30) - 1 } else { (1 << 21) - 1 };
+            return Some((next & !low, next & super::paging::WRITABLE != 0));
+        }
+        e = next & super::paging::FRAME;
+    }
+    let leaf = unsafe { core::ptr::read_volatile((e as *const u64).add(((va >> 12) & 511) as usize)) };
+    if leaf & super::paging::PRESENT == 0 || leaf & super::paging::USER == 0 {
+        return None;
+    }
+    Some((leaf & super::paging::FRAME, leaf & super::paging::WRITABLE != 0))
+}
+
+/// Whether the running program may itself reach the page at `va`, for writing
+/// when `write`. Canonical lower-half addresses only: the walk looks at the index
+/// bits and would otherwise answer for a different address.
+#[cfg(target_arch = "x86_64")]
+pub fn may_access(va: u64, write: bool) -> bool {
+    va >> 47 == 0 && cur_translate(va).is_some_and(|(_, writable)| writable || !write)
+}
+
+/// Largest run from `va` that stays inside one mapped leaf, capped at
+/// the caller's remaining length.
+#[cfg(target_arch = "x86_64")]
+fn leaf_run(va: u64, want: usize) -> (u64, usize, bool) {
+    let Some((frame, writable)) = cur_translate(va) else { return (0, 0, false) };
+    let page = super::paging::PAGE - (va & (super::paging::PAGE - 1));
+    (frame + (va & (super::paging::PAGE - 1)), (want as u64).min(page) as usize, writable)
+}
+
+#[cfg(target_arch = "x86_64")]
+impl super::syscall_adapter::UserMem for TaskMem {
+    fn load(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        let mut at = 0usize;
+        while at < out.len() {
+            let (phys, n) = self.run(addr + at as u64, out.len() - at, false);
+            if n == 0 {
+                return false;
+            }
+            for k in 0..n {
+                out[at + k] = unsafe { core::ptr::read_volatile((phys + k as u64) as *const u8) };
+            }
+            at += n;
+        }
+        true
+    }
+
+    fn store(&mut self, addr: u64, in_: &[u8]) -> bool {
+        let mut at = 0usize;
+        while at < in_.len() {
+            let (phys, n) = self.run(addr + at as u64, in_.len() - at, true);
+            if n == 0 {
+                return false;
+            }
+            for k in 0..n {
+                unsafe { core::ptr::write_volatile((phys + k as u64) as *mut u8, in_[at + k]) };
+            }
+            at += n;
+        }
+        true
+    }
+
+    fn copy(&mut self, dst: u64, src: u64, n: u64) -> bool {
+        // Two walks per chunk keep the copy honest when source and
+        // destination overlap or share a page: read first, then write.
+        let mut at = 0u64;
+        while at < n {
+            let (sp, sn) = self.run(src + at, (n - at) as usize, false);
+            let (dp, dn) = self.run(dst + at, (n - at) as usize, true);
+            let c = sn.min(dn);
+            if c == 0 {
+                return false;
+            }
+            for k in 0..c {
+                let v = unsafe { core::ptr::read_volatile((sp + k as u64) as *const u8) };
+                unsafe { core::ptr::write_volatile((dp + k as u64) as *mut u8, v) };
+            }
+            at += c as u64;
+        }
+        true
+    }
+}
+
+/// The last step of every SYSCALL whose registers the adapter rewrote,
+/// run once on the way back to user mode: by [`enter`], and by the signal
+/// delivery before it saves the interrupted state, so a handler's frame
+/// holds what the program had. The six argument registers come back as
+/// the program left them. A call rewound to run its SYSCALL again from
+/// user mode (the retry path parks it at the instruction) also gets its
+/// own RAX back, the x86_64 number, and has no answer yet; any other has
+/// finished, and the fixup it registered is returned for the caller to
+/// run on the answer in `x[8]` with a view of the task's memory.
+pub fn finish_syscall(r: &mut Regs) -> Option<super::syscall_adapter::Post> {
+    if r.flags & FLAG_SYS_SAVED as u8 == 0 {
+        return None;
+    }
+    r.flags &= !(FLAG_SYS_SAVED as u8);
+    let post = core::mem::replace(&mut r.post, [0; 4]);
+    r.x[0..6].copy_from_slice(&r.sys_args);
+    if r.pc == r.sys_ret.wrapping_sub(SYSCALL_LEN) {
+        r.x[8] = r.sys_nr;
+        return None;
+    }
+    type P = super::syscall_adapter::Post;
+    let [tag, a, b, c] = post;
+    match tag {
+        1 => Some(P::Stat { buf: a }),
+        2 => Some(P::Getfl),
+        3 => Some(P::Time { tloc: a, scratch: b }),
+        4 => Some(P::Alarm { scratch: a }),
+        5 => Some(P::Semctl { buf: a, cmd: b & 0xffff_ffff, scratch: b >> 32 }),
+        6 => Some(P::Epoll { events: a, scratch: b }),
+        7 => Some(P::Getdents { buf: a, scratch: b, count: c }),
+        8 => Some(P::Gettimeofday { ts: a, tz: b }),
+        9 => Some(P::Dup2Same { fd: a }),
+        _ => None,
+    }
+}
+
+/// A SYSCALL the dispatcher trapped without running (the seccomp trap):
+/// the delivery's frame must hold the program's own registers - the
+/// number it wrote in RAX, its six argument registers - and no fixup
+/// runs, because no answer came back to fix up. The pc stays past the
+/// 2-byte SYSCALL, as the arm64 trap shows it, so the call is abandoned
+/// rather than restarted.
+pub fn trap_unexecuted(r: &mut Regs) {
+    if r.flags & FLAG_SYS_SAVED as u8 == 0 {
+        return;
+    }
+    r.flags &= !(FLAG_SYS_SAVED as u8);
+    r.post = [0; 4];
+    r.x[0..6].copy_from_slice(&r.sys_args);
+    r.x[8] = r.sys_nr;
+}
+
+/// [`finish_syscall`] with the fixup run through the loaded address space,
+/// which on the way into ring 3 is the task's own. The kind to report when the
+/// fixup has still to run: another core holds the address space, or a page of
+/// the program's has to come first.
+#[cfg(target_arch = "x86_64")]
+unsafe fn finish_into_user(r: &mut Regs) -> Option<u64> {
+    if r.flags & FLAG_SYS_SAVED as u8 == 0 {
+        return None;
+    }
+    let (words, args) = (r.post, [r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5]]);
+    if let Some(post) = finish_syscall(r) {
+        let mut mem = unsafe { TaskMem::of(r) };
+        let answer = super::syscall_adapter::post(post, r.x[8] as i64, &mut mem) as u64;
+        if mem.busy {
+            // Put back what `finish_syscall` took, for the next time round. A
+            // fixup reads its staging pages and writes the program's buffer,
+            // so running one twice gives the same answer.
+            r.post = words;
+            r.x[0..6].copy_from_slice(&args);
+            r.flags |= FLAG_SYS_SAVED as u8;
+            return Some(mem.wait(r));
+        }
+        r.flags &= !(FLAG_TOUCH_REFUSED as u8);
+        r.x[8] = answer;
+    }
+    None
+}
+
+/// Settle a fault the adapter raised for a page of the program's
+/// ([`TaskMem::wait`]). True when the fault was one of those: the task runs
+/// again either way, and a page that did not come becomes the call's EFAULT,
+/// never the program's death.
+pub fn settle_touch(r: &mut Regs, fixed: bool) -> bool {
+    if r.flags & FLAG_TOUCH as u8 == 0 {
+        return false;
+    }
+    r.flags &= !(FLAG_TOUCH as u8);
+    if !fixed {
+        r.flags |= FLAG_TOUCH_REFUSED as u8;
+    }
+    true
+}
 
 /// The assembly's call target for the Rust half of SYSCALL.
 ///
 /// # Safety
 /// `frame` points at the kernel entry frame the SYSCALL stub built on
 /// this core's stack while the call is in flight; no other core owns it.
+/// First-two-syscall round trip, entry to entry: the tick difference
+/// between one task's first SYSCALL and its second, which is the return
+/// path, the task's few instructions of user code, and the entry path.
+/// Zero until the second call of the first task has landed.
+pub fn syscall_round_trip_us() -> u64 {
+    SYSCALL_RT_US.load(Ordering::Relaxed)
+}
+
+static SYSCALL_RT_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SYSCALL_T0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SYSCALL_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)] // tab 2 owns the SYSCALL_RT instrumentation and its safety contract
 pub unsafe extern "C" fn x86_syscall_frame(frame: *const u64) -> u64 {
+    // The task's live FP state first: everything after this may use the
+    // vector registers, and a SYSCALL must preserve every XMM register.
+    unsafe { save_fpu(&mut *per_core_task()) };
+    let n = SYSCALL_N.fetch_add(1, Ordering::Relaxed);
+    let t = super::timer::now();
+    if n == 0 {
+        SYSCALL_T0.store(t, Ordering::Relaxed);
+    } else if n == 1 {
+        let us = super::timer::ticks_to_us(t.wrapping_sub(SYSCALL_T0.load(Ordering::Relaxed)));
+        SYSCALL_RT_US.store(us, Ordering::Relaxed);
+    }
     unsafe { from_syscall(frame) }
 }
 

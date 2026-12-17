@@ -91,7 +91,7 @@ pub enum Special {
     /// openat2(dfd, how, size): the x86_64 open_how.flags word must go
     /// through oflags_to_arm before the native call.
     Openat2(u64, u64, u64),
-    /// semctl(semid, cmd, semnum, union): the x86_64 semid_ds is 96 bytes
+    /// semctl(semid, semnum, cmd, union): the x86_64 semid_ds is 96 bytes
     /// (extra reserved words), the arm64 one 72.
     Semctl(u64, u64, u64, u64),
     /// epoll_ctl(epfd, op, fd, event): the x86_64 epoll_event is packed
@@ -111,17 +111,31 @@ pub enum Special {
     Time(u64),
     /// alarm(seconds): no arm64 alarm call; the helper uses setitimer.
     Alarm(u64),
-    /// utime(path, utimbuf): 2 x 8-byte seconds, 16 bytes total.
+    /// utime(path, utimbuf): the 16-byte {tv_sec i64, tv_usec i32} with
+    /// the old -1 sentinels; becomes the kernel's utimensat pair.
     Utime(u64, u64),
-    /// utimes(path, 2 x 16-byte timevals, i64 sec / i64 usec).
+    /// utimes(path, 2 x 16-byte timevals {sec i64, usec i32}): per-field
+    /// sec == -1 means now, usec == -1 means zero subseconds.
     Utimes(u64, u64),
     /// futimesat(dfd, path, 2 x 16-byte timevals): the arm64 utimensat
     /// wants timespecs with tv_nsec = usec * 1000; a NULL stays NULL.
     Futimesat(u64, u64, u64),
+    /// gettimeofday(tv, tz): the x86_64 answer is a 12-byte struct timeval
+    /// ({time_t sec, suseconds_t usec} + 4 pad) while the arm64
+    /// clock_gettime(CLOCK_REALTIME) writes a 16-byte timespec
+    /// ({time_t sec, long nsec}). The pre-rewrite runs the clock_gettime
+    /// (arm 113) directly into the user buffer with the tz argument
+    /// dropped (both kernels ignore it); the post-fixup rewrites the
+    /// 8-byte nsec at tv+8 as the 32-bit usec (nsec / 1000) with a zeroed
+    /// pad, and zero-fills the 8-byte timezone (tz_minuteswest, tz_dstflag)
+    /// when tz is non-null.
+    Gettimeofday { ts: u64, tz: u64 },
 }
 
-/// Bramble's private system calls (window server, clipboard, desktop, decoder): same numbers on every arch.
-pub const PRIVATE_FIRST: u64 = 1025;
+/// Bramble's private system calls (shell run, window server, clipboard, desktop,
+/// decoder): same numbers on every arch. 1024 is the shell-run call
+/// (Call::BrambleRun), the first of them.
+pub const PRIVATE_FIRST: u64 = 1024;
 pub const PRIVATE_LAST: u64 = 2047;
 
 /// User signal-set size in bytes: _NSIG / 8 = 8 on both arches.
@@ -129,7 +143,9 @@ pub const USIG_SIZE: u64 = 8;
 /// Current working directory for the *at translations (as a signed -100).
 pub const AT_FDCWD: u64 = 0xffff_ffff_ffff_ff9c;
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-pub const AT_REMOVEDIR: u64 = 0x1000;
+/// Linux AT_REMOVEDIR (0x200, the same on every arch). It was 0x1000
+/// (AT_EMPTY_PATH) here, so rmdir became an unlink of a folder: EISDIR.
+pub const AT_REMOVEDIR: u64 = 0x200;
 pub const O_WRONLY: u64 = 0x1;
 pub const O_CREAT: u64 = 0x40;
 pub const O_TRUNC: u64 = 0x200;
@@ -190,7 +206,10 @@ pub const fn oflags_to_x86(x: u64) -> u64 {
 }
 /// O_WRONLY|O_CREAT|O_TRUNC, what creat(2) adds to its mode.
 pub const CREAT_FLAGS: u64 = O_WRONLY | O_CREAT | O_TRUNC;
-pub const CLONE_VM: u64 = 0x1;
+/// Linux CLONE_VM, the same on every arch (0x100). It was 0x1 here, which
+/// made the translated vfork a copying fork: the child's stores never
+/// reached the parent.
+pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_VFORK: u64 = 0x4000;
 pub const SIGCHLD: u64 = 17;
 /// fork is clone(SIGCHLD).
@@ -551,9 +570,9 @@ pub const CLASSIFY: &[(u64, u8, u64)] = &[
     (1, 0, 64), // write
     (2, 0, 56), // open
     (3, 0, 57), // close
-    (4, 1, 291), // stat
-    (5, 1, 291), // fstat
-    (6, 1, 291), // lstat
+    (4, 1, 79), // stat
+    (5, 1, 80), // fstat
+    (6, 1, 79), // lstat
     (7, 3, 73), // poll
     (8, 0, 62), // lseek
     (9, 0, 222), // mmap
@@ -643,7 +662,7 @@ pub const CLASSIFY: &[(u64, u8, u64)] = &[
     (93, 0, 55), // fchown
     (94, 0, 54), // lchown
     (95, 0, 166), // umask
-    (96, 0, 169), // gettimeofday
+    (96, 1, 113), // gettimeofday
     (97, 0, 163), // getrlimit
     (98, 0, 165), // getrusage
     (99, 0, 179), // sysinfo
@@ -779,7 +798,7 @@ pub const CLASSIFY: &[(u64, u8, u64)] = &[
     (229, 0, 114), // clock_getres
     (230, 0, 115), // clock_nanosleep
     (231, 0, 94), // exit_group
-    (232, 1, 0), // epoll_wait
+    (232, 1, 22), // epoll_wait
     (233, 1, 21), // epoll_ctl
     (234, 0, 131), // tgkill
     (235, 1, 88), // utimes
@@ -809,7 +828,7 @@ pub const CLASSIFY: &[(u64, u8, u64)] = &[
     (259, 0, 33), // mknodat
     (260, 0, 54), // fchownat
     (261, 1, 88), // futimesat
-    (262, 1, 291), // newfstatat
+    (262, 1, 79), // newfstatat
     (263, 0, 35), // unlinkat
     (264, 0, 38), // renameat
     (265, 0, 37), // linkat
@@ -960,6 +979,9 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
         90 => Call::Arm(A_FCHMODAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]), // chmod
         92 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]), // chown
         94 => Call::Arm(A_FCHOWNAT, [AT_FDCWD, a[0], a[1], a[2], AT_SYMLINK_NOFOLLOW, 0]), // lchown
+        // No arm64 gettimeofday; run the kernel's clock_gettime(113) into the
+        // buffer and fix up the nsec->usec shape after (see Special::Gettimeofday).
+        96 => Call::Special(Special::Gettimeofday { ts: a[0], tz: a[1] }), // gettimeofday
         86 => Call::Arm(A_LINKAT, [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0]), // link
         83 => Call::Arm(A_MKDIRAT, [AT_FDCWD, a[0], a[1], 0, 0, 0]), // mkdir
         133 => Call::Arm(A_MKNODAT, [AT_FDCWD, a[0], a[1], a[2], 0, 0]), // mknod
@@ -1020,7 +1042,10 @@ pub fn translate(nr: u64, a: [u64; 6]) -> Call {
 }
 // --- Part 2: pure conversion helpers (byte arrays in, byte arrays out) ---
 //
-// Every helper is a const fn on fixed-size byte arrays: no_std, no alloc.
+// Every helper is a pure fn on fixed-size byte arrays: no_std, no alloc.
+// Plain fns rather than const fns: the dynamic indexing below is not
+// const-evaluable on the older toolchains the kernel builds on, and
+// nothing ever calls these in a const context.
 // LE byte order throughout. A None result means the caller must return
 // -EINVAL (or, for dirent, 0 records).
 
@@ -1032,15 +1057,32 @@ pub const ARM_EPOLL_EVENT_SIZE: usize = 16;
 pub const X86_DIRENT_BASE: usize = 18; // ino(8) off(8) reclen(2) name(1)
 pub const X86_DIRENT_ALIGN: usize = 8;
 pub const ARM_DIRENT64_BASE: usize = 20; // ino(8) off(8) reclen(2) type(1) name(1)
-pub const X86_SEMID_DS_SIZE: usize = 96;
-pub const ARM_SEMID_DS_SIZE: usize = 72;
+/// x86_64 struct semid_ds (musl arch/x86_64/bits/sem.h): the 48-byte
+/// ipc_perm, sem_otime @ 48, a reserved word @ 56, sem_ctime @ 64, a
+/// reserved word @ 72, sem_nsems @ 80 (u16 and its pad), two reserved
+/// words @ 88 and @ 96.
+pub const X86_SEMID_DS_SIZE: usize = 104;
+/// The kernel's semctl(2) IPC_STAT result blob (its own wire format, not
+/// the userspace struct of either arch): perm 48 bytes (key i32 @ 0, uid
+/// u32 @ 4, gid u32 @ 8, zero, zero, mode u32 @ 20, seq u32 @ 24, zero to
+/// 48), sem_ctime u64 @ 48, sem_otime u64 @ 56, sem_nsems u64 @ 64, zero
+/// to 88.
+pub const SEMCTL_STAT_WIRE: usize = 88;
+/// The 48-byte perm the kernel's semctl(2) IPC_SET reads: uid u32 @ 4,
+/// gid u32 @ 8, mode u32 @ 20 (it &0o777s the mode).
+pub const SEMCTL_SET_WIRE: usize = 48;
+/// UTIME_OMIT, the nsec marker that leaves a timestamp untouched.
+pub const UTIME_OMIT: i64 = 0x3fff_fffe;
+/// UTIME_NOW, the nsec marker that sets a timestamp to the current time.
+pub const UTIME_NOW: i64 = 0x3fff_ffff;
 pub const TIMEVAL_SIZE: usize = 16;
 pub const TIMESPEC_SIZE: usize = 16;
-pub const UTIMBUF_SIZE: usize = 32;
+/// The x86_64 utimbuf(8): tv_sec i64 @ 0, tv_usec i32 @ 8, pad to 16.
+pub const X86_UTIMBUF_SIZE: usize = 16;
 pub const X86_RT_SIGFRAME_SIZE: usize = 792; // rt_sigcontext + 512B FP + retcode + mask
 
-/// Little-endian readers and writers as const fns over byte arrays.
-const fn le_u64<const S: usize>(b: &[u8; S], off: usize) -> u64 {
+/// Little-endian readers and writers over byte arrays.
+fn le_u64<const S: usize>(b: &[u8; S], off: usize) -> u64 {
     let mut v = b[off + 7] as u64;
     let mut i = 6usize;
     loop {
@@ -1053,7 +1095,7 @@ const fn le_u64<const S: usize>(b: &[u8; S], off: usize) -> u64 {
     v
 }
 
-const fn le_u32<const S: usize>(b: &[u8; S], off: usize) -> u64 {
+fn le_u32<const S: usize>(b: &[u8; S], off: usize) -> u64 {
     let mut v = b[off + 3] as u64;
     let mut i = 2usize;
     loop {
@@ -1066,11 +1108,11 @@ const fn le_u32<const S: usize>(b: &[u8; S], off: usize) -> u64 {
     v
 }
 
-const fn le_i64<const S: usize>(b: &[u8; S], off: usize) -> i64 {
+fn le_i64<const S: usize>(b: &[u8; S], off: usize) -> i64 {
     le_u64(b, off) as i64
 }
 
-const fn put_le_u64<const D: usize>(dst: &mut [u8; D], off: usize, v: u64) {
+fn put_le_u64<const D: usize>(dst: &mut [u8; D], off: usize, v: u64) {
     let mut i = 0usize;
     while i < 8 {
         dst[off + i] = (v >> (8 * i)) as u8;
@@ -1078,12 +1120,20 @@ const fn put_le_u64<const D: usize>(dst: &mut [u8; D], off: usize, v: u64) {
     }
 }
 
-const fn put_le_i64<const D: usize>(dst: &mut [u8; D], off: usize, v: i64) {
+fn put_le_i64<const D: usize>(dst: &mut [u8; D], off: usize, v: i64) {
     put_le_u64(dst, off, v as u64);
 }
 
+fn put_le_u32<const D: usize>(dst: &mut [u8; D], off: usize, v: u32) {
+    let mut i = 0usize;
+    while i < 4 {
+        dst[off + i] = (v >> (8 * i)) as u8;
+        i += 1;
+    }
+}
 
-const fn copy_bytes<const D: usize, const S: usize>(dst: &mut [u8; D], doff: usize, src: &[u8; S], soff: usize, n: usize) {
+
+fn copy_bytes<const D: usize, const S: usize>(dst: &mut [u8; D], doff: usize, src: &[u8; S], soff: usize, n: usize) {
     let mut i = 0usize;
     while i < n {
         dst[doff + i] = src[soff + i];
@@ -1094,7 +1144,7 @@ const fn copy_bytes<const D: usize, const S: usize>(dst: &mut [u8; D], doff: usi
 /// arm64 struct stat (128 bytes: mode before nlink, 32-bit uid/gid/rdev/
 /// blksize) to x86_64 struct stat (144 bytes: nlink before mode, 64-bit
 /// uid/gid, three reserved longs).
-pub const fn stat_arm_to_x86(src: &[u8; ARM_STAT_SIZE]) -> [u8; X86_STAT_SIZE] {
+pub fn stat_arm_to_x86(src: &[u8; ARM_STAT_SIZE]) -> [u8; X86_STAT_SIZE] {
     let mut d = [0u8; X86_STAT_SIZE];
     copy_bytes(&mut d, 0, src, 0, 8); // st_dev
     copy_bytes(&mut d, 8, src, 8, 8); // st_ino
@@ -1113,7 +1163,7 @@ pub const fn stat_arm_to_x86(src: &[u8; ARM_STAT_SIZE]) -> [u8; X86_STAT_SIZE] {
 }
 
 /// x86_64 struct stat to arm64 (inverse of stat_arm_to_x86).
-pub const fn stat_x86_to_arm(src: &[u8; X86_STAT_SIZE]) -> [u8; ARM_STAT_SIZE] {
+pub fn stat_x86_to_arm(src: &[u8; X86_STAT_SIZE]) -> [u8; ARM_STAT_SIZE] {
     let mut d = [0u8; ARM_STAT_SIZE];
     copy_bytes(&mut d, 0, src, 0, 8); // st_dev
     copy_bytes(&mut d, 8, src, 8, 8); // st_ino
@@ -1133,7 +1183,7 @@ pub const fn stat_x86_to_arm(src: &[u8; X86_STAT_SIZE]) -> [u8; ARM_STAT_SIZE] {
 
 /// Packed 12-byte x86_64 epoll_event to 16-byte arm64 (event is 32-bit on
 /// x86_64, 64-bit on arm64; data is a 64-bit union on both).
-pub const fn epoll_event_x86_to_arm(src: &[u8; X86_EPOLL_EVENT_SIZE]) -> [u8; ARM_EPOLL_EVENT_SIZE] {
+pub fn epoll_event_x86_to_arm(src: &[u8; X86_EPOLL_EVENT_SIZE]) -> [u8; ARM_EPOLL_EVENT_SIZE] {
     let mut d = [0u8; ARM_EPOLL_EVENT_SIZE];
     put_le_u64(&mut d, 0, le_u64(src, 0) & 0xffff_ffff);
     copy_bytes(&mut d, 8, src, 4, 8);
@@ -1142,7 +1192,7 @@ pub const fn epoll_event_x86_to_arm(src: &[u8; X86_EPOLL_EVENT_SIZE]) -> [u8; AR
 
 /// 16-byte arm64 epoll_event to packed 12-byte x86_64 (for the event
 /// arrays the native epoll_wait/pwait writes back).
-pub const fn epoll_event_arm_to_x86(src: &[u8; ARM_EPOLL_EVENT_SIZE]) -> [u8; X86_EPOLL_EVENT_SIZE] {
+pub fn epoll_event_arm_to_x86(src: &[u8; ARM_EPOLL_EVENT_SIZE]) -> [u8; X86_EPOLL_EVENT_SIZE] {
     let mut d = [0u8; X86_EPOLL_EVENT_SIZE];
     put_le_u64(&mut d, 0, le_u64(src, 0) & 0xffff_ffff);
     copy_bytes(&mut d, 4, src, 8, 8);
@@ -1157,7 +1207,7 @@ pub const fn epoll_event_arm_to_x86(src: &[u8; ARM_EPOLL_EVENT_SIZE]) -> [u8; X8
 /// 8)`; note the source's `d_type` sits at 18 and its name at 19, so the
 /// copy is a shift, not a block move. Returns the number of bytes written
 /// to dst, or 0 if the record does not fit.
-pub const fn dirent64_to_linux_dirent(src: &[u8], dst: &mut [u8]) -> usize {
+pub fn dirent64_to_linux_dirent(src: &[u8], dst: &mut [u8]) -> usize {
     if src.len() < ARM_DIRENT64_BASE {
         return 0;
     }
@@ -1197,72 +1247,131 @@ pub const fn dirent64_to_linux_dirent(src: &[u8], dst: &mut [u8]) -> usize {
     out
 }
 
-/// arm64 semid_ds (72 bytes: perm, otime, ctime, nsems) to the x86_64
-/// kernel semid_ds (96 bytes: perm, otime, __unused1, ctime, __unused2,
-/// nsems). For IPC_STAT results.
-pub const fn semid_ds_arm_to_x86(src: &[u8; ARM_SEMID_DS_SIZE]) -> [u8; X86_SEMID_DS_SIZE] {
+/// The kernel's 88-byte IPC_STAT wire blob, which is the generic (arm64)
+/// semid64_ds: the 48-byte ipc_perm (key i32 @ 0, uid @ 4, gid @ 8, cuid
+/// @ 12, cgid @ 16, mode u32 @ 20, seq @ 24), sem_otime @ 48 (the kernel's
+/// times[0], set by semop), sem_ctime @ 56 (times[1], set at creation and
+/// by IPC_SET), sem_nsems u64 @ 64. The x86_64 semid_ds (104 bytes, musl
+/// arch/x86_64/bits/sem.h) keeps the same ipc_perm and puts a reserved word
+/// after each time: sem_otime @ 48, sem_ctime @ 64, sem_nsems @ 80.
+pub fn semctl_stat_wire_to_x86(src: &[u8; SEMCTL_STAT_WIRE]) -> [u8; X86_SEMID_DS_SIZE] {
     let mut d = [0u8; X86_SEMID_DS_SIZE];
-    copy_bytes(&mut d, 0, src, 0, 32); // sem_perm
-    copy_bytes(&mut d, 32, src, 32, 8); // sem_otime
-    // d[40..48] is __unused1 (zero)
-    copy_bytes(&mut d, 48, src, 40, 8); // sem_ctime
-    // d[56..64] is __unused2 (zero)
-    copy_bytes(&mut d, 64, src, 48, 2); // nsems
+    copy_bytes(&mut d, 0, src, 0, 48); // ipc_perm, the same on both
+    copy_bytes(&mut d, 48, src, 48, 8); // sem_otime
+    copy_bytes(&mut d, 64, src, 56, 8); // sem_ctime
+    copy_bytes(&mut d, 80, src, 64, 8); // sem_nsems (u16 + pad, LE)
     d
 }
 
-/// x86_64 semid_ds to arm64, for IPC_SET input.
-pub const fn semid_ds_x86_to_arm(src: &[u8; X86_SEMID_DS_SIZE]) -> [u8; ARM_SEMID_DS_SIZE] {
-    let mut d = [0u8; ARM_SEMID_DS_SIZE];
-    copy_bytes(&mut d, 0, src, 0, 32);
-    copy_bytes(&mut d, 32, src, 32, 8);
-    copy_bytes(&mut d, 40, src, 48, 8); // ctime skips __unused1
-    copy_bytes(&mut d, 48, src, 64, 2); // nsems
+/// The x86_64 semid_ds to the kernel's 48-byte perm wire for IPC_SET: the
+/// ipc_perm is the same 48 bytes on both arches, and the kernel reads uid
+/// @ 4, gid @ 8 and mode @ 20 from it.
+pub fn semctl_set_wire_from_x86(src: &[u8; X86_SEMID_DS_SIZE]) -> [u8; SEMCTL_SET_WIRE] {
+    let mut d = [0u8; SEMCTL_SET_WIRE];
+    copy_bytes(&mut d, 0, src, 0, 48);
     d
 }
 
-/// Extract one timeval (16 bytes at off) from a utimbuf as a fresh array.
-const fn utimbuf_tv(src: &[u8; UTIMBUF_SIZE], off: usize) -> [u8; TIMEVAL_SIZE] {
-    let mut d = [0u8; TIMEVAL_SIZE];
-    copy_bytes(&mut d, 0, src, off, TIMEVAL_SIZE);
-    d
-}
-
-/// A user timeval (two i64s: sec, usec) to a timespec (sec, nsec).
-/// None if usec is outside [0, 999999].
-pub const fn timeval_to_timespec(src: &[u8; TIMEVAL_SIZE]) -> Option<[u8; TIMESPEC_SIZE]> {
+/// A user timeval (sec i64, usec u32, 4 bytes of padding) to a timespec
+/// (sec, nsec). The padding is ignored, so a caller's uninitialised pad
+/// cannot make the conversion fail; None if usec is outside
+/// [0, 999999]. Used by the pselect/ppoll duration conversions.
+pub fn timeval_to_timespec(src: &[u8; TIMEVAL_SIZE]) -> Option<[u8; TIMESPEC_SIZE]> {
     let sec = le_i64(src, 0);
-    let usec = le_i64(src, 8);
-    if usec < 0 || usec >= 1_000_000 {
+    let usec = le_u32(src, 8);
+    if usec >= 1_000_000 {
         return None;
     }
     let mut d = [0u8; TIMESPEC_SIZE];
     put_le_i64(&mut d, 0, sec);
-    put_le_i64(&mut d, 8, usec * 1000);
+    put_le_u64(&mut d, 8, usec * 1000);
     Some(d)
 }
 
-/// A user utimbuf (atime sec/usec, mtime sec/usec) to two timespecs in
-/// one 32-byte array. None if either usec is outside [0, 999999].
-pub const fn utimbuf_to_timespecs(src: &[u8; UTIMBUF_SIZE]) -> Option<[u8; 32]> {
-    match timeval_to_timespec(&utimbuf_tv(src, 0)) {
-        Some(a) => match timeval_to_timespec(&utimbuf_tv(src, 16)) {
-            Some(b) => {
-                let mut d = [0u8; 32];
-                copy_bytes(&mut d, 0, &a, 0, 16);
-                copy_bytes(&mut d, 16, &b, 0, 16);
-                Some(d)
+/// The x86_64 utimbuf (16 bytes: tv_sec i64 @ 0, tv_usec i32 @ 8, pad)
+/// to the kernel's 32-byte timespec pair for utimensat. Only the mtime
+/// half matters to this kernel (it keeps no access times), so the atime
+/// half is carried as {0, 0}. The old utime(2) sentinels apply to the
+/// single (sec, usec) pair: (-1, -1) sets the time to now (UTIME_NOW in
+/// the nsec slot), (-1, u) zeroes the seconds and keeps u, and (s, -1)
+/// zeroes the subsecond part; otherwise nsec is usec * 1000 and a zero
+/// usec is an explicit zero, not an omit. None if usec is outside
+/// [-1, 999999].
+pub fn utimbuf_to_utimensat(src: &[u8; X86_UTIMBUF_SIZE]) -> Option<[u8; 32]> {
+    let sec = le_i64(src, 0);
+    // Sign-extend the 32-bit usec: a plain `as i64` on the u32 would turn
+    // the -1 sentinel (0xFFFF_FFFF) into 4294967295.
+    let usec = le_u32(src, 8) as i32 as i64;
+    let (ms, ns) = if sec == -1 && usec == -1 {
+        (0, UTIME_NOW)
+    } else if sec == -1 {
+        if usec < 0 || usec >= 1_000_000 {
+            return None;
+        }
+        (0, usec * 1000)
+    } else if usec == -1 {
+        (sec, 0)
+    } else {
+        if usec < 0 || usec >= 1_000_000 {
+            return None;
+        }
+        (sec, usec * 1000)
+    };
+    let mut d = [0u8; 32];
+    put_le_i64(&mut d, 16, ms);
+    put_le_i64(&mut d, 24, ns);
+    Some(d)
+}
+
+/// The two user timevals utimes(2)/futimesat(2) pass (16 bytes each:
+/// sec i64, usec i32, pad) to the kernel's 32-byte timespec pair.
+/// Per field, sec == -1 is "set to now" (UTIME_NOW in the nsec slot, the
+/// seconds half zeroed) and usec == -1 is "set the subsecond part to
+/// zero"; otherwise nsec is usec * 1000. The atime half is carried but
+/// this kernel's utimensat never reads it. None if a usec is outside
+/// [-1, 999999].
+pub fn timeval_pair_to_utimensat(src: &[u8; 32]) -> Option<[u8; 32]> {
+    let a_sec = le_i64(src, 0);
+    // Sign-extend each 32-bit usec (a plain `as i64` on the u32 would
+    // turn the -1 sentinel into 4294967295).
+    let a_usec = le_u32(src, 8) as i32 as i64;
+    let m_sec = le_i64(src, 16);
+    let m_usec = le_u32(src, 24) as i32 as i64;
+    let (a_out, m_out) = {
+        let fa = if a_sec == -1 {
+            (0, UTIME_NOW)
+        } else if a_usec == -1 {
+            (a_sec, 0)
+        } else {
+            if a_usec < 0 || a_usec >= 1_000_000 {
+                return None;
             }
-            None => None,
-        },
-        None => None,
-    }
+            (a_sec, a_usec * 1000)
+        };
+        let fm = if m_sec == -1 {
+            (0, UTIME_NOW)
+        } else if m_usec == -1 {
+            (m_sec, 0)
+        } else {
+            if m_usec < 0 || m_usec >= 1_000_000 {
+                return None;
+            }
+            (m_sec, m_usec * 1000)
+        };
+        (fa, fm)
+    };
+    let mut d = [0u8; 32];
+    put_le_i64(&mut d, 0, a_out.0);
+    put_le_i64(&mut d, 8, a_out.1);
+    put_le_i64(&mut d, 16, m_out.0);
+    put_le_i64(&mut d, 24, m_out.1);
+    Some(d)
 }
 
 /// Milliseconds (as poll/select pass them) to a timespec. Negative ms is
 /// the infinite-wait marker: callers pass it to ppoll/pselect as NULL
 /// instead of converting.
-pub const fn ms_to_timespec(ms: i64) -> [u8; TIMESPEC_SIZE] {
+pub fn ms_to_timespec(ms: i64) -> [u8; TIMESPEC_SIZE] {
     let mut d = [0u8; TIMESPEC_SIZE];
     put_le_i64(&mut d, 0, ms / 1000);
     put_le_i64(&mut d, 8, (ms % 1000) * 1_000_000);

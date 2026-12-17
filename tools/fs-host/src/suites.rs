@@ -255,7 +255,12 @@ fn check_read(path: &Path, bs: usize, tree: &Tree, rep: &mut Report, name: &str,
         if f.kind() != if exfat { "exfat" } else { "vfat" } {
             return Err(format!("kind {}", f.kind()));
         }
-        let got = fs_tree(&mut *f).map_err(|e| format!("walk: {e:?}"))?;
+        let mut got = fs_tree(&mut *f).map_err(|e| format!("walk: {e:?}"))?;
+        // macOS 27+ drivers leave AppleDouble `._` shadows (and .DS_Store)
+        // on FAT volumes; the model never names them, so ignore them.
+        if who == "macOS" {
+            got.retain(|p, _| !p.split('/').any(crate::util::hidden));
+        }
         diff(tree, &got)?;
         lookups(&mut *f, tree)?;
         let (total, free) = f.usage().map_err(|e| format!("usage {e:?}"))?;

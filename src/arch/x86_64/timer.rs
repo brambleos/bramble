@@ -62,7 +62,24 @@ static LAPIC_DIVIDE: AtomicU32 = AtomicU32::new(1);
 /// exists only then.
 static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 
-static PERIOD: AtomicU64 = AtomicU64::new(0);
+/// The calling core, for the per-core timer state; the host test build has
+/// no cores and is core 0.
+#[inline(always)]
+fn this_core() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu::core_id()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// The periodic beat's interval, per core: 0 means one-shot. Per core because
+/// [`wake_at`] (any core's idle nap, `smp::rest`) clears it, and a shared word
+/// let one core's nap stop every other core's beat.
+static PERIOD: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 static IDLE: AtomicU64 = AtomicU64::new(0);
 /// Timer interrupts delivered, per core. `ticks()` returns the calling
 /// core's count, so the self-test (100 ticks at 1000 Hz on core 0) stays
@@ -78,6 +95,10 @@ static DEADLINES: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_COR
 /// only keeps a dead counter from hanging boot.
 #[cfg(target_arch = "x86_64")]
 const CALIB_SPINS: u64 = 2_000_000_000;
+
+/// The LAPIC divide the rate measurement runs at.
+#[cfg(target_arch = "x86_64")]
+const CALIB_DIVIDE: u32 = 16;
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -214,7 +235,7 @@ pub fn calibrate(hpet: Option<&Hpet>) -> (u64, u64, &'static str) {
             // timer alone.
             let need_lapic = !caps.deadline;
             if need_lapic {
-                apic::arm_count(16, u32::MAX);
+                apic::arm_count(CALIB_DIVIDE, u32::MAX);
             }
             let lapic0 = if need_lapic { apic::current_count() } else { 0 };
             let t0 = now();
@@ -231,7 +252,11 @@ pub fn calibrate(hpet: Option<&Hpet>) -> (u64, u64, &'static str) {
             let hpet_delta = h1.wrapping_sub(h0);
             if hpet_delta != 0 {
                 tsc_hz = measured_hz(t1.wrapping_sub(t0), hpet_delta, hz);
-                lapic_hz = measured_hz(lapic0.wrapping_sub(lapic1) as u64, hpet_delta, hz);
+                // The count ran at the bus rate over CALIB_DIVIDE, and
+                // delta_to_counts takes the undivided rate: storing the
+                // divided one made every one-shot fire 16 times early, and
+                // on_irq re-armed the remainder each time.
+                lapic_hz = measured_hz(lapic0.wrapping_sub(lapic1) as u64, hpet_delta, hz) * CALIB_DIVIDE as u64;
                 if tsc_hz != 0 {
                     source = "hpet";
                 }
@@ -289,11 +314,17 @@ pub fn ticks() -> u64 {
 /// the reschedule in on_irq become live the moment the APIC timer is set up.
 pub fn start_periodic(hz: u64) {
     let period = freq() / hz.max(1);
-    PERIOD.store(period, Ordering::Relaxed);
+    PERIOD[this_core()].store(period, Ordering::Relaxed);
     // The x86 timer is always deadline-shaped (or a one-shot count in the
     // fallback), so starting the beat means arming the first tick: on_irq
     // re-arms while the period stands.
     arm_deadline(now() + period);
+}
+
+/// Whether the calling core's periodic beat is running: [`wake_at`] and
+/// [`stop`] end it.
+pub fn periodic() -> bool {
+    PERIOD[this_core()].load(Ordering::Relaxed) != 0
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -314,7 +345,7 @@ pub fn on_irq() {
         return;
     }
     CORE_TICKS[core].fetch_add(1, Ordering::Relaxed);
-    let period = PERIOD.load(Ordering::Relaxed);
+    let period = PERIOD[core].load(Ordering::Relaxed);
     if period == 0 {
         disarm();
         cpu::sevl();
@@ -326,12 +357,12 @@ pub fn on_irq() {
 }
 
 pub fn wake_at(deadline: u64) {
-    PERIOD.store(0, Ordering::Relaxed);
+    PERIOD[this_core()].store(0, Ordering::Relaxed);
     arm_deadline(deadline);
 }
 
 pub fn stop() {
-    PERIOD.store(0, Ordering::Relaxed);
+    PERIOD[this_core()].store(0, Ordering::Relaxed);
     disarm();
 }
 

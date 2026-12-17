@@ -135,16 +135,24 @@ def head(url):
         return False
 
 
-def fetch_index(url, key, cache):
-    have = os.path.join(cache, "index")
+def repo_sub(arch):
+    """The folder of the repository of the machine given inside the root of
+    the repository: the aarch64 one is at the root, as it always has been,
+    and the x86_64 one lives in the x86_64/ folder of it."""
+    return "x86_64/" if arch == "x86_64" else ""
+
+
+def fetch_index(url, key, cache, arch="aarch64"):
+    sub = repo_sub(arch)
+    have = os.path.join(cache, sub, "index")
     old = None
     if os.path.exists(have) and os.path.exists(have + ".sig"):
         text, sig = open(have, "rb").read(), open(have + ".sig", "rb").read()
         if verify(key, text, bytes.fromhex(sig.decode().strip())):
             old = text
     try:
-        text = get(url + "index", INDEX_MAX)
-        sig = get(url + "index.sig", 1024)
+        text = get(url + sub + "index", INDEX_MAX)
+        sig = get(url + sub + "index.sig", 1024)
     except (urllib.error.URLError, OSError) as e:
         if old is None:
             fail(f"cannot fetch {url}index ({e}) and there is no index in {cache} yet")
@@ -156,20 +164,23 @@ def fetch_index(url, key, cache):
         fail("the index signature is unreadable")
     if len(sig_bytes) != 64 or not verify(key, text, sig_bytes):
         fail("the index signature does not match the repository key built into the kernel")
-    serial, _ = parse_index(text.decode())
-    if old is not None and serial < parse_index(old.decode())[0]:
+    serial, _ = parse_index(text.decode(), repo.formats(arch)[0])
+    if old is not None and serial < parse_index(old.decode(), repo.formats(arch)[0])[0]:
         fail(f"the repository sent an older index (serial {serial}); refusing it")
+    cdir = os.path.join(cache, sub)
+    os.makedirs(cdir, exist_ok=True)
     for name, data in (("index", text), ("index.sig", sig)):
-        with open(os.path.join(cache, name + ".part"), "wb") as f:
+        with open(os.path.join(cdir, name + ".part"), "wb") as f:
             f.write(data)
-        os.replace(os.path.join(cache, name + ".part"), os.path.join(cache, name))
+        os.replace(os.path.join(cdir, name + ".part"), os.path.join(cdir, name))
     return text
 
 
-def fetch_large(url, key, cache, serial):
+def fetch_large(url, key, cache, serial, arch="aarch64"):
+    sub = repo_sub(arch)
     try:
-        text = get(url + "pool/index-large", INDEX_MAX)
-        sig = get(url + "pool/index-large.sig", 1024)
+        text = get(url + sub + "pool/index-large", INDEX_MAX)
+        sig = get(url + sub + "pool/index-large.sig", 1024)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return {}
@@ -178,17 +189,17 @@ def fetch_large(url, key, cache, serial):
     except (urllib.error.URLError, OSError) as e:
         print(f"preinstall: the list of large packages at {url} is out of reach ({e}); packages over 64 MiB are left out")
         return {}
-    return checked_large(text, sig, key, serial, url + "pool/index-large")
+    return checked_large(text, sig, key, serial, url + sub + "pool/index-large", arch)
 
 
-def checked_large(text, sig, key, serial, where):
+def checked_large(text, sig, key, serial, where, arch="aarch64"):
     try:
         sig_bytes = bytes.fromhex(sig.decode().strip())
     except ValueError:
         fail(f"the signature of {where} is unreadable")
     if len(sig_bytes) != 64 or not verify(key, text, sig_bytes):
         fail(f"the signature of {where} does not match the repository key")
-    got, packages = parse_index(text.decode(), repo.LARGE_FORMAT, LARGE_MAX)
+    got, packages = parse_index(text.decode(), repo.formats(arch)[1], LARGE_MAX)
     if got != serial:
         fail(f"{where} has serial {got}, not the index's {serial}")
     return packages
@@ -202,8 +213,11 @@ def public_of(key):
     return repo.public_key(repo.read_key(key))
 
 
-def local_repo(where, key):
-    where = os.path.abspath(where)
+def local_repo(where, key, arch="aarch64"):
+    root = os.path.abspath(where)
+    # A repository built for x86_64 keeps its lists in the x86_64/ folder of
+    # the folder it was given; aarch64 is at the root, as it always has been.
+    where = os.path.join(root, "x86_64") if arch == "x86_64" else root
     key = public_of(key)
 
     def signed(rel, limit):
@@ -224,10 +238,10 @@ def local_repo(where, key):
     text = signed("index", INDEX_MAX)
     if text is None:
         fail(f"{where} has no signed index; build it with pkgrepo.py build")
-    serial, packages = parse_index(text.decode())
+    serial, packages = parse_index(text.decode(), repo.formats(arch)[0])
     large = signed("pool/index-large", INDEX_MAX)
     if large is not None:
-        got, more = parse_index(large.decode(), repo.LARGE_FORMAT, LARGE_MAX)
+        got, more = parse_index(large.decode(), repo.formats(arch)[1], LARGE_MAX)
         if got != serial:
             fail(f"{where}/pool/index-large does not belong to its index")
         for name, p in more.items():
@@ -241,7 +255,7 @@ def local_repo(where, key):
         if len(f) >= 5:
             needs[f[0]] = [n for n in f[4].split(",") if n]
     for p in packages.values():
-        p.update(local=where, needs=needs.get(p["name"], []))
+        p.update(local=root, needs=needs.get(p["name"], []))
     return serial, packages
 
 
@@ -269,14 +283,15 @@ def tree(data, where):
     return {"name": manifest.get("name"), "version": manifest.get("version"), "depends": depends, "files": files}
 
 
-def download(url, p, cache):
+def download(url, p, cache, arch="aarch64"):
+    sub = repo_sub(arch)
     if p.get("local"):
-        path = os.path.join(p["local"], "pool", f"{p['name']}-{p['version']}.app")
+        path = os.path.join(p["local"], sub, "pool", f"{p['name']}-{p['version']}.app")
         data = open(path, "rb").read() if os.path.isfile(path) else b""
         if len(data) != p["size"] or hashlib.sha512(data).hexdigest() != p["digest"]:
             fail(f"{path} does not match the signed checksum in its local repository")
         return path, data
-    pool = os.path.join(cache, "pool")
+    pool = os.path.join(cache, sub, "pool")
     os.makedirs(pool, exist_ok=True)
     path = os.path.join(pool, f"{p['name']}-{p['version']}.app")
     if os.path.exists(path):
@@ -284,7 +299,7 @@ def download(url, p, cache):
         if len(data) == p["size"] and hashlib.sha512(data).hexdigest() == p["digest"]:
             return path, data
     print(f"preinstall: downloading {p['name']} {p['version']} ({p['size'] >> 10} KiB)")
-    data = get(f"{url}pool/{p['name']}-{p['version']}.app", p["size"])
+    data = get(f"{url}{sub}pool/{p['name']}-{p['version']}.app", p["size"])
     if len(data) != p["size"]:
         fail(f"{p['name']}: got {len(data)} bytes, expected {p['size']}")
     if hashlib.sha512(data).hexdigest() != p["digest"]:
@@ -340,15 +355,17 @@ def parts(name):
     return found
 
 
-def notice(url, chosen, cache):
-    probe_file = os.path.join(cache, "sources.json")
+def notice(url, chosen, cache, arch="aarch64"):
+    sub = repo_sub(arch)
+    probe_file = os.path.join(cache, sub, "sources.json")
+    os.makedirs(os.path.dirname(probe_file), exist_ok=True)
     probed = json.load(open(probe_file)) if os.path.exists(probe_file) else {}
     lines = [
         "Sources for the packages preinstalled on this card under the GNU GPL and LGPL",
         "",
         "These packages were installed with pkg from the Bramble package repository when the card image",
         "was built. Their licence texts, where a package carries them, are in /usr/share/licenses/NAME;",
-        f"the source tarballs and build scripts are served by the repository at {url}pool/src/.",
+        f"the source tarballs and build scripts are served by the repository at {url}{sub}pool/src/.",
         "Every build script in the Bramble source tree, sdk/ports/NAME/build.sh, names its upstream",
         "tarball and pins its SHA-256.",
         "",
@@ -359,13 +376,13 @@ def notice(url, chosen, cache):
             continue
         key = f"{p['name']}-{p['version']}"
         if key not in probed:
-            found = [f"{key}.{ext}" for ext in SOURCES if head(f"{url}pool/src/{key}.{ext}")]
-            found += [t for t in parts(p["name"]) if head(f"{url}pool/src/{t}")]
-            found += [f"{p['name']}-build.sh"] if head(f"{url}pool/src/{p['name']}-build.sh") else []
+            found = [f"{key}.{ext}" for ext in SOURCES if head(f"{url}{sub}pool/src/{key}.{ext}")]
+            found += [t for t in parts(p["name"]) if head(f"{url}{sub}pool/src/{t}")]
+            found += [f"{p['name']}-build.sh"] if head(f"{url}{sub}pool/src/{p['name']}-build.sh") else []
             probed[key] = found
         lines.append(f"{p['name']} {p['version']} ({GPL[p['name']]})")
         for f in probed[key]:
-            lines.append(f"    {url}pool/src/{f}")
+            lines.append(f"    {url}{sub}pool/src/{f}")
         absent = [t for t in parts(p["name"]) if t not in probed[key]]
         if absent:
             missing.append(f"{p['name']} {p['version']} ({', '.join(absent)})")
@@ -392,24 +409,31 @@ def main():
             fail("--local needs a repository folder and its key")
         locals_.append((args[i + 1], args[i + 2]))
         del args[i:i + 3]
+    arch = "aarch64"
+    if "--arch" in args:
+        i = args.index("--arch")
+        arch = args[i + 1]
+        if arch not in repo.ARCHES:
+            fail(f"--arch must be one of {', '.join(repo.ARCHES)}, not {arch}")
+        del args[i:i + 2]
     url = url if url.endswith("/") else url + "/"
     if len(args) != 3:
-        fail("usage: preinstall.py DIR all|none|NAME... PORTS_USR [--repo URL] [--local REPO KEY]...")
+        fail("usage: preinstall.py DIR all|none|NAME... PORTS_USR [--repo URL] [--local REPO KEY]... [--arch aarch64|x86_64]")
     out, ports_usr = os.path.abspath(args[0]), os.path.abspath(args[2])
     want = args[1].split()
     cache = os.path.join(out, "cache")
     os.makedirs(cache, exist_ok=True)
     text, serial, index = None, None, {}
     if want != ["none"]:
-        text = fetch_index(url, key, cache)
-        serial, index = parse_index(text.decode())
-        for name, p in fetch_large(url, key, cache, serial).items():
+        text = fetch_index(url, key, cache, arch)
+        serial, index = parse_index(text.decode(), repo.formats(arch)[0])
+        for name, p in fetch_large(url, key, cache, serial, arch).items():
             if name in index:
                 fail(f"{name} is listed twice by {url}")
             index[name] = p
     local = {}
     for where, k in locals_:
-        _, found = local_repo(where, k)
+        _, found = local_repo(where, k, arch)
         for name, p in found.items():
             if name in local or name in index:
                 fail(f"{name} is in {where} and in another repository; give it one home")
@@ -433,7 +457,7 @@ def main():
         if name not in index and name not in local:
             fail(f"no repository has a package called {name}" if local else f"the repository has no package called {name}")
         p = dict(local.get(name) or index[name])
-        path, data = download(url, p, cache)
+        path, data = download(url, p, cache, arch)
         t = tree(data, path)
         if t and t["name"] != name:
             fail(f"{path} calls itself {t['name']}, not {name}")
@@ -461,7 +485,7 @@ def main():
     if text is not None:
         with open(os.path.join(bundle, "index"), "wb") as f:
             f.write(text)
-    sources, missing = notice(url, [p for p in chosen if not p.get("local")], cache)
+    sources, missing = notice(url, [p for p in chosen if not p.get("local")], cache, arch)
     sources += local_notice([p for p in chosen if p.get("local")])
     with open(os.path.join(out, "sources.txt"), "w") as f:
         f.write(sources)

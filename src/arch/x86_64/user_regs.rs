@@ -65,12 +65,16 @@ fn xorig(r: &Regs) -> u64 {
 fn xflags(r: &Regs) -> u64 {
     eflags_from_spsr(r.spsr)
 }
-/// The FS and GS base registers, until user.rs carries them.
-fn xfs_base(_r: &Regs) -> u64 {
-    0
+/// The FS base: the frame's `fs_base`, the rdfsbase snapshot the last
+/// ring-3 entry took (user.rs). Task::resume loads it into IA32_FS_BASE.
+fn xfs_base(r: &Regs) -> u64 {
+    r.x86_fs_base()
 }
-fn xgs_base(_r: &Regs) -> u64 {
-    0
+/// The GS base: the frame's `gs_base`, the task's own base as the last
+/// ring-3 entry saw it in the inactive slot. x86_task_enter loads it with
+/// WRGSBASE after its exit swapgs, so it must be canonical.
+fn xgs_base(r: &Regs) -> u64 {
+    r.x86_gs_base()
 }
 
 /// The EFLAGS value the spsr flags stand for: the four condition bits, TF,
@@ -118,18 +122,13 @@ pub fn spsr_from_eflags(e: u64) -> u64 {
     s
 }
 
-/// The rip a breakpoint stop reports: the INT3 byte itself, one before the
-/// saved rip. user.rs keeps the frame rip at the byte after the INT3 (the
-/// hardware value), which is what real Linux keeps in pt_regs; the compat
-/// layer reports the breakpoint address, which is what real Linux puts in
-/// si_addr and what the cdebug test reads back from GETREGSET. Every other
-/// stop reports the saved rip unchanged.
+/// The rip a stop reports: the saved rip, unchanged. After INT3 that is the
+/// address after the INT3 byte (the hardware value a #BP trap pushes), in
+/// every view alike - GETREGSET, GETREGS, PEEKUSER and the signal frame - so a
+/// tracer subtracts one itself, as gdb does on x86. report_rip and
+/// set_user_regs apply no offset.
 pub fn report_rip(r: &Regs) -> u64 {
-    if r.esr == ESR_EC_BRK {
-        r.pc.wrapping_sub(1)
-    } else {
-        r.pc
-    }
+    r.pc
 }
 
 /// musl's user_regs_struct: r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx
@@ -141,18 +140,21 @@ pub fn user_regs(r: &Regs) -> [u64; NGREG] {
     let rax = r.x[8];
     let orig = xorig(r);
     [
-        r.x[9],
-        r.x[10],
-        r.x[11],
-        r.x[12],
-        r.x[13],
-        r.x[14],
+        // The frame's x slots follow the entry stubs: x[16] is R15 and so on
+        // down to x[11] = RBX, x[10] = R11, x[9] = RCX, and the six argument
+        // slots x[0..6] hold RDI, RSI, RDX, R10, R8, R9.
+        r.x[16],
         r.x[15],
+        r.x[14],
+        r.x[13],
+        r.x[12],
+        r.x[11],
+        r.x[10],
         r.x[3],
         r.x[5],
         r.x[4],
         rax,
-        r.x[16],
+        r.x[9],
         r.x[2],
         r.x[1],
         r.x[0],
@@ -182,56 +184,97 @@ pub fn user_regs_bytes(r: &Regs) -> Vec<u8> {
 /// the spsr flags; everything else lands in its own slot. The RAX word
 /// honours the phase, so a tracer that sets it at a syscall exit stop
 /// changes the return value and at any other stop the live register.
-pub fn set_user_regs(r: &mut Regs, b: &[u64; NGREG]) {
-    r.x[9] = b[0];
-    r.x[10] = b[1];
-    r.x[11] = b[2];
-    r.x[12] = b[3];
-    r.x[13] = b[4];
-    r.x[14] = b[5];
-    r.x[15] = b[6];
+///
+/// FS_BASE and GS_BASE (words 21 and 22) are refused with EIO when they are
+/// not canonical: the exit loads GS_BASE into the register with WRGSBASE,
+/// which faults in ring 0 on a non-canonical value (and the FS base goes the
+/// same way into its MSR on resume), so an attacker-shaped word must never
+/// reach either. Nothing is written in that case. Returns true when the
+/// words were applied.
+pub fn set_user_regs(r: &mut Regs, b: &[u64; NGREG]) -> bool {
+    if !super::user::canonical(b[21]) || !super::user::canonical(b[22]) {
+        return false;
+    }
+    // The inverse of the mapping in user_regs: R15 is x[16] down to RBX x[11],
+    // R11 x[10], RCX x[9], and RDI, RSI, RDX, R10, R8, R9 in x[0..6].
+    r.x[16] = b[0];
+    r.x[15] = b[1];
+    r.x[14] = b[2];
+    r.x[13] = b[3];
+    r.x[12] = b[4];
+    r.x[11] = b[5];
+    r.x[10] = b[6];
     r.x[3] = b[7];
     r.x[5] = b[8];
     r.x[4] = b[9];
     // RAX is x[8] on x86: a tracer setting it at a syscall exit changes the
     // answer, at an entry it changes the number; both land in the same slot.
     r.x[8] = b[10];
-    r.x[16] = b[11];
+    r.x[9] = b[11];
     r.x[2] = b[12];
     r.x[1] = b[13];
     r.x[0] = b[14];
     // orig_rax is the saved x86 number; a tracer that rewrites it changes
     // what the next seccomp and SIGSYS report, so honour it.
     r.x[30] = b[15];
-    // The inverse of report_rip: a rip reported from a breakpoint stop is
-    // the INT3 byte, so the frame keeps it one ahead.
-    r.pc = if r.esr == ESR_EC_BRK { b[16].wrapping_add(1) } else { b[16] };
+    // The inverse of report_rip: the rip is stored as reported, no offset.
+    r.pc = b[16];
     r.sp = b[19];
     r.spsr = (r.spsr & !(NZCV | SS_BIT)) | spsr_from_eflags(b[18]);
+    r.x86_set_fs_base(b[21]);
+    r.x86_set_gs_base(b[22]);
+    true
 }
 
-/// The 512-byte FXSAVE image: the header, the ST area, the MXCSR pair and
-/// the XMM area. The frame carries the vectors only, in q[0..16], which
-/// land in the XMM area at byte 0xF0; the ST area and the header are zero
-/// until user.rs carries the full x87/SSE state.
+/// The 512-byte FXSAVE image: the header (x87 control and status words,
+/// MXCSR), the ST0-ST7 area and the XMM area. The task's Regs carries the
+/// real image the hardware FXSAVE wrote at its last switch (user.rs
+/// `fxsave` area), and the public mirrors - XMM0..15 in `q`, MXCSR in
+/// `fpcr`, the x87 status word in `fpsr` - are kept in step with it. The
+/// picture is the image with the mirrors written over it, so a debugger or
+/// a coredump sees the state the hardware holds, not a copy zero-filled
+/// somewhere else.
 pub fn fxsave(r: &Regs) -> [u8; FXSAVE_SIZE] {
-    let mut out = [0u8; FXSAVE_SIZE];
-    for (j, q) in r.q[..16].iter().enumerate() {
-        let lo = (q & u128::from(u64::MAX)) as u64;
-        let hi = (*q >> 64) as u64;
-        out[(0xF0 + 16 * j)..(0xF0 + 16 * j) + 8].copy_from_slice(&lo.to_le_bytes());
-        out[(0xF8 + 16 * j)..(0xF8 + 16 * j) + 8].copy_from_slice(&hi.to_le_bytes());
-    }
+    let mut out = *r.x86_fxsave();
+    write_mirrors(&mut out, r);
     out
 }
 
-/// The inverse of fxsave.
-pub fn fxrestore(r: &mut Regs, b: &[u8; FXSAVE_SIZE]) {
-    for (j, q) in r.q[..16].iter_mut().enumerate() {
-        let lo = u64::from_le_bytes(b[(0xF0 + 16 * j)..(0xF0 + 16 * j) + 8].try_into().unwrap());
-        let hi = u64::from_le_bytes(b[(0xF8 + 16 * j)..(0xF8 + 16 * j) + 8].try_into().unwrap());
+/// Write the public mirrors over the image: MXCSR at 24, the x87 status
+/// word at 2 and XMM0..15 at 160, the layout of Intel SDM vol. 1 table
+/// 10-2 (the same in 64-bit mode as in user.rs FXSW_*).
+fn write_mirrors(out: &mut [u8; FXSAVE_SIZE], r: &Regs) {
+    use super::user::{FXSW_MXCSR, FXSW_SWD, FXSW_XMM0};
+    out[FXSW_MXCSR..FXSW_MXCSR + 4].copy_from_slice(&(r.fpcr as u32).to_le_bytes());
+    out[FXSW_SWD..FXSW_SWD + 2].copy_from_slice(&(r.fpsr as u16).to_le_bytes());
+    for (i, q) in r.q[..16].iter().enumerate() {
+        let o = FXSW_XMM0 + 16 * i;
+        out[o..o + 8].copy_from_slice(&((*q & u128::from(u64::MAX)) as u64).to_le_bytes());
+        out[o + 8..o + 16].copy_from_slice(&((*q >> 64) as u64).to_le_bytes());
+    }
+}
+
+/// The inverse of `fxsave`: put the image back into the task's state and
+/// the mirrors in step with it. Refuses a word FXRSTOR would fault on: the
+/// bits above MXCSR's 16 defined ones are reserved, and a set one would
+/// #GP in ring 0 when the task's image is loaded. Returns false and changes
+/// nothing in that case.
+pub fn fxrestore(r: &mut Regs, b: &[u8; FXSAVE_SIZE]) -> bool {
+    use super::user::{FXSW_MXCSR, FXSW_SWD, FXSW_XMM0};
+    let mxcsr = u32::from_le_bytes([b[FXSW_MXCSR], b[FXSW_MXCSR + 1], b[FXSW_MXCSR + 2], b[FXSW_MXCSR + 3]]);
+    if mxcsr & 0xFFFF_0000 != 0 {
+        return false;
+    }
+    r.x86_set_fxsave(b);
+    r.fpcr = u64::from(mxcsr);
+    r.fpsr = u64::from(u16::from_le_bytes([b[FXSW_SWD], b[FXSW_SWD + 1]]));
+    for (i, q) in r.q[..16].iter_mut().enumerate() {
+        let o = FXSW_XMM0 + 16 * i;
+        let lo = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let hi = u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap());
         *q = lo as u128 | ((hi as u128) << 64);
     }
+    true
 }
 
 

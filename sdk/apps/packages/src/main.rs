@@ -9,7 +9,10 @@ use bramble_gui::window::{self, CMD, Event, FULL, Key, Menu, MenuItem, Window};
 
 const DESK_CTL: u64 = 1039;
 const TERM_SHELL: u64 = 1036;
+#[cfg(target_arch = "aarch64")]
 const SYS_FCNTL: u64 = 25;
+#[cfg(target_arch = "x86_64")]
+const SYS_FCNTL: u64 = 72;
 const F_SETFL: u64 = 4;
 const O_NONBLOCK: u64 = 0o4000;
 const DONE: &str = "pkgapp-finished";
@@ -1024,16 +1027,18 @@ impl App {
         font::draw(s, (area.x + m.p(18.0)) as f32, base(Face::Bold, m.f(15.0), area), Face::Bold, m.f(15.0), &title, if self.active { t.text } else { t.dim }, clip);
         let tw = font::measure(Face::Bold, m.f(15.0), &title);
         let busy = self.job.as_ref().is_some_and(|j| j.task == Task::Refresh);
+        // With no list there is nothing to show, online or offline: the
+        // toolbar must not claim a saved list that does not exist.
         let status = if busy {
             String::from("Checking the repository…")
+        } else if self.st.serial.is_none() {
+            String::from("No package list yet")
         } else if self.offline {
             String::from("Offline: showing the saved list")
         } else if self.checked.is_some() {
             String::from("Up to date with the repository")
-        } else if self.st.serial.is_some() {
-            String::from("Showing the saved list")
         } else {
-            String::new()
+            String::from("Showing the saved list")
         };
         font::draw(s, (area.x + m.p(30.0) + tw) as f32, base(Face::Regular, m.small, area), Face::Regular, m.small, &status, t.dim, clip);
         let mut right = area.right() - m.p(16.0);

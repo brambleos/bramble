@@ -140,7 +140,8 @@ fn save(name: &str) -> Result<(), String> {
     match vfs::with(|v| if v.can_save() { v.save(SAVED, text.as_bytes()).map(|_| true) } else { Ok(false) }) {
         Some(Ok(_)) => Ok(()),
         Some(Err(e)) => Err(e.text().to_string()),
-        None => Err(String::from("the card is busy")),
+        // Which volume is busy, in this machine's words.
+        None => Err(String::from(if cfg!(feature = "wyse") { "the disk is busy" } else { "the card is busy" })),
     }
 }
 
@@ -178,7 +179,7 @@ pub fn init() {
     let saved = vfs::with(|v| v.load_saved(SAVED, |d| d.ends_with(b"\n"))).flatten();
     let saved = saved.and_then(|d| String::from_utf8(d).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let (name, from) = match saved {
-        Some(n) => (n, "the card"),
+        Some(n) => (n, if cfg!(feature = "wyse") { "the disk" } else { "the card" }),
         None => match legacy() {
             Some(n) => (n, "settings.txt"),
             None => (String::from(UTC), "default"),

@@ -8,6 +8,14 @@ use alloc::vec::Vec;
 
 const MAX_COLS: usize = 240;
 const MAX_ROWS: usize = 135;
+/// Longest a change waits for its pixels: one frame at 60 Hz. Text lands in
+/// the grid at once and the framebuffer gets the row at the next flush, at
+/// most this late. A scrolled line makes every row dirty, so the whole saving
+/// is the number of lines one interval covers: a burst of ten lines printed
+/// between two flushes costs one redraw of the final state instead of ten.
+const FRAME_US: u64 = 16_000;
+/// One dirty bit per text row.
+const ROW_WORDS: usize = MAX_ROWS.div_ceil(64);
 const GLYPH: u32 = 8;
 const FOREGROUND: u32 = 0x00D0_D0D0;
 const BACKGROUND: u32 = 0x0010_1010;
@@ -60,7 +68,22 @@ struct Screen {
     col: usize,
     row: usize,
     grid: [u8; MAX_COLS * MAX_ROWS],
+    /// What each cell's pixels show; 0 (never in the grid) where unknown.
+    drawn: [u8; MAX_COLS * MAX_ROWS],
     pointer: Pointer,
+    /// Text rows whose pixels do not match the grid yet.
+    dirty: [u64; ROW_WORDS],
+    /// Tick the pending redraw becomes due; valid while `armed`.
+    due: u64,
+    armed: bool,
+    /// Set while `drawing` is off instead of the dirty bits: the grid moved and
+    /// nothing was drawn, so the next full flush repaints the whole screen.
+    stale: bool,
+    /// A `boot:` mark in progress: it draws even while `drawing` is off, and it
+    /// queues only its own row rather than paying for the suppressed log.
+    noting: bool,
+    /// The pointer wanted to be drawn over pixels that are not final yet.
+    pointer_pending: bool,
 }
 
 impl Screen {
@@ -76,8 +99,110 @@ impl Screen {
             col: 0,
             row: 0,
             grid: [0; MAX_COLS * MAX_ROWS],
+            drawn: [0; MAX_COLS * MAX_ROWS],
             pointer: Pointer { enabled: false, shown: false, x: 0, y: 0, buttons: 0, saved: [0; SAVED] },
+            dirty: [0; ROW_WORDS],
+            due: 0,
+            armed: false,
+            stale: false,
+            noting: false,
+            pointer_pending: false,
         }
+    }
+
+    /// Queue a row for the next redraw, and start the frame interval if one is
+    /// not already running. `timer::deadline_us` answers with `now` before the
+    /// timer is calibrated, which is what the earliest marks want: drawn at
+    /// once, because the deadline has already passed.
+    fn queue(&mut self, row: usize) {
+        self.dirty[row >> 6] |= 1 << (row & 63);
+        if !self.armed {
+            self.armed = true;
+            self.due = crate::timer::deadline_us(FRAME_US);
+        }
+    }
+
+    fn queued(&self, row: usize) -> bool {
+        self.dirty[row >> 6] >> (row & 63) & 1 != 0
+    }
+
+    fn dirty_any(&self) -> bool {
+        self.dirty.iter().any(|&w| w != 0)
+    }
+
+    fn queue_all(&mut self) {
+        for row in 0..self.rows {
+            self.queue(row);
+        }
+    }
+
+    /// The whole screen again, cell by cell: something else may have drawn.
+    fn repaint_all(&mut self) {
+        self.drawn.fill(0);
+        self.queue_all();
+    }
+
+    /// Pixels are owed and the frame interval has passed.
+    fn overdue(&self) -> bool {
+        self.armed && crate::timer::now() >= self.due
+    }
+
+    fn drop_frame(&mut self) {
+        self.dirty = [0; ROW_WORDS];
+        self.armed = false;
+        self.due = 0;
+    }
+
+    /// Draw the cells of the queued rows that show something else. Cost: one
+    /// byte compare per cell of a dirty row and one `Framebuffer::glyph` per
+    /// changed cell. A scroll dirties every row, but most cells then hold what
+    /// the line above held (blanks, mostly): those write no pixels.
+    fn redraw(&mut self) {
+        if !self.dirty_any() && !self.pointer_pending {
+            self.drop_frame();
+            return;
+        }
+        if !self.active || !(self.drawing || self.noting) {
+            // Nothing to draw at, or drawing is off: keep the queue for the
+            // next flush rather than writing to a stale or absent framebuffer.
+            return;
+        }
+        let began = crate::timer::now();
+        let (cols, rows) = (self.cols, self.rows);
+        let again = self.pointer_pending || self.pointer.shown;
+        self.pointer_pending = false;
+        self.hide_pointer();
+        for row in 0..rows {
+            if self.queued(row) {
+                for col in 0..cols {
+                    let at = row * cols + col;
+                    if self.drawn[at] != self.grid[at] {
+                        self.drawn[at] = self.grid[at];
+                        self.draw(col, row);
+                    }
+                }
+            }
+        }
+        self.drop_frame();
+        if again {
+            self.show_pointer();
+        }
+        REDRAWS.fetch_add(1, Ordering::Relaxed);
+        REDRAW_TICKS.fetch_add(crate::timer::now().saturating_sub(began), Ordering::Relaxed);
+    }
+
+    /// Draw at once, including the text that queued up while drawing was off.
+    /// For a panic, a fault report and the idle loop: nothing that tells
+    /// someone where the kernel stopped may sit in a queue.
+    fn flush_now(&mut self) {
+        let drawing = self.drawing;
+        self.drawing = true;
+        if self.stale {
+            self.stale = false;
+            self.repaint_all();
+        }
+        self.redraw();
+        self.drawing = drawing;
     }
 
     fn pointer_scale(&self) -> u32 {
@@ -103,6 +228,12 @@ impl Screen {
         if !self.active || !self.pointer.enabled || self.pointer.shown {
             return;
         }
+        if self.dirty_any() {
+            // Saving the pixels under the arrow now would save text that is
+            // about to be redrawn; wait for the frame instead.
+            self.pointer_pending = true;
+            return;
+        }
         let fb = self.fb;
         let (scale, x, y) = (self.pointer_scale(), self.pointer.x as u32, self.pointer.y as u32);
         let fill = if self.pointer.buttons != 0 { POINTER_PRESSED } else { POINTER_FILL };
@@ -120,6 +251,7 @@ impl Screen {
         if !self.active {
             return;
         }
+        self.redraw();
         self.hide_pointer();
         if !self.pointer.enabled {
             self.pointer.enabled = true;
@@ -135,12 +267,17 @@ impl Screen {
     fn attach(&mut self, fb: Framebuffer) {
         self.measure(fb);
         fb.fill(BACKGROUND);
+        self.drawn.fill(b' ');
         self.active = self.cols > 0 && self.rows > 0;
         self.held = false;
     }
 
     fn measure(&mut self, fb: Framebuffer) {
-        self.scale = (fb.height / 360).clamp(1, 6);
+        // Height over 480: 2 at 1080p, 3 at 1440p, 4 at 2160p. The old divisor
+        // of 360 gave 3 at 1080p, and a scrolled line then re-rendered 3,600
+        // glyphs, one volatile store per screen pixel; at scale 2 the same
+        // redraw is a quarter of the writes and a quarter of the boot cost.
+        self.scale = (fb.height / 480).clamp(1, 6);
         let cell = GLYPH * self.scale;
         self.cols = ((fb.width / cell) as usize).min(MAX_COLS);
         self.rows = ((fb.height / cell) as usize).min(MAX_ROWS);
@@ -148,6 +285,9 @@ impl Screen {
         self.col = 0;
         self.row = 0;
         self.grid.fill(b' ');
+        self.drawn.fill(0);
+        self.drop_frame();
+        self.stale = false;
     }
 
     fn replay(&mut self, log: &Log) {
@@ -160,11 +300,9 @@ impl Screen {
         }
         log.data[..log.head].iter().for_each(|&b| self.put(b));
         self.drawing = true;
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                self.draw(col, row);
-            }
-        }
+        self.stale = false;
+        self.queue_all();
+        self.redraw();
     }
 
     fn put(&mut self, b: u8) {
@@ -212,14 +350,19 @@ impl Screen {
         }
         self.grid.fill(b' ');
         self.fb.fill(BACKGROUND);
+        self.drawn.fill(b' ');
         self.col = 0;
         self.row = 0;
+        self.drop_frame();
+        self.stale = false;
     }
 
     fn set(&mut self, col: usize, row: usize, b: u8) {
         self.grid[row * self.cols + col] = b;
-        if self.drawing {
-            self.draw(col, row);
+        if self.drawing || self.noting {
+            self.queue(row);
+        } else {
+            self.stale = true;
         }
     }
 
@@ -238,12 +381,18 @@ impl Screen {
         let used = self.cols * self.rows;
         self.grid.copy_within(self.cols..used, 0);
         self.grid[used - self.cols..used].fill(b' ');
-        if !self.drawing {
-            return;
-        }
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                self.draw(col, row);
+        // Every row now shows the line that was one below it, so every row is
+        // dirty; the cost of the scroll is paid once, at the next flush,
+        // whatever number of lines scrolled into it.
+        if self.drawing {
+            self.stale = false;
+            self.queue_all();
+        } else {
+            self.stale = true;
+            // Quiet, but a mark is being drawn: the screen did not scroll, so
+            // only the row the mark landed on needs pixels.
+            if self.noting {
+                self.queue(self.rows - 1);
             }
         }
     }
@@ -296,6 +445,56 @@ static SCREEN: SpinLock<Screen> = SpinLock::new(Screen::new());
 
 pub fn attach_screen(fb: Framebuffer) {
     SCREEN.lock().attach(fb);
+}
+
+/// Attach the screen at kernel entry, writing from `row` down and without
+/// clearing it, so the boot loader's lines above stay readable. A real
+/// machine's first start showed only the loader's lines because everything
+/// before the late `attach_screen` went to the serial port alone; from here
+/// on progress marks and fault reports are drawn as well. The clear is
+/// skipped on purpose: before the kernel's own page tables the framebuffer
+/// is mapped however the firmware left it, possibly uncached, and a full
+/// 1080p fill there costs tens of milliseconds.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn attach_screen_at(fb: Framebuffer, row: usize) {
+    let mut s = SCREEN.lock();
+    s.measure(fb);
+    s.active = s.cols > 0 && s.rows > 0;
+    s.held = false;
+    s.row = row.min(s.rows.saturating_sub(1));
+}
+
+/// One line on the screen only - not the serial port, not the logs. For boot
+/// progress marks: a line on the 16550 costs about 3.5 ms at 115200 baud,
+/// one on the screen well under a millisecond, and the marks only matter to
+/// someone looking at a machine that stopped. Heap-free, so it works before
+/// the allocator has any memory. A no-op while no screen is attached.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn screen_note(args: fmt::Arguments) {
+    struct Note<'a>(&'a mut Screen);
+    impl Write for Note<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            s.bytes().for_each(|b| self.0.put(b));
+            Ok(())
+        }
+    }
+    if let Some(mut s) = SCREEN.try_lock()
+        && s.active
+    {
+        s.noting = true;
+        {
+            let mut note = Note(&mut s);
+            let _ = note.write_fmt(args);
+            let _ = note.write_str("\n");
+        }
+        // Straight to the framebuffer: these marks are the whole reason the
+        // screen is attached at entry, and a machine that stopped here prints
+        // nothing more to flush them. Drawn while `noting` still stands, so a
+        // screen whose log drawing is switched off still paints the mark; the
+        // mark does not pay for the suppressed rows.
+        s.redraw();
+        s.noting = false;
+    }
 }
 
 pub fn hold_screen(fb: Framebuffer) {
@@ -647,6 +846,8 @@ pub fn detach_screen() {
     screen.hide_pointer();
     screen.active = false;
     screen.held = false;
+    screen.drop_frame();
+    screen.stale = false;
     SINK.store(SINK_LOG, Ordering::Relaxed);
 }
 
@@ -757,12 +958,31 @@ impl Write for Held<'_> {
     }
 }
 
+static PRINTS: AtomicU64 = AtomicU64::new(0);
+static PRINT_TICKS: AtomicU64 = AtomicU64::new(0);
+static REDRAWS: AtomicU64 = AtomicU64::new(0);
+static REDRAW_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Prints to the screen and the microseconds they took, and the redraws among
+/// them (and from the idle loop) with theirs.
+pub fn costs() -> [u64; 4] {
+    let us = |t: &AtomicU64| crate::timer::ticks_to_us(t.load(Ordering::Relaxed));
+    [PRINTS.load(Ordering::Relaxed), us(&PRINT_TICKS), REDRAWS.load(Ordering::Relaxed), us(&REDRAW_TICKS)]
+}
+
 fn out(screen: bool, write: &mut dyn FnMut(&mut Writer)) {
     if screen {
+        let began = crate::timer::now();
         let mut s = SCREEN.lock();
         s.hide_pointer();
         write(&mut Writer { screen: Some(&mut s) });
+        if s.overdue() {
+            s.redraw();
+        }
         s.show_pointer();
+        drop(s);
+        PRINTS.fetch_add(1, Ordering::Relaxed);
+        PRINT_TICKS.fetch_add(crate::timer::now().saturating_sub(began), Ordering::Relaxed);
     } else {
         write(&mut Writer { screen: None });
     }
@@ -814,16 +1034,30 @@ fn stream(screen: bool, args: fmt::Arguments) {
     }
 }
 
+/// Pending screen pixels and held lines: the idle loop calls this, and gets
+/// back the tick it must not sleep past. Drawn here rather than left for the
+/// next write, so a screen stops changing once the kernel does.
 pub fn settle(now: u64) -> Option<u64> {
-    let mut line = LINE.try_lock()?;
+    let mut wake = None;
+    if let Some(mut s) = SCREEN.try_lock() {
+        if s.armed && now >= s.due {
+            s.redraw();
+        } else if s.armed {
+            wake = Some(s.due);
+        }
+    }
+    let mut line = match LINE.try_lock() {
+        Some(line) => line,
+        None => return wake,
+    };
     if line.held.is_empty() {
-        return None;
+        return wake;
     }
     if now < line.until {
         return Some(line.until);
     }
     release(&mut line, SINK.load(Ordering::Relaxed) == SINK_SCREEN);
-    None
+    wake
 }
 
 pub fn print(args: fmt::Arguments) {
@@ -873,12 +1107,44 @@ pub fn pointer() -> Option<(i32, i32, u8)> {
     screen.pointer.enabled.then_some((screen.pointer.x, screen.pointer.y, screen.pointer.buttons))
 }
 
+/// Draw the pending text now, without waiting for the frame interval. For a
+/// trap report, a panic, and the idle loop: nothing that tells someone where
+/// the kernel stopped may sit in a queue.
+#[allow(dead_code)]
+pub fn flush() {
+    if let Some(mut screen) = SCREEN.try_lock() {
+        screen.flush_now();
+    }
+}
+
+/// Stop drawing, keep the grid. The log still goes to the serial port and to
+/// `kmsg`; the screen catches up in one redraw when drawing comes back on.
+/// The `boot:` marks and `print_unlocked` reports ignore this and draw at
+/// once, which is the point: a machine that hangs shows its last mark. For
+/// the boot log, where the pixels are the cost and nobody reads them until
+/// the prompt.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn set_drawing(on: bool) {
+    let mut screen = SCREEN.lock();
+    if on && !screen.drawing {
+        screen.drawing = true;
+        screen.drawn.fill(0);
+        if screen.stale {
+            screen.stale = false;
+            screen.queue_all();
+        }
+        return;
+    }
+    screen.drawing = on;
+}
+
 pub fn print_unlocked(args: fmt::Arguments) {
     uart::sync_output();
     match SCREEN.try_lock() {
         Some(mut screen) => {
             screen.hide_pointer();
             let _ = Writer { screen: Some(&mut screen) }.write_fmt(args);
+            screen.flush_now();
             screen.show_pointer();
         }
         None => {

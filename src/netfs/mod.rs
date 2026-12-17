@@ -21,6 +21,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[allow(unused_imports)] // `abandon`/`attempt`/`kernel_id` are referenced by winserver on aarch64; unused on the wyse path
 pub use calls::{abandon, attempt, enter, kernel_id, leave, patient, signature};
 pub use dcerpc::Share;
 pub use link::{Fail, Wait};

@@ -84,11 +84,19 @@ impl Shadow {
         let (blur, _, dy) = layers[0];
         let pad = blur * 2;
         let k = gfx::ceil(radius) as i32 + pad + 2;
-        let size = 2 * k;
+        // 2 * half, not 2 * k: the draw path repeats column half - 1
+        // through the middle of wide windows, so that column must sit
+        // at the middle of the rounded-rect region (a straight edge),
+        // where it carries the real edge coverage.  Sized 2 * k it
+        // lands 2 * pad past the centre, in the faded-out shadow
+        // margin, and the whole straight edge renders invisible.
+        let size = 2 * (k + pad);
         let inner = size - 2 * pad;
         let mut mask = Mask::new(size, size);
         for &(b, strength, ldy) in layers {
             let layer = Mask::shadow(inner, inner, radius, b, strength);
+            // The layer's inner box (Mask::shadow pads by 2 * blur) must
+            // land at (pad, pad + ldy - dy), the inner region of the mask.
             let (ox, oy) = (pad - 2 * b, pad + ldy - dy - 2 * b);
             for y in 0..layer.h {
                 let ty = y + oy;
@@ -596,6 +604,16 @@ pub struct Desktop {
     windows: Vec<Window>,
     menubar: Surface,
     menubar_dirty: bool,
+    // A minute tick only changes the clock text; the rest of the bar is
+    // untouched, so it gets the clock-only redraw instead of a full rebuild.
+    clock_dirty: bool,
+    // The clock rectangle's background, cached by the full render: the
+    // wallpaper under the bar is static, so a minute tick copies these rows
+    // instead of repainting the frosted wallpaper.
+    clock_bg: Surface,
+    clock_bg_rect: Rect,
+    clock_date: String,
+    clock_text_x: i32,
     titles: Vec<Rect>,
     minute: u64,
     wifi_level: (u32, bool),
@@ -802,6 +820,11 @@ impl Desktop {
             windows: Vec::new(),
             menubar: Surface::new(1, 1, 0),
             menubar_dirty: true,
+            clock_dirty: false,
+            clock_bg: Surface::new(1, 1, 0),
+            clock_bg_rect: Rect::new(0, 0, 0, 0),
+            clock_date: String::new(),
+            clock_text_x: 0,
             titles: Vec::new(),
             minute: u64::MAX,
             wifi_level: (0, false),
@@ -1237,7 +1260,7 @@ impl Desktop {
     }
 
     fn wants_frame(&self) -> bool {
-        self.anim.is_some() || self.intro.is_some() || self.dock_moving() || !self.damage.is_empty() || self.planes_dirty || self.menubar_dirty || self.dock_dirty || self.windows.iter().any(|w| w.redraw || matches!(&w.app, App::Client(c) if c.damage.is_some()))
+        self.anim.is_some() || self.intro.is_some() || self.dock_moving() || !self.damage.is_empty() || self.planes_dirty || self.menubar_dirty || self.clock_dirty || self.dock_dirty || self.windows.iter().any(|w| w.redraw || matches!(&w.app, App::Client(c) if c.damage.is_some()))
     }
 
     fn apply_prefs(&mut self) {
@@ -1692,7 +1715,7 @@ impl Desktop {
         let minute = prefs::local(clock::now()) / 60;
         if minute != self.minute {
             self.minute = minute;
-            self.menubar_dirty = true;
+            self.clock_dirty = true;
             if theme::set_dark(prefs::wants_dark(&self.prefs, clock::now())) {
                 self.restyle();
             }
@@ -1835,10 +1858,16 @@ impl Desktop {
     }
 
     fn update_surfaces(&mut self) {
-        if self.menubar_dirty && matches!(self.mode, Mode::Desktop) && self.kiosk.is_none() {
+        let bar = matches!(self.mode, Mode::Desktop) && self.kiosk.is_none();
+        let clock_only = bar && !self.menubar_dirty && self.clock_dirty;
+        if self.menubar_dirty && bar {
             self.render_menubar();
         }
         self.menubar_dirty = false;
+        if clock_only {
+            self.render_clock();
+        }
+        self.clock_dirty = false;
         if self.dock_dirty && matches!(self.mode, Mode::Desktop) && self.kiosk.is_none() {
             self.render_dock();
         }
@@ -4567,6 +4596,7 @@ impl Desktop {
     }
 
     fn render_menubar(&mut self) {
+        self.clock_dirty = false;
         let m = self.m;
         let (w, h) = (self.screen.w, m.menu_h);
         let mut s = Surface::new(w, h, 0);
@@ -4609,21 +4639,35 @@ impl Desktop {
         let c = clock::civil(prefs::local(clock::now()));
         let p = &self.prefs;
         let clock_text = if p.clock_24h { format!("{:02}:{:02}", c.hour, c.minute) } else { format!("{}:{:02} {}", (c.hour + 11) % 12 + 1, c.minute, if c.hour < 12 { "AM" } else { "PM" }) };
-        let time = if p.show_date { format!("{} {} {}  {clock_text}", clock::DAYS[c.weekday], c.day, clock::MONTHS[(c.month - 1) as usize]) } else { clock_text };
+        let prefix = if p.show_date { format!("{} {} {}  ", clock::DAYS[c.weekday], c.day, clock::MONTHS[(c.month - 1) as usize]) } else { String::new() };
+        let time = prefix.clone() + &clock_text;
         if sys::qemu() && time != self.clock_log {
             crate::println!("desktop: menu bar clock {time} {}", prefs::tz_abbr());
             self.clock_log = time.clone();
         }
         let tw = font::measure(Face::Regular, m.font, &time);
         let tx = w - m.p(14.0) - tw;
-        font::draw(&mut s, tx as f32, base, Face::Regular, m.font, &time, ink, clip);
         self.clock_rect = Rect::new(tx - m.p(6.0), 0, tw + m.p(12.0), h);
+        // The bar has the background but not the clock text yet: take the
+        // background cache now, before the text is drawn on top of it.
+        self.clock_date = prefix;
+        self.clock_text_x = tx;
+        // Take the cache with left padding: the digit widths vary a pixel or
+        // two between minutes, so keep the neighbours in the cache too.
+        let pad = m.p(32.0);
+        let cap = Rect::new((tx - m.p(6.0)).saturating_sub(pad), 0, tw + m.p(12.0) + pad, h).intersect(&s.bounds());
+        self.clock_bg = Self::capture_bg_rows(&s, cap);
+        self.clock_bg_rect = cap;
+        font::draw(&mut s, tx as f32, base, Face::Regular, m.font, &time, ink, clip);
         let lit = if ink == WHITE { rgba(255, 255, 255, 70) } else { rgba(0, 0, 0, 30) };
         let slot = m.p(30.0);
         let (top, hh) = (m.p(3.0), h - m.p(6.0));
         let cc = Rect::new(tx - m.p(8.0) - slot, top, slot, hh);
         let sp = Rect::new(cc.x - slot, top, slot, hh);
-        let wf = Rect::new(sp.x - slot, top, slot, hh);
+        // A machine without a radio has no icon at all, so it keeps no slot
+        // and its neighbours close the gap, the same as Bluetooth below.
+        let wifi_hw = self.wifi_level.1;
+        let wf = Rect::new(sp.x - if wifi_hw { slot } else { 0 }, top, if wifi_hw { slot } else { 0 }, hh);
         let bt = Rect::new(wf.x - if self.bt_level.is_some() { slot } else { 0 }, top, if self.bt_level.is_some() { slot } else { 0 }, hh);
         let vol = Rect::new(bt.x - slot, top, slot, hh);
         let label = self.prefs.layout.short();
@@ -4643,8 +4687,10 @@ impl Desktop {
         let (sa, sd) = font::metrics(Face::Bold, m.small);
         let lt = font::measure(Face::Bold, m.small, label);
         font::draw(&mut s, (bx.x + (bx.w - lt) / 2) as f32, bx.y + (bx.h + sa - sd) / 2, Face::Bold, m.small, label, ink, clip);
-        let (bars, _) = self.wifi_level;
-        art::wifi(&mut s, (wf.x + wf.w / 2) as f32, (h as f32) * 0.5 + m.f(6.0), m.f(13.0), bars, ink, with_alpha(ink, 90));
+        if wifi_hw {
+            let (bars, _) = self.wifi_level;
+            art::wifi(&mut s, (wf.x + wf.w / 2) as f32, (h as f32) * 0.5 + m.f(6.0), m.f(13.0), bars, ink, with_alpha(ink, 90));
+        }
         if let Some(on) = self.bt_level {
             art::bluetooth(&mut s, (bt.x + bt.w / 2) as f32, h as f32 / 2.0, m.f(14.0), if on { ink } else { with_alpha(ink, 90) });
         }
@@ -4673,6 +4719,93 @@ impl Desktop {
         self.spot_icon = Rect::new(sp.x, 0, sp.w, h);
         self.menubar = s;
         self.layer_damage(Layer::Menubar, Rect::new(0, 0, w, h));
+    }
+
+    /// The per-minute tick. The bar's background under the clock is static
+    /// (the wallpaper does not move), so the full render caches the clock
+    /// rectangle's background; the tick copies the cached rows over the
+    /// changed part and redraws the text, then damages only that rectangle.
+    /// A minute normally changes only the time, so only the time's
+    /// sub-rectangle is touched; a midnight date change redraws the whole
+    /// clock rectangle from the cache. The one case the cache cannot serve
+    /// - the clock's own width changing, which would move it over different
+    /// wallpaper - repaints the background for real.
+    fn render_clock(&mut self) {
+        let m = self.m;
+        let h = m.menu_h;
+        let c = clock::civil(prefs::local(clock::now()));
+        let p = &self.prefs;
+        let clock_text = if p.clock_24h { format!("{:02}:{:02}", c.hour, c.minute) } else { format!("{}:{:02} {}", (c.hour + 11) % 12 + 1, c.minute, if c.hour < 12 { "AM" } else { "PM" }) };
+        let prefix = if p.show_date { format!("{} {} {}  ", clock::DAYS[c.weekday], c.day, clock::MONTHS[(c.month - 1) as usize]) } else { String::new() };
+        let time = prefix.clone() + &clock_text;
+        if sys::qemu() && time != self.clock_log {
+            crate::println!("desktop: menu bar clock {time} {}", prefs::tz_abbr());
+            self.clock_log = time.clone();
+        }
+        let tw = font::measure(Face::Regular, m.font, &time);
+        let tx = self.menubar.w - m.p(14.0) - tw;
+        let new = Rect::new(tx - m.p(6.0), 0, tw + m.p(12.0), h);
+        // The clock is anchored at the bar's right edge, but digit widths
+        // vary by a pixel or two between minutes. The cache was taken with
+        // left padding, so any new rect that stays inside it is fine.
+        let bg_ok = new.h == self.clock_bg_rect.h && new.y == self.clock_bg_rect.y
+            && new.right() == self.clock_bg_rect.right() && new.x >= self.clock_bg_rect.x;
+        // The clock sits to the right of the status items; if the text grew
+        // into them the repaint cannot stay local, so fall back to the full
+        // rebuild.
+        if new.x < self.status_rects[2].x || !bg_ok {
+            self.render_menubar();
+            return;
+        }
+        let (asc, desc) = font::metrics(Face::Regular, m.font);
+        let base = (h + asc - desc) / 2;
+        let ink = if self.walls.light_top && !theme::get().dark { TEXT_ON_LIGHT } else { WHITE };
+        // The clock is where the cache was taken: copy the cached background
+        // over the part that changes. With the same date in the same place that
+        // is the time alone. At midnight, or when the new digits are a pixel
+        // wider or narrower and the right-anchored string moves, it is all of it.
+        let whole = prefix != self.clock_date || tx != self.clock_text_x;
+        let (u, at, text) = if whole {
+            (new.union(&self.clock_rect), tx, &time)
+        } else {
+            let date_w = font::measure(Face::Regular, m.font, &prefix);
+            (Rect::new(tx + date_w, 0, (tw - date_w).max(1), h), tx + date_w, &clock_text)
+        };
+        Self::copy_bg_rows(&mut self.menubar, &self.clock_bg, u, self.clock_bg_rect);
+        font::draw(&mut self.menubar, at as f32, base, Face::Regular, m.font, text, ink, u);
+        self.clock_date = prefix;
+        self.clock_text_x = tx;
+        self.clock_rect = new;
+        self.layer_damage(Layer::Menubar, u);
+    }
+
+    /// Copy the cached clock background over a bar region. A free function
+    /// so it can take the bar and the cache as disjoint borrows.
+    fn copy_bg_rows(dst: &mut Surface, src: &Surface, r: Rect, src_r: Rect) {
+        let r = r.intersect(&src_r).intersect(&dst.bounds());
+        if r.is_empty() {
+            return;
+        }
+        for y in r.y..r.bottom() {
+            let d = (y * dst.w + r.x) as usize;
+            let b = ((y - src_r.y) * src.w + (r.x - src_r.x)) as usize;
+            dst.px[d..d + r.w as usize].copy_from_slice(&src.px[b..b + r.w as usize]);
+        }
+    }
+
+    /// The background of a bar region, as its own surface. The bar at this
+    /// point has the background but not the clock text.
+    fn capture_bg_rows(src: &Surface, r: Rect) -> Surface {
+        let mut bg = Surface::new(r.w, r.h, 0);
+        if r.is_empty() {
+            return bg;
+        }
+        for y in r.y..r.bottom() {
+            let d = (y * src.w + r.x) as usize;
+            bg.px[((y - r.y) * r.w) as usize..((y - r.y) * r.w + r.w) as usize]
+                .copy_from_slice(&src.px[d..d + r.w as usize]);
+        }
+        bg
     }
 
     fn open_menu(&mut self, index: usize) {

@@ -40,6 +40,25 @@ fn add(stirs: &mut Option<Stirs>, desc: &Desc) {
     }
 }
 
+/// Edge stirs for a slow-path ppoll that is about to park: the same shape
+/// `handed` arms for a handed-off one. `blocked` does not know the call, so
+/// without this every parked ppoll came back unkeyed and retried at the flat
+/// 10 ms deadline.
+pub fn ppoll_stirs(table: &Table, task: &Task, fds: u64, count: u64, stirs: Option<Stirs>) -> Option<Stirs> {
+    if count == 0 || count > POLL_MAX {
+        return None;
+    }
+    let mut stirs = stirs;
+    let raw = task.read(fds, count * POLLFD)?;
+    for chunk in raw.chunks(POLLFD as usize) {
+        let fd = i32::from_le_bytes(chunk[..4].try_into().ok()?);
+        if fd >= 0 {
+            Stirs::add(&mut stirs, &table.desc(fd as u64)?.borrow());
+        }
+    }
+    stirs
+}
+
 pub fn blocked(table: &Table, call: Option<Call>, fd: u64) -> Option<Stirs> {
     let mut stirs = Some(Stirs::start());
     match call? {

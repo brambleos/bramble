@@ -1619,7 +1619,11 @@ impl Bfs {
             abandon(*r);
         }
         self.fail("a commit failed");
-        self.note(format!("commit {} failed while the card wrote it", f.seq));
+        self.note(if cfg!(feature = "wyse") {
+            format!("commit {} failed while the disk wrote it", f.seq)
+        } else {
+            format!("commit {} failed while the card wrote it", f.seq)
+        });
         woke();
         true
     }

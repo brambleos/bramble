@@ -23,6 +23,8 @@ pub struct Partition {
     pub blocks: u64,
     pub kind: PartKind,
     pub name: Option<String>,
+    /// The partition's own GUID as a GPT stores it; zero without a GPT.
+    pub guid: [u8; 16],
 }
 
 const MAX_LOGICAL: usize = 128;
@@ -51,7 +53,7 @@ const fn guid(s: &[u8; 36]) -> [u8; 16] {
     [raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]
 }
 
-const EFI: [u8; 16] = guid(b"C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+pub const EFI: [u8; 16] = guid(b"C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
 const BASIC: [u8; 16] = guid(b"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
 const LINUX: [[u8; 16]; 4] = [
     guid(b"0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
@@ -144,14 +146,14 @@ pub fn scan(dev: &block::Handle) -> Vec<Partition> {
         && ents.iter().any(|e| e.1 != 0 && e.2 != 0 && e.3 != 0 && e.2 < n);
     if !table {
         if let Some(kind) = volume(&b0) {
-            out.push(Partition { index: 0, start: 0, blocks: n, kind, name: None });
+            out.push(Partition { index: 0, start: 0, blocks: n, kind, name: None, guid: [0; 16] });
             return out;
         }
         if let Some(v) = gpt(dev) {
             return v;
         }
         if super::ext4::sniff(dev, 0) {
-            out.push(Partition { index: 0, start: 0, blocks: n, kind: PartKind::Ext, name: None });
+            out.push(Partition { index: 0, start: 0, blocks: n, kind: PartKind::Ext, name: None, guid: [0; 16] });
         }
         return out;
     }
@@ -168,7 +170,7 @@ pub fn scan(dev: &block::Handle) -> Vec<Partition> {
         if extended(t) {
             logical(dev, start, start + blocks, &mut out);
         } else {
-            out.push(Partition { index: i as u32 + 1, start, blocks, kind: mbr_kind(dev, t, start), name: None });
+            out.push(Partition { index: i as u32 + 1, start, blocks, kind: mbr_kind(dev, t, start), name: None, guid: [0; 16] });
         }
     }
     out
@@ -190,7 +192,7 @@ fn logical(dev: &block::Handle, lo: u64, hi: u64, out: &mut Vec<Partition>) {
             && let Some(start) = ebr.checked_add(rel)
             && let Some(blocks) = clip(start, count, ebr + 1, hi)
         {
-            out.push(Partition { index, start, blocks, kind: mbr_kind(dev, t, start), name: None });
+            out.push(Partition { index, start, blocks, kind: mbr_kind(dev, t, start), name: None, guid: [0; 16] });
             index += 1;
         }
         let (_, t, rel, _) = entry(&b, 1);
@@ -260,7 +262,8 @@ fn array(dev: &block::Handle, h: &Header) -> Option<Vec<Partition>> {
         };
         let units: Vec<u16> = (0..36).map(|k| le16(e, 56 + k * 2)).collect();
         let name = utf16(&units);
-        out.push(Partition { index: i as u32 + 1, start: first, blocks: last - first + 1, kind, name: (!name.is_empty()).then_some(name) });
+        let guid: [u8; 16] = e[16..32].try_into().ok()?;
+        out.push(Partition { index: i as u32 + 1, start: first, blocks: last - first + 1, kind, name: (!name.is_empty()).then_some(name), guid });
     }
     Some(out)
 }

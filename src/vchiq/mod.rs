@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 pub mod link;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{copy_nonoverlapping, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,8 @@ use crate::{dma, println, timer};
 use link::{Event, Link, Memory, SLOT_SIZE, State};
 
 const SLOTS: u32 = 33;
+const GCMD: u32 = u32::from_be_bytes(*b"GCMD");
+static GENCMD: SpinLock<Option<u32>> = SpinLock::new(None);
 const FRAGMENTS: u32 = 64;
 const FRAGMENT_BYTES: usize = 128;
 const BELL: usize = PERIPHERAL_BASE + 0xB840;
@@ -185,6 +188,38 @@ pub fn send(port: u32, parts: &[&[u8]]) -> bool {
     let mut g = VCHIQ.lock();
     let Some(v) = g.as_mut() else { return false };
     v.link.send(&mut v.mem, port, parts)
+}
+
+pub fn gencmd_send(cmd: &str) -> Result<u32, String> {
+    let mut g = GENCMD.lock();
+    let port = match *g {
+        Some(p) => p,
+        None => {
+            let (p, _) = open(GCMD, 1, 1).ok_or_else(|| String::from("the firmware's general command service did not open"))?;
+            *g = Some(p);
+            p
+        }
+    };
+    drop(g);
+    let _ = receive(port);
+    let mut text = Vec::with_capacity(cmd.len() + 1);
+    text.extend_from_slice(cmd.as_bytes());
+    text.push(0);
+    if !send(port, &[&text]) {
+        return Err(String::from("the command could not be sent to the firmware"));
+    }
+    Ok(port)
+}
+
+pub fn gencmd_reply(port: u32) -> Option<Result<(i32, String), String>> {
+    let Some(msgs) = receive(port) else { return Some(Err(String::from("the firmware's general command service went away"))) };
+    let m = msgs.into_iter().next()?;
+    if m.len() < 4 {
+        return Some(Err(alloc::format!("a {}-byte answer is too short", m.len())));
+    }
+    let code = i32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+    let text = String::from_utf8_lossy(&m[4..]);
+    Some(Ok((code, String::from(text.trim_end_matches('\0').trim_end()))))
 }
 
 pub fn receive(port: u32) -> Option<Vec<Vec<u8>>> {

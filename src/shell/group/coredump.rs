@@ -186,6 +186,8 @@ impl Group {
             });
             let name = m.name.clone();
             let task = m.task.as_mut().unwrap();
+            // `Regs` is `Copy` on x86_64 but only `Clone` on aarch64.
+            #[allow(clippy::clone_on_copy)]
             let regs = task.regs().clone();
             let mut d = alloc::vec![0u8; PRSTATUS];
             d[0..4].copy_from_slice(&(sig as i32).to_le_bytes());

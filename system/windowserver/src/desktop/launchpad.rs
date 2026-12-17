@@ -19,6 +19,10 @@ const NAME_MAX: usize = 32;
 const OPEN_US: f32 = 250_000.0;
 const CLOSE_US: f32 = 200_000.0;
 const ZOOM: f32 = 0.1;
+/// The most an animation moves on in one step: a frame and a half. The first
+/// frame takes longer than the rest, and the curve is steepest at the start:
+/// on the plain clock the second frame was already half way there.
+const STEP_US: u64 = 25_000;
 const DIM: u8 = 70;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -97,6 +101,7 @@ struct Fold {
     from: Rect,
     opening: bool,
     start: u64,
+    last: u64,
     start_pos: f32,
     pos: f32,
     shown: f32,
@@ -107,6 +112,7 @@ struct Fold {
 struct Show {
     opening: bool,
     start: u64,
+    last: u64,
     from: f32,
     pos: f32,
     shown: f32,
@@ -264,6 +270,14 @@ pub fn backdrop(soft: &bramble_draw::art::Soft, w: i32, h: i32) -> Surface {
     b
 }
 
+/// Move `start` on by whatever the step since `last` ran over [`STEP_US`].
+fn steady(start: &mut u64, last: &mut u64, now: u64) {
+    if *last != 0 {
+        *start += now.saturating_sub(*last).saturating_sub(STEP_US);
+    }
+    *last = now;
+}
+
 fn copy(s: &Surface) -> Surface {
     Surface { w: s.w, h: s.h, px: s.px.clone() }
 }
@@ -311,7 +325,7 @@ impl Launchpad {
             fold: None,
             frost_spare: Surface::new(1, 1, 0),
             damage: None,
-            show: Show { opening: false, start: 0, from: 0.0, pos: 0.0, shown: 0.0, frames: Vec::new(), done: true, under: Under::Live },
+            show: Show { opening: false, start: 0, last: 0, from: 0.0, pos: 0.0, shown: 0.0, frames: Vec::new(), done: true, under: Under::Live },
             spans: Vec::new(),
             serial: 0,
             stocked: None,
@@ -417,7 +431,7 @@ impl Launchpad {
             }
             None => Under::Live,
         };
-        self.show = Show { opening: true, start: 0, from, pos: from, shown: level, frames: Vec::new(), done: false, under };
+        self.show = Show { opening: true, start: 0, last: 0, from, pos: from, shown: level, frames: Vec::new(), done: false, under };
         self.damage = Some(self.grid.bounds());
         self.log_open(m);
     }
@@ -814,6 +828,7 @@ impl Launchpad {
         {
             f.opening = false;
             f.start = crate::timer::now();
+            f.last = 0;
             f.start_pos = f.pos;
             f.frames.clear();
         }
@@ -849,7 +864,7 @@ impl Launchpad {
             (Under::Desk, _) => Under::Live,
             (u, _) => u,
         };
-        *s = Show { opening: false, start: 0, from: at.clamp(0.0, 1.0), pos: at, shown: s.shown, frames: Vec::new(), done: false, under };
+        *s = Show { opening: false, start: 0, last: 0, from: at.clamp(0.0, 1.0), pos: at, shown: s.shown, frames: Vec::new(), done: false, under };
         if self.spans.is_empty() {
             self.spans = veil::spans(&self.grid);
         }
@@ -872,6 +887,7 @@ impl Launchpad {
         if s.start == 0 {
             s.start = now.saturating_sub(16_667).max(1);
         }
+        steady(&mut s.start, &mut s.last, now);
         let dt = now.saturating_sub(s.start) as f32;
         if s.opening {
             s.pos = (s.from + dt / OPEN_US).min(1.0);
@@ -911,6 +927,7 @@ impl Launchpad {
         if f.opening && f.pos >= 1.0 {
             return;
         }
+        steady(&mut f.start, &mut f.last, now);
         let dt = now.saturating_sub(f.start) as f32;
         f.pos = if f.opening { (f.start_pos + dt / veil::OPEN_US).min(1.0) } else { (f.start_pos - dt / veil::CLOSE_US).max(0.0) };
         f.shown = veil::ease(f.pos);
@@ -1108,7 +1125,7 @@ impl Launchpad {
         let started = crate::timer::now();
         let blurred = self.frost();
         let made_us = crate::timer::now().saturating_sub(started);
-        self.fold = Some(Fold { blurred, panel: Surface::new(1, 1, 0), at: Rect::default(), from, opening: true, start: crate::timer::now(), start_pos: 0.0, pos: 0.0, shown: 0.0, made_us, frames: Vec::new() });
+        self.fold = Some(Fold { blurred, panel: Surface::new(1, 1, 0), at: Rect::default(), from, opening: true, start: crate::timer::now(), last: 0, start_pos: 0.0, pos: 0.0, shown: 0.0, made_us, frames: Vec::new() });
         self.draw_panel(m);
         self.damage = Some(self.grid.bounds());
         if let Some(Entry::Folder(f)) = self.entries.get(e) {

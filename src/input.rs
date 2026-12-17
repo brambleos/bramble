@@ -31,12 +31,21 @@ const MOD_RIGHT_ALT: u8 = 0x40;
 const EVENTS: usize = 64;
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
+// Pointer events handed to the desktop or the console, since boot; the
+// `usb` command reports it, so a monitor-driven mouse_move has a number
+// to move.
+static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 static PENDING: AtomicU64 = AtomicU64::new(0);
+// Set with PENDING but consumed only by present(): it measures the key to
+// the present that actually showed it, not to whichever of the other two
+// consumers (frame, idle) ran first. One extra compare-and-swap per key.
+static PENDING_PRESENT: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn arrived(now: u64) {
     LAST.store(now.max(1), Ordering::Relaxed);
     let _ = PENDING.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+    let _ = PENDING_PRESENT.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
 }
 
 pub fn last_activity() -> Option<u64> {
@@ -48,6 +57,13 @@ pub fn last_activity() -> Option<u64> {
 
 pub fn take_pending() -> Option<u64> {
     match PENDING.swap(0, Ordering::Relaxed) {
+        0 => None,
+        t => Some(t),
+    }
+}
+
+pub fn take_present() -> Option<u64> {
+    match PENDING_PRESENT.swap(0, Ordering::Relaxed) {
         0 => None,
         t => Some(t),
     }
@@ -166,6 +182,12 @@ const KEY_VOLUME_DOWN: u8 = 0x81;
 const KEY_POWER: u8 = 0x66;
 
 static POWER_KEY: AtomicBool = AtomicBool::new(false);
+
+/// The machine's own power button, which is not a key on any keyboard.
+#[cfg(feature = "wyse")]
+pub fn press_power_key() {
+    POWER_KEY.store(true, Ordering::Release);
+}
 
 pub fn take_power_key() -> bool {
     POWER_KEY.swap(false, Ordering::AcqRel)
@@ -329,7 +351,11 @@ fn translate(usage: u8, mods: u8, caps: bool, num: bool, out: &mut [u8; 8]) -> u
 }
 
 pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
-    if pressed {
+    // The pending marker measures desktop responsiveness, so only a key for
+    // the desktop sets it (the mouse path already does this); a key typed at
+    // the console must not ride into the desktop's first frame. One atomic
+    // load per key press.
+    if pressed && DESKTOP.load(Ordering::Acquire) {
         arrived(now);
     }
     // The Pi's boot splash takes the keyboard while it is on screen. The Wyse
@@ -446,11 +472,16 @@ pub fn read_byte_marked() -> Option<(u64, u8)> {
     Some((s.taken - 1, b))
 }
 
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn mouse_events() -> u64 {
+    MOUSE_EVENTS.load(Ordering::Relaxed)
+}
+
 pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
-    // The desktop branch needs the window server's cursor, which the Wyse
-    // build does not have; DESKTOP is never set there, and taking the branch
-    // out of the build keeps the dead path out of the image.
-    #[cfg(not(feature = "wyse"))]
+    MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
+    // The kernel draws the pointer on every board: `cursor::moved` moves it on
+    // the screen here and now, without waiting for the window server, and its
+    // answer is the position the desktop is told.
     if DESKTOP.load(Ordering::Relaxed) {
         arrived(timer::now());
         let (x, y) = crate::cursor::moved(dx, dy);

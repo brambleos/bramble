@@ -33,13 +33,22 @@
 #define LDW(k) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, k)
 #define RET(k) BPF_STMT(BPF_RET | BPF_K, k)
 
+/* cs_getgid and cs_skip place the syscall number themselves, so that a filter can be seen
+   refusing the call and the instruction after it can be found by label. The number comes
+   from <sys/syscall.h> and is stringified into the text, which keeps the arm64 build on 176
+   and 173 and gives this build SYS_getgid and SYS_getppid: on x86-64 those are 104 and 110,
+   and the 176 and 173 this file used to carry in its x86 text are the arm64 numbers, so the
+   x86 build was asking for two other calls. */
+#define CS_STR2(x) #x
+#define CS_STR(x) CS_STR2(x)
+
 #if defined(__aarch64__)
 __asm__(
     ".text\n"
     ".global cs_getgid\n"
     ".type cs_getgid, %function\n"
     "cs_getgid:\n"
-    "  mov x8, #176\n"
+    "  mov x8, #" CS_STR(SYS_getgid) "\n"
     "  svc #0\n"
     ".global cs_getgid_after\n"
     "cs_getgid_after:\n"
@@ -47,21 +56,20 @@ __asm__(
     ".global cs_skip\n"
     ".type cs_skip, %function\n"
     "cs_skip:\n"
-    "  mov x8, #173\n"
+    "  mov x8, #" CS_STR(SYS_getppid) "\n"
     "  svc #0\n"
     ".global cs_skip_after\n"
     "cs_skip_after:\n"
     "  mov x0, #1\n"
     "  ret\n");
 #else
-// The x86_64 form: the same syscall numbers (176 = getuid, 173 = getppid),
-// number in eax, the SYSCALL instruction.
+// The x86_64 form: the same two calls, number in eax, the SYSCALL instruction.
 __asm__(
     ".text\n"
     ".global cs_getgid\n"
     ".type cs_getgid, %function\n"
     "cs_getgid:\n"
-    "  mov $176, %eax\n"
+    "  mov $" CS_STR(SYS_getgid) ", %eax\n"
     "  syscall\n"
     ".global cs_getgid_after\n"
     "cs_getgid_after:\n"
@@ -69,7 +77,7 @@ __asm__(
     ".global cs_skip\n"
     ".type cs_skip, %function\n"
     "cs_skip:\n"
-    "  mov $173, %eax\n"
+    "  mov $" CS_STR(SYS_getppid) ", %eax\n"
     "  syscall\n"
     ".global cs_skip_after\n"
     "cs_skip_after:\n"
@@ -182,7 +190,7 @@ static int child(void (*fn)(void)) {
 static volatile int sys_sig, sys_code, sys_errno, sys_nr, traps, move_pc;
 static volatile unsigned sys_arch;
 static void *volatile sys_addr;
-static volatile unsigned long sys_regs[9], sys_pc;
+static volatile unsigned long sys_regs[16], sys_pc; // sys_regs[14] is RCX (x86 only)
 static volatile long fake = 4242;
 
 static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
@@ -200,11 +208,14 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx) {
     uc->uc_mcontext.regs[0] = fake;
     if (move_pc) uc->uc_mcontext.pc += 4;
 #else
-    for (int k = 0; k < 9; k++) sys_regs[k] = uc->uc_mcontext.gregs[k];
+    for (int k = 0; k < 15; k++) sys_regs[k] = uc->uc_mcontext.gregs[k];
     sys_pc = uc->uc_mcontext.gregs[REG_RIP];
     traps++;
     uc->uc_mcontext.gregs[REG_RAX] = fake;
-    if (move_pc) uc->uc_mcontext.gregs[REG_RIP] += 2; // the SYSCALL instruction is two bytes
+    // The saved RIP is already past the two-byte SYSCALL instruction, so
+    // one more instruction must be skipped to land on the ret: the
+    // `mov $0x1, %eax` after it is five bytes.
+    if (move_pc) uc->uc_mcontext.gregs[REG_RIP] += 5;
 #endif
 }
 
@@ -485,7 +496,21 @@ static void c_trap(void) {
     need(sys_sig == SIGSYS && sys_code == SYS_SECCOMP && sys_errno == 0x123, 3);
         need(sys_nr == SYS_getppid && sys_arch == AUDIT_ARCH_SELF, 4);
     need((unsigned long)sys_addr == sys_pc, 5);
+#if defined(__aarch64__)
     need(sys_regs[0] == 11 && sys_regs[1] == 22 && sys_regs[2] == 33 && sys_regs[3] == 44 && sys_regs[4] == 55 && sys_regs[5] == 66 && sys_regs[8] == SYS_getppid, 6);
+#else
+    // The x86 gregset is ordered R8 first: RDI is REG_RDI, RSI REG_RSI,
+    // RDX REG_RDX, R10 REG_R10, R8 REG_R8, R9 REG_R9, and RAX, still
+    // holding the number, is REG_RAX.
+    {
+        int ok6 = sys_regs[REG_RDI] == 11 && sys_regs[REG_RSI] == 22 && sys_regs[REG_RDX] == 33 && sys_regs[REG_R10] == 44 && sys_regs[REG_R8] == 55 && sys_regs[REG_R9] == 66 && sys_regs[REG_RAX] == SYS_getppid;
+        if (!ok6) {
+            printf("SEEN g0=%lu g1=%lu g3=%lu g8=%lu g9=%lu g12=%lu g13=%lu rcx=%lx rip=%lx (want 55 66 44 11 22 33 110)\n",
+                   sys_regs[0], sys_regs[1], sys_regs[3], sys_regs[8], sys_regs[9], sys_regs[12], sys_regs[13], sys_regs[14], sys_pc);
+        }
+        need(ok6, 6);
+    }
+#endif
     fake = 4343;
     move_pc = 1;
     r = cs_skip();

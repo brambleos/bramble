@@ -750,7 +750,10 @@ impl Host for Dwc2 {
             .iter()
             .flatten()
             .filter(|p| p.target.kind == TYPE_INTERRUPT)
-            .map(|p| if p.started.is_some() { p.check_at } else { p.next_due })
+            .filter_map(|p| match p.started {
+                Some(_) => Some(p.check_at),
+                None => (p.next_due > now).then_some(p.next_due),
+            })
             .min();
         let iso = self.iso.as_ref().filter(|q| !q.queue.is_empty()).map(|_| now + timer::us_to_ticks(MICROFRAME_US * 4));
         match (pipes, iso) {

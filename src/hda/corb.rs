@@ -296,9 +296,10 @@ impl Rirb {
     }
 
     /// Hardware write pointer: index of the last response written
-    /// (spec 3.3.27, bits 14:8).
+    /// (spec 3.3.27). The pointer sits in the low byte, the same position as
+    /// the CORB write/read pointers; bit 15 is the reset bit.
     pub fn read_wp(regs: &mut impl Regs) -> u8 {
-        ((regs.read16(RIRBWP) >> 8) & 0xFF) as u8
+        (regs.read16(RIRBWP) & 0xFF) as u8
     }
 
     /// Responses available to read, given the hardware write pointer.

@@ -91,7 +91,7 @@ of the user buffer and the staging region.
 There is no per-frame work beyond the single `translate` match, and no
 allocation: the scratch is the only memory the adapter touches.
 
-## The 24 specials
+## The 25 specials
 
 Strategies: **(a)** the pre-rewrite turns the call into a native arm64 one
 (optionally with a helper structure in the scratch); **(b)** the pre leaves
@@ -115,22 +115,23 @@ dispatcher calls the native kernel helper that owns that state.
 | 4, 6, 262 | stat / lstat / newfstatat | (b) | handler writes arm64 128 B, post converts in place to the 144-byte x86_64 layout |
 | 5      | fstat                  | (b)      | as stat                                             |
 | 437    | openat2                | (a)      | `open_how.flags` patched in place to arm64 oflags; the fd answer is identical, no post |
-| 66     | semctl                 | (c)      | IPC_SET: 96 B x86_64 semid_ds → 72 B arm64 in `SEM` (pre); IPC_STAT: back again (post); IPC_RMID: as-is |
+| 66     | semctl                 | (c)      | IPC_SET: the 96-byte x86_64 semid_ds → the kernel's 48-byte perm wire in `SEM` (pre); IPC_STAT: the kernel's 88-byte blob → the 96-byte x86_64 semid_ds (post); IPC_RMID: as-is |
 | 233    | epoll_ctl              | (c)      | ADD/MOD: the one 12-byte event unpacked to the 16-byte arm64 one in `EPOLL` |
-| 232    | epoll_wait             | (c)      | handler writes 16-byte events to `EPOLL`; post packs 12-byte ones into the user array |
+| 232    | epoll_wait             | (c)      | arm64 has no `epoll_wait`: targets the **pwait** handler (22) with the milliseconds in a3 and a NULL mask (23 is `dup` on arm64); handler writes 16-byte events to `EPOLL`, post packs 12-byte ones into the user array |
 | 281    | epoll_pwait            | (c)      | as epoll_wait, mask passes through                  |
 | 441    | epoll_pwait2           | (c)      | as epoll_pwait                                      |
 | 201    | time                   | (a)+(b)  | no arm64 time: clock_gettime(CLOCK_REALTIME, `TS`); post stores the 8-byte seconds (or returns them for a NULL pointer) |
-| 37     | alarm                  | (a)+(b)  | no arm64 alarm: setitimer with both itimerals in `ITIM`; post reads the old seconds back |
-| 132    | utime                  | (a)      | inline timespec pair in `TS_PAIR` → utimensat; a NULL utimbuf is the handler's "now" (null array), a NULL mtime half is the handler's omit sentinel |
-| 235    | utimes                 | (a)      | timeval pair (usec × 1000) → utimensat              |
+| 96     | gettimeofday           | (a)+(b)  | no arm64 gettimeofday: clock_gettime(CLOCK_REALTIME, tv) directly into the user buffer; post rewrites the 8-byte nsec at +8 as the 32-bit usec (nsec/1000) with a zeroed pad, and zero-fills the 8-byte timezone at tz when non-null |
+| 37     | alarm                  | (a)+(b)  | no arm64 alarm: one-shot setitimer, the seconds in the it_value slot of `ITIM` (zero interval); post reads the old seconds back |
+| 132    | utime                  | (a)      | the 16-byte `{tv_sec i64, tv_usec i32}` with the old -1 sentinels (`(-1,-1)` → UTIME_NOW, `(-1,u)` → seconds zero, `(s,-1)` → subseconds zero) becomes the inline pair in `TS_PAIR` → utimensat; a NULL utimbuf is the handler's "now" (null array) |
+| 235    | utimes                 | (a)      | two 16-byte `{sec i64, usec i32}` timevals, per-field `-1` sentinels (sec → UTIME_NOW, usec → zero subseconds), → the inline pair → utimensat |
 | 261    | futimesat              | (a)      | as utimes with the caller's dirfd                   |
 
 The utimensat target reads an *inline* 32-byte timespec pair (second half the
 mtime), not the stock Linux pointer array: that is the convention of this
-kernel's arm64 handler (`src/shell/files.rs:3231`), and the utime NULL
-semantics map onto its sentinels (`UTIME_OMIT = 0x3fff_fffe`, `UTIME_NOW =
-0x3fff_ffff`).
+kernel's arm64 handler (`src/shell/files.rs:3278`), and the utime/utimes NULL
+and -1 sentinels map onto its sentinels (`UTIME_OMIT = 0x3fff_fffe`, `UTIME_NOW =
+0x3fff_ffff`). A zero usec is a plain zero, never an omit.
 
 ## The sentinel
 

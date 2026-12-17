@@ -484,17 +484,37 @@ fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, tab
             Ok(1)
         }
         Call::GetTid | Call::GetPid => Ok(1),
-        Call::Getrusage => Ok(ENOSYS),
+        // The time this process has spent. What the process browser shows and
+        // what a program asking here gets come from the same entry, so the two
+        // cannot disagree; the rest of the record is zero because this kernel
+        // does not count page faults, block input or context switches per
+        // process. The `wait4` path answers the same way for a shell's child.
+        Call::Getrusage => {
+            let who = a0 as i64 as i32;
+            if !(-1..=1).contains(&who) {
+                return Ok(EINVAL);
+            }
+            // RUSAGE_CHILDREN (-1) is zero: a process that has waited for its
+            // children is not given their time, which is what the shell's own
+            // answer for a child of its own does too.
+            let ticks = if who == -1 { 0 } else { crate::process::cpu_of(ctx.pid).unwrap_or(0) };
+            let us = timer::ticks_to_us(ticks);
+            let mut usage = [0u8; 144];
+            usage[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+            usage[8..16].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+            Ok(if task.write(a1, &usage) { 0 } else { EFAULT })
+        }
+        // A process as a descriptor, so a reference to one outlives its number.
+        Call::PidfdOpen => Ok(super::pidfd::open(table, a0 as i64, a1)),
+        Call::PidfdSendSignal => Ok(super::pidfd::send_signal(table, ctx.pid, a0, a1, a2, a3)),
         Call::GetPpid => Ok(0),
-        // The sound, hat and window-server calls answer ENOSYS on a
-        // machine without those subsystems; the arms are out there.
+        // The hat call answers ENOSYS on a machine with no hat; the sound
+        // calls are served wherever the mixer is built, which is every board.
         #[cfg(feature = "wyse")]
-        Call::Sound(_) | Call::Hat | Call::WinServer(_) => Ok(ENOSYS),
-        #[cfg(not(feature = "wyse"))]
+        Call::Hat => Ok(ENOSYS),
         Call::Sound(n) => Ok(crate::sound::syscall(&mut table.sound, task, n, [a0, a1, a2, a3])),
         #[cfg(not(feature = "wyse"))]
         Call::Hat => Ok(crate::hat::core0(table.uid(), [a0, a1, a2, a3])),
-        #[cfg(not(feature = "wyse"))]
         Call::WinServer(n) => {
             let began = timer::now();
             let r = crate::winserver::syscall(task, table.permissions, n, [a0, a1, a2, a3, a4, a5]);
@@ -786,9 +806,9 @@ fn run_one(ctx: &mut Ctx, task: &mut Task, out: &mut Out, state: &mut State, tab
         Call::Ioctl => ioctl(ctx, task, table, a0, a1 as u32 as u64, a2),
         Call::BrambleRun if table.permissions & crate::app::PERM_SHELL == 0 || state.seccomp.on() => Ok(syscall::EPERM),
         Call::BrambleRun => run_command(ctx, task, table, a0, a1, a2, a3, a4),
-        #[cfg(feature = "wyse")]
-        Call::BrambleOpenApp => Ok(ENOSYS),
-        #[cfg(not(feature = "wyse"))]
+        // Every board answers this, and with the same permission checks: it is
+        // how launchd starts an agent that opens a window, so a machine that did
+        // not answer it could not run a login item either.
         Call::BrambleOpenApp => Ok(super::gui_jobs::open(task, table, [a0, a1, a2, a3, a4])),
         Call::ClockNanosleep => {
             let Some(now) = syscall::clock(a0) else { return Ok(EINVAL) };
@@ -1074,17 +1094,28 @@ fn writev(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut files::Tabl
     let mut total = 0i64;
     for chunk in raw.chunks(IOVEC as usize) {
         let base = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-        let len = u64::from_le_bytes(chunk[8..].try_into().unwrap()).min(WRITE_MAX);
-        if len == 0 {
-            continue;
-        }
-        let n = files::write(ctx, task, out, table, fd, base, len);
-        if n < 0 {
-            return Ok(if total == 0 { n } else { total });
-        }
-        total += n;
-        if ctx.interrupted {
-            return Err(ctx.end(128 + SIGPIPE));
+        let full = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+        // An entry longer than WRITE_MAX is written in WRITE_MAX pieces until it
+        // is done. It used to be cut to WRITE_MAX and the next entry written
+        // straight after, so the file got the first 64 KiB of each entry and the
+        // caller was told the count of a stream that was not there (localedef's
+        // 340 KiB locale files came out at 64 KiB). A short piece ends the call,
+        // as on a pipe or a full disk. Cost: none for entries up to 64 KiB.
+        let mut done = 0u64;
+        while done < full {
+            let len = (full - done).min(WRITE_MAX);
+            let n = files::write(ctx, task, out, table, fd, base + done, len);
+            if n < 0 {
+                return Ok(if total == 0 { n } else { total });
+            }
+            total += n;
+            done += n as u64;
+            if ctx.interrupted {
+                return Err(ctx.end(128 + SIGPIPE));
+            }
+            if (n as u64) < len {
+                return Ok(total);
+            }
         }
     }
     Ok(total)
@@ -1114,8 +1145,10 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
             files::Desc::Proc(_) => 0,
             files::Desc::Event(e) => e.access() | if e.nonblock { files::O_NONBLOCK as i64 } else { 0 },
             files::Desc::Shm(m) => (if m.writable { if m.readable { 2 } else { 1 } } else { 0 }) | if m.append { O_APPEND as i64 } else { 0 },
-            #[cfg(not(feature = "wyse"))]
             files::Desc::Sound(s) => 1 | if s.nonblock() { files::O_NONBLOCK as i64 } else { 0 },
+            // A process descriptor is only ever open for reading, and there is
+            // nothing to set on it.
+            files::Desc::Pidfd(_) => 0,
         },
         F_SETFL => {
             match &mut *desc.borrow_mut() {
@@ -1123,7 +1156,6 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
                 files::Desc::Pipe(end) => end.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Socket(s) => s.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Pty(p) => p.nonblock = arg & files::O_NONBLOCK != 0,
-                #[cfg(not(feature = "wyse"))]
                 files::Desc::Sound(s) => s.set_nonblock(arg & files::O_NONBLOCK != 0),
                 _ => {}
             }
@@ -1250,7 +1282,10 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
                             let (r, w) = e.poll();
                             revents |= mask((r, w, false), events);
                         }
-                        #[cfg(not(feature = "wyse"))]
+                        // A process descriptor is readable once the process it
+                        // names has ended, and nothing else. The arm is not
+                        // guarded on that, or the match would not cover it.
+                        files::Desc::Pidfd(h) => if h.ready() { revents |= events & POLLIN },
                         files::Desc::Sound(s) => revents |= mask(s.poll(), events),
                         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => revents |= events & (POLLIN | POLLOUT),
                     },
@@ -1363,7 +1398,6 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
                 files::Desc::Pipe(end) => end.nonblock = on,
                 files::Desc::Socket(s) => s.nonblock = on,
                 files::Desc::Pty(p) => p.nonblock = on,
-                #[cfg(not(feature = "wyse"))]
                 files::Desc::Sound(s) => s.set_nonblock(on),
                 _ => {}
             }
@@ -1391,7 +1425,6 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
             }
             return r;
         }
-        #[cfg(not(feature = "wyse"))]
         _ if matches!(*desc.borrow(), files::Desc::Sound(_)) => {
             let files::Desc::Sound(s) = &mut *desc.borrow_mut() else { return Ok(syscall::ENOTTY) };
             return Ok(super::oss::ioctl(task, s, request, arg));
@@ -1528,11 +1561,11 @@ fn select_ready(ctx: &mut Ctx, table: &files::Table, fd: u64, want_read: bool) -
             let (r, w, hup) = p.poll();
             (r || hup, w, false)
         }
+        files::Desc::Pidfd(h) => (h.ready(), false, false),
         files::Desc::Event(e) => {
             let (r, w) = e.poll();
             (r, w, false)
         }
-        #[cfg(not(feature = "wyse"))]
         files::Desc::Sound(s) => s.poll(),
         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => (true, true, false),
     })
@@ -1849,6 +1882,14 @@ pub(super) fn fault(task: &mut Task, kind: u64) -> (String, i32) {
         EC_SERROR => (String::from("SError"), SIGBUS),
         EC_SOFTWARE_STEP => (String::from("single step"), SIGTRAP),
         EC_BRK => (String::from("breakpoint"), SIGTRAP),
+        // A supervisor-call syndrome reaching the fatal report was never
+        // dispatched: a SYSCALL is not a fault, so the record belongs to
+        // a death the kernel could not attribute (the trap that killed
+        // this task died on the way in, and the syndrome on the frame is
+        // the last one the entry wrote). Name it instead of pretending
+        // an illegal instruction.
+        0x15 => (String::from("supervisor call on a fatal path (stale syndrome; the killing trap did not land)"), SIGILL),
+        0x16 => (String::from("interrupt trap on a fatal path (stale syndrome)"), SIGILL),
         ec => (format!("exception class {ec:#x}"), SIGILL),
     }
 }

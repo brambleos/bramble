@@ -15,11 +15,26 @@
 //! Cost: one pass over the bus and one bring-up per controller, once, on core 0,
 //! before the ready line. `after_ready` runs after it, off the critical path.
 
+use crate::println;
+
 /// Enumerate the bus and bring up the controllers that need it. Called once,
 /// from `entry_main`, with every core online and its local APIC armed, so a
 /// message can name any of them.
 pub fn init(acpi: &crate::acpi::Acpi) {
+    println!("{}", crate::arch::x86_64::mmu::context_line());
+    println!("{}", crate::arch::x86_64::mmu::xsave_line());
     crate::pci::init(acpi);
+    // Claim a top-level page table for every slot a physical address can name,
+    // now that the BARs the firmware assigned are known and before any driver has
+    // mapped one. Cost: a few dozen frames, once, on core 0. Without it a driver
+    // mapping a BAR after the first program ran would meet `Error::Closed`,
+    // because a kernel mapping no program can see is refused by then.
+    let (kept, made, refused) = crate::arch::x86_64::mmu::prepopulate_kernel_pdpts();
+    println!("mmu: kernel root pre-populated: {kept} slots already, {made} tables added, {refused} refused");
+    // The controller comes up and its messages are armed here; the devices are
+    // found by the first `usb::poll` of the shell's run loop, so a stick that
+    // answers nothing cannot hold the ready line. `usb::report_after_scan` prints
+    // what came up, once, from that same pass.
     crate::usb::init_pci();
     // The eMMC behind the SD host controller (8086:31cc on the 5070): one
     // claim, MSI first with an INTx fallback, ADMA2, interrupt-driven.
@@ -29,6 +44,19 @@ pub fn init(acpi: &crate::acpi::Acpi) {
     crate::sd::init(acpi);
     crate::ahci_pci::init();
     // slot: ahci (agent 15)
+    // HD Audio (8086:2668 on the 5070): the boot path claims the function, routes
+    // one message to a run core, and puts the controller into reset. Everything
+    // that can wait - the reset's completion, the two rings, every codec verb - is
+    // `finish` below, and the walk itself is driven by the response message, so no
+    // core spins on a codec. Cost on the ready line: one claim, one vector, one
+    // register write.
+    crate::hda::kern::init();
+    // slot: hda (agent 1900)
+    // slot: net (agent 12)
+    // Wired Ethernet: claim the NIC, walk its capabilities, stand up its queues
+    // and program its vectors. Cost: one bring-up per card, once, on core 0; the
+    // packets are interrupt work on the core each card's message names.
+    crate::net::init_pci();
     // slot: rtc/clock (agent 16)
     // The battery-backed clock seeds the wall clock before anything else
     // prints a date; the FADT century register, when the firmware has one,
@@ -42,5 +70,11 @@ pub fn init(acpi: &crate::acpi::Acpi) {
 /// neither is on the way to the ready line.
 pub fn after_ready() {
     crate::vfs::after_ready();
+    // The second half of HD Audio: lift the controller out of reset and arm the
+    // state machine. Two register accesses, and the run loop and the response
+    // message do everything else. Last, because the user's filesystem is what the
+    // shell session waits on.
+    crate::hda::kern::finish();
+    // slot: hda, second half (out of reset, rings, codec walk)
     // slot: shell session (agent 19)
 }

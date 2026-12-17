@@ -28,6 +28,13 @@
 #define FALLOC_FL_ZERO_RANGE 0x10
 #endif
 
+/* Bramble's own run call, not a Linux number: src/syscall.rs:417 maps 1024 to
+   Call::BrambleRun on both architectures, and <sys/syscall.h> has no name for it. Named
+   here so the call says what it asks for instead of leaving a bare 1024 among SYS_ names. */
+#ifndef SYS_BRAMBLE_RUN
+#define SYS_BRAMBLE_RUN 1024
+#endif
+
 #define BIG (300 * 1024)
 #define EVENTS 64
 
@@ -171,7 +178,7 @@ static void *late_create(void *arg) {
 static long shell(const char *line) {
     char out[2048];
     int status = -1;
-    long n = syscall(1024, line, strlen(line), out, sizeof out - 1, &status);
+    long n = syscall(SYS_BRAMBLE_RUN, line, strlen(line), out, sizeof out - 1, &status);
     if (n > 0) {
         out[n < (long)sizeof out - 1 ? n : (long)sizeof out - 1] = 0;
         if (status != 0) printf("   shell said: %s\n", out);

@@ -31,6 +31,21 @@ pub const COOKIE: [u32; 2] = [u32::from_be_bytes(*b"BCMA"), u32::from_be_bytes(*
 pub const UNDERRUN: u32 = 1 << 30;
 pub const IDLE_STOP_US: u64 = 2_000_000;
 pub const STALL_US: u64 = 1_000_000;
+pub const WAIT_US: u64 = 200_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tune {
+    pub control_first: bool,
+    pub dest: Option<u32>,
+    pub volume: u32,
+    pub wait: bool,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Self { control_first: true, dest: None, volume: 0, wait: false }
+    }
+}
 
 pub fn message(kind: u32, words: &[u32]) -> [u8; MESSAGE] {
     let mut m = [0u8; MESSAGE];
@@ -99,7 +114,7 @@ pub fn dest_name(dest: u32) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Note {
     Started(u32),
-    Stopped { packets: u64, underruns: u64 },
+    Stopped { packets: u64, underruns: u64, peak: u16 },
     Refused(i32),
     Underrun,
     Stalled,
@@ -120,6 +135,14 @@ pub struct Player {
     pub underruns: u64,
     pub refused: u64,
     pub stalls: u64,
+    peak: u16,
+    pub tune: Tune,
+    awaiting: Option<u64>,
+    pub answers: u64,
+    pub last_refusal: Option<i32>,
+    pub completes: u64,
+    pub others: u64,
+    pub last_other: u32,
 }
 
 impl Default for Player {
@@ -145,6 +168,14 @@ impl Player {
             underruns: 0,
             refused: 0,
             stalls: 0,
+            peak: 0,
+            tune: Tune::default(),
+            awaiting: None,
+            answers: 0,
+            last_refusal: None,
+            completes: 0,
+            others: 0,
+            last_other: 0,
         }
     }
 
@@ -162,11 +193,18 @@ impl Player {
 
     pub fn receive(&mut self, data: &[u8], now: u64) -> Option<Note> {
         match decode(data)? {
-            Reply::Result(code) if code != 0 => {
+            Reply::Result(code) => {
+                self.awaiting = None;
+                self.answers += 1;
+                if code == 0 {
+                    return None;
+                }
                 self.refused += 1;
+                self.last_refusal = Some(code);
                 Some(Note::Refused(code))
             }
             Reply::Complete { bytes, underrun, ours: true } => {
+                self.completes += 1;
                 self.heard = now;
                 if !underrun {
                     self.inflight = self.inflight.saturating_sub(bytes);
@@ -179,8 +217,16 @@ impl Player {
                     None
                 }
             }
-            _ => None,
+            other => {
+                self.others += 1;
+                self.last_other = if let Reply::Other(t) = other { t } else { COMPLETE };
+                None
+            }
         }
+    }
+
+    fn waiting(&self, now: u64) -> bool {
+        self.tune.wait && self.awaiting.is_some_and(|t| now.saturating_sub(t) < WAIT_US)
     }
 
     fn halt(&mut self, notes: &mut Vec<Note>) {
@@ -191,23 +237,30 @@ impl Player {
         self.inflight = 0;
         self.idle_since = None;
         self.held = false;
-        notes.push(Note::Stopped { packets: self.packets, underruns: self.underruns });
+        notes.push(Note::Stopped { packets: self.packets, underruns: self.underruns, peak: self.peak });
+        self.peak = 0;
     }
 
     fn begin(&mut self, dest: u32, now: u64, notes: &mut Vec<Note>) {
-        self.control.push_back(config(CHANNELS, RATE, BITS));
-        self.control.push_back(control(0, dest));
+        let cfg = config(CHANNELS, RATE, BITS);
+        let ctl = control(self.tune.volume, self.tune.dest.unwrap_or(dest));
+        let (first, second) = if self.tune.control_first { (ctl, cfg) } else { (cfg, ctl) };
+        self.control.push_back(first);
+        self.control.push_back(second);
         self.dest = Some(dest);
         self.heard = now;
         notes.push(Note::Started(dest));
     }
 
-    fn flush(&mut self, send: &mut dyn FnMut(&[&[u8]]) -> bool) {
+    fn flush(&mut self, now: u64, send: &mut dyn FnMut(&[&[u8]]) -> bool) {
         while let Some(m) = self.control.front() {
-            if !send(&[m]) {
+            if self.waiting(now) || !send(&[m]) {
                 return;
             }
             self.control.pop_front();
+            if self.tune.wait {
+                self.awaiting = Some(now);
+            }
         }
     }
 
@@ -225,6 +278,7 @@ impl Player {
             }
             if !self.held {
                 pull(&mut self.pcm);
+                self.peak = self.pcm.iter().fold(self.peak, |m, s| m.max(s.unsigned_abs()));
                 for (b, s) in self.bytes.as_chunks_mut::<2>().0.iter_mut().zip(&self.pcm) {
                     *b = s.to_le_bytes();
                 }
@@ -252,8 +306,8 @@ impl Player {
         {
             self.begin(d, now, &mut notes);
         }
-        self.flush(send);
-        if self.dest.is_none() || !self.control.is_empty() {
+        self.flush(now, send);
+        if self.dest.is_none() || !self.control.is_empty() || self.waiting(now) {
             return notes;
         }
         if busy {
@@ -263,7 +317,7 @@ impl Player {
         }
         if self.idle_since.is_some_and(|t| now.saturating_sub(t) >= IDLE_STOP_US) {
             self.halt(&mut notes);
-            self.flush(send);
+            self.flush(now, send);
             return notes;
         }
         self.feed(now, send, pull);

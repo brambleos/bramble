@@ -67,20 +67,28 @@ fn card<R>(write: bool, f: impl FnOnce(&mut dyn FileSystem, Ino) -> Result<R, St
     match vfs::with(|v| {
         v.boot_files(|fs, root, read_only| {
             if write && read_only {
-                Err(String::from("the card is read-only"))
+                Err(String::from(if cfg!(feature = "wyse") { "the disk is read-only" } else { "the card is read-only" }))
             } else {
                 f(fs, root)
             }
         })
     }) {
         Some(Some(r)) => r,
-        Some(None) => Err(String::from("there is no Bramble card with a FAT boot partition")),
+        Some(None) => Err(String::from(if cfg!(feature = "wyse") {
+            "there is no Bramble disk with a FAT boot partition"
+        } else {
+            "there is no Bramble card with a FAT boot partition"
+        })),
         None => Err(String::from("the file system is busy; try again")),
     }
 }
 
 fn guard(name: &str) -> Result<&'static str, String> {
-    let board = board().ok_or("this computer does not start from a card")?;
+    let board = board().ok_or(if cfg!(feature = "wyse") {
+        "this computer does not start from a disk"
+    } else {
+        "this computer does not start from a card"
+    })?;
     if !plan::owned(name, board) {
         return Err(format!("{name} is not a file softwareupdate looks after"));
     }
@@ -119,7 +127,11 @@ pub fn read(name: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub fn config() -> Result<String, String> {
-    let data = read(plan::CONFIG, plan::CONFIG_MAX)?.ok_or("there is no config.txt on the card")?;
+    let data = read(plan::CONFIG, plan::CONFIG_MAX)?.ok_or(if cfg!(feature = "wyse") {
+        "there is no config.txt on the disk"
+    } else {
+        "there is no config.txt on the card"
+    })?;
     String::from_utf8(data).map_err(|_| String::from("config.txt is not text"))
 }
 
@@ -158,7 +170,7 @@ pub fn write(name: &str, data: &[u8]) -> Result<(), String> {
         while done < data.len() {
             let n = fs.write(ino, done as u64, &data[done..]).map_err(|e| format!("cannot write {name}: {}", text(e)))?;
             if n == 0 {
-                return Err(String::from("the card is full"));
+                return Err(String::from(if cfg!(feature = "wyse") { "the disk is full" } else { "the card is full" }));
             }
             done += n;
         }
@@ -205,7 +217,11 @@ pub fn check_on_card(name: &str, size: u64, digest: &[u8; 64]) -> Result<(), Str
     guard(name)?;
     let (got, d) = card(false, |fs, root| hash_file(fs, root, name))?;
     if got != size || &d != digest {
-        return Err(format!("{name} on the card does not match what was checked when it was downloaded"));
+        return Err(if cfg!(feature = "wyse") {
+            format!("{name} on the disk does not match what was checked when it was downloaded")
+        } else {
+            format!("{name} on the card does not match what was checked when it was downloaded")
+        });
     }
     Ok(())
 }
@@ -237,7 +253,7 @@ impl Download {
             while done < data.len() {
                 let n = fs.write(ino, at + done as u64, &data[done..]).map_err(|e| format!("cannot write the download: {}", text(e)))?;
                 if n == 0 {
-                    return Err(String::from("the card is full"));
+                    return Err(String::from(if cfg!(feature = "wyse") { "the disk is full" } else { "the card is full" }));
                 }
                 done += n;
             }
@@ -255,7 +271,13 @@ impl Download {
             card(true, |fs, root| {
                 fs.sync().map_err(text)?;
                 let (got, digest) = hash_file(fs, root, &part)?;
-                plan::check_file(want, got, &digest).map_err(|e| format!("after writing it to the card, {e}"))?;
+                plan::check_file(want, got, &digest).map_err(|e| {
+                    if cfg!(feature = "wyse") {
+                        format!("after writing it to the disk, {e}")
+                    } else {
+                        format!("after writing it to the card, {e}")
+                    }
+                })?;
                 settle(fs, root, &name, &part)
             })
         });
@@ -362,7 +384,11 @@ fn healthy() -> bool {
 }
 
 pub fn commit() -> Result<String, String> {
-    let board = board().ok_or("this computer does not start from a card")?;
+    let board = board().ok_or(if cfg!(feature = "wyse") {
+        "this computer does not start from a disk"
+    } else {
+        "this computer does not start from a card"
+    })?;
     let s = state().filter(|s| s.phase == Phase::Trying && s.board == board).ok_or("no update is being tried")?;
     let config = config()?;
     if let Some(text) = plan::commit_config(&config, board, s.slot)? {
@@ -371,7 +397,17 @@ pub fn commit() -> Result<String, String> {
     let done = State { phase: Phase::Committed, seen: s.seen.max(s.serial), note: format!("kept after a healthy start (was {})", s.from), ..s.clone() };
     save_state(&done)?;
     remove(plan::TRYBOOT)?;
-    Ok(format!("Bramble {} is now the system on this card (slot {}); {} stays as the fallback", s.version, s.slot.word(), s.from))
+    if cfg!(feature = "wyse") {
+        Ok(format!(
+            "Bramble {} is now the system on this disk (slot {}); {} stays as the fallback",
+            s.version, s.slot.word(), s.from
+        ))
+    } else {
+        Ok(format!(
+            "Bramble {} is now the system on this card (slot {}); {} stays as the fallback",
+            s.version, s.slot.word(), s.from
+        ))
+    }
 }
 
 pub fn poll(now: u64) {

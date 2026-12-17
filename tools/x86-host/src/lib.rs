@@ -17,6 +17,8 @@ pub mod cr;
 pub mod rtc;
 #[path = "../../../src/arch/x86_64/reset.rs"]
 pub mod reset;
+#[path = "../../../src/arch/x86_64/pstate.rs"]
+pub mod pstate;
 
 #[cfg(test)]
 mod tests;

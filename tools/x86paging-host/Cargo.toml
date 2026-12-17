@@ -7,6 +7,17 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+# The context engine's quarantine at a twentieth of its shipped size, so its
+# exhaustion paths can be filled by a test. The kernel declares the same feature
+# name and no board build turns it on; `paging.rs` has a compile_error! for that.
+small-rings = []
+
+[[test]]
+name = "exhaustion"
+path = "tests/exhaustion.rs"
+required-features = ["small-rings"]
+
 [profile.release]
 panic = "abort"
 

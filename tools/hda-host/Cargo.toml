@@ -7,4 +7,11 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+# The host build compiles the codec walker out of the kernel's tree, and that tree
+# gates the HD Audio *output* on the board it is built for. Declaring the feature
+# here, switched off, is what keeps `cfg(feature = "wyse")` from being an unknown
+# condition in this crate.
+[features]
+wyse = []
+
 [workspace]

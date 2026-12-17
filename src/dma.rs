@@ -24,6 +24,27 @@ pub fn init() {
     pool.end = end as usize;
 }
 
+/// Point the pool at a range somebody else owns and has already mapped, for a
+/// board whose pool is not the block after the kernel image. `start` must be page
+/// aligned and the range must be RAM the device can reach - a 32-bit DMA master
+/// cannot read anything above 4 GiB, and this kernel keeps physical equal to
+/// virtual, so the range is used as given.
+///
+/// Why a setter exists: the Pi's pool sits at a compile-time address above the
+/// kernel image, and the x86 kernel is identity-mapped from a memory map it is
+/// handed at boot, where no such address is fixed. The wyse front ends therefore
+/// carve their own and install it here, so every user of this module - the
+/// network driver's rings today - sees one pool with one accounting.
+// Only the x86 (wyse and virt) front ends install a pool this way; the Pi boards
+// fix theirs at link time, so on those targets this has no caller and the
+// dead-code lint is allowed rather than moved.
+#[allow(dead_code)]
+pub fn set_pool(start: u64, end: u64) {
+    let mut pool = POOL.lock();
+    pool.next = start as usize;
+    pool.end = end as usize;
+}
+
 pub fn usage() -> (usize, usize) {
     let (start, end) = pool_range();
     let pool = POOL.lock();

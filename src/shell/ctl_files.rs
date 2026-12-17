@@ -81,7 +81,7 @@ fn apps(path: &str, home: &str) -> String {
     // The app associations live with the window server, which this
     // machine does not have yet; there is nothing to list.
     #[cfg(feature = "wyse")]
-    { let _ = (path, home); return String::new(); }
+    { let _ = (path, home); String::new() }
     #[cfg(not(feature = "wyse"))]
     {
         let all = assoc::apps(Some(home));

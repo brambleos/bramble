@@ -3,7 +3,7 @@ use std::fs;
 use bramble_draw::art::{self, Glyph, Look};
 use bramble_draw::brand;
 use bramble_draw::metrics::M;
-use bramble_draw::ui::{Group, button, button_rect, ellipsize, human};
+use bramble_draw::ui::{Group, button, button_rect, ellipsize, human, mem_size};
 use bramble_draw::{Face, Rect, Surface, font, rgb, rgba, theme};
 use bramble_gui::sys::now_seconds;
 use bramble_gui::window::{self, CMD, Event, FULL, Key, Menu, MenuItem, Window};
@@ -371,7 +371,7 @@ fn draw_card(g: &mut Group, b: &Card) {
         }
     }
     if !b.bar.is_empty() {
-        draw_bar(g, &b.bar, b.total);
+        draw_bar(g, &b.bar, b.total, b.heading.as_deref() == Some("Physical memory"));
     }
     if !b.lines.is_empty() {
         let clip = g.s.bounds();
@@ -390,7 +390,7 @@ fn draw_card(g: &mut Group, b: &Card) {
     }
 }
 
-fn draw_bar(g: &mut Group, parts: &[Part], total: u64) {
+fn draw_bar(g: &mut Group, parts: &[Part], total: u64, mem: bool) {
     let m = *g.m;
     let t = theme::get();
     let sum: u64 = parts.iter().map(|p| p.bytes).sum();
@@ -415,7 +415,7 @@ fn draw_bar(g: &mut Group, parts: &[Part], total: u64) {
     }
     let mut x = g.x + m.p(4.0);
     for p in &legend {
-        let text = format!("{} {}", p.label, human(p.bytes));
+        let text = format!("{} {}", p.label, if mem { mem_size(p.bytes) } else { human(p.bytes) });
         let tw = font::measure(Face::Regular, m.small, &text);
         if x + tw > g.x + g.w - m.p(10.0) {
             break;

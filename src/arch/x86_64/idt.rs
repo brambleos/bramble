@@ -51,6 +51,32 @@ pub const EXC_CP: usize = 21; // control protection
 pub const EXC_VC: usize = 29; // VMM communication (AMD)
 pub const EXC_SX: usize = 30; // security exception (AMD)
 
+use core::sync::atomic::{AtomicU8, AtomicU64};
+
+/// Where each core's per-core area lives, indexed by the core number
+/// IA32_TSC_AUX carries (ap::init_core writes the pair together). The IST
+/// stub (#DB, NMI, #DF, #MC) compares GS_BASE with the interrupted
+/// core's entry to tell a kernel arrival (or a task that never wrote its
+/// own base) from one that arrived with a task GS live, and an
+/// RDPID-indexed plain array finds the base with no GS-relative access -
+/// which is the whole point: GS is exactly what the entry cannot trust
+/// inside the swapgs windows. Written once per core, before it can take an
+/// IST vector with a task GS live.
+///
+/// The width is `ap::MAX_CORES`; the constant lives here because the host
+/// test build includes this file without the module tree, and every kernel
+/// build ties the two together with the assert in ap.rs beside the store.
+pub const IST_CORES: usize = 4;
+
+#[unsafe(no_mangle)]
+pub static X86_PERCORE_BASES: [AtomicU64; IST_CORES] = [const { AtomicU64::new(0) }; IST_CORES];
+
+/// The IST stub's compare discipline is armed once RDPID exists:
+/// IA32_TSC_AUX is only then written, so the array above is only then
+/// indexed by anything. Without it the stub falls back to the RPL test.
+#[unsafe(no_mangle)]
+pub static X86_IST_DISC: AtomicU8 = AtomicU8::new(0);
+
 /// Bit per vector that pushes its own error code, so the stub pushes no
 /// dummy for it: 8, 10, 11, 12, 13, 14, 17, 21, 29, 30. The trap assembler
 /// text reads the same number from its own text; a test ties the two.
@@ -272,6 +298,10 @@ trap_asm!(r#"
 .globl x86_trap_common
 .type x86_trap_common, @function
 x86_trap_common:
+    # The interrupted code may be in the middle of a copy from the end, with the
+    # direction flag set; the string instructions in here count on it being
+    # clear. IRETQ brings the old flags back.
+    cld
     testq $3, 24(%rsp)
     jz 1f
     swapgs
@@ -295,6 +325,8 @@ x86_trap_common:
     movq %rsp, %rbx
     andq $-16, %rsp
     call x86_trap
+    testq %rax, %rax
+    jnz x86_user_trap_exit
     movq %rbx, %rsp
     popq %rax
     popq %rbx
@@ -317,6 +349,124 @@ x86_trap_common:
 2:
     addq $16, %rsp
     iretq
+
+/// One common entry for the vectors that can land inside a swapgs window:
+/// #DB (1), NMI (2), #DF (8) and #MC (18). Interrupts are off in every such
+/// window (the SYSCALL entry, the two swaps that read the task's base, and
+/// the exit to ring 3), so these are the only arrivals where CS names ring 0
+/// while GS names the task's own base, which the RPL test cannot tell from
+/// ring 0. Everything else, #NM with its first SSE use after a switch
+/// included, keeps the cheaper RPL test in x86_trap_common.
+///
+/// The swap decision compares GS_BASE with the interrupted core's known
+/// base instead of testing CS: RDPID names the core (IA32_TSC_AUX, set
+/// beside the per-core area), X86_PERCORE_BASES carries its address, and
+/// nothing in the comparison touches %gs. Equal means ring 0 (or a task
+/// that never wrote its own base - the two views coincide): no swap by the
+/// entry, none on the way out. Different means a task GS: swapgs to see the
+/// kernel's area and push one flag word above the frame; it starts as 0 and
+/// is 1 only when the entry swapped. The epilogue, after the frame is
+/// popped, tests the word and swaps back only when it is 1. A nested vector
+/// of this set on another stack therefore carries its own word and leaves
+/// the outer one alone: each level swaps back only what it swapped in. A
+/// core without RDPID falls back to the RPL test (CS at frame+144), which is
+/// right everywhere but in those windows. The 5070's processor has RDPID.
+///
+/// Cost: a task GS costs one swapgs pair, the same as the RPL test did; a
+/// ring-0 arrival pays RDPID, two loads and one RDMSR of GS_BASE instead of
+/// the two-instruction RPL test. RDMSR and not RDGSBASE because the first of
+/// these can arrive before a core has CR4.FSGSBASE on. It is paid only on
+/// these four vectors, never on device interrupts, #PF or any other fault.
+.globl x86_ist_trap_common
+.type x86_ist_trap_common, @function
+x86_ist_trap_common:
+    # As in x86_trap_common.
+    cld
+    # The interrupted registers first, in the same order as the common stub,
+    # so nothing below clobbers a value the frame must carry back. From
+    # here on all fifteen are in the frame and RAX, RCX, RDX, R8, R10 and
+    # R11 are free scratch.
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+    movq %rsp, %rdi
+    # The flag word the epilogue reads: 1 when this entry swapped a task GS
+    # into the inactive slot, 0 when the kernel's area was already live. It
+    # is pushed below the frame (the crossing of the frame is done at 3:),
+    # so a nested vector of this set on another stack carries its own word
+    # and leaves this one alone: each level swaps back only what it swapped
+    # in.
+    xorl %eax, %eax
+    cmpb $0, X86_IST_DISC(%rip)
+    je 5f
+    # RDMSR leaves RAX = low 32, RDX = high 32: the GS base as one 64-bit
+    # word in R10.
+    movl $0xC0000101, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq  %rdx, %rax
+    movq %rax, %r10
+    # RDPID into EAX: the assemblers this kernel builds with refuse the
+    # mnemonic for a goldmont target (the CPUID bit is not in -C
+    # target-cpu), so the byte encoding goes in by hand: F3 0F C7 /7,
+    # reg field 111 for EAX (the reg field is the destination).
+    .byte 0xF3, 0x0F, 0xC7, 0xF8
+    leaq X86_PERCORE_BASES(%rip), %rcx
+    movq (%rcx,%rax,8), %rax
+    cmpq %rax, %r10
+    je 3f
+    swapgs
+    movl $1, %eax
+    jmp 3f
+5:  # No RDPID: the RPL test. 144(%rsp) is CS: the frame base is rsp (rax
+    # first), and TrapFrame has cs at 144.
+    testq $3, 144(%rsp)
+    jz 3f
+    swapgs
+    movl $1, %eax
+3:  # The flag word lives just below the frame, in the slot the push
+    # below the fifteen registers leaves: rbx keeps the frame base (rsp+8
+    # past the flag) across the call, so the epilogue finds both before
+    # the pops.
+    pushq %rax
+    leaq  8(%rsp), %rbx
+    andq  $-16, %rsp
+    call  x86_trap
+    testq %rax, %rax
+    jnz   x86_user_trap_exit
+    movq  %rbx, %rsp
+    cmpq  $0, -8(%rsp)
+    je 4f
+    swapgs
+4:  popq  %rax
+    popq  %rbx
+    popq  %rcx
+    popq  %rdx
+    popq  %rsi
+    popq  %rdi
+    popq  %rbp
+    popq  %r8
+    popq  %r9
+    popq  %r10
+    popq  %r11
+    popq  %r12
+    popq  %r13
+    popq  %r14
+    popq  %r15
+    addq  $16, %rsp
+    iretq
 .macro STUB vec
     .p2align 4
 x86_stub_\vec:
@@ -324,7 +474,11 @@ x86_stub_\vec:
     pushq $0
     .endif
     pushq $\vec
+    .if (\vec == 1) || (\vec == 2) || (\vec == 8) || (\vec == 18)
+    jmp x86_ist_trap_common
+    .else
     jmp x86_trap_common
+    .endif
 .endm
 .irp v, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
     STUB \v
@@ -339,10 +493,13 @@ x86_stub_table:
 "#);
 
 // The kernel's trap dispatcher, defined by the kernel in C ABI: it gets the
-// frame the stub built, and changing it changes what is resumed.
+// frame the stub built, and changing it changes what is resumed. It returns
+// 0 to resume the interrupted code in place (IRETQ), or, for a ring-3 trap
+// the resumer must see, the trap kind: the stub then leaves through
+// `x86_user_trap_exit` (user.rs) into the scheduler instead.
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    pub fn x86_trap(frame: *mut TrapFrame);
+    pub fn x86_trap(frame: *mut TrapFrame) -> u64;
 }
 
 /// The address of the stub for one vector, from the table the asm text

@@ -43,6 +43,14 @@ fn counter_nanos() -> u64 {
     (timer::now() as u128 * NANOS as u128 / timer::freq().max(1) as u128) as u64
 }
 
+/// Realtime minus monotonic, as the signed value the vDSO page publishes. The
+/// kernel has always kept this as a wrapping u64 difference; reading it back as
+/// a signed offset is what lets a wall-clock step go backwards as well as
+/// forwards, which is what `setdate` and a network sync both do.
+pub fn offset() -> i64 {
+    OFFSET.load(Ordering::Relaxed) as i64
+}
+
 pub fn now() -> u64 {
     now_ns() / NANOS
 }
@@ -57,6 +65,9 @@ pub fn set(epoch: u64) {
 
 pub fn set_ns(ns: u64) {
     OFFSET.store(ns.wrapping_sub(counter_nanos()), Ordering::Relaxed);
+    // The published page carries the offset, so a step is only visible to
+    // programs that read the clock without a system call once the page says so.
+    crate::vdso::publish();
     #[cfg(feature = "wyse")]
     {
         let hook = WALL_HOOK.load(Ordering::Relaxed);

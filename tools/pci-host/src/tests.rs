@@ -1656,8 +1656,8 @@ fn a_bar_the_firmware_left_at_zero_is_sized_and_filled() {
     assert_eq!(before.bars[0].size, 64 << 10, "sized by the mask, not by the zero it holds");
     assert!(!before.bars[0].assigned(), "and still without an address");
     assert_eq!(before.bars[1].kind, pci::BarKind::High, "the upper half is its own, not a second BAR");
-    for slot in 2..6 {
-        assert_eq!(before.bars[slot].kind, pci::BarKind::Absent, "slot {slot} is not there");
+    for (slot, bar) in before.bars[2..6].iter().enumerate() {
+        assert_eq!(bar.kind, pci::BarKind::Absent, "slot {} is not there", slot + 2);
     }
 
     let mut pool = pci::Pool::new();

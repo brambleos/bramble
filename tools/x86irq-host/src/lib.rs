@@ -57,6 +57,64 @@ mod cpu {
     pub fn events() -> u64 {
         SEVL.load(Ordering::Relaxed)
     }
+
+    pub fn cpuid(_leaf: u32, _sub: u32) -> (u32, u32, u32, u32) {
+        (0, 0, 0, 0)
+    }
+}
+
+/// Stand-ins for the kernel's x86 layer that `irq/x86.rs` names: the core
+/// limit, and a local APIC reported as disabled so `init_core` touches no
+/// hardware on the host.
+pub mod arch {
+    pub mod ap {
+        pub const MAX_CORES: usize = 4;
+    }
+}
+
+pub mod apic {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        Disabled,
+    }
+
+    pub fn kind() -> Kind {
+        Kind::Disabled
+    }
+
+    pub struct TimerCaps;
+
+    impl TimerCaps {
+        pub fn from_cpuid(_ecx1: u32, _eax6: u32) -> Self {
+            TimerCaps
+        }
+    }
+
+    pub struct Lint;
+
+    impl Lint {
+        pub const MASKED: Lint = Lint;
+    }
+
+    /// # Safety
+    /// None on the host: it does nothing.
+    pub unsafe fn init_core(_svr: u8, _timer: u8, _caps: TimerCaps, _lint0: Lint, _lint1: Lint) {}
+}
+
+/// Stand-in for the kernel's smp layer: records which cores were marked as
+/// taking device interrupts.
+pub mod smp {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static SERVE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn serve_irqs(core: usize) {
+        SERVE.fetch_or(1 << core, Ordering::Relaxed);
+    }
+
+    pub fn serving_mask() -> u64 {
+        SERVE.load(Ordering::Relaxed)
+    }
 }
 
 #[path = "../../../src/irq/mod.rs"]

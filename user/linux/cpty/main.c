@@ -64,6 +64,31 @@ static int expect(int fd, const char *want, int ms) {
     }
 }
 
+/* Whether a shell is answering on the pty. The kernel shell greets with "Type help"; zsh, which
+   is /bin/sh when the ports are installed, prints only a prompt. So the banner counts, and once
+   anything at all has arrived the shell is asked to echo a word back, and that is the proof. */
+static int shell_answers(int m) {
+    long end = now_ms() + 10000, asked = 0;
+    while (now_ms() < end) {
+        seen[got] = 0;
+        if (strstr(seen, "Type help") || strstr(seen, "\nstart-root\r\n")) return 1;
+        if (got > 0 && (asked == 0 || now_ms() - asked > 1000)) {
+            write(m, "echo start-$USER\r", 17);
+            asked = now_ms();
+        }
+        struct pollfd p = {m, POLLIN, 0};
+        if (poll(&p, 1, 100) <= 0) continue;
+        if (got + 1 >= sizeof seen) {
+            memmove(seen, seen + sizeof seen / 2, sizeof seen / 2);
+            got -= sizeof seen / 2;
+        }
+        ssize_t n = read(m, seen + got, sizeof seen - 1 - got);
+        if (n <= 0) return 0;
+        got += n;
+    }
+    return 0;
+}
+
 static pid_t spawn_on(const char *name, int master, int slave, char *const argv[]) {
     pid_t pid = fork();
     if (pid == 0) {
@@ -228,7 +253,7 @@ static void shells(void) {
     char *login[] = {"/bin/sh", NULL};
     pid = spawn_on(name, m, s, login);
     got = 0;
-    check(expect(m, "Type help", 5000), "interactive shell starts");
+    check(shell_answers(m), "interactive shell starts");
     write(m, "echo inter-$USER\r", 17);
     check(expect(m, "inter-root", 5000), "interactive command");
     write(m, "sleep 20\r", 9);

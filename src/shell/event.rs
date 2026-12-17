@@ -57,6 +57,27 @@ pub struct Counter {
 }
 
 impl Counter {
+    /// A counter for a descriptor that becomes readable for a reason other than
+    /// a value written into it: a process descriptor is raised once when the
+    /// process it names ends. It starts empty, and is not a semaphore, because
+    /// nothing is ever read out of one.
+    pub fn watch() -> Arc<Counter> {
+        Arc::new(Counter { count: AtomicU64::new(0), semaphore: false })
+    }
+
+    /// Raise it and wake whoever is parked on it. One atomic and one hash take,
+    /// and only ever for a descriptor some process has open.
+    pub fn ring(&self) {
+        let _ = self.add(1);
+        super::files::stir(self.key());
+    }
+
+    /// Whether anything is waiting to be taken out of it, without the second
+    /// answer a counter usually gives: a process descriptor is never writable.
+    pub fn ready(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+
     pub fn state(&self) -> (bool, bool, bool) {
         let n = self.count.load(Ordering::Acquire);
         (n > 0, n < COUNTER_MAX, false)
@@ -643,11 +664,11 @@ fn readiness(ctx: &mut Ctx, table: &Table, desc: &Desc) -> Option<u32> {
             let (r, w, hup) = p.poll();
             bits(r || hup, w, hup, false)
         }
+        Desc::Pidfd(h) => bits(h.ready(), false, false, false),
         Desc::Event(e) => {
             let (r, w) = e.poll();
             bits(r, w, false, false)
         }
-        #[cfg(not(feature = "wyse"))]
         Desc::Sound(s) => {
             let (r, w, hup) = s.poll();
             bits(r, w, hup, false)

@@ -292,8 +292,13 @@ x86_reload_segments:
 
 /// Write both GS bases to `base`: the one kernel mode with a 0 selector uses
 /// and the one a swapgs reveals. Setting both is what lets the trap entry
-/// swap blindly without a memory access to fix the kernel's side first, on
-/// every core the same way.
+/// swap blindly, on every core the same way.
+///
+/// A task may run with any GS base it likes (CR4.FSGSBASE is on). While it
+/// does, the inactive slot holds this core's area; each entry from ring 3
+/// swaps that in, and each return to ring 3 swaps it out again and loads the
+/// task's own value from its frame. The area is therefore live in GS_BASE
+/// for the whole of every kernel episode, whatever the task wrote.
 ///
 /// # Safety
 /// Writes model-specific registers; GS must hold a 0 selector, as the

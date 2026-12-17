@@ -22,11 +22,19 @@ const LIST: &str = "list";
 const DEPTH: usize = 8;
 const INDEX_MAX: usize = 1 << 20;
 const APP_MAX: u64 = 256 << 20;
-const FORMAT: &str = "bramble-repo 1";
+// The line that starts the list of the repository this machine reads: it
+// names the machine, so a list signed for the other machine can never pass
+// for it. The aarch64 one is the original line and the only one a
+// repository of a single machine carries.
+const FORMAT: &str = if cfg!(target_arch = "x86_64") { "bramble-repo-x86_64 1" } else { "bramble-repo 1" };
 const BUNDLE: &str = "preinstall/";
 const SEEDED: &str = ".preinstalled";
 const META: &str = ".meta";
-const META_FORMAT: &str = "bramble-meta 1";
+const META_FORMAT: &str = if cfg!(target_arch = "x86_64") { "bramble-meta-x86_64 1" } else { "bramble-meta 1" };
+// The machine this kernel runs on: the aarch64 word is also what every
+// package packed before the manifest key that names the machine existed is.
+const MINE: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+
 const USAGE: &str = "usage: pkg update | list | installed | search TEXT | info NAME | install NAME... | remove NAME... | upgrade | verify | repo [URL [KEY]]";
 
 struct Package {
@@ -372,8 +380,17 @@ fn installed() -> Vec<Installed> {
     read(DB).map(|d| parse_db(&String::from_utf8_lossy(&d))).unwrap_or_default()
 }
 
+/// The root of the repository this machine reads: the URL, with its trailing
+/// slash made certain, and, on x86_64, the folder the server keeps that
+/// machine's repository in. The aarch64 address has no folder, which is the
+/// address every URL already in use has.
 fn base(url: &str) -> String {
-    if url.ends_with('/') { url.to_string() } else { format!("{url}/") }
+    let s = if url.ends_with('/') { url.to_string() } else { format!("{url}/") };
+    if cfg!(target_arch = "x86_64") {
+        format!("{s}x86_64/")
+    } else {
+        s
+    }
 }
 
 fn kept(name: &str) -> Option<Vec<u8>> {
@@ -702,11 +719,13 @@ fn seed(bundled: &[Bundled], index: Option<&vfs::Packed>, db: &mut Vec<Installed
     if todo.is_empty() {
         return;
     }
+    // The Wyse carries its package image on its own disk, not on an SD card.
+    let media = if cfg!(feature = "wyse") { "disk" } else { "card" };
     if !kept_on_card() || !vfs::with(|fs| fs.can_save()).unwrap_or(false) {
-        println!("pkg: there is no writable card, so the {} packages in the card image are not installed", todo.len());
+        println!("pkg: there is no writable {media}, so the {} packages in the {media} image are not installed", todo.len());
         return;
     }
-    println!("pkg: installing {} packages from the card image", todo.len());
+    println!("pkg: installing {} packages from the {media} image", todo.len());
     if let Some(text) = index.and_then(vfs::Packed::read)
         && let Some(fresh) = core::str::from_utf8(&text).ok().and_then(|t| parse_index(t).ok())
         && cached().is_none_or(|old| old.serial < fresh.serial)
@@ -751,7 +770,7 @@ fn seed(bundled: &[Bundled], index: Option<&vfs::Packed>, db: &mut Vec<Installed
     // The progress splash is out of the wyse build.
     #[cfg(not(feature = "wyse"))]
     crate::splash::installing(total, total);
-    println!("pkg: installed {count} of {total} packages from the card image");
+    println!("pkg: installed {count} of {total} packages from the {media} image");
 }
 
 fn serve(i: &Installed, bundled: &[Bundled]) -> Option<Result<usize, String>> {
@@ -928,6 +947,29 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
         say(ctx, out, "\n");
         return Err(format!("{}: the download does not match the signed checksum; nothing was installed", p.name));
     }
+    install_data(ctx, out, p, index, db, busy, &data)
+}
+
+/// The install of a package whose bytes are already in hand, whether they
+/// came down the wire from the list or were pointed at by hand as a file.
+/// The machine the package was packed for is checked here, at install time
+/// and nowhere else: an app that starts and a package read back from the
+/// card never ask. The list of this machine holds only packages for it, but
+/// a file can be pointed at by hand.
+fn install_data(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mut Vec<Installed>, busy: &mut Vec<String>, data: &[u8]) -> Result<(), String> {
+    // The value of the arch key in the manifest, or aarch64 when the key is
+    // absent, which is what a package packed before the key existed means.
+    let machine = match app::manifest_value(data, "arch").as_deref() {
+        None | Some("aarch64") => Some("aarch64"),
+        Some("x86_64") => Some("x86_64"),
+        Some(_) => None, // a value I do not know; the parse below says what is wrong
+    };
+    if let Some(machine) = machine {
+        if machine != MINE {
+            say(ctx, out, "\n");
+            return Err(format!("{} is for {machine} machines; this one is {MINE}", p.name));
+        }
+    }
     if !app::is_tree(&data) {
         if let Err(why) = app::parse(&data) {
             say(ctx, out, "\n");
@@ -988,6 +1030,21 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
     let _ = own(&p.name, &tree.depends, &new);
     let _ = remove(&format!("{}.app", p.name));
     record(ctx, out, p, db, &format!(" ({} files in /usr)", tree.entries.len()))
+}
+
+/// Install a package from a file the user pointed at by hand: the file is
+/// read from this machine and gets the same verification a downloaded
+/// package gets, and it is refused when it was packed for the other
+/// machine.
+fn install_local(ctx: &mut Ctx, out: &mut Out, path: &str, db: &mut Vec<Installed>) -> Result<(), String> {
+    let data = super::commands::read_file(ctx, path).map_err(|e| format!("{path}: {}", e.text()))?;
+    if data.is_empty() || (data.len() as u64) > APP_MAX {
+        return Err(format!("{path}: a package is 1 to {APP_MAX} bytes, this is {}", data.len()));
+    }
+    let name = app::manifest_value(&data, "name").unwrap_or_default();
+    let version = app::manifest_value(&data, "version").unwrap_or_default();
+    let p = Package { name, version, size: data.len() as u64, digest: sha512::digest(&data), path: String::from(path), summary: String::new() };
+    install_data(ctx, out, &p, &Index { serial: 0, packages: Vec::new() }, db, &mut Vec::new(), &data)
 }
 
 fn record(ctx: &mut Ctx, out: &mut Out, p: &Package, db: &mut Vec<Installed>, note: &str) -> Result<(), String> {
@@ -1115,7 +1172,7 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
             let Some(index) = cached() else { return fail(ctx, "no package list yet; run pkg update") };
             let Some(p) = index.packages.iter().find(|p| p.name == *name) else { return fail(ctx, &format!("no package called {name}")) };
             let have = installed().into_iter().find(|i| i.name == p.name).map_or(String::from("no"), |i| i.version);
-            let mut text = format!("Name: {}\nVersion: {}\nSize: {}\nInstalled: {have}\nSHA-512: {}\nAbout: {}\n", p.name, p.version, human(p.size), hex(&p.digest), p.summary);
+            let mut text = format!("Name: {}\nVersion: {}\nSize: {}\nArch: {MINE}\nInstalled: {have}\nSHA-512: {}\nAbout: {}\n", p.name, p.version, human(p.size), hex(&p.digest), p.summary);
             if let Some((_, m)) = cached_meta(index.serial).into_iter().find(|(n, _)| *n == p.name) {
                 for (label, value) in [("Category", m.category), ("Licence", m.licence), ("Needs", m.needs.join(", ")), ("Commands", m.commands.join(", "))] {
                     if !value.is_empty() {
@@ -1134,7 +1191,17 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
                 usage_error("pkg", "install needs at least one package name");
                 return 2;
             }
-            let index = if cmd == "upgrade" { update(ctx, out) } else { index_or_update(ctx, out) };
+            // An argument with a slash in it is a path: the package is the file it
+            // names, read from this machine. The list is only wanted when
+            // something is installed from it.
+            let all_files = cmd == "install" && !rest.is_empty() && rest.iter().all(|n| n.contains('/'));
+            let index = if all_files {
+                Ok(Index { serial: 0, packages: Vec::new() })
+            } else if cmd == "upgrade" {
+                update(ctx, out)
+            } else {
+                index_or_update(ctx, out)
+            };
             let index = match index {
                 Ok(i) => i,
                 Err(why) => return fail(ctx, &why),
@@ -1151,6 +1218,15 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
             }
             let mut status = 0;
             for name in &names {
+                if name.contains('/') {
+                    if let Err(why) = install_local(ctx, out, name, &mut db) {
+                        status = fail(ctx, &why);
+                        if status == 130 {
+                            return 130;
+                        }
+                    }
+                    continue;
+                }
                 let Some(p) = index.packages.iter().find(|p| p.name == *name) else {
                     println!("pkg: no package called {name}; pkg search shows what there is");
                     status = 1;

@@ -10,8 +10,14 @@ use bramble_gui::{Face, Screen, rgb};
 use vt::{FONTS, Layout, Rect, SCHEMES, Term};
 
 const TERM_SHELL: u64 = 1036;
+#[cfg(target_arch = "aarch64")]
 const SYS_FCNTL: u64 = 25;
+#[cfg(target_arch = "x86_64")]
+const SYS_FCNTL: u64 = 72;
+#[cfg(target_arch = "aarch64")]
 const SYS_IOCTL: u64 = 29;
+#[cfg(target_arch = "x86_64")]
+const SYS_IOCTL: u64 = 16;
 const F_SETFL: u64 = 4;
 const O_NONBLOCK: u64 = 0o4000;
 const TIOCSWINSZ: u64 = 0x5414;
@@ -197,6 +203,9 @@ struct TermWin {
     focused: bool,
     title: String,
     grid: (i32, i32, i32, i32),
+    /// The folder and the command of the first tab, until the desktop has said
+    /// how big the window is.
+    start: Option<(Option<String>, Option<String>)>,
 }
 
 impl TermWin {
@@ -329,13 +338,15 @@ impl App {
         self.wins.iter().map(|w| w.tabs.len()).sum()
     }
 
-    fn layout(&mut self, k: usize) {
+    /// The layout of window `k` at its present size, and the columns and rows
+    /// in it. None before the desktop has given the window a size.
+    fn measure(&mut self, k: usize) -> Option<(Layout, usize, usize)> {
         let fi = self.faces.ensure(self.prefs.font);
         let (scheme, alpha, size) = (shown(self.prefs.scheme), self.prefs.alpha(), self.prefs.size);
         let regular = &self.faces.sets[fi].as_ref().expect("terminal font")[0];
-        let w = &mut self.wins[k];
-        if w.win.screen.w <= 1 || w.tabs.is_empty() {
-            return;
+        let w = &self.wins[k];
+        if w.win.screen.w <= 1 {
+            return None;
         }
         let scale = w.win.scale;
         let mut lay = Layout::new((size + w.zoom).clamp(6.0, 48.0) * scale, regular, scheme, alpha);
@@ -345,6 +356,15 @@ impl App {
         lay.area = Rect::new(pad, top + pad, (sw - 2 * pad).max(1), (sh - top - 2 * pad).max(1));
         let cols = (lay.area.w / lay.cell_w).max(2) as usize;
         let rows = (lay.area.h / lay.cell_h).max(2) as usize;
+        Some((lay, cols, rows))
+    }
+
+    fn layout(&mut self, k: usize) {
+        if self.wins[k].tabs.is_empty() {
+            return;
+        }
+        let Some((lay, cols, rows)) = self.measure(k) else { return };
+        let w = &mut self.wins[k];
         for t in &mut w.tabs {
             if t.term.cols != cols || t.term.rows != rows {
                 t.term.resize(cols, rows);
@@ -354,7 +374,7 @@ impl App {
         let grid = (lay.area.x, lay.area.y, lay.cell_w, lay.cell_h);
         if grid != w.grid {
             w.grid = grid;
-            println!("terminal: window {} grid {} {} {} {} {}x{} in {}x{}", w.win.id, grid.0, grid.1, grid.2, grid.3, cols, rows, sw, sh);
+            println!("terminal: window {} grid {} {} {} {} {}x{} in {}x{}", w.win.id, grid.0, grid.1, grid.2, grid.3, cols, rows, w.win.screen.w, w.win.screen.h);
         }
         w.lay = lay;
         w.full = true;
@@ -365,17 +385,27 @@ impl App {
             return;
         }
         let fi = self.faces.ensure(self.prefs.font);
-        let lay = Layout::new(self.prefs.size, &self.faces.sets[fi].as_ref().expect("terminal font")[0], shown(self.prefs.scheme), self.prefs.alpha());
-        let (w, h) = (lay.cell_w * 80 + lay.cell_w / 2 + 12, lay.cell_h * 24 + lay.cell_h / 2 + 12);
+        let regular = &self.faces.sets[fi].as_ref().expect("terminal font")[0];
+        let lay = Layout::new(self.prefs.size, regular, shown(self.prefs.scheme), self.prefs.alpha());
+        // The width is asked for in points, and a cell is a whole number of
+        // pixels: the true width of a letter, not the one rounded for a screen
+        // of scale 1, is what makes 80 columns on the others.
+        let (w, h) = ((regular.advance(self.prefs.size, 'M').max(1.0) * 80.5) as i32 + 12, lay.cell_h * 24 + lay.cell_h / 2 + 12);
         let Ok(win) = Window::open("Terminal", w, h) else { return };
         win.accept_drops();
         if self.prefs.opacity < 1.0 {
             win.set_translucent(true);
         }
         println!("terminal: window {} opened", win.id);
-        self.wins.push(TermWin { win, tabs: Vec::new(), active: 0, zoom: 0.0, lay, anchor: None, full: true, focused: true, title: String::new(), grid: (0, 0, 0, 0) });
-        let k = self.wins.len() - 1;
-        if !self.add_tab(k, dir, run) {
+        self.wins.push(TermWin { win, tabs: Vec::new(), active: 0, zoom: 0.0, lay, anchor: None, full: true, focused: true, title: String::new(), grid: (0, 0, 0, 0), start: Some((dir.map(String::from), run.map(String::from))) });
+    }
+
+    /// Start the first shell of window `k`. A shell that is told its width only
+    /// after it has begun prints its first line for the wrong one, so it starts
+    /// when the desktop has answered with the size.
+    fn first_tab(&mut self, k: usize) {
+        let Some((dir, run)) = self.wins[k].start.take() else { return };
+        if !self.add_tab(k, dir.as_deref(), run.as_deref()) {
             let mut w = self.wins.remove(k);
             w.win.close();
         }
@@ -385,7 +415,7 @@ impl App {
         if self.wins[k].tabs.len() >= TABS_MAX || self.shells() >= SHELLS_MAX {
             return false;
         }
-        let (cols, rows) = self.wins[k].tabs.first().map_or((80, 24), |t| (t.term.cols, t.term.rows));
+        let (cols, rows) = self.measure(k).map_or((80, 24), |(_, cols, rows)| (cols, rows));
         let d = dir.unwrap_or("");
         let fd = syscall(TERM_SHELL, cols as u64, rows as u64, d.as_ptr() as u64, d.len() as u64);
         if fd < 0 {
@@ -491,6 +521,7 @@ impl App {
                         }
                     } else {
                         if n != EAGAIN {
+                            println!("terminal: tab {} shell ended (read returned {n})", t.id);
                             dead.push(t.id);
                         }
                         break;
@@ -550,7 +581,11 @@ impl App {
         }
         let Some(k) = self.wins.iter().position(|w| w.win.id == wid) else { return };
         self.wins[k].win.apply(&e);
+        if self.wins[k].tabs.is_empty() && !matches!(e, Event::Resize { .. } | Event::Close | Event::Focus(_) | Event::Open) {
+            return; // there is no shell to type into yet
+        }
         match e.shortcut() {
+            Event::Resize { .. } if self.wins[k].start.is_some() => self.first_tab(k),
             Event::Resize { .. } => self.layout(k),
             Event::Close => self.close_window(k),
             Event::Focus(on) => {

@@ -31,7 +31,7 @@ pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 pub const EXECUTE: u32 = 4;
 const PERMISSIONS: [&str; 7] = ["home", "drives", "network", "window", "accounts", "shell", "jit"];
-const KEYS: [&str; 10] = ["name", "version", "permissions", "title", "opens", "instances", "icon", "launchpad", "group", "removable"];
+const KEYS: [&str; 11] = ["name", "version", "permissions", "title", "opens", "instances", "icon", "launchpad", "group", "removable", "arch"];
 
 pub struct Segment {
     pub file: Range<usize>,
@@ -754,6 +754,7 @@ pub fn tree_at(len: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Result
 fn tree_from(manifest: &[u8], list: &[u8], data: Range<usize>) -> Result<Tree, String> {
     let text = core::str::from_utf8(manifest).map_err(|_| damaged("the manifest is not UTF-8"))?;
     let (mut name, mut version, mut kind, mut depends) = (None, None, None, None);
+    let mut arch_seen = false;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
             return Err(damaged(&format!("manifest line '{line}' is not key = value")));
@@ -763,6 +764,17 @@ fn tree_from(manifest: &[u8], list: &[u8], data: Range<usize>) -> Result<Tree, S
             "version" => &mut version,
             "kind" => &mut kind,
             "depends" => &mut depends,
+            // The machine the package was packed for: aarch64 when the key is
+            // absent, which is what a package packed before the key existed means.
+            "arch" => {
+                if value != "aarch64" && value != "x86_64" {
+                    return Err(damaged("manifest key 'arch' must be aarch64 or x86_64"));
+                }
+                if core::mem::replace(&mut arch_seen, true) {
+                    return Err(damaged("manifest key 'arch' appears twice"));
+                }
+                continue;
+            }
             _ => return Err(damaged(&format!("unknown manifest key '{key}'"))),
         };
         if slot.replace(String::from(value)).is_some() {
@@ -1034,6 +1046,8 @@ fn manifest(text: &[u8]) -> Result<(), String> {
             return Err(damaged("manifest key 'removable' must be yes or no"));
         } else if key == "group" && !group_name(value) {
             return Err(damaged("manifest key 'group' must be a short name"));
+        } else if key == "arch" && value != "aarch64" && value != "x86_64" {
+            return Err(damaged("manifest key 'arch' must be aarch64 or x86_64"));
         } else if value.is_empty() {
             return Err(damaged(&format!("manifest key '{key}' is empty")));
         }

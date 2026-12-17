@@ -194,6 +194,21 @@ pub fn locate(dtb: u64, ram_start: u64, ram_end: u64) -> Option<&'static str> {
     Some(how)
 }
 
+/// Bind the archive straight at the address a boot table names, with no
+/// device tree and no fixed load address: the UEFI handoff carries the
+/// firmware archive address and size in its own struct, and the kernel
+/// map already covers all of RAM where it lies. The cpio magic is the
+/// only trust given.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn bind(start: u64, end: u64) -> Option<&'static str> {
+    if end <= start || !start.is_multiple_of(4) || !readable(start, start + HEADER) || bytes(start, 6) != b"070701" {
+        return None;
+    }
+    START.store(start, Ordering::Relaxed);
+    END.store(end, Ordering::Relaxed);
+    Some("boot table")
+}
+
 pub fn range() -> Option<(u64, u64)> {
     let start = START.load(Ordering::Relaxed);
     (start != 0).then(|| (start, END.load(Ordering::Relaxed)))
@@ -250,6 +265,9 @@ pub fn publish() -> usize {
                 }
             }
         });
+    }
+        if cfg!(feature = "wyse") {
+        crate::println!("initrd: published {published} file(s) from the boot archive");
     }
     published
 }

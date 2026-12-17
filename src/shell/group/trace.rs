@@ -13,11 +13,29 @@ use crate::user_regs;
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_PEEKTEXT: u64 = 1;
 const PTRACE_PEEKDATA: u64 = 2;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_PEEKUSER: u64 = 3;
 const PTRACE_POKETEXT: u64 = 4;
 const PTRACE_POKEDATA: u64 = 5;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_POKEUSER: u64 = 6;
 const PTRACE_CONT: u64 = 7;
 const PTRACE_KILL: u64 = 8;
 const PTRACE_SINGLESTEP: u64 = 9;
+// The x86_64 forms a debugger uses: the raw user_regs_struct and the raw
+// FXSAVE image at the data pointer, and a word of the user area at addr
+// (PEEKUSER and POKEUSER reach the FS and GS bases there, and the debug
+// registers at X86_DEBUGREG).
+#[cfg(target_arch = "x86_64")]
+const X86_DEBUGREG: u64 = 848;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_GETREGS: u64 = 12;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_SETREGS: u64 = 13;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_GETFPREGS: u64 = 14;
+#[cfg(target_arch = "x86_64")]
+const PTRACE_SETFPREGS: u64 = 15;
 const PTRACE_ATTACH: u64 = 16;
 const PTRACE_DETACH: u64 = 17;
 const PTRACE_SYSCALL: u64 = 24;
@@ -75,13 +93,32 @@ const SVC_LEN: u64 = 4;
 #[cfg(target_arch = "x86_64")]
 const SVC_LEN: u64 = 2;
 
+/// The user-visible answer register of a syscall, per architecture. The x86-64
+/// SYSCALL entry rewrites the frame to the arm64 view: the number and the
+/// answer both sit in `x[8]` (RAX), the arguments in `x[0..5]`. On arm64 the
+/// answer sits in `x[0]`. The restart bookkeeping keeps the answer a traced
+/// program sees in the right slot on both, so it is named here once instead of
+/// scattering cfgs across the file.
+#[cfg(target_arch = "aarch64")]
+fn answer_reg(x: &mut [u64; 31]) -> &mut u64 {
+    &mut x[0]
+}
+#[cfg(target_arch = "x86_64")]
+fn answer_reg(x: &mut [u64; 31]) -> &mut u64 {
+    &mut x[8]
+}
+
 pub(super) const SIGTRAP: u32 = 5;
+#[cfg(target_arch = "aarch64")]
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
 const CLD_TRAPPED: i32 = 4;
 const ERESTARTSYS: i64 = -512;
 const EC_SOFTWARE_STEP: u64 = 0x32;
 const EC_BRK: u64 = 0x3c;
+// The SPSR single-step bit (the kernel's TF), the shared code's bit 21.
+#[cfg(target_arch = "x86_64")]
+const SS_BIT: u64 = 1 << 21;
 const NZCV: u64 = 0xf << 28;
 const PR_GET_DUMPABLE: u64 = 3;
 const PR_SET_DUMPABLE: u64 = 4;
@@ -351,8 +388,9 @@ impl Group {
             return false;
         }
         if restart {
-            t.restart = Some(regs.x[0]);
-            regs.x[0] = ERESTARTSYS as u64;
+            let ans = answer_reg(&mut regs.x);
+            t.restart = Some(*ans);
+            *ans = ERESTARTSYS as u64;
         }
         self.syscall_stop(i);
         true
@@ -378,16 +416,30 @@ impl Group {
         let task = m.task.as_mut().unwrap();
         let r = task.regs();
         let sig = signal as u32;
-        // A breakpoint stop reports the faulting instruction itself: on x86
-        // the saved rip is one past the INT3, so the address is rip - 1; on
-        // arm64 the saved pc already points at the BRK.
+        // A breakpoint stop reports the faulting instruction itself. On x86 the
+        // frame's rip is the value the hardware saved, one past the INT3 byte,
+        // so si_addr is the byte after the INT3 and the tracer subtracts one
+        // itself (the same rule as GETREGSET); on arm64 the saved pc already
+        // points at the BRK.
         #[cfg(target_arch = "x86_64")]
         let brk_addr = user_regs::report_rip(r);
         #[cfg(target_arch = "aarch64")]
         let brk_addr = r.pc;
+        // A #DB with the step bit set is a single step (TRAP_TRACE); a #BP, or a
+        // #DB without it, is a breakpoint. On x86 both map to the break ESR
+        // class, so the SPSR step bit (the kernel's TF) tells them apart;
+        // aarch64 has its own software-step EC and needs no arm here. An x86
+        // breakpoint carries si_code SI_KERNEL, which is what a debugger there
+        // looks for; arm64 keeps TRAP_BRKPT.
+        #[cfg(target_arch = "x86_64")]
+        const BRK_CODE: i32 = SI_KERNEL;
+        #[cfg(target_arch = "aarch64")]
+        const BRK_CODE: i32 = TRAP_BRKPT;
         let info = match r.esr >> 26 {
             EC_SOFTWARE_STEP if sig == SIGTRAP => Info { code: TRAP_TRACE, addr: r.pc, ..Info::default() },
-            EC_BRK if sig == SIGTRAP => Info { code: TRAP_BRKPT, addr: brk_addr, ..Info::default() },
+            #[cfg(target_arch = "x86_64")]
+            EC_BRK if sig == SIGTRAP && r.spsr & SS_BIT != 0 => Info { code: TRAP_TRACE, addr: r.pc, ..Info::default() },
+            EC_BRK if sig == SIGTRAP => Info { code: BRK_CODE, addr: brk_addr, ..Info::default() },
             _ => Info { code: SI_KERNEL, addr: r.far, ..Info::default() },
         };
         if t.mode == Mode::Step {
@@ -558,7 +610,7 @@ impl Group {
         if let Some(task) = m.task.as_mut() {
             task.set_step(false);
             if let Some(x0) = t.restart {
-                task.regs().x[0] = x0;
+                *answer_reg(&mut task.regs().x) = x0;
             }
             if t.entered && m.park == Park::Traced {
                 task.regs().pc -= SVC_LEN;
@@ -598,7 +650,7 @@ impl Group {
         t.mode = mode;
         t.report = false;
         if let Some(x0) = t.restart.take() {
-            task.regs().x[0] = x0;
+            *answer_reg(&mut task.regs().x) = x0;
         }
         if t.entered {
             task.regs().pc -= SVC_LEN;
@@ -677,7 +729,7 @@ impl Group {
     pub(super) fn ptrace(&mut self, i: usize, request: u64, pid: u64, addr: u64, data: u64) -> Done {
         let pid = pid as u32;
         let me = self.members[i].tgid;
-        Done::Value(match request {
+        let answer = match request {
             PTRACE_TRACEME => self.traceme(i),
             PTRACE_ATTACH | PTRACE_SEIZE => self.attach(i, pid, request == PTRACE_SEIZE, addr, data),
             _ => {
@@ -690,7 +742,8 @@ impl Group {
                     None => ESRCH,
                 }
             }
-        })
+        };
+        Done::Value(answer)
     }
 
     fn request(&mut self, i: usize, k: usize, request: u64, addr: u64, data: u64) -> i64 {
@@ -747,6 +800,77 @@ impl Group {
                 0
             }
             PTRACE_GETREGSET | PTRACE_SETREGSET => self.regset(i, k, addr, data, request == PTRACE_SETREGSET),
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_GETREGS => {
+                let b = user_regs::user_regs_bytes(self.members[k].task.as_mut().unwrap().regs());
+                self.put(i, data, &b)
+            }
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_SETREGS => {
+                let Some(raw) = self.members[i].task.as_ref().unwrap().read(data, user_regs::REGS_SIZE as u64) else { return EFAULT };
+                let mut words = [0u64; user_regs::NGREG];
+                for (j, w) in words.iter_mut().enumerate() {
+                    *w = word(&raw, j * 8);
+                }
+                let task = self.members[k].task.as_mut().unwrap();
+                if !user_regs::set_user_regs(task.regs(), &words) {
+                    return EIO;
+                }
+                task.set_tls(words[21]);
+                0
+            }
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_GETFPREGS => {
+                let img = user_regs::fxsave(self.members[k].task.as_mut().unwrap().regs());
+                self.put(i, data, &img)
+            }
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_SETFPREGS => {
+                let Some(raw) = self.members[i].task.as_ref().unwrap().read(data, user_regs::FXSAVE_SIZE as u64) else { return EFAULT };
+                let mut img = [0u8; user_regs::FXSAVE_SIZE];
+                img.copy_from_slice(&raw);
+                if !user_regs::fxrestore(self.members[k].task.as_mut().unwrap().regs(), &img) {
+                    return EIO;
+                }
+                0
+            }
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_PEEKUSER => {
+                // The user area is the register image at offset 0 (struct user,
+                // x86_64) followed by the debug registers at X86_DEBUGREG. Only
+                // the register words and the eight DR words are answered: the
+                // DR words read zero because no hardware breakpoint is ever
+                // programmed.
+                if addr & 7 != 0 {
+                    return EIO;
+                }
+                if addr / 8 >= X86_DEBUGREG / 8 && addr < X86_DEBUGREG + 8 * 8 {
+                    return self.put(i, data, &0u64.to_le_bytes());
+                }
+                if addr / 8 >= user_regs::NGREG as u64 {
+                    return EIO;
+                }
+                let words = user_regs::user_regs(self.members[k].task.as_mut().unwrap().regs());
+                self.put(i, data, &words[(addr / 8) as usize].to_le_bytes())
+            }
+            #[cfg(target_arch = "x86_64")]
+            PTRACE_POKEUSER => {
+                if addr & 7 != 0 || addr / 8 >= user_regs::NGREG as u64 {
+                    return EIO;
+                }
+                // POKEUSER's `data` is the word itself, not a pointer to it
+                // (ptrace(2): "Copy the word data to offset addr", as
+                // POKEDATA). Reading it as an address took the tracer's
+                // pointer for a value or answered EFAULT for a plain number.
+                let mut words = user_regs::user_regs(self.members[k].task.as_mut().unwrap().regs());
+                words[(addr / 8) as usize] = data;
+                let task = self.members[k].task.as_mut().unwrap();
+                if !user_regs::set_user_regs(task.regs(), &words) {
+                    return EIO;
+                }
+                task.set_tls(words[21]);
+                0
+            }
             PTRACE_INTERRUPT => {
                 if !self.members[k].debug.trace.as_ref().unwrap().seized {
                     return EIO;
@@ -823,10 +947,18 @@ impl Group {
                 #[cfg(target_arch = "x86_64")]
                 NT_PRSTATUS => {
                     let mut words = [0u64; user_regs::NGREG];
-                    for j in 0..user_regs::NGREG {
-                        words[j] = word(&b, j * 8);
+                    for (j, w) in words.iter_mut().enumerate() {
+                        *w = word(&b, j * 8);
                     }
-                    user_regs::set_user_regs(task.regs(), &words);
+                    // A non-canonical FS_BASE or GS_BASE is refused with EIO
+                    // (user_regs::set_user_regs): WRGSBASE and the FS MSR
+                    // would fault in ring 0 on it. The FS base is the task's
+                    // thread pointer (Task::resume writes it into the MSR), so
+                    // the word lands there too.
+                    if !user_regs::set_user_regs(task.regs(), &words) {
+                        return EIO;
+                    }
+                    task.set_tls(words[21]);
                 }
                 #[cfg(target_arch = "aarch64")]
                 NT_FPREGSET => {
@@ -841,7 +973,9 @@ impl Group {
                 NT_FPREGSET | NT_PRFPREG => {
                     let mut img = [0u8; user_regs::FXSAVE_SIZE];
                     img[..n].copy_from_slice(&b[..n]);
-                    user_regs::fxrestore(task.regs(), &img);
+                    if !user_regs::fxrestore(task.regs(), &img) {
+                        return EIO;
+                    }
                 }
                 #[cfg(target_arch = "aarch64")]
                 NT_ARM_TLS => task.set_tls(word(&b, 0)),

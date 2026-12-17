@@ -487,7 +487,7 @@ fn switching_outputs_stops_and_restarts_on_the_new_destination() {
     assert_eq!(rig.peer.audio.stops, 2);
     assert!(!rig.player.playing());
     let kinds: Vec<u32> = rig.peer.audio_kinds.iter().copied().filter(|&k| k != vcmsg::WRITE).collect();
-    assert_eq!(kinds, vec![vcmsg::OPEN, vcmsg::CONFIG, vcmsg::CONTROL, vcmsg::START, vcmsg::STOP, vcmsg::CONFIG, vcmsg::CONTROL, vcmsg::START, vcmsg::STOP]);
+    assert_eq!(kinds, vec![vcmsg::OPEN, vcmsg::CONTROL, vcmsg::CONFIG, vcmsg::START, vcmsg::STOP, vcmsg::CONTROL, vcmsg::CONFIG, vcmsg::START, vcmsg::STOP]);
     assert!(rig.peer.errors.is_empty(), "{:?}", rig.peer.errors);
 }
 

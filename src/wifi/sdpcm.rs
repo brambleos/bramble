@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::chip::{self, Bus, Result};
 use crate::{power, println, timer};
@@ -16,6 +16,7 @@ const ONE_READ: bool = cfg!(feature = "pi5");
 
 static GUESS: AtomicBool = AtomicBool::new(false);
 static EXACT: AtomicBool = AtomicBool::new(false);
+static LOGGED: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_guess(on: bool) {
     GUESS.store(on, Ordering::Relaxed);
@@ -77,6 +78,7 @@ pub struct Counts {
     pub hinted: u32,
     pub gaps: u32,
     pub sizes: [u32; 4],
+    pub stale: u32,
 }
 
 pub struct Sdpcm {
@@ -100,7 +102,8 @@ pub struct Sdpcm {
 }
 
 fn pad(len: usize) -> usize {
-    if len > chip::F2_BLOCK { len.next_multiple_of(chip::F2_BLOCK) } else { len.next_multiple_of(8) }
+    let block = chip::f2_block();
+    if len > block { len.next_multiple_of(block) } else { len.next_multiple_of(8) }
 }
 
 fn le16(b: &[u8]) -> u16 {
@@ -419,6 +422,21 @@ impl Sdpcm {
     }
 
     pub fn ioctl(&mut self, cmd: u32, set: bool, data: &[u8], out: usize) -> Result<Vec<u8>> {
+        let (seq, window) = (self.tx_seq, self.tx_max);
+        let r = self.ioctl_once(cmd, set, data, out);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+            let name = if matches!(cmd, GET_VAR | SET_VAR) { String::from_utf8_lossy(&data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())]).into_owned() } else { String::new() };
+            let bytes = HEADER + 16 + data.len().max(out);
+            let what = match &r {
+                Ok(_) => "answered",
+                Err(e) => e.as_str(),
+            };
+            println!("wifi: command {cmd} {name} {} {bytes} bytes, seq {seq} window {window}: {what}", if set { "set" } else { "get" });
+        }
+        r
+    }
+
+    fn ioctl_once(&mut self, cmd: u32, set: bool, data: &[u8], out: usize) -> Result<Vec<u8>> {
         self.reqid = self.reqid.wrapping_add(1);
         let len = data.len().max(out);
         let mut p = vec![0u8; 16 + len];
@@ -434,7 +452,10 @@ impl Sdpcm {
             self.poll()?;
             if let Some(r) = self.control.take()
                 && r.len() >= 16
-                && le32(&r[8..12]) >> 16 == self.reqid as u32
+                && (le32(&r[8..12]) >> 16 == self.reqid as u32 || {
+                    self.counts.stale += 1;
+                    false
+                })
             {
                 self.timeouts = 0;
                 let flags = le32(&r[8..12]);
@@ -452,7 +473,11 @@ impl Sdpcm {
             }
             if timer::now() > deadline {
                 self.timed_out();
-                return Err(format!("no answer to command {cmd}"));
+                let c = self.counts;
+                return Err(format!(
+                    "no answer to command {cmd} (frames {}, replies {}, replies to earlier commands {}, events {}, other {}, gaps {}, read errors {}, combined {}, sent {} of window {})",
+                    c.frames, c.control, c.stale, c.events, c.other, c.gaps, c.errors, c.glom, self.tx_seq, self.tx_max
+                ));
             }
             power::watchdog_pet(crate::WATCHDOG_SECONDS);
             timer::delay_us(200);

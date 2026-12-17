@@ -125,6 +125,20 @@ fn placement_altstack_and_odd_rsp() {
     }
 }
 
+/// SA_ONSTACK without an armed alternate stack falls back to the thread's
+/// own stack, not to address zero: a process whose leader never called
+/// sigaltstack while its worker threads did still has to take SIGALRM.
+#[test]
+fn placement_altstack_flag_without_an_altstack_uses_the_callers_stack() {
+    for base in [0x7fff_ffff_e000u64, 0x7fff_ffff_e008, 0x2000] {
+        let p = layout(base, true, AltStack::default());
+        assert_eq!(p.rsp % 16, 8);
+        assert_eq!((p.rsp + 8) % 16, 0);
+        assert!(p.rsp >= 0x1000, "the frame lands on the caller's stack, not near zero");
+        assert!(p.rsp + FRAME_SIZE as u64 <= base.saturating_sub(RED_ZONE as u64));
+    }
+}
+
 #[test]
 fn round_trip_restores_every_register() {
     let r = regs();

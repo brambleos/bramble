@@ -160,6 +160,47 @@ pub fn load_kernel(img: &[u8], map: &EfiMap) -> Result<Kernel, LoadErr> {
     Ok(Kernel { entry: rd64(img, 0x18), start, end, segs, nsegs: loaded })
 }
 
+// Fence the kernel's link range: allocate every conventional page in
+// [start, end) at its own address, so no later allocation can land there.
+// `range_free` proves the range is free when it is checked; the firmware
+// archive, BootInfo, the kernel's stack and the final memory map are all
+// allocated after that, and on firmware that allocates low (a real Dell,
+// unlike OVMF) one of them can land in the range - where the kernel copy
+// after ExitBootServices then overwrites it. Boot-services pages in the range
+// are skipped: the firmware holds them until ExitBootServices, so nothing new
+// lands there either. A page that is no longer free is skipped too; the
+// handoff check before ExitBootServices catches any buffer that still overlaps.
+// Returns the number of pages fenced. Cost: one allocation per free run in a
+// 7 MiB window, once per boot.
+pub fn fence_range(map: &EfiMap, bs: &BootServices, start: u64, end: u64) -> usize {
+    let (start, end) = (page_down(start), page_up(end));
+    let mut fenced = 0;
+    for i in 0..map.len() {
+        let d = map.desc(i);
+        if d.kind != MEM_CONVENTIONAL {
+            continue;
+        }
+        let ds = d.physical_start;
+        let de = ds + d.number_of_pages * 0x1000;
+        let (s, e) = (ds.max(start), de.min(end));
+        if s >= e {
+            continue;
+        }
+        let mut addr = s;
+        let pages = ((e - s) / 0x1000) as usize;
+        let status = unsafe { (bs.allocate_pages)(ALLOCATE_ADDRESS, MEM_LOADER_DATA, pages, &mut addr) };
+        if status == STATUS_SUCCESS {
+            fenced += pages;
+        }
+    }
+    fenced
+}
+
+// Whether [at, at + len) touches [start, end).
+pub const fn overlaps(at: u64, len: u64, start: u64, end: u64) -> bool {
+    len != 0 && at < end && at + len > start
+}
+
 // Copy the firmware archive into page-aligned memory of type MEM_INITRD.
 pub fn load_cpio(data: &[u8], bs: &BootServices) -> Result<(u64, u64), usize> {
     let pages = data.len().div_ceil(0x1000);

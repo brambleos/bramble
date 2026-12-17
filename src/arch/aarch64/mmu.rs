@@ -382,6 +382,51 @@ pub fn use_core_table(table: u64) {
     }
 }
 
+/// Frames a removal set free. The Pi's TLB is flushed inner-shareable by the
+/// window write and every `tlbi` here, so no other core can be holding a
+/// translation into a page this one has taken out: they go back at once, and
+/// the seam exists so the shared layer asks the same question of both.
+pub fn reclaim(frames: &mut [u64]) {
+    const FRAME: core::alloc::Layout = match core::alloc::Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize) {
+        Ok(l) => l,
+        Err(_) => unreachable!(),
+    };
+    crate::heap::free_all(frames, FRAME);
+}
+
+/// The arm64 twins of the x86-64 report: nothing is waited for here, so every number
+/// is zero. Two constant returns, so the shared speed line does not need a `cfg`.
+pub fn reclaim_state() -> (usize, usize, usize, u64, u64) {
+    (0, 0, 0, 0, 0)
+}
+
+/// As above: no quarantine, no backlog, no chunks, nothing lost.
+pub fn reclaim_backlog() -> (usize, usize, u64) {
+    (0, 0, 0)
+}
+
+/// No row cache exists on arm64, so there is nothing to step back: the
+/// IPI and the owner's `release_window` consume is the whole release.
+/// The twin on x86-64 forwards to the paging context engine.
+pub fn eject(_dir: u64) -> bool {
+    false
+}
+
+/// Nothing is ever parked on arm64; the x86-64 twin frees this core's parked
+/// directories before the caller frees their pages.
+pub fn drain_parked_here() {}
+
+/// No paging rows here: nobody holds a directory but the core running it.
+pub fn held_by(_dir: u64) -> u64 {
+    0
+}
+
+/// There is no root above the directory on arm64 - the shared task
+/// directory *is* the page table root - so there is nothing to tear
+/// down beyond what `Space::drop` already frees. The x86 twin retires
+/// the paging engine's view of the root and purges the window cache.
+pub fn forget_root(_dir: u64) {}
+
 pub fn set_user_window(dir: u64) -> bool {
     let l1 = &mut l1_of(crate::smp::core_id()).0[USER_SLOT..USER_SLOT_END];
     let mut changed = false;

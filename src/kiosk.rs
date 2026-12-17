@@ -114,7 +114,13 @@ pub fn skip_word(cmdline: &[u8]) -> bool {
 #[cfg(not(feature = "virt"))]
 fn skipped() -> bool {
     let mut line = [0u8; 2048];
-    crate::mailbox::command_line(&mut line).is_some_and(|n| skip_word(&line[..n]))
+    #[cfg(not(feature = "wyse"))]
+    return crate::mailbox::command_line(&mut line).is_some_and(|n| skip_word(&line[..n]));
+    #[cfg(feature = "wyse")]
+    {
+        let _ = &mut line;
+        false
+    }
 }
 
 #[cfg(feature = "virt")]
@@ -283,8 +289,9 @@ fn save(c: &Config) -> Result<bool, String> {
     let text = to_text(c);
     match vfs::with(|v| if v.can_save() { v.save(FILE, text.as_bytes()).map(|_| true) } else { Ok(false) }) {
         Some(Ok(card)) => Ok(card),
+        Some(Err(e)) if cfg!(feature = "wyse") => Err(format!("the disk could not be written ({})", e.text())),
         Some(Err(e)) => Err(format!("the SD card could not be written ({})", e.text())),
-        None => Err(String::from("the card is busy; try again")),
+        None => Err(String::from(if cfg!(feature = "wyse") { "the disk is busy; try again" } else { "the card is busy; try again" })),
     }
 }
 
@@ -306,7 +313,13 @@ pub fn change(next: Config, by: &str) -> Result<String, String> {
     }
     let running = boot_config();
     let when = if running.as_ref() == next.on.then_some(&next) { "" } else { " It takes effect at the next start." };
-    let kept = if card { "" } else { " There is no SD card, so this lasts until the next restart." };
+    let kept = if card {
+        ""
+    } else if cfg!(feature = "wyse") {
+        " There is no disk, so this lasts until the next restart."
+    } else {
+        " There is no SD card, so this lasts until the next restart."
+    };
     Ok(if next.on { format!("Kiosk mode is on: {title} as {}.{when}{kept}", next.user) } else { format!("Kiosk mode is off.{when}{kept}") })
 }
 

@@ -31,15 +31,15 @@ MODULE_BUILDTYPE=static bramble_lib_configure --build="$(sh config.guess)" --wit
     ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no ac_cv_buggy_getaddrinfo=no ac_cv_func_pthread_getattr_np=no \
     ac_cv_func_epoll=no ac_cv_func_epoll_create=no ac_cv_func_epoll_create1=no \
     py_cv_module__ctypes=n/a py_cv_module__curses=n/a py_cv_module__curses_panel=n/a py_cv_module__dbm=n/a \
-    py_cv_module__gdbm=n/a py_cv_module_readline=n/a py_cv_module__sqlite3=n/a py_cv_module__tkinter=n/a \
+    py_cv_module__gdbm=n/a py_cv_module_readline=n/a py_cv_module__tkinter=n/a \
     py_cv_module__uuid=n/a py_cv_module__bz2=n/a py_cv_module__lzma=n/a py_cv_module__zstd=n/a \
-    py_cv_module__ssl=n/a py_cv_module__hashlib=n/a py_cv_module__scproxy=n/a py_cv_module_syslog=n/a
+    py_cv_module__scproxy=n/a py_cv_module_syslog=n/a
 lib=$stage/usr/lib/python3.15
 for m in zlib pyexpat _elementtree _json _posixsubprocess select math _struct binascii _sha2 _datetime; do
     grep -q "^$m " Modules/Setup.stdlib Modules/Setup.bootstrap 2>/dev/null || { echo "!! $m was not built in" >&2; exit 1; }
 done
 rm -rf "$lib/test" "$lib/idlelib" "$lib/tkinter" "$lib/turtledemo" "$lib/turtle.py" "$lib/ensurepip" "$lib/pydoc_data" \
-    "$lib/sqlite3" "$lib/ctypes" "$lib/curses" "$lib/dbm" "$lib/venv" "$lib/lib-dynload" "$lib/site-packages" \
+    "$lib/ctypes" "$lib/curses" "$lib/dbm" "$lib/venv" "$lib/lib-dynload" "$lib/site-packages" \
     "$lib"/config-3.15* "$stage/usr/bin/idle3"* "$stage/usr/bin/pydoc3"* "$stage/usr/bin/python3-config" "$stage/usr/bin/python3.15-config"
 find "$lib" -name __pycache__ -type d -prune -exec rm -rf {} +
 mkdir -p "$lib/lib-dynload"

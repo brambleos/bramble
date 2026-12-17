@@ -2,12 +2,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{console, cpu, timer};
 
-pub const PANIC_REBOOT_SECONDS: u64 = 10;
+/// How long a panic stays on the screen. The Wyse has no serial line on a desk,
+/// so a photograph of the screen is the only record: it gets a minute.
+pub const PANIC_REBOOT_SECONDS: u64 = if cfg!(feature = "wyse") { 60 } else { 10 };
 
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static WATCHDOG: AtomicBool = AtomicBool::new(false);
 
-#[cfg(not(feature = "virt"))]
+#[cfg(not(any(feature = "virt", feature = "wyse")))]
 mod pm {
     use crate::{board, mmio::Mmio};
 
@@ -43,7 +45,7 @@ mod pm {
 
 #[cfg_attr(feature = "qemu-exit", allow(dead_code))]
 pub fn watchdog_start(seconds: u32) -> bool {
-    #[cfg(all(not(feature = "virt"), not(feature = "qemu")))]
+    #[cfg(not(any(feature = "virt", feature = "qemu", feature = "wyse")))]
     {
         WATCHDOG.store(true, Ordering::Relaxed);
         pm::arm(seconds);
@@ -53,7 +55,7 @@ pub fn watchdog_start(seconds: u32) -> bool {
 }
 
 pub fn watchdog_pet(seconds: u32) {
-    #[cfg(not(feature = "virt"))]
+    #[cfg(not(any(feature = "virt", feature = "wyse")))]
     if WATCHDOG.load(Ordering::Relaxed) {
         pm::arm(seconds);
     }
@@ -62,9 +64,11 @@ pub fn watchdog_pet(seconds: u32) {
 
 pub fn reboot() -> ! {
     crate::vfs::sync_all();
+    #[cfg(feature = "wyse")]
+    crate::uart::sync_output();
     cpu::irq_disable();
     crate::arch::firmware::system_reset();
-    #[cfg(not(feature = "virt"))]
+    #[cfg(not(any(feature = "virt", feature = "wyse")))]
     pm::reset();
     let deadline = timer::deadline_us(1_000_000);
     while timer::now() < deadline {
@@ -79,6 +83,8 @@ pub fn reboot() -> ! {
 #[cfg_attr(feature = "qemu-exit", allow(dead_code))]
 pub fn poweroff() -> ! {
     crate::vfs::sync_all();
+    #[cfg(feature = "wyse")]
+    crate::uart::sync_output();
     cpu::irq_disable();
     #[cfg(any(feature = "qemu-exit", feature = "sim"))]
     crate::semihost::exit(0);
@@ -89,7 +95,7 @@ pub fn poweroff() -> ! {
 #[cfg(not(any(feature = "qemu-exit", feature = "sim")))]
 fn halt_system() -> ! {
     crate::arch::firmware::system_off();
-    #[cfg(all(not(feature = "virt"), not(feature = "qemu")))]
+    #[cfg(not(any(feature = "virt", feature = "qemu", feature = "wyse")))]
     pm::halt();
     console::print_unlocked(format_args!("System halted. It is now safe to switch off the power.\n"));
     loop {

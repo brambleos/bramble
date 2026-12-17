@@ -56,7 +56,7 @@ fn target(path: &str) -> Result<Target, Failed> {
 
 fn place_error(e: Error) -> Failed {
     let why = match e {
-        Error::Unsupported => "swap files need a disk with FAT, exFAT, ext4 or the card's store, and no holes; make them with mkswap -s",
+        Error::Unsupported => if cfg!(feature = "wyse") { "swap files need a disk with FAT, exFAT, ext4 or the store on the disk, and no holes; make them with mkswap -s" } else { "swap files need a disk with FAT, exFAT, ext4 or the card's store, and no holes; make them with mkswap -s" },
         e => e.text(),
     };
     (if e == Error::Unsupported { EINVAL } else { files::code(e) }, String::from(why))
@@ -278,7 +278,11 @@ pub fn swapctl(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> 
             let text = format!("{}\n", swap::setting_text(s));
             match vfs::with(|v| if v.can_save() { v.save(swap::CONF, text.as_bytes()) } else { Err(Error::ReadOnly) }) {
                 Some(Ok(())) => {
-                    println!("swapctl: the card's swap file is {} from the next start", swap::setting_text(s));
+                    if cfg!(feature = "wyse") {
+                        println!("swapctl: the disk's swap file is {} from the next start", swap::setting_text(s));
+                    } else {
+                        println!("swapctl: the card's swap file is {} from the next start", swap::setting_text(s));
+                    }
                     0
                 }
                 Some(Err(e)) => {

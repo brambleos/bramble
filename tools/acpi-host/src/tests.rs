@@ -779,8 +779,9 @@ fn s5_word_and_dword_prefixes() {
 
 #[test]
 fn s5_two_byte_pkg_length() {
-    // PkgLength encoded as two bytes (01 top bits): 0x40 0x07 == 7.
-    let aml = [0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x40, 0x07, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00];
+    // PkgLength in two bytes: the lead byte's low nibble is the low one, so
+    // 0x49 0x00 is nine, the package from the length to its last byte.
+    let aml = [0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x49, 0x00, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00];
     assert_eq!(find_s5(&aml), Some((5, 5)));
 }
 
@@ -794,11 +795,85 @@ fn s5_inside_a_longer_name_is_rejected() {
 #[test]
 fn s5_inside_a_string_is_rejected() {
     // A quoted string whose content mentions _S5_, then the real definition.
-    let mut aml = vec![0x02, b'x', b'_', b'S', b'5', b'_', b'!', 0x00];
+    let mut aml = vec![0x0D, b'x', b'_', b'S', b'5', b'_', b'!', 0x00];
     aml.extend_from_slice(S5_PLAIN);
     assert_eq!(find_s5(&aml), Some((5, 5)));
     // ... and the string alone matches nothing.
     assert_eq!(find_s5(&aml[..aml.len() - S5_PLAIN.len()]), None);
+}
+
+#[test]
+fn s5_is_found_behind_bytes_that_look_like_a_string() {
+    // 0x0D starts a string in one place and is a length or a constant in
+    // another, and so is every other byte: none may hide what follows it.
+    for b in 0..=255u8 {
+        let mut aml = vec![0x08, b'A', b'B', b'C', b'D', 0x0A, b, 0x0A, 0x07];
+        aml.extend_from_slice(S5_PLAIN);
+        assert_eq!(find_s5(&aml), Some((5, 5)), "behind {b:#x}");
+    }
+}
+
+/// An AML table: `pad` bytes of nothing, then `aml`.
+fn aml_table(sig: &str, pad: usize, aml: &[u8]) -> Vec<u8> {
+    let len = 36 + pad + aml.len();
+    let mut v = Vec::new();
+    header(&mut v, sig, len as u32, 2);
+    v.resize(36 + pad, 0xA3);
+    v.extend_from_slice(aml);
+    fix(&mut v, len);
+    v
+}
+
+#[test]
+fn s5_is_read_from_the_dsdt_or_an_ssdt() {
+    // The DSDT is named by the FADT, not the root table, and a real one is
+    // far longer than any other table.
+    const DSDT: u64 = 0x2_0000;
+    const SSDT: u64 = 0x8000;
+    let f = || fadt(276, 6, |v| put32(v, 40, DSDT as u32));
+    let place_dsdt = |img: &mut Vec<u8>, t: &[u8]| {
+        img.resize(DSDT as usize + t.len(), 0);
+        place(img, DSDT, t);
+    };
+    let mut img = image_with(&[(FADT, f())]);
+    place_dsdt(&mut img, &aml_table("DSDT", 150_000, S5_PLAIN));
+    assert_eq!(acpi::parse(RSDP, &mem(&img)).expect("parse").s5, Some((5, 5)));
+    // Not in the DSDT: the first SSDT that has it.
+    let ssdts = [(FADT, f()), (MADT, aml_table("SSDT", 9, &[])), (SSDT, aml_table("SSDT", 9, S5_PLAIN))];
+    let mut img = image_with(&ssdts);
+    place_dsdt(&mut img, &aml_table("DSDT", 100, &[]));
+    assert_eq!(acpi::parse(RSDP, &mem(&img)).expect("parse").s5, Some((5, 5)));
+    // Nowhere, or in a table whose checksum is wrong.
+    let mut bad = aml_table("DSDT", 100, S5_PLAIN);
+    bad[40] ^= 1;
+    let mut img = image_with(&[(FADT, f())]);
+    place_dsdt(&mut img, &bad);
+    assert_eq!(acpi::parse(RSDP, &mem(&img)).expect("parse").s5, None);
+}
+
+/// The event blocks, the SMI command and the general purpose event blocks: the
+/// X_ form wins, and a table without them gives none.
+#[test]
+fn fadt_reads_the_event_blocks() {
+    let f = fadt(276, 6, |v| {
+        put32(v, 48, 0xB2);
+        v[52] = 0xF0;
+        put32(v, 56, 0x1800);
+        v[88] = 4;
+        put32(v, 80, 0x1880);
+        v[92] = 32;
+        put32(v, 60, 0x0404);
+        put_gas(v, 160, 0, 0x1804_0000);
+    });
+    let img = image_with(&[(FADT, f)]);
+    let f = acpi::parse(RSDP, &mem(&img)).expect("parse").fadt.expect("FADT");
+    assert_eq!((f.smi_cmd, f.acpi_enable, f.pm1_evt_len), (0xB2, 0xF0, 4));
+    let a = f.pm1a_evt.expect("PM1a");
+    assert_eq!((a.space, a.address), (acpi::Gas::SPACE_IO, 0x1800));
+    let b = f.pm1b_evt.expect("PM1b");
+    assert_eq!((b.space, b.address), (acpi::Gas::SPACE_MEMORY, 0x1804_0000));
+    assert_eq!(f.gpe[0].map(|(g, n)| (g.address, n)), Some((0x1880, 32)));
+    assert_eq!(f.gpe[1], None);
 }
 
 #[test]
@@ -846,4 +921,33 @@ fn pm1_sleep_value_sets_and_preserves() {
     assert_eq!(pm1_sleep_value(0x0001, 0), 0x0001 | (1 << 13));
     // SLP_TYP over 7 keeps only its low 3 bits.
     assert_eq!(pm1_sleep_value(0, 0xFF), (7 << 10) | (1 << 13));
+}
+
+#[test]
+fn a_firmware_sized_xsdt_is_read_and_its_late_tables_found() {
+    // Real Intel firmware lists twenty to forty tables; the 5070's failed the
+    // whole parse at the old limit of 16. Forty entries here, the table the
+    // reader wants at index 37.
+    let mut img = image();
+    let mut list = vec![0x5000u64; 40];
+    list[37] = DBGM;
+    place(&mut img, XSDT, &xsdt(&list));
+    place(&mut img, DBGM, &dummy("DBGM"));
+    place(&mut img, RSDP, &rsdp(2, RSDT as u32, XSDT));
+    let a = acpi::parse(RSDP, &mem(&img)).expect("a 40-entry XSDT must parse");
+    assert_eq!(a.n_tables(), 40);
+    assert!(a.find("DBGM", &mem(&img)).is_ok(), "a table listed past entry 16 is found");
+}
+
+#[test]
+fn more_entries_than_kept_are_truncated_not_an_error() {
+    let mut img = image();
+    let mut list = vec![0x5000u64; 100];
+    list[3] = DBGM;
+    place(&mut img, XSDT, &xsdt(&list));
+    place(&mut img, DBGM, &dummy("DBGM"));
+    place(&mut img, RSDP, &rsdp(2, RSDT as u32, XSDT));
+    let a = acpi::parse(RSDP, &mem(&img)).expect("an oversized XSDT still parses");
+    assert_eq!(a.n_tables(), 64);
+    assert!(a.find("DBGM", &mem(&img)).is_ok());
 }

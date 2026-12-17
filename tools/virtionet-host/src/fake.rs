@@ -33,6 +33,9 @@ const QUEUE_AVAIL: usize = 0x028;
 const QUEUE_USED: usize = 0x030;
 
 const FEATURES_OK: u32 = 8;
+/// `NO_VECTOR` (4.1.4.3): what a device answers when it will not take the MSI-X
+/// entry it was offered, for a queue or for configuration changes.
+const NO_VECTOR: u32 = 0xFFFF;
 /// What the device offers in the lower word: MAC, STATUS, CTRL_VQ, MQ.
 const OFFERED_LO: u32 = 0x0043_0020;
 
@@ -85,6 +88,8 @@ pub struct State {
     pub refuse_features_ok: bool,
     pub no_vector: bool,
     pub queue_max: u32,
+    /// False for a PCI device, where the depth is not the driver's to pick.
+    pub queue_size_writable: bool,
     pub sel: u32,
     pub drv_sel: u32,
     pub drv_feats_lo: u32,
@@ -110,13 +115,21 @@ pub struct State {
 impl State {
     /// The size the driver asks for a queue: the control queue when its
     /// index, otherwise the even (rx) / odd (tx) of its pair.
+    /// What depth the driver ended up with. On a transport with no QueueNum - which
+    /// is what this model stands in for - the driver cannot choose, so the size is
+    /// the one the device advertised; the per-queue constants are what a driver
+    /// *asking* for that depth would have settled on, kept for the MMIO case.
     fn want(&self, q: u32) -> u16 {
-        if q == 2 * self.pairs as u32 {
-            CTRL_WANT
-        } else if q % 2 == 0 {
-            RX_WANT
+        if self.queue_size_writable {
+            if q == 2 * self.pairs as u32 {
+                CTRL_WANT.min(self.queue_max as u16)
+            } else if q % 2 == 0 {
+                RX_WANT.min(self.queue_max as u16)
+            } else {
+                TX_WANT.min(self.queue_max as u16)
+            }
         } else {
-            TX_WANT
+            self.queue_max as u16
         }
     }
 
@@ -145,7 +158,10 @@ impl State {
         match r.off {
             DEV_FEATS => if self.sel == 1 { self.dev_feats_hi } else { OFFERED_LO },
             DRV_FEATS => if self.drv_sel == 1 { self.drv_feats_hi } else { self.drv_feats_lo },
-            CONFIG_MSIX => 0,
+            // 4.1.5.1.2: both vector registers read back what the driver wrote,
+            // and a device that refuses the entry answers `NO_VECTOR` - which is
+            // the only way either is observable from the driver side.
+            CONFIG_MSIX => if self.no_vector { NO_VECTOR } else { width_read(&self.common, r) },
             NUM_QUEUES => 2 * self.pairs as u32 + 1,
             QUEUE_SIZE => self.queue_max,
             QUEUE_MSIX => if self.no_vector { 0xFFFF } else { width_read(&self.common, r) },
@@ -333,6 +349,7 @@ pub fn device(pairs: usize, max_virtqueue_pairs: u16) -> (Box<dyn Transport>, Ar
         refuse_features_ok: false,
         no_vector: false,
         queue_max: 256,
+        queue_size_writable: false,
         sel: 0,
         drv_sel: 0,
         drv_feats_lo: 0,

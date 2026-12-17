@@ -8,7 +8,7 @@ use bramble_draw::art::{self, Glyph, Wallpaper};
 use bramble_draw::date::{self, DAY_NAMES, MONTH_NAMES};
 use bramble_draw::keymap::{LAYOUTS, Layout};
 use bramble_draw::metrics::{M, auto_scale, looks_like, scales_for};
-use bramble_draw::ui::{self, Group, button, button_rect, chevron, draw_centered, human, row};
+use bramble_draw::ui::{self, Group, button, button_rect, chevron, draw_centered, human, mem_size, row};
 use bramble_draw::{Face, Rect, Surface, font, mix, rgb, rgba, theme, with_alpha};
 use bramble_gui::image;
 use bramble_gui::sys::{now_seconds, syscall};
@@ -581,6 +581,21 @@ struct Volume {
     health: Option<String>,
     name: String,
     path: String,
+    /// The block device the volume sits on, matched to `Disk.name` the way
+    /// Disk Utility matches them.
+    device: String,
+}
+
+/// A raw block device from the kernel's block registry: the same list Disk
+/// Utility reads, so the two panes see the same disks.
+#[derive(Clone)]
+struct Disk {
+    name: String,
+    model: String,
+    removable: bool,
+    system: bool,
+    block_size: u64,
+    blocks: u64,
 }
 
 struct Disks {
@@ -588,11 +603,12 @@ struct Disks {
     used: u64,
     quota: u64,
     volumes: Vec<Volume>,
+    disks: Vec<Disk>,
 }
 
 fn read_disks() -> Disks {
     let t = ctl("disks");
-    let mut d = Disks { stamp: value(&t, "gen").parse().unwrap_or(0), used: 0, quota: 0, volumes: Vec::new() };
+    let mut d = Disks { stamp: value(&t, "gen").parse().unwrap_or(0), used: 0, quota: 0, volumes: Vec::new(), disks: Vec::new() };
     for l in t.lines() {
         let f: Vec<&str> = l.split('\t').collect();
         let get = |i: usize| f.get(i).copied().unwrap_or("");
@@ -601,6 +617,14 @@ fn read_disks() -> Disks {
                 d.used = get(1).parse().unwrap_or(0);
                 d.quota = get(2).parse().unwrap_or(0);
             }
+            "disk" => d.disks.push(Disk {
+                name: get(2).to_string(),
+                model: get(3).to_string(),
+                removable: get(4) == "1",
+                system: get(5) == "1",
+                block_size: get(6).parse().unwrap_or(0),
+                blocks: get(7).parse().unwrap_or(0),
+            }),
             "vol" => d.volumes.push(Volume {
                 id: get(1).parse().unwrap_or(usize::MAX),
                 system: get(2) == "1",
@@ -612,11 +636,49 @@ fn read_disks() -> Disks {
                 health: Some(get(8).to_string()).filter(|h| !h.is_empty()),
                 name: get(9).to_string(),
                 path: get(10).to_string(),
+                device: get(11).to_string(),
             }),
             _ => {}
         }
     }
     d
+}
+
+/// A mounted volume's line: its name, what it is and has left, used, total, and the id to eject it by.
+fn volume_row(v: &Volume) -> (String, String, u64, u64, Option<usize>) {
+    let mut sub = format!("{} · {} available of {}", v.kind, human(v.free), human(v.total));
+    if !v.model.is_empty() {
+        sub = format!("{} · {sub}", v.model);
+    }
+    match &v.health {
+        Some(h) => {
+            sub.push_str(" · ");
+            sub.push_str(h);
+        }
+        None if v.read_only => sub.push_str(" · read only"),
+        None => {}
+    }
+    (v.name.clone(), sub, v.total.saturating_sub(v.free), v.total, Some(v.id))
+}
+
+/// The row of the volume that holds this system and the home folders.
+fn system_row(name: String, v: &Volume) -> (String, String, u64, u64, Option<usize>) {
+    let mut sub = format!("Your home folder and settings · {} available of {}", human(v.free), human(v.total));
+    match &v.health {
+        Some(h) => {
+            sub.push_str(" · ");
+            sub.push_str(h);
+        }
+        None if v.read_only => sub.push_str(" · read only"),
+        None => {}
+    }
+    (name, sub, v.total.saturating_sub(v.free), v.total, Some(v.id))
+}
+
+/// The split the pane and Disk Utility both make: anything removable that is
+/// not the system volume is external, the rest is built-in.
+fn external(d: &Disk) -> bool {
+    d.removable && !d.system
 }
 
 struct User {
@@ -929,10 +991,19 @@ struct Settings {
     hits: Vec<(Rect, Hit)>,
     announce: bool,
     scroll: i32,
+    /// How far the sidebar list is scrolled: the search field stays put and
+    /// the panes below it move, like macOS. Zero is the top.
+    side_scroll: i32,
+    /// Set when the selection moves by a means that does not click a visible
+    /// row (keys, Spotlight, the menu bar): the sidebar scrolls to show it.
+    want_side_follow: bool,
     content_h: i32,
     view_h: i32,
     dragging: Option<(Pref, Rect)>,
     themes: Vec<Surface>,
+    /// Reused offscreen buffer for the sidebar list, so scrolled rows clip
+    /// at the list edges instead of painting over the search field.
+    side_buf: Option<Surface>,
     thumb: (i32, i32),
     thumb_r: f32,
     pictures: Vec<Picture>,
@@ -1000,10 +1071,10 @@ fn nav_rects(m: &M) -> (Rect, Rect) {
     (Rect::new(side + m.p(10.0), y, w, h), Rect::new(side + m.p(10.0) + w + m.p(2.0), y, w, h))
 }
 
-fn pane_rects(m: &M, panes: &[usize], all: bool) -> Vec<(usize, Rect)> {
+fn pane_rects(m: &M, panes: &[usize], all: bool, side_scroll: i32) -> Vec<(usize, Rect)> {
     let side = m.p(SIDEBAR);
     let h = m.p(28.0);
-    let mut y = search_rect(m).bottom() + m.p(12.0);
+    let mut y = search_rect(m).bottom() + m.p(12.0) - side_scroll;
     let mut out = Vec::new();
     for &i in panes {
         if all && GAPS.contains(&i) {
@@ -1123,16 +1194,19 @@ impl Settings {
             hits: Vec::new(),
             announce: false,
             scroll: 0,
+            side_scroll: 0,
+            want_side_follow: false,
             content_h: 0,
             view_h: 0,
             dragging: None,
             themes: Vec::new(),
+            side_buf: None,
             thumb: (0, 0),
             thumb_r: 4.0,
             pictures: Vec::new(),
             thumbing: None,
             pictures_gen: u64::MAX,
-            disks: Disks { stamp: u64::MAX, used: 0, quota: 0, volumes: Vec::new() },
+            disks: Disks { stamp: u64::MAX, used: 0, quota: 0, volumes: Vec::new(), disks: Vec::new() },
             net: Vec::new(),
             net_raw: String::new(),
             users: Users { list: Vec::new(), can_save: false, items: Vec::new(), apps: Vec::new() },
@@ -1221,6 +1295,7 @@ impl Settings {
 
     fn visit(&mut self, pane: usize) {
         if pane != self.pane {
+            self.want_side_follow = true;
             self.cancel();
             self.close_form();
             self.users_note = None;
@@ -1842,7 +1917,25 @@ impl Settings {
         true
     }
 
-    fn wheel(&mut self, m: &M, d: i32) -> bool {
+    /// How far the sidebar list may scroll: its bottom edge against the
+    /// bottom of the window.
+    fn side_max(&self, m: &M, bottom: i32) -> i32 {
+        let last = pane_rects(m, &self.visible_panes(), self.query.is_empty(), 0).last().map_or(0, |(_, r)| r.bottom());
+        (last - bottom).max(0)
+    }
+
+    fn wheel(&mut self, m: &M, x: i32, y: i32, d: i32) -> bool {
+        // Over the sidebar, below the search field: the list scrolls, like
+        // macOS; the search field and the panes above it stay put.
+        if x < m.p(SIDEBAR) && y >= search_rect(m).bottom() {
+            let max = self.side_max(m, self.view_h + m.toolbar_h);
+            let next = (self.side_scroll - d * m.p(28.0)).clamp(0, max);
+            if next != self.side_scroll {
+                self.side_scroll = next;
+                return true;
+            }
+            return false;
+        }
         let max = (self.content_h - self.view_h).max(0);
         let next = (self.scroll - d * m.p(36.0)).clamp(0, max);
         if next != self.scroll {
@@ -1864,7 +1957,7 @@ impl Settings {
             return true;
         }
         if x < m.p(SIDEBAR) {
-            if let Some(&(i, _)) = pane_rects(m, &self.visible_panes(), self.query.is_empty()).iter().find(|(_, r)| r.grow(m.p(1.0)).contains(x, y))
+            if let Some(&(i, _)) = pane_rects(m, &self.visible_panes(), self.query.is_empty(), self.side_scroll).iter().find(|(_, r)| r.grow(m.p(1.0)).contains(x, y))
                 && i != self.pane
             {
                 self.show(i);
@@ -2104,25 +2197,55 @@ impl Settings {
             let pos = tb + m.p(4.0) + (track - len) * self.scroll / max;
             s.rounded(Rect::new(b.w - m.p(9.0), pos, m.p(6.0), len), m.f(3.0), if t.dark { rgba(255, 255, 255, 80) } else { rgba(0, 0, 0, 80) });
         }
-        s.fill(Rect::new(0, 0, side, b.h), if active { t.sidebar } else { t.sidebar_off });
+        let side_bg = if active { t.sidebar } else { t.sidebar_off };
+        s.fill(Rect::new(0, 0, side, b.h), side_bg);
         s.fill(Rect::new(side - 1, 0, 1, b.h), t.divider);
-        ui::search_field(s, m, search_rect(m), &self.query, self.searching);
         let (asc, desc) = font::metrics(Face::Regular, m.font);
-        let rects = pane_rects(m, &self.visible_panes(), self.query.is_empty());
-        for &(i, r) in &rects {
-            let selected = i == self.pane;
-            if selected {
-                s.rounded(r, m.f(6.0), if active { theme::accent() } else { t.selection_off });
+        let list_top = search_rect(m).bottom();
+        let smax = self.side_max(m, b.h);
+        if std::mem::take(&mut self.want_side_follow) {
+            if let Some((_, r)) = pane_rects(m, &self.visible_panes(), self.query.is_empty(), self.side_scroll).iter().find(|(i, _)| *i == self.pane) {
+                if r.y < list_top {
+                    self.side_scroll = (self.side_scroll + list_top - r.y).clamp(0, smax);
+                } else if r.bottom() > b.h {
+                    self.side_scroll = (self.side_scroll + r.bottom() - b.h).clamp(0, smax);
+                }
             }
-            let ic = Rect::new(r.x + m.p(6.0), r.y + (r.h - m.p(20.0)) / 2, m.p(20.0), m.p(20.0));
-            pane_icon(s, m, ic, i);
-            let color = if selected && active { rgb(255, 255, 255) } else { t.text };
-            font::draw(s, (ic.right() + m.p(8.0)) as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, PANES[i], color, clip);
         }
-        if rects.is_empty() {
-            let r = search_rect(m);
-            draw_centered(s, side / 2, r.bottom() + m.p(30.0), Face::Regular, m.font, "No results", t.dim, clip);
+        self.side_scroll = self.side_scroll.clamp(0, smax);
+        let rects = pane_rects(m, &self.visible_panes(), self.query.is_empty(), self.side_scroll);
+        // The list scrolls between its top edge (below the search field) and
+        // the bottom of the window. It is drawn into a reused offscreen
+        // buffer first so that rows clipped at either edge cannot paint over
+        // the search field or the title bar.
+        let view = Rect::new(0, list_top, side, b.h - list_top);
+        if view.h > 0 {
+            if self.side_buf.as_ref().map_or(true, |buf| buf.w != view.w || buf.h != view.h) {
+                self.side_buf = Some(Surface::new(view.w, view.h, side_bg));
+            }
+            let buf = self.side_buf.as_mut().unwrap();
+            // The buffer is reused, so clear it: the previous frame's
+            // selection pill would otherwise linger on the rows that are no
+            // longer selected.
+            buf.fill(buf.bounds(), side_bg);
+            let bclip = buf.bounds();
+            for &(i, r) in &rects {
+                let rr = Rect::new(r.x, r.y - list_top, r.w, r.h);
+                let selected = i == self.pane;
+                if selected {
+                    buf.rounded(rr, m.f(6.0), if active { theme::accent() } else { t.selection_off });
+                }
+                let ic = Rect::new(rr.x + m.p(6.0), rr.y + (rr.h - m.p(20.0)) / 2, m.p(20.0), m.p(20.0));
+                pane_icon(buf, m, ic, i);
+                let color = if selected && active { rgb(255, 255, 255) } else { t.text };
+                font::draw(buf, (ic.right() + m.p(8.0)) as f32, rr.y + (rr.h + asc - desc) / 2, Face::Regular, m.font, PANES[i], color, bclip);
+            }
+            if rects.is_empty() {
+                draw_centered(buf, side / 2, m.p(30.0), Face::Regular, m.font, "No results", t.dim, bclip);
+            }
+            s.blit_part(buf, bclip, 0, list_top, view);
         }
+        ui::search_field(s, m, search_rect(m), &self.query, self.searching);
         let size = (b.w, b.h - lift);
         if (!self.panes_logged || self.logged_size != size) && self.query.is_empty() {
             self.panes_logged = true;
@@ -2235,9 +2358,13 @@ impl Settings {
         };
         let st = match st {
             Err(e) => {
+                // read_wifi capitalised the ctl error, which already names the
+                // subsystem; drop the prefix and re-capitalise so the row does
+                // not read "Wi-Fi Wifi: ..." and starts like the other rows.
+                let e = capital(e.trim_start_matches("Wifi: "));
                 fit_rows(g, &[("Wi-Fi".to_string(), e, Some(GREY))]);
                 if cfg!(target_arch = "x86_64") {
-                    g.note("This computer has no built-in Wi-Fi; plug in a USB adapter.");
+                    g.note("This computer has no Wi-Fi yet.");
                 } else {
                     g.heading("Supported");
                     fit_rows(g, &[row("Raspberry Pi 3 Model B", "built-in Wi-Fi"), row("Raspberry Pi 5", "built-in Wi-Fi")]);
@@ -2647,73 +2774,110 @@ impl Settings {
 
     fn draw_storage(&mut self, g: &mut Group) {
         let m = g.m;
-        let card = self.disks.volumes.iter().find(|v| v.system).cloned();
-        let volumes: Vec<Volume> = self.disks.volumes.iter().filter(|v| !v.system).cloned().collect();
-        g.heading("Built-in");
-        let rows = g.card_rows(&if card.is_some() { vec![m.p(62.0), m.p(62.0)] } else { vec![m.p(62.0)] });
-        let icon = art::drive_icon(m.p(36.0), false);
         let (used, quota) = (self.disks.used, self.disks.quota);
-        let mut lines = vec![("Bramble".to_string(), format!("Memory disk · {} of {} used · cleared at restart", human(used), human(quota)), used, quota)];
-        if let Some(c) = &card {
-            let title = if cfg!(target_arch = "x86_64") { "Disk" } else { "SD card" };
-            let name = if c.model.is_empty() { title.to_string() } else { format!("{title} {}", c.model) };
-            let mut sub = format!("Your home folder and settings · {} available of {}", human(c.free), human(c.total));
-            match &c.health {
-                Some(h) => {
-                    sub.push_str(" · ");
-                    sub.push_str(h);
-                }
-                None if c.read_only => sub.push_str(" · read only"),
-                None => {}
+        let card = self.disks.volumes.iter().find(|v| v.system).cloned();
+
+        // Built-in: the memory disk, the system disk, and every other
+        // non-removable disk, shown whether or not it carries a file system,
+        // the same list and the same split Disk Utility makes.
+        let mut built_in: Vec<(String, String, u64, u64, Option<usize>)> =
+            vec![("Bramble".to_string(), format!("Memory disk · {} of {} used · cleared at restart", human(used), human(quota)), used, quota, None)];
+        let mut rest: Vec<&Disk> = Vec::new();
+        for d in &self.disks.disks {
+            if !external(d) {
+                rest.push(d);
             }
-            lines.push((name, sub, c.total.saturating_sub(c.free), c.total));
         }
-        for (r, (name, sub, used, total)) in rows.into_iter().zip(lines) {
+        // The system disk leads, the others follow in the block registry's order.
+        rest.sort_by_key(|d| !card.as_ref().is_some_and(|c| c.device == d.name));
+        for d in rest {
+            let vols: Vec<&Volume> = self.disks.volumes.iter().filter(|v| v.device == d.name).collect();
+            if let Some(c) = vols.iter().find(|v| v.system) {
+                let title = if cfg!(target_arch = "x86_64") { "Disk" } else { "SD card" };
+                let name = if c.model.is_empty() { title.to_string() } else { format!("{title} {}", c.model) };
+                built_in.push(system_row(name, c));
+            } else if let Some(v) = vols.first() {
+                let mut sub = format!("{} · {} available of {}", v.kind, human(v.free), human(v.total));
+                if !v.model.is_empty() {
+                    sub = format!("{} · {sub}", v.model);
+                }
+                built_in.push((v.name.clone(), sub, v.total.saturating_sub(v.free), v.total, Some(v.id)));
+            } else {
+                let name = if d.model.is_empty() { d.name.clone() } else { d.model.clone() };
+                let raw = human(d.blocks.saturating_mul(d.block_size));
+                built_in.push((name, format!("{} · No file system Bramble can read", raw), 0, 0, None));
+            }
+        }
+        g.heading("Built-in");
+        let rows = g.card_rows(&vec![m.p(62.0); built_in.len()]);
+        let icon = art::drive_icon(m.p(36.0), false);
+        for (r, (name, sub, used, total, _)) in rows.into_iter().zip(&built_in) {
             let clip = g.s.bounds();
             g.s.blit(&icon, r.x + m.p(10.0), r.y + (r.h - icon.h) / 2, clip);
             let tx = r.x + m.p(56.0);
             font::draw(g.s, tx as f32, r.y + m.p(20.0), Face::Bold, m.font, &name, theme::get().text, clip);
             let sub = ui::ellipsize(Face::Regular, m.small, &sub, r.right() - m.p(14.0) - tx);
             font::draw(g.s, tx as f32, r.y + m.p(36.0), Face::Regular, m.small, &sub, theme::get().dim, clip);
-            Self::usage_bar(g, Rect::new(tx, r.y + m.p(45.0), r.right() - m.p(14.0) - tx, m.p(6.0)), used, total);
+            if *total > 0 {
+                Self::usage_bar(g, Rect::new(tx, r.y + m.p(45.0), r.right() - m.p(14.0) - tx, m.p(6.0)), *used, *total);
+            }
         }
         if card.is_none() {
             g.note(&format!("Bramble did not find its {CARD}, so your settings and the files in your home folder last only until restart."));
         }
-        g.heading("External disks");
-        if volumes.is_empty() {
+
+        // External disks: every removable disk that is not the system volume,
+        // one card per disk, with its volumes beneath the capacity bar.
+        let externals: Vec<&Disk> = self.disks.disks.iter().filter(|d| external(d)).collect();
+        // A network share is a volume that sits on none of the disks.
+        let shares: Vec<&Volume> = self.disks.volumes.iter().filter(|v| !v.system && !self.disks.disks.iter().any(|d| d.name == v.device)).collect();
+        g.heading(if shares.is_empty() { "External disks" } else { "External disks and network shares" });
+        if externals.is_empty() && shares.is_empty() {
             let r = g.card(1)[0];
             g.label(r, "No external disks connected", false);
             g.note("Connect a USB drive. It opens in Files and shows on the desktop. Eject it here or in Files before you pull it out.");
         } else {
-            let heights: Vec<i32> = volumes.iter().map(|_| m.p(66.0)).collect();
-            let rows = g.card_rows(&heights);
+            let mut rows: Vec<(String, String, u64, u64, Option<usize>)> = Vec::new();
+            for d in externals {
+                let vols: Vec<&Volume> = self.disks.volumes.iter().filter(|v| v.device == d.name && !v.system).collect();
+                if let Some(c) = self.disks.volumes.iter().find(|v| v.device == d.name && v.system) {
+                    // The stick this system started from. It has no Eject button:
+                    // everything that is open reads its files.
+                    let name = if d.model.is_empty() { d.name.clone() } else { d.model.clone() };
+                    let (name, sub, used, total, _) = system_row(name, c);
+                    rows.push((name, sub, used, total, None));
+                } else if vols.is_empty() {
+                    // The disk is there but nothing on it is mounted: say so
+                    // instead of letting the pane pretend the disk is absent.
+                    let name = if d.model.is_empty() { d.name.clone() } else { d.model.clone() };
+                    let raw = human(d.blocks.saturating_mul(d.block_size));
+                    rows.push((name, format!("{} · No file system Bramble can read", raw), 0, 0, None));
+                    continue;
+                }
+                rows.extend(vols.into_iter().map(volume_row));
+            }
+            rows.extend(shares.into_iter().map(volume_row));
+            let heights: Vec<i32> = rows.iter().map(|_| m.p(66.0)).collect();
+            let card_rows = g.card_rows(&heights);
             let icon = art::drive_icon(m.p(36.0), true);
-            for (v, r) in volumes.iter().zip(rows) {
+            for ((name, sub, used, total, vol), r) in rows.iter().zip(card_rows) {
                 let clip = g.s.bounds();
                 g.s.blit(&icon, r.x + m.p(10.0), r.y + (r.h - icon.h) / 2, clip);
                 let tx = r.x + m.p(56.0);
+                let has_eject = vol.is_some();
                 let br = button_rect(m, r.right() - m.p(12.0), r.y, m.p(40.0), "Eject");
-                button(g.s, m, br, "Eject", false);
-                self.hits.push((br, Hit::Eject(v.id)));
-                let name = ui::ellipsize(Face::Bold, m.font, &v.name, br.x - tx - m.p(10.0));
+                if has_eject {
+                    button(g.s, m, br, "Eject", false);
+                    self.hits.push((br, Hit::Eject(vol.unwrap())));
+                }
+                let room = if has_eject { br.x - tx - m.p(10.0) } else { r.right() - m.p(14.0) - tx };
+                let name = ui::ellipsize(Face::Bold, m.font, name, room);
                 font::draw(g.s, tx as f32, r.y + m.p(21.0), Face::Bold, m.font, &name, theme::get().text, clip);
-                let used = v.total.saturating_sub(v.free);
-                let mut sub = format!("{} · {} available of {}", v.kind, human(v.free), human(v.total));
-                if !v.model.is_empty() {
-                    sub = format!("{} · {sub}", v.model);
-                }
-                match &v.health {
-                    Some(h) => {
-                        sub.push_str(" · ");
-                        sub.push_str(h);
-                    }
-                    None if v.read_only => sub.push_str(" · read only"),
-                    None => {}
-                }
-                let sub = ui::ellipsize(Face::Regular, m.small, &sub, br.x - tx - m.p(10.0));
+                let sub = ui::ellipsize(Face::Regular, m.small, sub, room);
                 font::draw(g.s, tx as f32, r.y + m.p(37.0), Face::Regular, m.small, &sub, theme::get().dim, clip);
-                Self::usage_bar(g, Rect::new(tx, r.y + m.p(47.0), r.right() - m.p(14.0) - tx, m.p(6.0)), used, v.total);
+                if *total > 0 {
+                    Self::usage_bar(g, Rect::new(tx, r.y + m.p(47.0), r.right() - m.p(14.0) - tx, m.p(6.0)), *used, *total);
+                }
             }
         }
         if let Some(e) = &self.storage_error {
@@ -2858,10 +3022,14 @@ impl Settings {
         for (i, name) in ["Light", "Dark", "Auto"].iter().enumerate() {
             let tr = Rect::new(r.x + gap + i as i32 * (tile_w + gap), r.y + m.p(14.0), tile_w, tile_h);
             let paint = |s: &mut Surface, area: Rect, pal: &theme::Palette| {
-                s.fill(area, pal.window);
                 let win = Rect::new(tr.x + m.p(10.0), tr.y + m.p(10.0), tr.w - m.p(20.0), tr.h - m.p(18.0));
-                s.fill(win.intersect(&area), pal.card);
-                s.fill(Rect::new(win.x, win.y, win.w, m.p(8.0)).intersect(&area), pal.title);
+                // Every fill is a rounded shape clipped to `area`: square
+                // fills show their corners through the tile's rounded
+                // border. For Auto, the clip is the half, so the outer
+                // corners follow the border while the seam stays a hard line.
+                s.rounded_in(tr, m.f(6.0), pal.window, area);
+                s.rounded_in(win, m.f(3.0), pal.card, area);
+                s.rounded_in(Rect::new(win.x, win.y, win.w, m.p(8.0)), m.f(3.0), pal.title, area);
                 s.fill(Rect::new(win.x + m.p(6.0), win.y + m.p(16.0), win.w / 2, m.p(3.0)).intersect(&area), pal.text);
                 s.fill(Rect::new(win.x + m.p(6.0), win.y + m.p(24.0), win.w / 3, m.p(3.0)).intersect(&area), pal.dim);
                 s.fill(Rect::new(win.x + m.p(6.0), win.y + m.p(32.0), win.w / 4, m.p(5.0)).intersect(&area), theme::accent());
@@ -3015,9 +3183,13 @@ impl Settings {
         };
         let b = match b {
             Err(e) => {
+                // read_bluetooth capitalised the ctl error, which already names
+                // the subsystem; drop the prefix and re-capitalise so the row
+                // does not read "Bluetooth Bluetooth: ...".
+                let e = capital(e.trim_start_matches("Bluetooth: "));
                 fit_rows(g, &[("Bluetooth".to_string(), e, Some(GREY))]);
                 if cfg!(target_arch = "x86_64") {
-                    g.note("This computer has no built-in Bluetooth; plug in a USB adapter.");
+                    g.note("This computer has no Bluetooth yet.");
                 } else {
                     g.heading("Supported");
                     fit_rows(g, &[row("Raspberry Pi 3 Model B", "built-in Bluetooth"), row("Raspberry Pi 5", "built-in Bluetooth")]);
@@ -3332,12 +3504,12 @@ impl Settings {
         fit_rows(g, &[
             row("Name", value(a, "name")),
             row("Board", value(a, "board")),
-            row("Memory", format!("{} MB", ram >> 20)),
+            row("Memory", mem_size(ram)),
             row("Bramble version", value(a, "version")),
             row("Up for", uptime(up)),
         ]);
         g.heading("Kernel memory");
-        fit_rows(g, &[row("In use", format!("{} of {}", human(heap.first().copied().unwrap_or(0)), human(heap.get(1).copied().unwrap_or(0))))]);
+        fit_rows(g, &[row("In use", format!("{} of {}", mem_size(heap.first().copied().unwrap_or(0)), mem_size(heap.get(1).copied().unwrap_or(0))))]);
     }
 
     fn draw_displays(&mut self, g: &mut Group, p: &Prefs) {
@@ -3396,7 +3568,10 @@ impl Settings {
         let rows = g.card_rows(&heights);
         for (r, v) in rows.iter().zip([0].iter().chain(scales.iter())) {
             if *v == 0 {
-                let (lw, lh) = looks_like(sw, sh, auto as f32 / 100.0);
+                // The exact scale, not the rounded percentage: 139% of
+                // 1920 × 1200 is 1381 × 863, but the scale it comes from
+                // makes the window look like 1382 × 864.
+                let (lw, lh) = looks_like(sw, sh, auto_scale(sw, sh));
                 g.label2(*r, "Default", &format!("{auto}% for this screen, looks like {lw} × {lh}"));
             } else {
                 g.label(*r, &format!("{v}%"), true);
@@ -3514,7 +3689,7 @@ fn main() {
                 st.dragging = None;
                 false
             }
-            Event::Wheel { dy, .. } => st.wheel(&m, dy),
+            Event::Wheel { x, y, dy } => st.wheel(&m, x, y, dy),
             Event::Menu(id) if id >= MENU_PANE && id < MENU_PANE + PANES.len() as u32 => {
                 st.show((id - MENU_PANE) as usize);
                 true

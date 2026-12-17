@@ -379,7 +379,7 @@ pub(super) fn check(name: &str, digest: &[u8; 64]) -> Option<Result<(), usize>> 
 pub(super) fn report() {
     let (packages, files, bytes) = vfs::layers();
     if packages > 0 {
-        println!("pkg: {packages} packages are read in place from the card ({files} files in /usr, {} not copied into memory)", super::human(bytes));
+        println!("pkg: {packages} packages are read in place from the {} ({files} files in /usr, {} not copied into memory)", if cfg!(feature = "wyse") { "disk" } else { "card" }, super::human(bytes));
     }
 }
 

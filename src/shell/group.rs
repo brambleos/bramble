@@ -73,11 +73,13 @@ const SIGPROF: u32 = 27;
 const ITIMERVAL: u64 = 32;
 
 /// The length, in bytes, of the user instruction that enters a syscall:
-/// the arm64 `svc` is 4, the x86 `syscall` is 2.
+/// the arm64 `svc` is 4, the x86 `syscall` is 2. Shared with the window
+/// scheduler's (`proc.rs`) rewind sites, which had the arm64 length baked
+/// in and broke the retry on the Wyse.
 #[cfg(feature = "wyse")]
-const SYS_INSN: u64 = 2;
+pub const SYS_INSN: u64 = 2;
 #[cfg(not(feature = "wyse"))]
-const SYS_INSN: u64 = 4;
+pub const SYS_INSN: u64 = 4;
 
 /// Store a syscall answer in the result register: x0 on arm64, RAX (x[8])
 /// on x86.
@@ -107,6 +109,9 @@ const WAIT_CONTINUED: u64 = 8;
 const WAIT_NOWAIT: u64 = 0x0100_0000;
 const P_ALL: u64 = 0;
 const P_PID: u64 = 1;
+/// `waitid` by process descriptor: the first argument is a pidfd, not a number,
+/// so it names a process rather than whatever holds that number now.
+const P_PIDFD: u64 = 4;
 const P_PGID: u64 = 2;
 const RLIMIT_CORE: u64 = 4;
 const WAIT_FLAGS: u64 = 1 | 2 | 8 | 0x4000_0000 | 0x8000_0000;
@@ -159,6 +164,14 @@ pub fn waited_out() -> u64 {
     WAITED_OUT.load(core::sync::atomic::Ordering::Relaxed)
 }
 const KEYED_RETRY_US: u64 = 100_000;
+
+/// The poll-pass cadence for a group with no local interactive member: the
+/// pass then only reports usage, runs the context poll and sweeps tty
+/// signals, none of which serves an interactive local job, so it stretches.
+/// At the SLICE_US cadence it made core 0's service deadline the dominant
+/// idle wake on the Wyse (about 90 timer wakes/s, all owned by launchd's
+/// group); 100 ms costs daemons only usage and tty-signal granularity.
+const QUIET_PASS_US: u64 = 100_000;
 const IDLE_US: u64 = 1_000;
 const MEMBERS_MAX: usize = 1024;
 const ARGS_MAX: usize = 4096;
@@ -443,8 +456,38 @@ pub(super) fn ignored_by_default(sig: u32) -> bool {
 }
 
 pub(super) fn push_frame(task: &mut Task, state: &mut host::State, sig: u32, info: &[u8; SIGINFO], saved: [u8; 8]) -> Option<bool> {
+    #[cfg(feature = "wyse")]
+    {
+        // The frame above is arm64-shaped; an x86_64 handler cannot
+        // return from it, so the wyse board builds the x86_64 frame the
+        // arch module knows (precode at RSP, ucontext 8 bytes on) and
+        // hands it here with the arm64 bookkeeping intact.
+        let act = state.sigactions.iter().find(|(s, _)| *s == sig as u64).map_or([0u8; 32], |(_, a)| *a);
+        let flags = word(&act, 8);
+        let (top, stack) = state.alt.frame_top(flags, task.regs().sp);
+        let res = crate::signal::wyse::push_frame(task, top, &stack, sig, info, &act, saved);
+        if let Some(reset) = res {
+            let mut mask = u64::from_le_bytes(state.sigmask) | word(&act, 24);
+            if flags & SA_NODEFER == 0 {
+                mask |= bit(sig);
+            }
+            state.sigmask = mask.to_le_bytes();
+            if reset
+                && let Some((_, a)) = state.sigactions.iter_mut().find(|(s, _)| *s == sig as u64)
+            {
+                a[..8].copy_from_slice(&SIG_DFL.to_le_bytes());
+                a[8..16].copy_from_slice(&(flags & !SA_SIGINFO).to_le_bytes());
+            }
+        }
+        return res;
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
     let act = state.sigactions.iter().find(|(s, _)| *s == sig as u64).map_or([0; 32], |(_, a)| *a);
     let (handler, flags) = (word(&act, 0), word(&act, 8));
+    // `Regs` is `Copy` on x86_64 but only `Clone` on aarch64, so this
+    // stays a clone on both boards.
+    #[allow(clippy::clone_on_copy)]
     let regs = task.regs().clone();
     let (top, stack) = state.alt.frame_top(flags, regs.sp);
     let frame = (top.wrapping_sub(FRAME)) & !15;
@@ -493,9 +536,25 @@ pub(super) fn push_frame(task: &mut Task, state: &mut host::State, sig: u32, inf
         return Some(true);
     }
     Some(false)
+    }
 }
 
 pub(super) fn pop_frame(task: &mut Task, state: &mut host::State) -> bool {
+    #[cfg(feature = "wyse")]
+    {
+        // The mirror of the push above: read the x86_64 frame the
+        // restorer left RSP on, then keep the shared alt-stack and
+        // mask bookkeeping exactly as the arm64 path does.
+        return match crate::signal::wyse::pop_frame(task, &mut state.sigmask) {
+            Some((stack, sp)) => {
+                state.alt.restore(&stack, sp);
+                true
+            }
+            None => false,
+        };
+    }
+    #[cfg(not(feature = "wyse"))]
+    {
     let frame = task.regs().sp;
     let Some(b) = task.read(frame, FRAME) else { return false };
     let mc = MCONTEXT as usize;
@@ -519,6 +578,7 @@ pub(super) fn pop_frame(task: &mut Task, state: &mut host::State) -> bool {
     state.sigmask = mask.to_le_bytes();
     state.alt.restore(&b[u + 16..u + 40], frame);
     true
+    }
 }
 
 fn stops(sig: u32) -> bool {
@@ -936,11 +996,14 @@ impl Group {
         if timer::now() >= self.poll_at {
             self.report_usage();
             ctx.poll();
-            let card = smp::section(smp::LAP_VFS);
-            vfs::poll();
-            drop(card);
             self.tty_signals();
-            self.poll_at = timer::deadline_us(SLICE_US);
+            // vfs::poll is global state and core 0's own `polls` runs it on
+            // every pass, so it is not repeated here per group. A group with
+            // a local member (a nested shell, a job core 0 drives) keeps the
+            // slice cadence for its tty and job control; a group of daemons
+            // parked on runner cores gets its events through the edge stirs.
+            let local = self.members.iter().any(|m| m.alive() && matches!(m.park, Park::Shell(_) | Park::Busy));
+            self.poll_at = timer::deadline_us(if local { SLICE_US } else { QUIET_PASS_US });
         }
         if ctx.interrupted {
             ctx.interrupted = false;
@@ -1030,7 +1093,7 @@ impl Group {
             && task.regs().pc == pc
         {
             if !(handed && posting && sleep && super::fast::rewaits(task.regs().x[8]) && smp::free(mask) && !smp::reclaiming()) {
-                task.regs().pc = pc + 4;
+                task.regs().pc = pc + SYS_INSN;
                 host::ORIGIN.store(why, Relaxed);
                 let nr = task.regs().x[8];
                 let pid = self.members[i].pid;
@@ -1414,6 +1477,15 @@ impl Group {
             if !m.deliverable() || word(&m.action(next), 0) != SIG_DFL || !ignored_by_default(next) {
                 break;
             }
+            // A traced task takes a stop signal only after its tracer has seen
+            // it: the tracer gets the signal-delivery stop (trace_signal below)
+            // and decides whether the task takes the stop or the signal is
+            // dropped. Without this the SIGSTOP a traced program raises to
+            // reach its tracer stopped it in place and the tracer waited for a
+            // stop that never came (strace and gdb hung on their first stop).
+            if m.debug.trace.is_some() && stops(next) {
+                break;
+            }
             m.pending &= !bit(next);
             m.take_info(next);
             if stops(next) && self.stop(i, next) {
@@ -1488,6 +1560,12 @@ impl Group {
         let handler = word(&act, 0);
         if sig == SIGKILL || handler == SIG_DFL {
             if sig != SIGKILL && ignored_by_default(sig) {
+                // A default stop signal (SIGSTOP and friends) stops the task.
+                // The untraced path took it in the loop above; a traced task
+                // reaches here only when its tracer passed the signal on.
+                if stops(sig) {
+                    return !self.stop(i, sig);
+                }
                 return true;
             }
             let pid = m.pid;
@@ -1981,6 +2059,14 @@ impl Group {
         }
         let uid = m.table.as_ref().map_or(0, |t| t.borrow().ruid);
         m.status = Some(status);
+        #[cfg(target_arch = "x86_64")]
+        {
+            static RT_SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            let rt = crate::arch::user::syscall_round_trip_us();
+            if rt != 0 && !RT_SHOWN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                crate::println!("user: first syscall round trip {rt} us");
+            }
+        }
         futex::finish(m.fast.sleeper());
         m.park = Park::Run;
         m.task = None;
@@ -2167,6 +2253,9 @@ impl Group {
                             m.stirs = if matches!(syscall::call(number), Some(Call::Pselect6)) {
                                 let x = m.task.as_mut().unwrap().regs().x;
                                 m.task.as_ref().and_then(|task| super::edge::select_stirs(&table.borrow(), task, [x[0], x[1], x[2], x[3]], Some(files::Stirs::start())))
+                            } else if matches!(syscall::call(number), Some(Call::Ppoll)) {
+                                let x = m.task.as_mut().unwrap().regs().x;
+                                m.task.as_ref().and_then(|task| super::edge::ppoll_stirs(&table.borrow(), task, x[0], x[1], Some(files::Stirs::start())))
                             } else {
                                 super::edge::blocked(&table.borrow(), syscall::call(number), fd)
                             };
@@ -2547,6 +2636,13 @@ impl Group {
             P_ALL => -1,
             P_PID if id as i32 > 0 => id as i32,
             P_PGID if id as i32 >= 0 => -(id as i32),
+            // A descriptor is turned into the process it names before anything
+            // is waited for, and a descriptor whose process is gone is answered
+            // the same way a signal through it is: there is nobody left.
+            P_PIDFD => match super::pidfd::pid_of(&self.members[i].table(), id) {
+                Ok(pid) => pid as i32,
+                Err(e) => return Done::Value(e),
+            },
             _ => return Done::Value(EINVAL),
         };
         let found = match self.waitable(i, want, options) {
@@ -2580,6 +2676,15 @@ impl Group {
             Some(Call::Wait4) => (x[0] as i64 as i32, x[2] | WAIT_EXITED),
             Some(Call::Waitid) if x[0] == P_ALL => (-1, x[3]),
             Some(Call::Waitid) if x[0] == P_PID => (x[1] as i32, x[3]),
+            Some(Call::Waitid) if x[0] == P_PIDFD => {
+                let table = self.members[i].table();
+                match super::pidfd::pid_of(&table, x[1]) {
+                    Ok(pid) => (pid as i32, x[3]),
+                    // Nothing to reap, and no reason to keep the process in the
+                    // fast path for it: the wait will answer when it runs.
+                    Err(_) => return false,
+                }
+            }
             Some(Call::Waitid) if x[0] == P_PGID => (-(x[1] as i32), x[3]),
             _ => return false,
         };
@@ -3087,10 +3192,9 @@ impl Group {
             fresh.page_out_last();
         }
         let exe = app::program_path(&real, &argv, &table.cwd);
-        // The window-server role only exists where the window server does.
-        #[cfg(feature = "wyse")]
-        let server = false;
-        #[cfg(not(feature = "wyse"))]
+        // The window-server role: a system program running as root out of
+        // CoreServices, not sealed by seccomp. The Wyse grants it like the
+        // Pi boards since launchd arrived there.
         let server = crate::winserver::granted(table.permissions & app::PERM_SYSTEM != 0, &real, table.uid()) && !m.state.seccomp.nnp;
         drop(table);
         let (pid, tgid) = (m.pid, m.tgid);

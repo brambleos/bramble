@@ -12,16 +12,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::assoc;
 use crate::prefs;
-use bramble_draw::ui::{human, mac};
+use bramble_draw::ui::{human, mac, mem_size};
 use crate::gfx::rgb;
-use crate::{accounts, block, board, clock, cpu, dma, gpu, heap, initrd, mailbox, mmu, net, shell, smp, timer, usb, vfs, wifi};
+#[cfg(not(feature = "wyse"))]
+use crate::{board, dma, mailbox, wifi};
+use crate::{accounts, block, clock, cpu, gpu, heap, initrd, mmu, net, shell, smp, timer, usb, vfs};
 
 const SECTIONS: [&str; 7] = ["Overview", "Hardware", "Memory", "Displays", "Storage", "Network", "Software"];
-const CLOCK_ARM: u32 = mailbox::CLOCK_ARM;
-const CLOCK_CORE: u32 = mailbox::CLOCK_CORE;
 const LABEL: usize = 22;
-
 const KERNEL: u32 = rgb(48, 128, 255);
+#[cfg(not(feature = "wyse"))]
+const CLOCK_ARM: u32 = mailbox::CLOCK_ARM;
+#[cfg(not(feature = "wyse"))]
+const CLOCK_CORE: u32 = mailbox::CLOCK_CORE;
 const HEAP: u32 = rgb(52, 199, 89);
 const POOL: u32 = rgb(255, 176, 32);
 const CACHE: u32 = rgb(175, 82, 222);
@@ -44,6 +47,9 @@ struct Block {
     total: u64,
     lines: Vec<String>,
     note: Option<String>,
+    /// The bar measures memory, so its legend counts in powers of two;
+    /// the other bars measure disks and files and count in powers of ten.
+    mem: bool,
 }
 
 impl Block {
@@ -55,6 +61,7 @@ impl Block {
             total: 0,
             lines: Vec::new(),
             note: None,
+            mem: false,
         }
     }
 
@@ -65,15 +72,6 @@ impl Block {
 
 fn size(bytes: u64) -> String {
     human(bytes)
-}
-
-fn ram_size(mb: u64) -> String {
-    let mb = mb >> 20;
-    if mb >= 1024 && mb.is_multiple_of(1024) {
-        format!("{} GB", mb / 1024)
-    } else {
-        format!("{mb} MB")
-    }
 }
 
 fn rate(hz: Option<u32>) -> String {
@@ -123,10 +121,11 @@ fn built_text() -> String {
 
 fn long_uptime(s: u64) -> String {
     let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
+    let words = |n: u64, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
     match (d, h) {
-        (0, 0) => format!("{m} minutes"),
-        (0, _) => format!("{h} hours {m} minutes"),
-        _ => format!("{d} days {h} hours"),
+        (0, 0) => words(m, "minute", "minutes"),
+        (0, _) => format!("{} {}", words(h, "hour", "hours"), words(m, "minute", "minutes")),
+        _ => format!("{} {}", words(d, "day", "days"), words(h, "hour", "hours")),
     }
 }
 
@@ -224,6 +223,7 @@ struct Facts {
     reset: Option<u32>,
     milliamps: Option<u32>,
     links: Vec<net::Info>,
+    #[cfg(not(feature = "wyse"))]
     wifi: Option<wifi::Status>,
     usb: Vec<String>,
     disks: Vec<block::Info>,
@@ -287,16 +287,32 @@ fn extras() -> (bool, usize) {
 
 fn facts(info: &SysInfo, user: &str) -> Facts {
     let (heap_used, heap_size) = heap::usage();
+    #[cfg(not(feature = "wyse"))]
     let (dma_used, dma_pool) = dma::usage();
+    #[cfg(feature = "wyse")]
+    let (dma_used, dma_pool) = (0usize, 0usize);
     let (files, quota, nodes, node_limit) = vfs::with(|fs| fs.usage()).unwrap_or((0, 0, 0, 0));
     let (devtools, packages) = extras();
     let procs = crate::process::list();
     let fb = gpu::framebuffer();
+    #[cfg(not(feature = "wyse"))]
+    #[cfg(not(feature = "wyse"))]
+    let (revision, soc, temp, flags, arm_hz, core_hz, wifi_status) = (mailbox::board_revision().filter(|&r| r != 0), board::SOC, mailbox::temperature(), mailbox::throttled(), mailbox::clock_rate(CLOCK_ARM), mailbox::clock_rate(CLOCK_CORE), wifi::status().ok());
+    #[cfg(feature = "wyse")]
+    // No mailbox, DMA pool, thermal sensor or Wi-Fi on this machine: the
+    // Hardware and Network pages show those facts as absent.
+    let (revision, soc, temp, flags, arm_hz, core_hz): (Option<u32>, &'static str, Option<u32>, Option<u32>, Option<u32>, Option<u32>) = (None, "Intel", None, None, None, None);
     Facts {
         board: String::from(info.board),
-        revision: mailbox::board_revision().filter(|&r| r != 0),
-        build: board::BUILD,
-        soc: board::SOC,
+        revision,
+        build: {
+            #[cfg(not(feature = "wyse"))]
+            let build = board::BUILD;
+            #[cfg(feature = "wyse")]
+            let build = "Wyse 5070";
+            build
+        },
+        soc,
         core: cpu::model(),
         part: cpu::part(),
         stepping: cpu::stepping(),
@@ -314,15 +330,16 @@ fn facts(info: &SysInfo, user: &str) -> Facts {
         swap: crate::swap::totals(),
         nodes,
         node_limit,
-        temp: mailbox::temperature(),
-        flags: mailbox::throttled(),
+        temp,
+        flags,
         fan: fan_level(),
-        arm_hz: mailbox::clock_rate(CLOCK_ARM),
-        core_hz: mailbox::clock_rate(CLOCK_CORE),
+        arm_hz,
+        core_hz,
         reset: fact(&initrd::POWER_RESET),
         milliamps: fact(&initrd::MAX_CURRENT),
         links: net::interfaces(),
-        wifi: wifi::status().ok(),
+        #[cfg(not(feature = "wyse"))]
+        wifi: wifi_status,
         usb: usb_lines(),
         disks: block::list(),
         volumes: vfs::with(|fs| fs.volumes()).unwrap_or_default(),
@@ -372,7 +389,7 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 vec![
                     ("Model", f.board.clone()),
                     ("Chip", format!("{} × {}", f.cores, f.core)),
-                    ("Memory", ram_size(f.ram)),
+                    ("Memory", mem_size(f.ram)),
                     ("Bramble", format!("Version {}", env!("CARGO_PKG_VERSION"))),
                     ("Display", format!("{} × {}", screen.0, screen.1)),
                     ("Up for", long_uptime(f.up_s)),
@@ -382,9 +399,13 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 b.bar = vec![Part { label: "Used", bytes: total - free, color: prefs::accent() }, Part { label: "Free", bytes: free, color: FREE }];
                 b.total = total;
             }
-            b.note = Some(String::from(
-                "Bramble is written from scratch in Rust. It boots Raspberry Pi 3, 4 and 5 from one card and speaks the Linux system call interface, so ordinary POSIX programs run on it.",
-            ));
+            // The Wyse is one of the machines Bramble runs on, so its sentence
+            // says so; on the card builds the original wording stands.
+            b.note = Some(String::from(if cfg!(feature = "wyse") {
+                "Bramble is written from scratch in Rust. It runs on Raspberry Pi 3, 4 and 5 and on the Wyse 5070, and it speaks the Linux system call interface, so ordinary POSIX programs run on it."
+            } else {
+                "Bramble is written from scratch in Rust. It boots Raspberry Pi 3, 4 and 5 from one card and speaks the Linux system call interface, so ordinary POSIX programs run on it."
+            }));
             vec![b]
         }
         1 => {
@@ -396,12 +417,12 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Cores", format!("{} × {}", f.cores, f.core)),
                     ("Core stepping", match f.stepping {
                         Some((v, r)) => format!("r{v}p{r} (part {:#05x})", f.part.unwrap_or(0)),
-                        None => String::from("not an Arm core identity"),
+                        None => if cfg!(feature = "wyse") { String::from("not reported") } else { String::from("not an Arm core identity") },
                     }),
-                    ("Instruction set", String::from("ARMv8-A, 64-bit")),
+                    ("Instruction set", if cfg!(feature = "wyse") { String::from("x86-64") } else { String::from("ARMv8-A, 64-bit") }),
                     ("Extensions", f.caps.clone()),
                     ("Revision", hex(f.revision)),
-                    ("Firmware", String::from("the GPU firmware on the SD card, through the property mailbox")),
+                    ("Firmware", if cfg!(feature = "wyse") { String::from("not reported") } else { String::from("the GPU firmware on the SD card, through the property mailbox") }),
                 ],
             );
             let mut power = Block::card(
@@ -419,9 +440,12 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Supply limit", f.milliamps.map_or_else(|| String::from("not reported"), |ma| format!("{ma} mA"))),
                 ],
             );
-            power.note = Some(String::from(
-                "The firmware reports temperature, clocks and throttle flags; Bramble asks it only while this window is open. The fan follows the same steps as Raspberry Pi OS.",
-            ));
+            // No mailbox on the Wyse, so none of these facts exist there.
+            power.note = Some(String::from(if cfg!(feature = "wyse") {
+                "This machine does not report its temperature, clocks or throttle state to the kernel, so these fields are empty."
+            } else {
+                "The firmware reports temperature, clocks and throttle flags; Bramble asks it only while this window is open. The fan follows the same steps as Raspberry Pi OS."
+            }));
             let mut usb = Block::plain("USB");
             usb.lines = f.usb.clone();
             vec![machine, power, usb]
@@ -429,19 +453,22 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
         2 => {
             let used = f.kernel + f.dma_used + f.heap_used;
             let free = f.ram.saturating_sub(used + f.files);
-            let mut b = Block::card(
-                "Physical memory",
-                vec![
-                    ("Size", ram_size(f.ram)),
-                    ("Kernel image", size(f.kernel)),
-                    ("Kernel heap", format!("{} of {} in use", size(f.heap_used), size(f.heap_size))),
-                    ("DMA pool", format!("{} of {} in use", size(f.dma_used), size(f.dma_pool))),
-                    ("Files in memory", format!("{} of {}", size(f.files), size(f.quota))),
-                    ("Open files and folders", format!("{} of {} nodes", f.nodes, f.node_limit)),
-                ],
-            );
+            let mut mem_rows = vec![
+                ("Size", mem_size(f.ram)),
+                ("Kernel image", mem_size(f.kernel)),
+                ("Kernel heap", format!("{} of {} in use", mem_size(f.heap_used), mem_size(f.heap_size))),
+            ];
+            // The Wyse has no DMA pool; its row would read zero of zero.
+            if !cfg!(feature = "wyse") {
+                mem_rows.push(("DMA pool", format!("{} of {} in use", mem_size(f.dma_used), mem_size(f.dma_pool))));
+            }
+            mem_rows.push(("Files in memory", format!("{} of {}", mem_size(f.files), mem_size(f.quota))));
+            mem_rows.push(("Open files and folders", format!("{} of {} nodes", f.nodes, f.node_limit)));
+            let mut b = Block::card("Physical memory", mem_rows);
             if f.card.0 > 0 {
-                b.rows.push((String::from("Package files"), format!("{} in {} packages, read from the SD card, not held in memory", size(f.card.2), f.card.0)));
+                let media = if cfg!(feature = "wyse") { "disk" } else { "SD card" };
+                let pkg_word = if f.card.0 == 1 { String::from("1 package") } else { format!("{} packages", f.card.0) };
+                b.rows.push((String::from("Package files"), format!("{} in {pkg_word}, read from the {media}, not held in memory", size(f.card.2))));
             }
             b.rows.push((String::from("Swap"), match f.swap {
                 (0, _) => String::from("off"),
@@ -455,10 +482,15 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 Part { label: "Free", bytes: free, color: FREE },
             ];
             b.total = f.ram;
+            b.mem = true;
             let mut how = Block::plain("How Bramble uses it");
-            how.note = Some(String::from(
-                "The kernel heap holds the kernel's structures and the memory of running programs. When it runs low, file pages read from the SD card are dropped first, then pages programs have not touched lately go to swap and come back when they are touched. The DMA pool holds buffers devices read into, and files in memory are the folders that are not kept on the SD card.",
-            ));
+            // The Wyse has no mailbox and no DMA pool, so its version of the
+            // note drops them and says disk instead of SD card.
+            how.note = Some(String::from(if cfg!(feature = "wyse") {
+                "The kernel heap holds the kernel's structures and the memory of running programs. When it runs low, file pages read from the disk are dropped first, then pages programs have not touched lately go to swap and come back when they are touched. Files in memory are the folders that are not kept on the disk."
+            } else {
+                "The kernel heap holds the kernel's structures and the memory of running programs. When it runs low, file pages read from the SD card are dropped first, then pages programs have not touched lately go to swap and come back when they are touched. The DMA pool holds buffers devices read into, and files in memory are the folders that are not kept on the SD card."
+            }));
             vec![b, how]
         }
         3 => {
@@ -475,9 +507,11 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Text", String::from("Inter for the desktop, DejaVu Sans Mono, JetBrains Mono, Fira Mono and Courier Prime for Terminal")),
                 ],
             );
-            b.note = Some(String::from(
-                "The CPU draws each window into memory and recomposes only the parts that changed. On the Pi 3B and Pi 5 the pointer, the dock, the menu bar, menus, alerts and a window being dragged are hardware planes over the desktop.",
-            ));
+            b.note = Some(String::from(if cfg!(feature = "wyse") {
+                "The CPU draws each window into memory and recomposes only the parts that changed."
+            } else {
+                "The CPU draws each window into memory and recomposes only the parts that changed. On the Pi 3B and Pi 5 the pointer, the dock, the menu bar, menus, alerts and a window being dragged are hardware planes over the desktop."
+            }));
             vec![b]
         }
         4 => {
@@ -494,7 +528,7 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Mounted at", if v.path.is_empty() { String::from("/") } else { v.path.clone() }),
                     ("Device", if v.device.is_empty() { String::from("memory") } else { v.device.clone() }),
                     ("Model", if v.model.is_empty() { String::from("not reported") } else { v.model.clone() }),
-                    ("Kept on the card", yes(v.system)),
+                    (if cfg!(feature = "wyse") { "Kept on the disk" } else { "Kept on the card" }, yes(v.system)),
                     ("Writable", yes(!v.read_only)),
                 ]);
                 if v.total > 0 {
@@ -567,6 +601,7 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 ]);
                 out.push(b);
             }
+            #[cfg(not(feature = "wyse"))]
             if let Some(w) = &f.wifi {
                 let mut b = Block::card(
                     "Wi-Fi",
@@ -584,9 +619,11 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
             }
             if out.is_empty() {
                 let mut b = Block::plain("Network");
-                b.note = Some(String::from(
-                    "No interfaces. Wired Ethernet is built into the Pi 3B, 3B+ and Pi 5, Wi-Fi into the Pi 3B and the Pi 5, and QEMU has one on the virt board.",
-                ));
+                b.note = Some(String::from(if cfg!(feature = "wyse") {
+                    "No network interfaces were found on this machine."
+                } else {
+                    "No interfaces. Wired Ethernet is built into the Pi 3B, 3B+ and Pi 5, Wi-Fi into the Pi 3B and the Pi 5, and QEMU has one on the virt board."
+                }));
                 out.push(b);
             }
             out
@@ -596,7 +633,8 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 "System",
                 vec![
                     ("Bramble version", String::from(env!("CARGO_PKG_VERSION"))),
-                    ("Kernel", format!("#1 SMP aarch64, built {}", built_text())),
+                    // Matches uname: the card builds report aarch64, the Wyse its own architecture.
+                    ("Kernel", format!("#1 SMP {}, built {}", if cfg!(feature = "wyse") { "PREEMPT x86_64" } else { "aarch64" }, built_text())),
                     ("Board build", String::from(f.build)),
                     ("Host name", crate::syscall::hostname()),
                     ("Time", format!("{} ({})", clock_text(clock::now()), time_source(f))),
@@ -617,12 +655,16 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                 "More",
                 vec![
                     ("Packages", format!("{} in {}", f.packages, vfs::PACKAGES)),
-                    ("Developer tools", String::from(if f.devtools { "GCC and binutils with musl, mounted read-only at /usr" } else { "not on this card" })),
+                    ("Developer tools", String::from(if f.devtools { "GCC and binutils with musl, mounted read-only at /usr" } else if cfg!(feature = "wyse") { "not on this disk" } else { "not on this card" })),
                     ("Initrd files", format!("{} of {} KiB", f.initrd.0, f.initrd.1 >> 10)),
                     ("File system", String::from("BrambleFS, copy-on-write with checksums, in one file on the boot partition")),
                 ],
             );
-            more.note = Some(String::from("Settings live in bramble/settings.txt on the card, so the card can be read on another computer."));
+            more.note = Some(String::from(if cfg!(feature = "wyse") {
+                "Settings live in bramble/settings.txt on the disk this machine starts from."
+            } else {
+                "Settings live in bramble/settings.txt on the card, so the card can be read on another computer."
+            }));
             vec![system, apps, more]
         }
     }
@@ -733,8 +775,9 @@ fn report_card(out: &mut String, b: &Block) {
     }
     if !b.bar.is_empty() {
         let total = b.total.max(1);
+        let sized = |n: u64| if b.mem { mem_size(n) } else { size(n) };
         for p in &b.bar {
-            out.push_str(&format!("  {:<width$}  {} ({} %)\n", p.label, size(p.bytes), percent(p.bytes, total)));
+            out.push_str(&format!("  {:<width$}  {} ({} %)\n", p.label, sized(p.bytes), percent(p.bytes, total)));
         }
     }
     for line in &b.lines {

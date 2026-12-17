@@ -28,6 +28,7 @@ pub const H_STATUS: u64 = 5;
 pub const H_DO: u64 = 6;
 pub const H_FRAME: u64 = 7;
 pub const H_REPORT: u64 = 8;
+pub const H_PRESENT: u64 = 9;
 
 pub const D_BUFFER: u64 = 0;
 pub const D_FREE: u64 = 1;

@@ -425,8 +425,18 @@ fn tx_batch_costs_one_doorbell() {
         assert!(nic.transmit(&mut d, &frame), "ring has room");
     }
     assert_eq!(f.writes_to(regs::TP_POLL), 0, "no doorbell before flush");
-    nic.flush(&mut f);
+    assert_eq!(
+        eor_slots(&d, &mut nic.tx),
+        vec![],
+        "a posted frame carries no EOR until its batch is closed - EOR on every descriptor is one transmit and one interrupt per frame"
+    );
+    assert_eq!(nic.flush(&mut d, &mut f), 5, "the flush reports the batch it closed");
     assert_eq!(f.writes_to(regs::TP_POLL), 1, "one doorbell per batch");
+    assert_eq!(
+        eor_slots(&d, &mut nic.tx),
+        vec![4],
+        "EOR marks the last descriptor of the batch, which is what emits the other four"
+    );
 
     // The NIC consumes: clear OWN on the five queued descriptors.
     for i in 0..5 {
@@ -436,6 +446,84 @@ fn tx_batch_costs_one_doorbell() {
     }
     assert_eq!(nic.reclaim_tx(&mut d), 5);
     assert!(!nic.tx.full());
+}
+
+/// Slots of the TX ring currently carrying EOR.
+fn eor_slots(d: &FakeDma, tx: &mut TxRing) -> Vec<usize> {
+    (0..tx.len())
+        .filter(|i| get_desc(d, tx.desc_virt(*i))[0] & desc::EOR != 0)
+        .collect()
+}
+
+/// The rule this whole driver exists to get right, and the one a boardless
+/// development cycle cannot see: a descriptor in memory is not a transmitted
+/// frame. The chip only looks at its transmit ring when TPPoll is written, so a
+/// driver that posts descriptors and never rings the doorbell accepts every
+/// frame, reclaims every descriptor on the wrap, reports a busy and healthy
+/// transmitter, and puts nothing on the wire. The stack therefore has to say
+/// where a batch ends (`Device::kick`), and the driver has to answer it.
+#[test]
+fn a_batch_without_a_doorbell_is_not_a_transmit() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168E, [0; 6]);
+    let frame = vec![0xAAu8; 60];
+    assert!(nic.transmit(&mut d, &frame));
+    assert_eq!(f.writes_to(regs::TP_POLL), 0, "transmit alone must not touch the doorbell");
+    assert_eq!(nic.flush(&mut d, &mut f), 1, "one frame was posted");
+    assert_eq!(f.writes_to(regs::TP_POLL), 1, "and it went out behind one write");
+    assert_eq!(nic.flush(&mut d, &mut f), 0, "an empty batch is not a transmit");
+    assert_eq!(f.writes_to(regs::TP_POLL), 1, "so it costs no doorbell either");
+}
+
+/// Two batches are two doorbells and two EOR stamps, one per boundary. A batch
+/// closed at the ring's last slot rather than its own is the bug this replaces:
+/// EOR used to be set when the slot index was `count - 1`, which is a wrap and
+/// not an end, so all but one frame in every 1024 waited for the ring to come
+/// around and collect them.
+#[test]
+fn each_batch_closes_at_its_own_end() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168E, [0; 6]);
+    let frame = vec![0x5Au8; 64];
+    for _ in 0..3 {
+        assert!(nic.transmit(&mut d, &frame));
+    }
+    nic.flush(&mut d, &mut f);
+    for _ in 0..2 {
+        assert!(nic.transmit(&mut d, &frame));
+    }
+    nic.flush(&mut d, &mut f);
+    assert_eq!(f.writes_to(regs::TP_POLL), 2, "one doorbell each");
+    assert_eq!(eor_slots(&d, &mut nic.tx), vec![2, 4], "EOR at each boundary, nowhere else");
+}
+
+/// The frame and its descriptor live in different blocks, and a test that only
+/// looks at the descriptor cannot tell. Posting a frame used to write it at the
+/// descriptor's own address, 16 bytes at the head of a 2 KiB block: the slot just
+/// written looked correct because the descriptor was stored over the payload, and
+/// the following three descriptors held packet bytes until their turn came. With
+/// the 128-slot ring that is the whole transmit path written over, one slot at a
+/// time, by the frames it is supposed to describe.
+#[test]
+fn a_frame_lands_in_its_buffer_and_touches_no_other_descriptor() {
+    let (mut f, mut d, mut nic) = bring_up(regs::XID_8168E, [0; 6]);
+    let frame = vec![0x5Au8; 64];
+    let words: Vec<u32> = (0..nic.tx.len())
+        .map(|i| get_desc(&d, nic.tx.desc_virt(i))[0])
+        .collect();
+    assert!(words.iter().all(|w| *w == 0), "an unused ring holds no payload");
+    assert!(nic.transmit(&mut d, &frame));
+    nic.flush(&mut d, &mut f);
+    let after: Vec<u32> = (0..nic.tx.len())
+        .map(|i| get_desc(&d, nic.tx.desc_virt(i))[0])
+        .collect();
+    assert_eq!(
+        &after[1..],
+        &words[1..],
+        "one frame in slot 0 changed slot 0 and nothing else"
+    );
+    let mut buf = vec![0u8; 64];
+    d.read(nic.tx.buf_virt(0), &mut buf);
+    assert_eq!(buf, frame, "the bytes went to the buffer the descriptor points at");
+    assert_eq!(get_desc(&d, nic.tx.desc_virt(0))[0] & 0xFFFF, 64, "length");
 }
 
 #[test]
@@ -512,6 +600,29 @@ fn irq_mask_in_unmask_out() {
     ir.exit(&mut f, true);
     assert_eq!(f.get16(regs::IMR), chip::DEFAULT_IMR, "unmasked after drain");
     assert_eq!(ir.pending(), 0);
+}
+
+/// The idle wake decision: the steady state (ready, link up, nothing
+/// pending) asks for no timer at all, because both things that used to need
+/// a rhythm - a frame and a link change - arrive by interrupt on the same
+/// line. Only the not-ready pipeline and a link that can come back ask for
+/// time, and the link check is once a second, not once a millisecond.
+#[test]
+fn idle_wake_is_event_driven() {
+    let now = 1_000_000;
+    // A pending flag is the interrupt's signature: come back at once.
+    assert_eq!(super::rtl8111::next_wake(true, true, true, now), now, "pending wins");
+    // The reset pipeline advances one bounded step per pass at attach; it is
+    // short and boot-only, so a tight loop is cheaper than the machinery.
+    assert_eq!(super::rtl8111::next_wake(false, true, false, now), now, "not ready comes back now");
+    // Link down: the link can come back with nothing to send, so once a
+    // second is the cheapest cadence that still notices - a thousand times
+    // cheaper than the per-millisecond check it replaced.
+    let down = super::rtl8111::next_wake(true, false, false, now);
+    assert_eq!(down, now + 1_000_000, "a down link checks once a second (ticks are us here)");
+    // The steady state: the one-wake-a-second safety check, until a card run
+    // on the 5070 shows the interrupt path holding over a long idle.
+    assert_eq!(super::rtl8111::next_wake(true, true, false, now), now + 1_000_000, "ready and up keeps the 1 s safety check (ticks are us here)");
 }
 
 #[test]

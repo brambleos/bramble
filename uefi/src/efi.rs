@@ -75,6 +75,10 @@ pub const GUID_DEVICE_PATH: Guid =
     Guid::from_fields(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 pub const GUID_GOP: Guid =
     Guid::from_fields(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+pub const GUID_EDID_ACTIVE: Guid =
+    Guid::from_fields(0xbd8c1056, 0x9f36, 0x44ec, [0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86]);
+pub const GUID_EDID_DISCOVERED: Guid =
+    Guid::from_fields(0x1c0c34f6, 0xd380, 0x41fa, [0xa0, 0x49, 0x8b, 0xd0, 0xc8, 0x83, 0xf8, 0x88]);
 pub const GUID_ACPI_20: Guid =
     Guid::from_fields(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 pub const GUID_ACPI_10: Guid =
@@ -191,7 +195,13 @@ pub struct BootServices {
     pub close_protocol: EfiFn,
     pub open_protocol_information: EfiFn,
     pub protocols_per_handle: EfiFn,
-    pub locate_handle_buffer: EfiFn,
+    pub locate_handle_buffer: unsafe extern "efiapi" fn(
+        search_type: u32,
+        protocol: *const Guid,
+        search_key: *mut u8,
+        no_handles: *mut usize,
+        buffer: *mut *mut Handle,
+    ) -> Status,
     pub locate_protocol:
         unsafe extern "efiapi" fn(protocol: *const Guid, registration: Handle, out: *mut *mut u8) -> Status,
     pub install_multiple_protocol_interfaces: EfiFn,
@@ -380,6 +390,14 @@ const _: () = {
     assert!(offset_of!(MemoryDescriptor, number_of_pages) == 24);
     assert!(offset_of!(MemoryDescriptor, attribute) == 32);
 };
+
+// EFI_EDID_ACTIVE_PROTOCOL / EFI_EDID_DISCOVERED_PROTOCOL (spec 12.9): the
+// panel's EDID as the firmware keeps it.
+#[repr(C)]
+pub struct EdidActive {
+    pub size_of_edid: u32,
+    pub edid: *mut u8,
+}
 
 // EFI_GRAPHICS_OUTPUT_PROTOCOL and its mode.
 #[repr(C)]

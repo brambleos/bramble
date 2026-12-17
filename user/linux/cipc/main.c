@@ -49,15 +49,31 @@ struct shared {
 
 static int failures;
 
+/* Which call of a chained check was attempted last. `&&` short-circuits, so the term
+   that fails is the one whose name is left in `step`, and a failing check can then say
+   which call it died on rather than print whatever errno an earlier step left behind.
+   Without this, one verdict line covers four system calls and the row blames the
+   wrong one. */
+static const char *step;
+
+static const char *step_at(const char *name) {
+    step = name;
+    return name;
+}
+
+#define STEP(name, expr) (step_at(name), (expr))
+
 static int contains(const char *path, const char *want);
 
 static void check(int ok, const char *what) {
     if (ok) {
         printf("%s ok\n", what);
     } else {
-        printf("%s FAILED (errno %d %s)\n", what, errno, strerror(errno));
+        printf("%s FAILED (errno %d %s)%s%s\n", what, errno, strerror(errno),
+               step ? " at " : "", step ? step : "");
         failures++;
     }
+    step = 0;
 }
 
 static int exited_with(pid_t pid, int code) {
@@ -351,15 +367,36 @@ static void startup_test(void) {
     check(sysconf(_SC_NPROCESSORS_ONLN) >= 1, "sysconf CPU count");
 
     char name[16] = {0};
-    check(prctl(PR_SET_NAME, "cipc-name") == 0 && prctl(PR_GET_NAME, name) == 0 && strcmp(name, "cipc-name") == 0 && prctl(PR_SET_DUMPABLE, 1) == 0 && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "prctl");
-    check(syscall(283, 0, 0) >= 0, "membarrier query");
-    check(syscall(293, NULL, 0, 0, 0) < 0 && errno == ENOSYS && syscall(435, NULL, 0) < 0 && errno == ENOSYS, "rseq and clone3 give ENOSYS");
+    errno = 0;
+    check(STEP("prctl PR_SET_NAME", prctl(PR_SET_NAME, "cipc-name") == 0)
+          && STEP("prctl PR_GET_NAME", prctl(PR_GET_NAME, name) == 0 && strcmp(name, "cipc-name") == 0)
+          && STEP("prctl PR_SET_DUMPABLE", prctl(PR_SET_DUMPABLE, 1) == 0)
+          && STEP("prctl PR_SET_NO_NEW_PRIVS", prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0), "prctl");
+    /* The raw numbers these calls used to carry were the AArch64 ones: 283 is
+       SYS_membarrier on the Pi and SYS_timerfd_create on x86-64, and 293 is SYS_rseq
+       there and SYS_pipe2 here. Named, both arches ask for the same call. */
+    errno = 0;
+    check(syscall(SYS_membarrier, 0, 0) >= 0, "membarrier query");
+    errno = 0;
+    long rq = syscall(SYS_rseq, NULL, 0, 0, 0);
+    int r_err = errno;
+    long cq = syscall(SYS_clone3, NULL, 0);
+    int c_err = errno;
+    if (rq >= 0 || r_err != ENOSYS || cq >= 0 || c_err != ENOSYS) {
+        printf("  step: rseq gave %ld (errno %d %s), clone3 gave %ld (errno %d %s)\n",
+               rq, r_err, strerror(r_err), cq, c_err, strerror(c_err));
+    }
+    check(rq < 0 && r_err == ENOSYS && cq < 0 && c_err == ENOSYS, "rseq and clone3 give ENOSYS");
     unsigned char sx[256];
     check(syscall(SYS_statx, AT_FDCWD, "/Applications/cipc.app", 0, 0x7ff, sx) == 0 && *(uint64_t *)(sx + 40) > 0 && (*(uint16_t *)(sx + 28) & S_IFMT) == S_IFREG, "statx");
     stack_t old;
     char rnd[16];
     struct { void *next; long offset; void *pending; } head = {&head, 0, NULL};
-    check(sigaltstack(NULL, &old) == 0 && (old.ss_flags & SS_DISABLE) && getrandom(rnd, sizeof rnd, 0) == sizeof rnd && syscall(SYS_set_robust_list, &head, sizeof head) == 0, "sigaltstack, getrandom and set_robust_list");
+    errno = 0;
+    check(STEP("sigaltstack", sigaltstack(NULL, &old) == 0 && (old.ss_flags & SS_DISABLE))
+          && STEP("getrandom", getrandom(rnd, sizeof rnd, 0) == sizeof rnd)
+          && STEP("set_robust_list", syscall(SYS_set_robust_list, &head, sizeof head) == 0),
+          "sigaltstack, getrandom and set_robust_list");
 
     char path[] = "/tmp/cipc-falloc";
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
@@ -396,14 +433,24 @@ static void more_calls_test(void) {
     unlink(path);
 
     char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    ok = m != MAP_FAILED && msync(m, 8192, MS_SYNC) == 0 && msync(m + 1, 4096, MS_ASYNC) < 0 && errno == EINVAL;
-    ok = ok && munmap(m + 4096, 4096) == 0 && msync(m, 8192, MS_SYNC) < 0 && errno == ENOMEM;
+    errno = 0;
+    ok = STEP("mmap 8 KiB shared", m != MAP_FAILED) && STEP("msync clean", msync(m, 8192, MS_SYNC) == 0)
+         && STEP("msync off a page boundary gives EINVAL", msync(m + 1, 4096, MS_ASYNC) < 0 && errno == EINVAL);
+    ok = ok && STEP("munmap half", munmap(m + 4096, 4096) == 0)
+         && STEP("msync of the unmapped half gives ENOMEM", msync(m, 8192, MS_SYNC) < 0 && errno == ENOMEM);
     check(ok, "msync");
     munmap(m, 4096);
 
-    ok = dup2(1, 200) == 200 && dup2(1, 201) == 201 && dup2(1, 202) == 202 && syscall(436, 200, 201, 0) == 0;
-    ok = ok && fcntl(200, F_GETFD) < 0 && fcntl(201, F_GETFD) < 0 && fcntl(202, F_GETFD) == 0;
-    ok = ok && syscall(436, 202, ~0U, 4) == 0 && fcntl(202, F_GETFD) == FD_CLOEXEC && syscall(436, 5, 4, 0) < 0 && errno == EINVAL;
+    errno = 0;
+    ok = STEP("dup2 to 200", dup2(1, 200) == 200) && STEP("dup2 to 201", dup2(1, 201) == 201)
+         && STEP("dup2 to 202", dup2(1, 202) == 202)
+         && STEP("close_range(200, 201)", syscall(SYS_close_range, 200, 201, 0) == 0);
+    ok = ok && STEP("fcntl 200 closed", fcntl(200, F_GETFD) < 0)
+         && STEP("fcntl 201 closed", fcntl(201, F_GETFD) < 0)
+         && STEP("fcntl 202 open", fcntl(202, F_GETFD) == 0);
+    ok = ok && STEP("close_range(202, ~0U, SET_CLOEXEC)", syscall(SYS_close_range, 202, ~0U, 4) == 0)
+         && STEP("fcntl 202 cloexec", fcntl(202, F_GETFD) == FD_CLOEXEC)
+         && STEP("close_range(5, 4) gives EINVAL", syscall(SYS_close_range, 5, 4, 0) < 0 && errno == EINVAL);
     check(ok, "close_range");
     close(202);
 
@@ -414,16 +461,19 @@ static void more_calls_test(void) {
     pid_t pid = fork();
     if (pid == 0) _exit(7);
     memset(&si, 0, sizeof si);
-    ok = waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0 && si.si_signo == SIGCHLD && si.si_pid == pid && si.si_code == CLD_EXITED && si.si_status == 7;
-    ok = ok && waitid(P_PID, pid, &si, WEXITED) == 0 && si.si_pid == pid && waitid(P_ALL, 0, &si, WEXITED | WNOHANG) < 0 && errno == ECHILD;
+    errno = 0;
+    ok = STEP("waitid WEXITED|WNOWAIT", waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0)
+         && STEP("the waited child", si.si_signo == SIGCHLD && si.si_pid == pid && si.si_code == CLD_EXITED && si.si_status == 7);
+    ok = ok && STEP("waitid WEXITED", waitid(P_PID, pid, &si, WEXITED) == 0 && si.si_pid == pid)
+         && STEP("waitid P_ALL with no child left gives ECHILD", waitid(P_ALL, 0, &si, WEXITED | WNOHANG) < 0 && errno == ECHILD);
     pid = fork();
     if (pid == 0) {
         usleep(100000);
         _exit(3);
     }
     si.si_pid = 1;
-    ok = ok && waitid(P_ALL, 0, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0;
-    ok = ok && waitid(P_PID, pid, &si, WEXITED) == 0 && si.si_pid == pid && si.si_status == 3;
+    ok = ok && STEP("waitid P_ALL sees nothing", waitid(P_ALL, 0, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0);
+    ok = ok && STEP("waitid the second child", waitid(P_PID, pid, &si, WEXITED) == 0 && si.si_pid == pid && si.si_status == 3);
     check(ok, "waitid");
 
     struct sigaction sa = {0};
@@ -680,8 +730,16 @@ static void *jit_call(void *arg) {
 
 static int jit_load(uint32_t *code, uint32_t insn) {
     if (mprotect(code, 4096, PROT_READ | PROT_WRITE) != 0) return 0;
+#if defined(__aarch64__)
     code[0] = insn;
     code[1] = 0xd65f03c0;
+#else
+    // x86-64: lea rax, [rdi + insn] is 48 8D 47 insn (REX.W, LEA, the
+    // ModRM 01 000 111, the 8-bit displacement), two nops, ret, a
+    // filler nop: the eight bytes are word zero then word one.
+    code[0] = 0x00478D48 | (insn << 24);
+    code[1] = 0x90C39090;
+#endif
     if (mprotect(code, 4096, PROT_READ | PROT_EXEC) != 0) return 0;
     __builtin___clear_cache((char *)code, (char *)(code + 2));
     return 1;
@@ -689,9 +747,15 @@ static int jit_load(uint32_t *code, uint32_t insn) {
 
 static void jit_test(void) {
     uint32_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#if defined(__aarch64__)
     int ok = code != MAP_FAILED && jit_load(code, 0x11000400) && ((jit_fn)code)(41) == 42;
     check(ok, "JIT code runs after mprotect and __clear_cache");
     ok = ok && jit_load(code, 0x11000800) && ((jit_fn)code)(41) == 43;
+#else
+    int ok = code != MAP_FAILED && jit_load(code, 1) && ((jit_fn)code)(41) == 42;
+    check(ok, "JIT code runs after mprotect and __clear_cache");
+    ok = ok && jit_load(code, 2) && ((jit_fn)code)(41) == 43;
+#endif
     pthread_t t;
     void *got = NULL;
     ok = ok && pthread_create(&t, NULL, jit_call, code) == 0 && pthread_join(t, &got) == 0 && (long)got == 43;

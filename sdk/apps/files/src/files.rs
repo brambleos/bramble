@@ -9,6 +9,28 @@ use crate::connect::{self, NET};
 use bramble_draw::fileicons;
 use std::cell::RefCell;
 use std::rc::Rc;
+
+// Linux system-call numbers: the arm64 table, then the x86-64 one.
+#[cfg(target_arch = "aarch64")]
+const SYS_CLOSE: u64 = 57;
+#[cfg(target_arch = "x86_64")]
+const SYS_CLOSE: u64 = 3;
+#[cfg(target_arch = "aarch64")]
+const SYS_INOTIFY_INIT1: u64 = 26;
+#[cfg(target_arch = "x86_64")]
+const SYS_INOTIFY_INIT1: u64 = 294;
+#[cfg(target_arch = "aarch64")]
+const SYS_INOTIFY_ADD_WATCH: u64 = 27;
+#[cfg(target_arch = "x86_64")]
+const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+#[cfg(target_arch = "aarch64")]
+const SYS_INOTIFY_RM_WATCH: u64 = 28;
+#[cfg(target_arch = "x86_64")]
+const SYS_INOTIFY_RM_WATCH: u64 = 255;
+#[cfg(target_arch = "aarch64")]
+const SYS_READ: u64 = 63;
+#[cfg(target_arch = "x86_64")]
+const SYS_READ: u64 = 0;
 use crate::picture;
 use crate::prefs;
 use crate::thumbs::{self, Look};
@@ -419,7 +441,7 @@ pub struct Files {
 impl Drop for Files {
     fn drop(&mut self) {
         if self.notify >= 0 {
-            syscall(57, self.notify as u64, 0, 0, 0);
+            syscall(SYS_CLOSE, self.notify as u64, 0, 0, 0);
         }
     }
 }
@@ -459,7 +481,7 @@ impl Files {
             thumb_want: Vec::new(),
             big: None,
             big_wait: None,
-            notify: syscall(26, IN_NONBLOCK_CLOEXEC, 0, 0, 0),
+            notify: syscall(SYS_INOTIFY_INIT1, IN_NONBLOCK_CLOEXEC, 0, 0, 0),
             watching: None,
             m: *m,
             net: None,
@@ -987,10 +1009,10 @@ impl Files {
         if let Some((_, wd)) = self.watching.take()
             && wd >= 0
         {
-            syscall(28, self.notify as u64, wd as u64, 0, 0);
+            syscall(SYS_INOTIFY_RM_WATCH, self.notify as u64, wd as u64, 0, 0);
         }
         let path = format!("{}\0", self.path);
-        let wd = syscall(27, self.notify as u64, path.as_ptr() as u64, WATCH_MASK, 0);
+        let wd = syscall(SYS_INOTIFY_ADD_WATCH, self.notify as u64, path.as_ptr() as u64, WATCH_MASK, 0);
         self.watching = Some((self.path.clone(), wd));
     }
 
@@ -1000,7 +1022,7 @@ impl Files {
         }
         let mut buf = [0u8; 4096];
         let mut any = false;
-        while syscall(63, self.notify as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0) > 0 {
+        while syscall(SYS_READ, self.notify as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0) > 0 {
             any = true;
         }
         any

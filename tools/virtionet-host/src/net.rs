@@ -18,6 +18,13 @@ pub trait Device: Send {
     fn quiet(&self, _now: u64) -> bool {
         false
     }
+
+    /// Where this device keeps the three words that arm its receive ring, as
+    /// `(avail_flags, used_event, used_idx)` addresses. Mirrors the kernel trait;
+    /// a device that is not a virtio card answers `None`.
+    fn signal_addrs(&self, _queue: usize) -> Option<(usize, usize, usize)> {
+        None
+    }
 }
 
 /// Where a finished device is handed to the scheduler; the tests only want
