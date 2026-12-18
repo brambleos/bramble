@@ -29,7 +29,9 @@ def load(name, file):
 net = load("nettest", "net-test.py")
 repo = load("pkgrepo", "pkgrepo.py")
 
-TIMEOUT = 1200
+# Scaled by scripts/wyse-run.py's factor; the Pi leaves it at 1.
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+TIMEOUT = 1200 * SLOW
 ZSH = "ZT> "
 SHARE = "/usr/share/nginx-test"
 NEXT = "1.30.9.1"

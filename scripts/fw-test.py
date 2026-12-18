@@ -13,7 +13,16 @@ import tempfile
 import threading
 import time
 
-LIMIT = 85
+# One factor for every budget in this script: the emulated x86 boots and runs
+# several times slower than the Pi's emulator, and scripts/wyse-run.py sets the
+# factor in the environment. On the Pi the variable is absent and every budget
+# keeps its Pi value. `secs` is the single place a budget is read.
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+LIMIT = 85 * SLOW
+# The isa-debug-exit port reports a kernel exit code c as the QEMU status
+# (c << 1) | 1, not c: the Wyse runs of this script pass the status that means
+# a clean end, and a clean end on the Pi stays 0.
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
 PROMPT = "root@bramble:~# "
 SLAAC = "fec0::5054:ff:fe12:3456"
 GUEST_MAC = bytes.fromhex("525400123456")
@@ -31,6 +40,11 @@ SECTORS = 262144
 NAMES = {" ": "spc", "-": "minus", ".": "dot", "\n": "ret", "\t": "tab", "/": "slash"}
 SYN, RST, ACK = 2, 4, 16
 EXTRA = 'pass in proto tcp to port 2323 keep state label "custom"'
+
+
+def secs(seconds):
+    """One budget in Pi seconds, multiplied once for the machine it runs on."""
+    return seconds * SLOW
 
 
 class Guest:
@@ -65,7 +79,7 @@ class Guest:
         raise SystemExit(1)
 
     def expect(self, text, why, seconds=30):
-        if not self.pump(text, seconds, self.mark):
+        if not self.pump(text, secs(seconds), self.mark):
             self.fail(f"{why} (no {text!r})")
         self.mark = self.out.index(text.encode(), self.mark) + len(text)
 
@@ -82,16 +96,16 @@ class Guest:
     def run(self, command, expect, why, seconds=20):
         start = len(self.out)
         self.write(command + "\r")
-        if not self.pump(expect, seconds, start):
+        if not self.pump(expect, secs(seconds), start):
             self.fail(why)
         found = self.out.index(expect.encode(), start) + len(expect)
-        if expect != PROMPT and not self.pump(PROMPT, seconds, found):
+        if expect != PROMPT and not self.pump(PROMPT, secs(seconds), found):
             self.fail(f"no prompt after: {why}")
         self.mark = len(self.out)
         return self.out[start:].decode(errors="replace")
 
     def until(self, command, expect, why, seconds=20):
-        end = time.time() + seconds
+        end = time.time() + secs(seconds)
         while time.time() < end:
             if expect in self.run(command, PROMPT, why):
                 return
@@ -139,8 +153,9 @@ class Guest:
             self.fail("poweroff did not end the test")
         self.proc.wait(timeout=20)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"the kernel exited with {self.proc.returncode}")
+        want = ISA_EXIT
+        if self.proc.returncode != want:
+            self.fail(f"the kernel exited with {self.proc.returncode}, expected {want}")
 
     def close(self):
         if self.mon:
@@ -265,7 +280,10 @@ def settings_session(qemu, ports):
         g.until("ip link", "state DOWN", "the link going down was not noticed")
         start = len(g.out)
         g.monitor("set_link n0 on")
-        if not g.pump("dhcp: eth0 received an acknowledgement", 20, start):
+# The `dhcp:` exchange lines went to the kernel log only (a retry every few
+        # seconds scrolled the login prompt on a real screen), so the proof the
+        # acknowledgement got through is the lease line the kernel prints on success.
+        if not g.pump("net: eth0 leased", secs(20), start):
             g.fail("DHCP did not get through the firewall in block-all stealth mode")
         g.until("ip -6 addr", f"{SLAAC}/64 scope site dynamic\r\n", "router advertisements did not get through the firewall")
         g.run("ping6 -c 1 fec0::2", "1 packets transmitted, 1 received", "neighbour discovery did not get through the firewall")
@@ -670,7 +688,7 @@ def card_session(pi3, tmp):
         g.expect("pf: enabled with 3 rules from /etc/pf.conf, stealth mode", "the firewall was not on at the second start")
         at = g.mark
         g.expect("desktop: ", "the desktop did not start", 120)
-        if not g.pump("dhcp: eth0 received an acknowledgement", 60, at):
+        if not g.pump("net: eth0 leased", secs(60), at):
             g.fail("DHCP did not get through the firewall at the start")
         g.pump(None, 1.5)
         g.type("root\n")
@@ -717,11 +735,14 @@ def main():
         for s in made:
             s.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
+    card = ("; pf.conf and firewall.conf kept on a card image across a restart, then turned off"
+            if "card" in only else
+            "; System Settings switches (card session left out: it drives the Pi's SD card and its card reader)")
     print("\nPASS: firewall off by default; socketfilterfw on, stealth, block all and off over IPv4 host forwards; allowed and blocked ports;"
           " state for outgoing TCP, UDP and ping over IPv4 and IPv6; DHCP, router advertisements and neighbour discovery through block-all stealth mode;"
           " pfctl -e, -d, -f, -nf, -f -, -sr, -vsr, -ss, -si, -F, -z, root only; port ranges, quick, return and drop, keep and no state, max-src-conn-rate, log;"
-          " IPv4 and IPv6 packets from a raw peer: RST, ICMP and ICMPv6 port unreachable, stealth silence, echo;"
-          " System Settings switches; pf.conf and firewall.conf kept on a card image across a restart, then turned off")
+          " IPv4 and IPv6 packets from a raw peer: RST, ICMP and ICMPv6 port unreachable, stealth silence, echo"
+          + card)
     return 0
 
 

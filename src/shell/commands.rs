@@ -178,7 +178,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("deluser", "NAME", "delete a user, keeping their home folder (root only)", super::users::deluser),
     ("df", "[-h]", "show free space on the file system", df),
     ("dirname", "NAME...", "strip the last part of a path", dirname),
-    ("dmesg", "", "print the kernel log", dmesg),
+    ("dmesg", "[save]", "print the kernel log, or save it as kernel.log on the start-up disk", dmesg),
     ("du", "[-a] [-h] [-s] [PATH]...", "show the space used by files", du),
     ("echo", "[-n] [-e] [TEXT]...", "print the arguments", echo),
     ("env", "[NAME=VALUE]... [COMMAND]", "print the environment or run a command with changes", env),
@@ -211,7 +211,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     #[cfg(feature = "wyse")]
     ("gpu", "[on | off | test [SECONDS]]", "show the display engine; switch desktop compositing on it on or off, or test a plane (root)", gpu),
     #[cfg(feature = "wyse")]
-    ("igd", "probe | plan", "read the display engine's registers, or preview the writes the first flip makes (root)", super::igd::igd),
+    ("igd", "probe | plan | try [cursor|flip|all] [SECONDS]", "read the display engine's registers, preview the writes the first flip makes, or run the pointer and the flips for real (root)", super::igd::igd),
     ("htop", "[-C] [-d TENTHS] [-u USER]", "interactive process viewer", super::top::htop),
     ("id", "[-u] [-g] [-n]", "print the user and group ids", id),
     ("ifconfig", "[DEVICE [dhcp | ADDRESS[/PREFIX] [netmask MASK] [gateway IP] [dns IP,...]]]", "show network devices, or give one a fixed address or DHCP", net::ifconfig),
@@ -3975,8 +3975,33 @@ pub fn complete_path(cwd: &str, home: &str, word: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
-fn dmesg(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+fn dmesg(ctx: &mut Ctx, args: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let log = console::kernel_text();
-    ctx.emit(out, &log);
-    0
+    match args.first().map(String::as_str) {
+        None => {
+            ctx.emit(out, &log);
+            0
+        }
+        // Beside boot.log, in the system folder of the disk this machine
+        // started from, so another computer can read it off the stick.
+        Some("save") => match vfs::with(|v| v.save("kernel.log", &log)).unwrap_or(Err(Error::NotFound)) {
+            Ok(()) => {
+                #[cfg(feature = "wyse")]
+                let label = vfs::boot_label();
+                #[cfg(not(feature = "wyse"))]
+                let label = String::new();
+                let disk = if label.is_empty() { "the disk Bramble started from" } else { label.as_str() };
+                ctx.emit(out, format!("dmesg: saved as {}/kernel.log on {disk}\n", vfs::SYSTEM_DIR).as_bytes());
+                0
+            }
+            Err(e) => {
+                ctx.emit(out, format!("dmesg: kernel.log was not saved: {}\n", e.text()).as_bytes());
+                1
+            }
+        },
+        Some(other) => {
+            ctx.emit(out, format!("dmesg: unknown option {other}; usage: dmesg [save]\n").as_bytes());
+            2
+        }
+    }
 }

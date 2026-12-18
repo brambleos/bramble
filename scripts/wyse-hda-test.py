@@ -275,8 +275,13 @@ class Talk:
     """
 
     def __init__(self, steps, write):
-        self.steps = [(t.encode() if isinstance(t, str) else t,
-                       x.encode() if isinstance(x, str) else x) for t, x in steps]
+        # A step is (trigger, text) or (trigger, text, True). The third form is a
+        # line the kernel prints on its own schedule rather than in answer to what
+        # was typed - the mount line, which can come before the login prompt or
+        # after the password - so it counts wherever it is in the stream.
+        self.steps = [(s[0].encode() if isinstance(s[0], str) else s[0],
+                       s[1].encode() if isinstance(s[1], str) else s[1],
+                       len(s) > 2 and s[2]) for s in steps]
         self.write = write        # fn(bytes): one write per step, in order
         self.mark = 0             # search offset in buf, after the last trigger
         self.i = 0
@@ -290,11 +295,13 @@ class Talk:
     def feed(self, chunk):
         self.buf += chunk
         while not self.finished:
-            trigger, text = self.steps[self.i]
-            pos = self.buf.find(trigger, self.mark)
+            trigger, text, anywhere = self.steps[self.i]
+            pos = self.buf.find(trigger, 0 if anywhere else self.mark)
             if pos < 0:
                 break
-            self.mark = pos + len(trigger)
+            # A line that had already gone by moves the mark to now: whatever comes
+            # next has to answer what is typed here, not what was printed before it.
+            self.mark = pos + len(trigger) if pos >= self.mark else len(self.buf)
             self.written.append(text)
             self.write(text)
             self.i += 1
@@ -454,7 +461,16 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
         # The codec attaches to the HDA bus the controller creates, so the
         # intel-hda device must be listed first; QEMU rejects a codec it sees
         # before its bus ("No 'HDA' bus found").
-        if wav_path:
+        if hda == "two":
+            # Two codecs on the one controller, as the Wyse has (its analogue codec at
+            # address 0, the display's at 2). The capture is behind address 0 and the
+            # second codec's sound is thrown away, so a driver that sends the stream
+            # to the codec it walked last records silence.
+            first = f"wav,id=snd0,path={wav_path}" if wav_path else "none,id=snd0"
+            cmd += ["-audiodev", first, "-audiodev", "none,id=snd2"] + dev + [
+                "-device", "hda-output,audiodev=snd0,mixer=off,cad=0",
+                "-device", "hda-output,audiodev=snd2,mixer=off,cad=2"]
+        elif wav_path:
             # The wav backend is output-only, so a codec with an input side needs the
             # capture voice told off explicitly or it fails to open its audiodev and
             # takes the output voice down with it.
@@ -512,7 +528,7 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
             # only then the tone. The prompt marker is the shell's own, so a machine
             # that never got its card mounted stalls at step one and says so in the
             # verdict rather than running the wrong command.
-            steps.append(("packages are read in place", "\n"))
+            steps.append(("packages are read in place", "\n", True))
             steps.append(("~# ", f"osstone.app -r 48000 -c 2 {hz:g} {secs:g}\n"))
             # Wait the tone out, then play a shorter one after IDLE_SECONDS. Each run
             # ends with the kernel's own accounting line, and the spurious count on
@@ -741,7 +757,7 @@ def main():
     ap.add_argument("--linger", type=float, default=0.0, help="keep reading the serial this long after the checks (for a DHCP lease or an SNTP answer)")
     ap.add_argument("--nic", choices=("none", "virtio"), default="none", help="add a PCI Ethernet controller to the sim (default none)")
     ap.add_argument("--wav", default=None, metavar="FILE", help="capture what the kernel plays into FILE (implies --hda output)")
-    ap.add_argument("--hda", choices=("none", "output", "duplex"), default=None, metavar="MODEL", help="put an intel-hda on the machine with this codec model (default output with --wav, else none)")
+    ap.add_argument("--hda", choices=("none", "output", "duplex", "two"), default=None, metavar="MODEL", help="put an intel-hda on the machine with this codec model (default output with --wav, else none)")
     ap.add_argument("--hda-debug", action="store_true", help="ask the QEMU model for its own register logging (floods the transcript; for the model, not the driver)")
     ap.add_argument("--tone", metavar="HZ[,SECS]", default=None, help="log in, play HZ for SECS seconds (2) through /dev/dsp, and check what the wav capture got back (needs a capture, so --wav or --hda output)")
     ap.add_argument("--idle", type=float, default=5.0,

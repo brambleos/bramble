@@ -17,10 +17,10 @@ use crate::igd;
 use crate::pci;
 use crate::vfs;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
-/// `igd probe | plan` — read the display engine, or preview the writes the
-/// first flip makes.
+/// `igd probe | plan | try` — read the display engine, preview the writes the
+/// first flip makes, or run the display trial that makes them.
 pub fn igd(ctx: &mut Ctx, args: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
     if ctx.user.uid != 0 {
         ctx.emit(out, b"igd: must be root\n");
@@ -29,13 +29,14 @@ pub fn igd(ctx: &mut Ctx, args: &[String], _input: Option<&[u8]>, out: &mut Out)
     let Some(sub) = args.first() else {
         ctx.emit(
             out,
-            b"usage: igd probe | plan\n  probe  read the engine's registers (root), save the result\n  plan   preview the writes the first flip makes (root), without making them\n",
+            b"usage: igd probe | plan | try [cursor|flip|all] [SECONDS]\n  probe  read the engine's registers (root), save the result\n  plan   preview the writes the first flip makes (root), without making them\n  try    move the pointer and flip pictures for real (root), then give the screen back\n",
         );
         return 1;
     };
     match sub.as_str() {
         "probe" => probe(ctx, out),
         "plan" => plan(ctx, out),
+        "try" => trial(ctx, out, &args[1..]),
         other => {
             ctx.emit(out, format!("igd: unknown subcommand {other}\n").as_bytes());
             1
@@ -115,6 +116,79 @@ fn fb_geom(fb: &Framebuffer) -> Option<igd::FbGeom> {
         height: fb.height as u16,
         stride: fb.pitch as u32,
     })
+}
+
+/// `igd try [cursor|flip|all] [SECONDS]`: the trial, the one subcommand that writes.
+/// Default `all` and 20 seconds.  Nothing at boot reaches this line, and nothing the
+/// arguments do not ask for happens: the driver refuses, tells you why, and gives back
+/// whatever it took.  The report is printed and saved by the driver, from here.
+fn trial(ctx: &mut Ctx, out: &mut Out, args: &[String]) -> i32 {
+    use crate::igd::kern;
+    use crate::igd::trial::{DEFAULT_SECONDS, MAX_SECONDS, Want};
+    let mut want = Want { cursor: true, flip: true, seconds: DEFAULT_SECONDS };
+    let mut bad: Option<String> = None;
+    let mut rest = args.iter().peekable();
+    // The first argument is the half to run, unless it is a number of seconds, in
+    // which case it is that and the half is `all`.  Anything else is the user's
+    // mistake and is said as one line.
+    if let Some(first) = rest.next() {
+        match first.as_str() {
+            "cursor" => want.flip = false,
+            "flip" => want.cursor = false,
+            "all" => {}
+            other => match other.parse::<u64>() {
+                Ok(n) => want.seconds = n,
+                Err(_) => bad = Some(first.clone()),
+            },
+        }
+    }
+    if let Some(second) = rest.next() {
+        match (bad.is_none(), second.parse::<u64>()) {
+            (true, Ok(n)) => want.seconds = n,
+            (true, Err(_)) => {
+                bad = Some(second.clone());
+            }
+            _ => {}
+        }
+    }
+    if rest.next_if(|_| true).is_some() {
+        bad = Some("too many arguments".to_string());
+    }
+    if bad.is_none() && (want.seconds == 0 || want.seconds > MAX_SECONDS) {
+        bad = Some(format!("{}, which is not between 1 and {MAX_SECONDS} seconds", want.seconds));
+    }
+    if !want.cursor && !want.flip {
+        bad = Some("neither the pointer nor the flips".to_string());
+    }
+    if let Some(bad) = bad {
+        ctx.emit(out, format!("igd try: `{bad}` is not cursor, flip, all, or a number of seconds\n").as_bytes());
+        return 1;
+    }
+    // Both jobs go through one borrow of the shell's context, which is what
+    // `kern::Pump` is for.
+    let mut pump = Pump { ctx, out };
+    kern::run(want, &mut pump)
+}
+
+/// The command's output and its wait, as the trial asked for them.  A ^C asks the trial
+/// to stop; it does not perform the restore, which was never the command's job — the
+/// timer interrupt does that, with or without this loop.
+struct Pump<'a, 'b> {
+    ctx: &'a mut Ctx<'b>,
+    out: &'a mut Out,
+}
+
+impl crate::igd::kern::Pump for Pump<'_, '_> {
+    fn say(&mut self, text: &str) {
+        self.ctx.emit(self.out, text.as_bytes());
+    }
+
+    fn sleep_to(&mut self, until: u64) {
+        self.ctx.sleep_until(until);
+        if self.ctx.interrupted {
+            crate::igd::kern::stop();
+        }
+    }
 }
 
 /// `igd probe`: read the engine, print the dump and the summary, run the

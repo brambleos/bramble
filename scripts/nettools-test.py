@@ -27,7 +27,9 @@ def load(name, file):
 net = load("nettest", "net-test.py")
 repo = load("pkgrepo", "pkgrepo.py")
 
-TIMEOUT = 900
+# Scaled by scripts/wyse-run.py's factor; the Pi leaves it at 1.
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+TIMEOUT = 900 * SLOW
 PROMPT = "root@bramble:~# "
 PACKAGES = ["traceroute", "netcat", "drill", "iperf3", "curl", "git"]
 SUMMARIES = {

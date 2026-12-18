@@ -17,7 +17,14 @@ spec.loader.exec_module(sim)
 MIB = 1 << 20
 SMALL = 256 << 20
 PROMPT = b"root@bramble:~# "
-CUT = 7
+# isa-debug-exit remaps: QEMU exits 4 * code + 3, so a power cut that the Pi
+# semihosting path reports as 7 leaves the x86 run at 31.
+CUT = int(os.environ.get("BRAMBLE_CUT", "7"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+TIMEOUT = 2400 * SLOW
 FILES = ["/root/tree/deep/er/a.bin", "/root/tree/b.bin", "/root/tree/note.txt", "/home/bob/work/w.txt"]
 META = ["/root/tree", "/root/tree/deep", "/root/tree/deep/er", "/root/tree/deep/er/a.bin", "/root/tree/b.bin", "/root/tree/note.txt", "/root/tree/link", "/home/bob", "/home/bob/work", "/home/bob/work/t.txt", "/home/bob/work/w.txt"]
 
@@ -29,7 +36,14 @@ def fail(why):
 
 class Guest:
     def __init__(self, qemu, card, extra=()):
-        cmd = qemu + ["-drive", f"if=sd,format=raw,file={card}", *extra]
+        if os.environ.get("BRAMBLE_SDHCI"):
+            # The Pi's machine has an SD host on the SoC and takes if=sd; q35
+            # needs the controller spelled out as sdhci-pci with a card on it.
+            cmd = qemu + ["-drive", f"if=none,format=raw,id=sd0,file={card}",
+                          "-device", "sdhci-pci", "-device", "sd-card,drive=sd0", *extra]
+        else:
+            cmd = qemu + ["-drive", f"if=sd,format=raw,file={card}", *extra]
+        self.deadline = time.time() + TIMEOUT
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.out = b""
 
@@ -54,6 +68,7 @@ class Guest:
                 return m
 
     def expect(self, pattern, why, seconds=120, since=0):
+        seconds = seconds * SLOW
         m = self.wait(pattern, seconds, since)
         if not m:
             self.close()
@@ -74,6 +89,7 @@ class Guest:
         self.wait(rb"bluetooth: no controller[^\n]*\n", 15)
 
     def run(self, command, seconds=120):
+        seconds *= SLOW
         start = len(self.out)
         self.send(command + "; echo end $?\r")
         m = self.wait(rb"\r\nend (\d+)\r\n", seconds, start)
@@ -86,6 +102,7 @@ class Guest:
         return text.decode(errors="replace"), int(m.group(1))
 
     def ok(self, command, expect=(), seconds=120):
+        seconds *= SLOW
         text, status = self.run(command, seconds)
         if status != 0 or any(e not in text for e in expect):
             self.close()
@@ -103,8 +120,8 @@ class Guest:
             fail("QEMU did not exit after poweroff")
         while self.read(0.05) and self.proc.poll() is None:
             pass
-        if self.proc.returncode != 0:
-            fail(f"the kernel exited with {self.proc.returncode} after poweroff")
+        if self.proc.returncode != ISA_EXIT:
+            fail(f"the kernel exited with {self.proc.returncode}, expected {ISA_EXIT}, after poweroff")
 
     def close(self):
         if self.proc.poll() is None:
@@ -199,7 +216,8 @@ def boot_cut(qemu, card, k):
 
 def main():
     initrd_cpio, initrd, qemu = sys.argv[1], sys.argv[2], sys.argv[3:]
-    qemu = qemu + ["-device", f"loader,file={initrd_cpio},addr={initrd},force-raw=on"]
+    if initrd != "stick":  # scripts/wyse-run.py carries the cpio on the boot stick
+        qemu = qemu + ["-device", f"loader,file={initrd_cpio},addr={initrd},force-raw=on"]
     tmp = tempfile.mkdtemp(prefix="bramble-storegrow-")
     results = []
     try:

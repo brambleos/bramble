@@ -106,6 +106,11 @@ $(VDSO): $(VDSO_SRC) FORCE
 ELF = $(1)/$(notdir $(patsubst %.json,%,$(TRIPLE_$(BOARD))))/release/bramble
 IMG := build/$(BOARD)/kernel8.img
 WYSE_IMG := build/wyse/bramble-wyse.img
+# The x86 counterpart of $(TEST_IMG): the same kernel with `qemu-exit`, so the
+# Pi's serial test scripts get their `input test:` line and exit code on this
+# machine too (shell/wyse.rs). Built by scripts/wyse-run.py through this rule.
+WYSE_TEST_IMG := build/wyse/bramble-wyse-test.img
+WYSE_TEST_TARGET_DIR := target/wyse-test
 USBSTICK := build/wyse/stick.img
 # The stick starts quietly and ends at the desktop. The tests that type at the
 # text login use a copy with the word `console` in cmdline.txt: $(call text_stick,STICK)
@@ -187,6 +192,11 @@ $(WYSE_IMG): FORCE $(VDSO)
 	cp $(TARGET_DIR)/$(WYSE_STEM)/release/bramble $@
 
 usbstick: $(USBSTICK)
+
+$(WYSE_TEST_IMG): FORCE $(VDSO)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C target-cpu=$(CPU_wyse) $(EXTRA_RUSTFLAGS_wyse)" $(CARGO) build --release --no-default-features --features wyse,qemu-exit $(WYSE_ZFLAGS) --target $(TRIPLE_wyse) --target-dir $(WYSE_TEST_TARGET_DIR)
+	@mkdir -p $(dir $@)
+	cp $(WYSE_TEST_TARGET_DIR)/$(WYSE_STEM)/release/bramble $@
 
 $(USBSTICK): FORCE
 	@$(MAKE) --no-print-directory BOARD=wyse $(WYSE_IMG)
@@ -345,17 +355,27 @@ test-net: $(TEST_IMG)
 	@test "$(BOARD)" = virt || { echo "the network test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/net-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
 
-test-netfs: $(TEST_IMG)
+test-netfs: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label netfs --size-mib 64 --lazy -- \
+	  python3 -I scripts/netfs-test.py @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the network share test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/netfs-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
+endif
 
-test-ipv6: pack $(TEST_IMG)
-	@test "$(BOARD)" = virt || { echo "the IPv6 test runs on BOARD=virt"; exit 1; }
+test-ipv6: pack $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 	@mkdir -p build/linux build/ipv6-apps
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/cnet6/main.c -o build/linux/cnet6
 	@$(PACK) build/linux/cnet6 build/ipv6-apps/cnet6.app --name cnet6 --version 1.0 --permissions network
 	python3 -I scripts/mkcpio.py build/ipv6.cpio apps=build/ipv6-apps
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label ipv6 --cpio $(CURDIR)/build/ipv6.cpio --size-mib 64 -- \
+	  python3 -I scripts/ipv6-test.py @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the IPv6 test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/ipv6-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/ipv6.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
 test-kgaps: pack $(TEST_IMG)
 	@test "$(BOARD)" = virt || { echo "the kernel gaps test runs on BOARD=virt"; exit 1; }
@@ -717,7 +737,16 @@ test-glibc-gui: debian-gui system-apps $(GUI_IMG)
 	python3 -I scripts/mkcpio.py build/glibc-gui.cpio system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR) usr/compat/debian=@$(DEBIAN_DIR)/gui
 	python3 -I scripts/glibc-gui-test.py $(QEMU) -kernel $(call BOOT,$(GUI)) $(USB_$(BOARD)) -device loader,file=build/glibc-gui.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
 
-test-fw: pack system-apps $(TEST_IMG)
+test-fw: pack system-apps $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	cd tools/fw-host && $(CARGO) test --release --target $(HOST)
+	@mkdir -p build/linux build/fw-apps
+	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/fwtest/main.c -o build/linux/fwtest
+	@$(PACK) build/linux/fwtest build/fw-apps/fwtest.app --name fwtest --version 1.0 --permissions network
+	python3 -I scripts/mkcpio.py build/fw.cpio apps=build/fw-apps
+	python3 -I scripts/wyse-run.py --label fw --cpio $(CURDIR)/build/fw.cpio --env FW_SESSIONS=settings,pfctl,raw -- \
+	  python3 -I scripts/fw-test.py @QEMU@ -- @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the firewall test runs on BOARD=virt"; exit 1; }
 	cd tools/fw-host && $(CARGO) test --release --target $(HOST)
 	@mkdir -p build/linux build/fw-apps
@@ -727,18 +756,29 @@ test-fw: pack system-apps $(TEST_IMG)
 	python3 -I scripts/mkcpio.py build/fw-gui.cpio apps=build/fw-apps system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
 	@$(MAKE) --no-print-directory BOARD=pi3 GPU=sim build/pi3/kernel8-gui-gpusim.img
 	python3 -I scripts/fw-test.py qemu-system-aarch64 $(QEMU_pi3) -display none -serial stdio -kernel build/pi3/kernel8-gui-gpusim.img $(USB_pi3) -device loader,file=build/fw-gui.cpio,addr=$(INITRD_pi3),force-raw=on -- $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/fw.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
 test-storage: $(TEST_IMG)
 	@test "$(BOARD)" = pi3 || test "$(BOARD)" = virt || { echo "the storage test runs on BOARD=pi3 and BOARD=virt"; exit 1; }
 	python3 -I scripts/storage-test.py $(BOARD) $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test)
 
-test-commands: $(TEST_IMG)
+test-commands: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label commands --size-mib 64 -- \
+	  python3 -I scripts/commands-test.py @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the commands test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/commands-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
+endif
 
-test-commands2: $(TEST_IMG)
+test-commands2: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label commands2 --size-mib 64 -- \
+	  python3 -I scripts/commands2-test.py @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the commands2 test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/commands2-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
+endif
 
 FILEIO_DIR := build/fileio
 SWAP_DIR := build/swap-apps
@@ -774,20 +814,46 @@ test-store: sqlite $(TEST_IMG)
 
 STOREGROW_DIR := build/storegrow
 
-test-storegrow: pack $(TEST_IMG)
-	@test "$(BOARD)" = pi3 || { echo "the store growing test runs on BOARD=pi3"; exit 1; }
+test-storegrow: pack $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 	@mkdir -p $(STOREGROW_DIR)
 	cd tools/fs-host && $(CARGO) run --release --target $(HOST) -- $(CURDIR)/build/fs-test storegrow
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/cgrow/main.c -o $(STOREGROW_DIR)/cgrow
 	@$(PACK) $(STOREGROW_DIR)/cgrow $(STOREGROW_DIR)/cgrow.app --name cgrow --version 1.0 --permissions home
 	python3 -I scripts/mkcpio.py $(STOREGROW_DIR)/storegrow.cpio apps/cgrow.app=$(abspath $(STOREGROW_DIR)/cgrow.app)
+ifeq ($(BOARD),wyse)
+	@# The Pi's SD slot is q35's sdhci-pci here (--sd); the cpio rides the
+	@# stick and the cut point rides cmdline.txt (--lazy lifts -append).
+	FS_HOST=$(CURDIR)/tools/fs-host/target/$(HOST)/release/fs-host BRAMBLE_CUT=31 BRAMBLE_SDHCI=1 python3 -I scripts/wyse-run.py --label storegrow --cpio $(abspath $(STOREGROW_DIR)/storegrow.cpio) --size-mib 64 --lazy -- \
+	  python3 -I scripts/storegrow-test.py $(abspath $(STOREGROW_DIR)/storegrow.cpio) stick @QEMU@
+else
+	@test "$(BOARD)" = pi3 || { echo "the store growing test runs on BOARD=pi3"; exit 1; }
 	FS_HOST=$(CURDIR)/tools/fs-host/target/$(HOST)/release/fs-host python3 -I scripts/storegrow-test.py $(abspath $(STOREGROW_DIR)/storegrow.cpio) $(INITRD_$(BOARD)) $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test)
+endif
 
-test-top: $(TEST_IMG)
+test-top: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label top --size-mib 64 -- \
+	  python3 -I scripts/top-test.py @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the top test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/top-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
+endif
 
-test-swap: pack $(TEST_IMG)
+test-swap: pack $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	@echo "the swap card phase is the Pi's SD slot; the USB-stick phase runs on the Wyse"
+	@mkdir -p $(SWAP_DIR)
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 user/linux/swaptest/main.c -o $(SWAP_DIR)/swaptest
+	@$(PACK) $(SWAP_DIR)/swaptest $(SWAP_DIR)/swaptest.app --name swaptest --version 1.0 --permissions shell
+	cd tools/fs-host && $(CARGO) run --release --target $(HOST) -- $(CURDIR)/build/fs-test swap
+	python3 -I scripts/mkcpio.py $(SWAP_CPIO) apps/swaptest.app=$(abspath $(SWAP_DIR)/swaptest.app)
+	@# The Pi runs this script on a raspi3b of 1 GB (QEMU_pi3 takes no -m); the
+	@# script sizes what it touches from the RAM it finds, so the Dell gets the
+	@# same room to work in: 640M (the Pi board with the same 575 MiB of
+	@# swap areas leaves the same fractions free).
+	python3 -I scripts/wyse-run.py --label swap --cpio $(abspath $(SWAP_CPIO)) --size-mib 64 --mem 640M -- \
+	  python3 -I scripts/swap-test.py virt $(abspath $(SWAP_CPIO)) 0 @QEMU@
+else
 	@test "$(BOARD)" = virt || test "$(BOARD)" = pi3 || { echo "the swap test runs on BOARD=virt and BOARD=pi3"; exit 1; }
 	@mkdir -p $(SWAP_DIR)
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/swaptest/main.c -o $(SWAP_DIR)/swaptest
@@ -795,6 +861,7 @@ test-swap: pack $(TEST_IMG)
 	cd tools/fs-host && $(CARGO) run --release --target $(HOST) -- $(CURDIR)/build/fs-test swap
 	python3 -I scripts/mkcpio.py $(SWAP_CPIO) apps/swaptest.app=$(abspath $(SWAP_DIR)/swaptest.app)
 	python3 -I scripts/swap-test.py $(BOARD) $(abspath $(SWAP_CPIO)) $(INITRD_$(BOARD)) $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
+endif
 
 test-swap-pressure: card-apps preinstall $(RUN_IMG)
 	@test "$(BOARD)" = pi3 || { echo "the swap pressure test runs on BOARD=pi3"; exit 1; }
@@ -1294,13 +1361,18 @@ nano: pack
 zsh: pack
 	sh sdk/ports/zsh/build.sh $(abspath $(PORTS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(APPS_DIR))
 
-test-zsh: zsh $(TEST_IMG)
-	@test "$(BOARD)" = virt || { echo "the zsh test runs on BOARD=virt and then starts the desktop part on BOARD=pi3 GPU=sim"; exit 1; }
+test-zsh: zsh $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 	@mkdir -p build/linux build/zsh-test
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/czsh/main.c -o build/linux/czsh
 	$(PACK) build/linux/czsh build/zsh-test/czsh.app --name czsh --version 1.0 --permissions home,shell
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label zsh --cpio $(CURDIR)/build/zsh-test.cpio --size-mib 64 --lazy -- \
+	  python3 -I scripts/zsh-test.py build/zsh-test $(PORTS_USR) build/zsh-test.cpio @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the zsh test runs on BOARD=virt and then starts the desktop part on BOARD=pi3 GPU=sim"; exit 1; }
 	python3 -I scripts/zsh-test.py build/zsh-test $(PORTS_USR) build/zsh-test.cpio $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/zsh-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
 	@$(MAKE) --no-print-directory test-zsh-gui BOARD=pi3 GPU=sim
+endif
 
 test-zsh-gui: zsh system-apps $(GUI_IMG)
 	@test "$(BOARD)" = pi3 || { echo "the zsh desktop test runs on BOARD=pi3"; exit 1; }
@@ -1355,26 +1427,43 @@ test-ports2: devports $(TEST_IMG)
 CONC_CPIO := build/conc-test.cpio
 
 .PHONY: test-conc
-test-conc: pack dropbear launchd awk toybox tmux $(TEST_IMG)
-	@test "$(BOARD)" = virt || { echo "the concurrency test runs on BOARD=virt"; exit 1; }
+test-conc: pack dropbear launchd awk toybox tmux $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 	@mkdir -p build/linux
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/cconc/main.c -o build/linux/cconc
 	@$(PACK) build/linux/cconc $(APPS_DIR)/cconc.app --name cconc --version 1.0 --permissions shell > /dev/null
+ifeq ($(BOARD),wyse)
+	@# The script builds its own cpio after the runner would have baked the
+	@# stick, so the stick is baked at the emulator's start (--lazy).
+	SYSTEM_DIR=$(SYSTEM_DIR) DAEMONS_DIR=$(DAEMONS_DIR) python3 -I scripts/wyse-run.py --label conc --cpio $(CURDIR)/$(CONC_CPIO) --size-mib 64 --mem 2G --lazy -- \
+	  python3 -I scripts/conc-test.py $(APPS_DIR) $(PORTS_USR) $(CONC_CPIO) @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the concurrency test runs on BOARD=virt"; exit 1; }
 	SYSTEM_DIR=$(SYSTEM_DIR) DAEMONS_DIR=$(DAEMONS_DIR) python3 -I scripts/conc-test.py $(APPS_DIR) $(PORTS_USR) $(CONC_CPIO) $(subst -m 512M,-m 2G,$(QEMU)) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=$(CONC_CPIO),addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
 man-index: mandoc
 	@sh sdk/ports/mandoc/index.sh $(PORTS_WORK) $(MAN_PAGES)
 
-test-man: less mandoc man-index $(TEST_IMG)
-	@test "$(BOARD)" = virt || { echo "the man test runs on BOARD=virt"; exit 1; }
+test-man: less mandoc man-index $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 	@mkdir -p build/linux
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/manpty/main.c -o build/linux/manpty
 	@$(PACK) build/linux/manpty $(APPS_DIR)/manpty.app --name manpty --version 1.0 --permissions shell > /dev/null
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label man --cpio $(CURDIR)/build/man-test.cpio --size-mib 64 --lazy -- \
+	  python3 -I scripts/man-test.py $(APPS_DIR) $(PORTS_USR)/share/man $(MAN_PAGES) src/shell/commands.rs build/man-test.cpio @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the man test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/man-test.py $(APPS_DIR) $(PORTS_USR)/share/man $(MAN_PAGES) src/shell/commands.rs build/man-test.cpio $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/man-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
-test-ports: $(TEXT_PORTS) $(TEST_IMG)
+test-ports: $(TEXT_PORTS) $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label ports --cpio $(CURDIR)/$(PORTS_CPIO) --size-mib 64 --lazy -- \
+	  python3 -I scripts/ports-test.py $(APPS_DIR) $(PORTS_CPIO) @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the ports test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/ports-test.py $(APPS_DIR) $(PORTS_CPIO) $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=$(PORTS_CPIO),addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
 # The archive tools, in build order: zlib has to be there before the two ports that link it, and the
 # ports are quick on a warm tree because each one stamps its own work directory.
@@ -1530,10 +1619,19 @@ test-dynlink: pack $(TEST_IMG)
 	@test -f $(LDSO) || { echo "run make devtools first"; exit 1; }
 	python3 -I scripts/dynlink-test.py $(PACK_APP) $(PACK) $(LDSO) build/dynlink-test.cpio $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/dynlink-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
 
-test-admin: $(TEST_IMG)
+test-admin: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+ifeq ($(BOARD),wyse)
+	cd tools/fs-host && $(CARGO) build --release --target $(HOST)
+	@mkdir -p build/admin-x86/bin
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -o build/admin-x86/bin/cadmin user/linux/cadmin/main.c
+	python3 -I scripts/mkcpio.py build/admin-test.cpio usr=@build/admin-x86
+	python3 -I scripts/wyse-run.py --label admin --cpio $(CURDIR)/build/admin-test.cpio -- \
+	  python3 -I scripts/admin-test.py $(CURDIR)/tools/fs-host/target/$(HOST)/release/fs-host build/admin-test.cpio @QEMU@
+else
 	@test "$(BOARD)" = virt || { echo "the admin system call test runs on BOARD=virt"; exit 1; }
 	cd tools/fs-host && $(CARGO) build --release --target $(HOST)
 	python3 -I scripts/admin-test.py $(CURDIR)/tools/fs-host/target/$(HOST)/release/fs-host build/admin-test.cpio $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/admin-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
 
 libs: pack
 	@rm -rf $(LIBS_WORK)/root && mkdir -p $(LIBS_DIR)

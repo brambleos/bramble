@@ -167,7 +167,14 @@ enough to reconstruct the mode:
 
 - Which pipes are live: `TRANS_CONF_A/B/C` (0x70008/0x71008/0x72008, Skylake
   Vol 2c Pt2 p.421-423) — bit 31 Transcoder Enable, **bit 30 Transcoder State (RO)** is
-  the authoritative "actually running" bit. On GLK expect pipe A only
+  the authoritative "actually running" bit, and the only one that is: the word at
+  the pipe base (0x70000, which the Kaby/Skylake tables name PIPECONF) is the pipe's
+  display scan line counter on this silicon — the Dell dump (card 0.158.0,
+  `dell/igd-probe-0158.log`) reads it at 0x0000023A, line 570 of the 1125, a
+  different value on every read while the picture is on the screen and pipe A's
+  0x70008 holds the enable and the state. The state bit alone is the test for a
+  running pipe; the base word is read only as a line, to keep a copy off the
+  line the scanner is on. On GLK expect pipe A only
   (Transcoder EDP has its own TRANS_CONF at 0x7F008 and drives only DDI A —
   Skylake Vol 2c Pt2 p.421 lists it at 0x7F008; Broxton shares the layout. On
   the panelless 5070 the live pipe will be Transcoder A/B/C on DDI B/C, not
@@ -586,7 +593,8 @@ is the picture's address minus the base of BAR2 (GMADR), and the first and
 last four GGTT entries of the picture are printed beside it. The dump covers
 DFSM, SFUSE_STRAP, CDCLK,
 DE PLL + enable, DBUF state, DC_STATE_EN, stolen-memory mirrors, all three
-TRANS_CONF/PIPECONF, every TRANS_* timing, TRANS_DDI_FUNC_CTL (the Kaby
+all three
+TRANS_CONF and the scan line counter at the head of each pipe block, every TRANS_* timing, TRANS_DDI_FUNC_CTL (the Kaby
 60400h/6F400h aliases as applied to Broxton — the big unknown), DDI_BUF_CTL
 A/B/C, every plane's CTL/STRIDE/POS/SIZE/SURF/SURFLIVE/WM0/BUF_CFG, all five
 cursor registers per pipe, the master/pipe/port interrupt sets and both
@@ -676,6 +684,169 @@ flicker, no black screen lockup, because the pipe was already running and the
 disable path is documented) → phases after, each with the previous as the
 fallback.
 
+Phase 3.5 — *the live trial (`igd try`)*. Nothing above this line has ever been
+written to a running desktop from this kernel: `igd plan` is a dry run, and
+`handover::enable` runs once at boot before the window server has anything to
+show. `igd try [cursor|flip|all] [SECONDS]` (root only, Wyse only, default
+`all`, default 20 s, never at boot) is the step between: it puts a second
+picture in frame and a hardware pointer on the firmware's plane, runs for the
+seconds asked, and gives every register back. `src/igd/trial.rs` holds the
+engine, which knows no allocator, no thread and no console; `src/igd/kern.rs`
+is the kernel glue that answers the command and the interrupt, and the
+compositor's flush in `src/winserver/display.rs` hands it each damaged frame.
+
+It refuses first, and it refuses the half it cannot run. Before writing anything it
+reads the device, DFSM, every pipe's enable and state, plane 1's control/stride/size/
+SURF/SURFLIVE, the sprites, the cursor control and the cursor's level-0 watermark, and
+returns a *list* of what disagreed with the state this kernel's own boot left behind —
+`No::*`, printed verbatim (`Surface(0010_0000, 0A00_0000)` and friends). Two pipes up is
+a refusal, because the display buffer and the watermarks are shared; so is an already
+enabled cursor, because it belongs to somebody else.
+
+`all` drops the pointer half when only the pointer half is what cannot go, and says so
+in the report while the flips run: `trial::is_cursor_only` names the refusals that
+concern the cursor plane and nothing else — the level-0 watermark naming no blocks
+(`CUR_WM`, Broxton Vol 7 p.74, read only by the trial), a cursor already on, a machine
+with no `CLFLUSH`. This matters on the Dell, whose firmware is likely to show no pointer
+at all: a watermark of zero blocks is the expected state, and it should cost the pointer
+half and not the trial. Asking for `cursor` alone stays a refusal, because then the
+refused half is the whole run.
+
+**What is not built, on purpose**: a watermark naming no blocks is not the only way this
+machine can refuse the pointer. The cursor's own blocks come from the display buffer
+allocation (DFSM), and the way to give the plane some is documented as a dance — shrink
+plane 1 to free blocks, wait for a blank with the plane off, give the cursor its
+`CUR_BUF_CFG` blocks, blank, restore plane 1 — and its safe level is one of the numbers
+the public volumes give only as a reset value (Broxton Vol 7 p.74-76; the watermark
+levels themselves are `PLANE_WM0`/`CUR_WM` fields, Kaby Vol 2c Pt2 p.596-600, p.628-630).
+Nobody has read this machine's DFSM, its `CUR_WM`, or its `DFSDL`/`DSMBUF_RA/WA` state.
+`igd probe` on the real machine is what would say whether the dance is worth designing,
+so the dance is written here and not in Rust.
+
+What it changes, and how it gives it back: `MASTER_INT_CTL`, one pipe's
+`DE_INT_{IIR,IMR,IER}`, `CUR_CTL`/`CUR_POS`/`CUR_BASE`, `PLANE_SURF`, the two trial
+pictures' GGTT entries and the pointer image's, the display bus-master and
+MSI-message-control words in config space, this core's timer guard, the pointer plane's
+ownership, and the caching type of two pages of memory. Every one of those is read before
+it is written (`Trial::schedule` builds the list, `Trial::read_keeps` fills it in and
+sorts it once, and `Trial::restore` walks that sorted list without allocating), and one
+function gives the registers back in one order, used by the normal end, every error, the
+time limit and the timer. `PLANE_SURF` is the only plane register written during a run
+(Kaby Vol 2c Pt2 p.607: bits 4:0 and the graphics address, and nothing else is
+double-buffered), and the write is *armed*, not posted — it lands at a vertical blank,
+which is also why the cursor's registers land at a blank after the end, and why
+`CUR_BASE` goes last among the cursor's three (Broxton Vol 7 p.69). Its own GGTT entries
+are the one thing `restore` will not touch: it runs in an interrupt handler, where the
+plane may still be scanning one of the trial's pictures, so they go back in
+`Trial::finish`, after `PLANE_SURFLIVE` has been read and found naming the firmware's
+picture, and they go back as the words that were read, not as zeroes. The host checks
+walk that restore from every write count in the run and compare the whole register file.
+
+Everything the trial borrows is taken by a table, `trial::ARM_STEPS`, and given back by
+one function, `kern::undo`, walking the same table backwards: pages, caching type, GGTT
+entries, keep list, mapping, function claim, MSI, timer guard, pointer plane, arming. Each
+row says which lock, if any, its step is allowed to hold, and the assertion in
+`bring_up` and the host check `trial_setup_table_covers_every_kind_of_thing_and_holds_
+nothing` keep the table and the code from drifting apart. Every way out is the same tail,
+which is the difference between a refusal that cleans up and a refusal that hands
+write-combining pages to the heap allocator or leaves a graphics entry pointing at freed
+memory. The caching type goes back before the pages do; the entries come down only on
+proof, and without proof the pages are held rather than freed.
+
+No waiting, anywhere on the main path. The state machine moves on a `DE_INT_IIR` vertical
+blank, a flip-done, an underrun, or the timer; `Flip`'s `wait_flip` is deliberately not
+reused because it polls. The hard deadline is a per-core timer guard
+(`timer::guard_arm(at, f)`): one cache-line-sized slot per core, holding a moment and a
+`fn()`, read by `on_irq` and by `program` on the way to the deadline MSR. The guard is
+the *earlier* of itself and whatever the core armed for itself, and `disarm` — which runs
+after every scheduler slice and every idle nap (`src/smp.rs`) — leaves the hardware
+pointed at a guard that is still up instead of writing zero: without that, a display
+trial's time limit would be gone after the first nap. `decide` is the whole decision, as
+a pure function of this core's four words (`t`, `guard`, `deadline`, `period`), because
+the ways a guard gets lost are the ways an interrupt can be two things at once, and the
+host checks in `tools/x86timer-host` cover them. Every path out of the timer interrupt
+ends with `cpu::sevl()`, including the one that was only a guard. Measured on the build
+host, in a debug build, the guard's addition to a timer interrupt with nothing armed is
+11 ns (upper bound: it includes the loop and the clock read); the load itself is one
+relaxed load of a line the reading core owns and no other core writes.
+
+The command thread takes one MSI vector, aimed at the core it runs on (`IRQ_ATTR_FIXED`),
+so waking it is not an interprocessor interrupt; the report counts stray and lost
+messages, and a stray one is checked against this core's local-APIC request register
+before it is believed. The interrupt block is masked while a handler decides anything,
+and the unmasking write order is the one section 5 gives (clear stale, IMR, IER, then
+`MASTER_INT_CTL | (1<<31)` last).
+
+**Three pictures, and only two of them are ours.** The kernel's picture stays where it
+is and keeps taking the compositor's copy every frame, which is what makes going back to
+it one register write at any moment. The trial has two of its own, B and C, both fresh
+contiguous allocations (the kernel's framebuffer has no room for a back picture, and a
+picture cannot be both on screen and being written), both mapped write-combining
+(`paging::set_cache`, with the type read back and reported), and the display alternates
+between them and nothing else: at every blank the plane is reading the whole truth. Each
+of the two carries its own damage list, because each of them missed a different set of
+frames, and a list is 16 boxes of `{x, y, w, h, source, source pitch}` or one flag that
+says the picture is owed a re-read. A list that overflows, or that holds boxes from two
+clients' buffers, becomes a re-read: bounded, and honest, because the kernel's picture is
+behind by exactly the same damage and is always there to be read.
+
+**The copy reads cached memory.** The compositor's flush gives the trial its source
+buffer and pitch (`b.base`, `b.stride` in `winserver::display::flush`), and the copy reads
+that. Reading the framebuffer instead — the first version's mistake — reads a
+write-combining mapping, where a load is not cached and costs a memory operation of
+roughly 100 ns each (section 3): a picture's worth of loads would be most of a second,
+and the trial would be a way of measuring how slowly the kernel can read its own screen.
+Only a re-read touches the kernel's picture, and it is a straight row copy.
+
+Nothing is copied while the run lock is held, and nothing is copied in an interrupt
+handler. A frame is three steps: ask the engine for a job under the lock, copy it outside
+the lock with this core's interrupts on, take the lock again and let the engine write the
+one register — which it refuses to do if the trial ended while the copy was going on. The
+first fill is the same shape, split into bands of rows (`prime_ask`, `banded`), and the
+first fill is one picture and not two: the other is marked as owing a re-read, which is
+cheaper than a fill and correct for the same reason.
+
+A band is bounded twice over: by the bytes it would write and by the time it is allowed to
+take (`glue::band_rows`, `glue::next_rows`), and the turn after it sleeps for about the
+same length again (`glue::fill_pause`, between one and four milliseconds). The pause is not
+politeness: a fill that keeps the core writing to write-combining memory for 0.5 ms at a
+time leaves the caches and the display's fetches a window to make progress in, and it is
+the only thing between a fill and a machine that cannot move the pointer.
+
+A run's own clock starts at the first thing it shows, not at the moment the command was
+typed (`Trial::run_started_at`, `Trial::shown_from`): allocating pages, changing their
+type and filling a picture are the caller's business, and none of them say the display
+engine works. Getting the plan on the machine and showing something is bounded on its own,
+and a run that never showed anything is stopped by that bound and says so
+(`Ended::Unshown`) rather than reporting three seconds of nothing. A frame that arrives while a flip is
+waiting is joined, counted (`tally.joins`), and its boxes ride with the next copy; when
+the flip is answered and something is still owed, it is the *command's* thread that asks
+for the leftover (`owed_job`) and pays for it, never the handler, because the window
+server has no server-side damage queue to flush.
+
+The display is not CPU-coherent (section 3), so the pointer's image is copied into an
+aligned buffer and `CLFLUSH`ed region by region before the plane is pointed at it, once
+per image change and never on a move; and the image is loaded *before* the cursor plane is
+enabled (`Trial::prime_cursor`), because a cursor enabled over the allocator's zeroes is
+an invisible pointer until somebody changes its shape. `CLFLUSH` availability is
+`CPUID.01H:EDX[19]` (Intel SDM Vol 2A, CPUID, the EDX feature flags), and the line size is
+`CPUID.01H:EBX[15:8]` counted in 8-byte units, which reads 0 on a part that does not
+report it; a machine with no flag or no line size is refused the cursor half. `WBINVD` is not used anywhere: it writes back this core's caches and the
+shared one, not the private caches of the cores the allocator's zeroes may still be sitting
+in, and it holds off interrupts on the core that issues it for the duration (Intel SDM Vol
+2B, `WBINVD`). The flush is `CLFLUSH` over the range after the remap, in 256 KiB pieces,
+with interrupts on, which reaches the other cores' lines too.
+
+What the run is measured in, and what it costs: the report prints the compositor's own
+copy time for the frames the trial saw against the trial's own, per frame, plus flips
+(ours, and the trips back to the kernel's picture), frames joined, whole re-reads, bytes
+copied, the blank-to-blank gap's shortest and longest, the GGTT entries read looking for
+room, the messages answered with nothing of ours pending, and the caching types found.
+The one-off cost is one fill of the first picture (a re-read later costs the same), and
+the per-frame cost is the same boxes the compositor already copied once, read from the
+same cached buffer. `rep movsb` is not used: moving 1920 B through it is documented to
+land in a slow path, so both copies are row for row through volatile words.
+
 ## 10. Known gaps in the public documentation
 
 - Broxton Vol 2b is a 203-table subset. Published there: the universal-plane
@@ -691,7 +862,8 @@ fallback.
   full COMBO PHY/PORT_PLL families (p.1089-1118). Omitted there and taken
   from Kaby Vol 2c parts 1/2 (same offsets, same encodings, both citing
   "Source: BSpec"): PLANE_CTL, the whole cursor family, TRANS_* timing/
-  transcoder tables, PIPECONF, the MASTER interrupt tables, FUSE/SFUSE
+  transcoder tables, the pipe-base word (named PIPECONF in those tables; a scan
+  line counter on this silicon, above), the MASTER interrupt tables, FUSE/SFUSE
   addresses, the scaler state.
 - Gemini Lake has no PRM in the open set at all: programming proceeds from
   Broxton (its direct display-engine predecessor) plus Kaby Lake encodings,

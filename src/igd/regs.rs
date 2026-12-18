@@ -1,6 +1,9 @@
-//! Register addresses and field encodings, Broxton (Apollo Lake) volume
-//! set with Kaby Lake Part 2 for the tables Broxton omits, per
-//! docs/intel-gpu.md.  Offsets are from the MMIO base (BAR0).
+//! Register addresses and field encodings for the Gemini Lake display
+//! (the 5070, J5005, device 0x3184/0x3185).  No Gemini Lake PRM is
+//! published, so the addresses come from the Broxton (Apollo Lake)
+//! volume set, the closest public match, with Kaby Lake Part 2 for the
+//! tables Broxton omits, per docs/intel-gpu.md.  Offsets are from the
+//! MMIO base (BAR0).
 //!
 //! Citations are to the public PDF text in /tmp/prm.  Where Gemini
 //! Lake differs the docs say so; everything here is marked Broxton or
@@ -16,18 +19,21 @@ pub type Reg = u32;
 // Gen9 layout where transcoder != pipe).  Broxton collapses them:
 // Broxton Vol 2b p.155 prints DDI_BUF_CTL_A=64000h and Vol 7's pipe
 // tables use 0x70000-based transcoder offsets (TRANS_CONF 70008h from
-// the Kaby alias table, PIPECONF 70000h, same on Broxton).  We use the
-// pipe-relative set, which is what the Broxton plane/cursor addresses
-// are anchored to.
+// the Kaby alias table).  We use the pipe-relative set, which is what
+// the Broxton plane/cursor addresses are anchored to.  The register at
+// 0x70000h itself is not a configuration word on this silicon: the
+// Dell dump reads it as 0000023A (line 570 of 1125) and a different
+// value on every read, which is the pipe's scan line counter, and the
+// pipe that runs is the one whose TRANS_CONF state bit is up.
 pub const PIPE_A: Reg = 0x70000;
 pub const PIPE_B: Reg = 0x71000;
 pub const PIPE_C: Reg = 0x72000;
 /// Transcoder block base.  Distinct from the pipe block: Kaby Vol 2c
 /// Pt2 p.936-947 prints TRANS_HTOTAL_A = 60000h, TRANS_VSYNC_A =
-/// 60014h and TRANS_DDI_FUNC_CTL_A = 60400h, while PIPECONF/
-/// TRANS_CONF/the universal planes (0x70000h block, p.531/560) sit a
-/// 0x10000 away.  Phase 1 pipes A/B/C drive their matching
-/// transcoder, so trans_base = pipe_base - 0x10000.
+/// 60014h and TRANS_DDI_FUNC_CTL_A = 60400h, while the scan line
+/// counter, TRANS_CONF and the universal planes (0x70000h block,
+/// p.531/560) sit a 0x10000 away.  Phase 1 pipes A/B/C drive their
+/// matching transcoder, so trans_base = pipe_base - 0x10000.
 pub const TRANS_A: Reg = 0x60000;
 pub const TRANS_B: Reg = 0x61000;
 pub const TRANS_C: Reg = 0x62000;
@@ -67,22 +73,35 @@ pub const fn pipe_base(pipe: u8) -> Reg {
     }
 }
 
-/// PIPECONF — transcoder enable and format (Kaby Pt2 p.531 prints
-/// PIPECONF_A at 70000h; bit 31 Transcoder Enable, 8:0 display mode).
-pub const PIPECONF: Reg = 0x000;
-/// PIPECONF bit 31.
-pub const PIPECONF_ENABLE: u32 = 1 << 31;
-/// PIPECONF 8:0 display mode select, 24bpp/XRGB8888 (Vol 2b p.103
-/// prints the Broxton "Display Mode Select" 8:0 list; 11000b = 8bpc).
-pub const PIPECONF_MODE_8BPC: u32 = 0b1_1000;
+/// Display scan line: the line the pipe is scanning now, in bits 12:0,
+/// at the start of each pipe block (0x70000h/0x71000h/0x72000h).  The
+/// old volumes name a "PIPECONF" at this offset with an enable in bit
+/// 31 and a display mode select in 8:0 (Kaby Pt2 p.531); on this
+/// silicon that reading is wrong.  The Dell dump (card 0.158.0,
+/// 8086:3184) reads 0x70000 as 0000023A — line 570 of 1125 — and a
+/// different value on every read while the picture is on the screen
+/// and the pipe raises vblank, which is a counter, not a configuration.
+/// The pipe's actual state is TRANS_CONF bit 30; the display mode
+/// select the old table put here is TRANS_CONF bits 8:0.  The value
+/// moves, so a reader must not cache it: one read is all the wait logic
+/// gets.
+pub const SCANLINE: Reg = 0x000;
+/// The line field of [`SCANLINE`], bits 12:0.
+pub const SCANLINE_MASK: u32 = 0x1FFF;
 
-/// TRANS_CONF — bit 31 Transcoder Enable (RW), bit 30 Transcoder
-/// State (RO, "indicates the actual state of the transcoder", Kaby
-/// Pt2 p.945).  Bit 31 "must read 1b before writing any other
+/// TRANS_CONF — bit 31 Transcoder Enable (RW, the request), bit 30
+/// Transcoder State (RO, "indicates the actual state of the
+/// transcoder", Kaby Pt2 p.945): the pipe runs when bit 30 is up, and
+/// bit 30 is the truth.  Bits 8:0 are the display mode select the old
+/// volumes printed in the word below this one (Vol 2b p.103: 11000b =
+/// 8bpc XRGB8888).  Bit 31 "must read 1b before writing any other
 /// register for this pipe" (Kaby Pt2 p.946).
 pub const TRANS_CONF: Reg = 0x008;
 pub const TRANS_CONF_ENABLE: u32 = 1 << 31;
 pub const TRANS_CONF_STATE: u32 = 1 << 30;
+/// TRANS_CONF 8:0 display mode select, 24bpp/XRGB8888 (Vol 2b p.103
+/// prints the "Display Mode Select" 8:0 list; 11000b = 8bpc).
+pub const TRANSCONF_MODE_8BPC: u32 = 0b1_1000;
 
 pub const TRANS_DDI_FUNC_CTL: Reg = 0x400;
 
@@ -107,8 +126,10 @@ pub const TRANSDDI_DDI_SHIFT: u32 = 28;
 pub const TRANSDDI_MODE_SHIFT: u32 = 24;
 /// 22:20 bits per colour: 000b 8, 001b 10, 010b 6, 011b 12.
 pub const TRANSDDI_BPC_SHIFT: u32 = 20;
-/// 17:16 sync polarity: 00b both low, 11b both high.
+/// 17:16 sync polarity: 00b both low, 11b both high.  The Dell's DVI
+/// output reads 0011b, both high.
 pub const TRANSDDI_POL_SHIFT: u32 = 16;
+pub const TRANSDDI_POL_MASK: u32 = 0b11 << 16;
 /// 3:1 DP lane width: 000b x1, 001b x2, 011b x4.
 pub const TRANSDDI_WIDTH_SHIFT: u32 = 1;
 pub const TRANSDDI_WIDTH_MASK: u32 = 0b111 << 1;
@@ -266,6 +287,14 @@ pub const fn cur_pos(x: i16, y: i16) -> u32 {
 /// CUR_FBC_CTL: bit 31 FBC enable (Kaby Pt1 p.396-397); Phase 1
 /// leaves the cursor FBC off (write 0).
 pub const CURSOR_FBC_ENABLE: u32 = 1 << 31;
+/// The cursor plane's own level-0 watermark, at the cursor control register
+/// plus 0xC0 like every other plane's: Broxton Vol 2b p.1085-1088 prints the
+/// set with addresses and names 0x70140 for the cursor, 0x70240 for plane 1.
+/// `trial` reads it and refuses the cursor half when it names no blocks,
+/// because giving the cursor some is the buffer redistribution the manual
+/// sequences as shrink, wait a vertical blank, grow (Vol 7 p.67) and the
+/// minimum-configuration path is explicitly without a cursor (Vol 7 p.68).
+pub const CUR_WM: Reg = CUR_CTL + 0xC0;
 
 // ---- Interrupts -----------------------------------------------------------
 // Master block (Kaby Vol 2c Pt2 p.8-11; Broxton Vol 2b omits the
@@ -521,6 +550,13 @@ impl Mmio {
         Mmio { base }
     }
 }
+
+// Safety: the struct is a bare device address.  Two cores reaching the same
+// MMIO register at once is the device's problem and the same on any core; the
+// kernel's rule is that device registers do not need a lock held over them, and
+// the ordering a caller needs is the read-back it performs itself.
+unsafe impl Send for Mmio {}
+unsafe impl Sync for Mmio {}
 
 impl Regs for Mmio {
     #[cfg(target_arch = "x86_64")]

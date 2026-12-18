@@ -19,7 +19,11 @@
 use alloc::collections::VecDeque;
 
 use crate::shell::{self, Action, Session, Want};
-use crate::{input, println, power, smp, splash, timer, uart, winserver};
+use crate::{input, println, smp, splash, timer, uart, winserver};
+// Only the production session loop calls it by the short name; the test kernel's
+// power-off is answered by `test_end` before `power` is ever reached.
+#[cfg(not(feature = "qemu-exit"))]
+use crate::power;
 
 const BOARD: &str = "Wyse 5070";
 
@@ -81,8 +85,32 @@ pub fn ready(ok: bool, ram_total: u64, t_entry: u64) -> ! {
     }
     session.start();
     uart::queue_output();
-    run(&mut session);
+    run(&mut session, ok);
 }
+
+/// The `qemu-exit` handshake, the Wyse's mirror of the Pi's `input_test` in
+/// `main.rs`: the serial test scripts wait for the `input test:` line, then
+/// for the emulator to stop, and read the exit code. `word` is `done` when
+/// the session ended on a power-off and the run counts as clean; anything
+/// else (a reboot request, the session deadline) leaves it not clean. Only
+/// compiled into the test kernel, so the everyday build pays nothing.
+#[cfg(feature = "qemu-exit")]
+fn test_end(clean: bool, word: &str) -> ! {
+    crate::println!("input test: {word}");
+    crate::shut_down(false);
+    crate::vfs::sync_all();
+    crate::semihost::exit(if clean && SELFTEST_PASSED.load(core::sync::atomic::Ordering::Relaxed) { 0 } else { 1 });
+}
+
+#[cfg(feature = "qemu-exit")]
+static SELFTEST_PASSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// How long the test kernel waits for the serial session to log in and end
+/// with a power-off before it stops the emulator itself. The Pi's `input_test`
+/// allows 90 s; the emulated x86 boots and runs three to ten times slower than
+/// the Pi's emulator, so the same session gets the same budget times three.
+#[cfg(feature = "qemu-exit")]
+const TEST_SESSION_SECONDS: u64 = 270;
 
 /// Like the Pi's `main.rs::keyboard`: while the desktop owns the input
 /// queue the console gets nothing, so the window server's WS_INPUT sees
@@ -97,7 +125,18 @@ fn keyboard() -> Option<u8> {
 /// The console session loop: tick the session and the services, feed
 /// whatever the serial line or the input queue has to the session, and
 /// sleep with a wake deadline until the next wake source fires.
-fn run(session: &mut Session) -> ! {
+// The test kernel for the Pi's serial test scripts run on this machine: the
+// same image with `qemu-exit`, which the Wyse session loop answers with the
+// Pi's `input test:` handshake (shell/wyse.rs, test_end).
+fn run(session: &mut Session, selftest_ok: bool) -> ! {
+    #[cfg(not(feature = "qemu-exit"))]
+    let _ = selftest_ok;
+    #[cfg(feature = "qemu-exit")]
+    {
+        SELFTEST_PASSED.store(selftest_ok, core::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "qemu-exit")]
+    let test_deadline = timer::now() + timer::us_to_ticks(TEST_SESSION_SECONDS * 1_000_000);
     let mut ahead = VecDeque::new();
     smp::pass_start();
     loop {
@@ -126,28 +165,54 @@ fn run(session: &mut Session) -> ! {
         }
         let _console = smp::section(smp::LAP_CONSOLE);
         let mut action = shell::take_action();
-        if action.is_none() && input::take_power_key() {
+        // While the desktop holds the input it takes the power key itself and
+        // asks before shutting down; taking it here would switch off at once.
+        if action.is_none() && !winserver::owns_input() && input::take_power_key() {
             println!("input: power key; shutting down");
             action = Some(Action::PowerOff);
         }
         match action {
             Some(Action::Reboot) => {
-                winserver::save_prefs();
-                power::reboot()
+                #[cfg(feature = "qemu-exit")]
+                test_end(false, "restarting");
+                #[cfg(not(feature = "qemu-exit"))]
+                {
+                    winserver::save_prefs();
+                    power::reboot()
+                }
             }
             Some(Action::PowerOff) => {
-                winserver::save_prefs();
-                power::poweroff()
+                #[cfg(feature = "qemu-exit")]
+                test_end(true, "done");
+                #[cfg(not(feature = "qemu-exit"))]
+                {
+                    winserver::save_prefs();
+                    power::poweroff()
+                }
             }
             _ => {}
+        }
+        #[cfg(feature = "qemu-exit")]
+        if timer::now() > test_deadline {
+            test_end(false, "timed out");
         }
         while let Some(b) = ahead.pop_front().or_else(uart::read_byte).or_else(keyboard) {
             let mut tick = |until: Option<u64>, want: Want| crate::pump(&mut ahead, until, want);
             let _session = crate::console::session_output();
             match session.feed(b, timer::now(), &mut tick) {
                 Action::None => {}
-                Action::Reboot => power::reboot(),
-                Action::PowerOff => power::poweroff(),
+                Action::Reboot => {
+                    #[cfg(feature = "qemu-exit")]
+                    test_end(false, "restarting");
+                    #[cfg(not(feature = "qemu-exit"))]
+                    power::reboot()
+                }
+                Action::PowerOff => {
+                    #[cfg(feature = "qemu-exit")]
+                    test_end(true, "done");
+                    #[cfg(not(feature = "qemu-exit"))]
+                    power::poweroff()
+                }
             }
         }
         crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);

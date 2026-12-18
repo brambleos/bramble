@@ -1550,14 +1550,9 @@ impl Vfs {
 
     pub fn read(&self, id: Id) -> Result<Vec<u8>, Error> {
         if vol_of(id) == 0 {
-            let mut copy = ramfs::with(|fs| {
-                let data = fs.read(id)?;
-                let mut copy = Vec::new();
-                copy.try_reserve(data.len()).map_err(|_| Error::NoSpace)?;
-                copy.extend_from_slice(data);
-                Ok(copy)
-            })
-            .unwrap_or(Err(Error::NotFound))?;
+            // The copy out carries every piece; the cached object's dirty
+            // pages then lie over it whole, as they always did.
+            let mut copy = ramfs::with(|fs| fs.copy_out(id)).unwrap_or(Err(Error::NotFound))?;
             if let Some(o) = cached(id) {
                 o.overlay(0, &mut copy);
             }
@@ -1618,14 +1613,7 @@ impl Vfs {
 
     pub fn read_raw(&self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
         if vol_of(id) == 0 {
-            return ramfs::with(|fs| {
-                let data = fs.read(id)?;
-                let start = (offset as usize).min(data.len());
-                let n = (data.len() - start).min(buf.len());
-                buf[..n].copy_from_slice(&data[start..start + n]);
-                Ok(n)
-            })
-            .unwrap_or(Err(Error::NotFound));
+            return ramfs::with(|fs| fs.read_at(id, offset, buf)).unwrap_or(Err(Error::NotFound));
         }
         self.on(id, |m| {
             let ino = self.ino(m, id)?;

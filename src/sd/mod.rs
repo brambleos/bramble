@@ -1308,11 +1308,14 @@ pub fn find_host(table: &'static crate::pci::Pci) -> Option<&'static crate::pci:
 /// it back through whatever path the card settled on, DMA or PIO.
 ///
 /// The guard is the function's vendor. QEMU's Red Hat `sdhci-pci` (1b36)
-/// presents a file image from the command line, which is scratch by
-/// definition; any other function is real hardware, and its sector zero is
-/// somebody's disk, so it is never written. A failure prints and moves on:
-/// the card is registered either way, and the first real DMA write proves
-/// the same thing again, quietly, in `prove_write`.
+/// presents a file image from the command line; any other function is real
+/// hardware, and its sector zero is somebody's disk, so it is never written.
+/// The QEMU image is not scratch as much as it used to look: the card tests
+/// (`storegrow`, `sd`, `persist`) boot the same file again and read the state
+/// their previous boot left, so the sector's old contents are put back when
+/// the round trip ends. A failure prints and moves on: the card is registered
+/// either way, and the first real DMA write proves the same thing again,
+/// quietly, in `prove_write`.
 #[cfg(all(feature = "wyse", target_os = "none"))]
 fn self_test(card: &mut Card) {
     let Some(f) = *FUNCTION.lock() else {
@@ -1326,9 +1329,23 @@ fn self_test(card: &mut Card) {
     for (i, b) in pattern.iter_mut().enumerate() {
         *b = ((i & 0xFF) ^ 0xA5) as u8;
     }
-    match (card.write_blocks(0, &pattern), card.read_blocks(0, &mut back)) {
-        (Ok(()), Ok(())) if back == pattern => println!("{EMMC}: self-test: wrote and read back sector 0"),
-        (w, r) => println!("{EMMC}: self-test failed: write {w:?}, read {r:?}"),
+    let mut saved = [0u8; BLOCK];
+    let read = card.read_blocks(0, &mut saved);
+    if read.is_err() {
+        println!("{EMMC}: self-test skipped: the sector cannot be read ({read:?})");
+        return;
+    }
+    let wrote = card.write_blocks(0, &pattern);
+    let got = card.read_blocks(0, &mut back);
+    let restored = card.write_blocks(0, &saved);
+    let round = match (wrote, &got) {
+        (Ok(()), Ok(())) if back == pattern => Ok(()),
+        (w, r) => Err((w, r)),
+    };
+    match (round, restored) {
+        (Ok(()), Ok(())) => println!("{EMMC}: self-test: wrote and read back sector 0"),
+        (Ok(()), Err(e)) => println!("{EMMC}: self-test lost the sector: restore {e:?}"),
+        (Err((w, r)), _) => println!("{EMMC}: self-test failed: write {w:?}, read {r:?}"),
     }
 }
 
@@ -1407,6 +1424,9 @@ pub fn init(_acpi: &crate::acpi::Acpi) {
         }
     };
     *CLAIM.lock() = Some(claim);
+    // Every SD host function on this board registers as `emmc`, the emulator's
+    // included: the eMMC install tests present the target disk through QEMU's
+    // `sdhci-pci` and expect the installer to list it as eMMC.
     bring_up(host, EMMC, false);
 }
 

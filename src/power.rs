@@ -82,9 +82,19 @@ pub fn reboot() -> ! {
 
 #[cfg_attr(feature = "qemu-exit", allow(dead_code))]
 pub fn poweroff() -> ! {
+    // The Wyse has no serial line on a desk: put the log back on the screen so
+    // a machine that stays on shows which step it stopped at. Once per power-off.
+    #[cfg(feature = "wyse")]
+    {
+        console::restore_screen();
+        crate::println!("power: switching off; writing files to the disks");
+    }
     crate::vfs::sync_all();
     #[cfg(feature = "wyse")]
-    crate::uart::sync_output();
+    {
+        crate::println!("power: files written");
+        crate::uart::sync_output();
+    }
     cpu::irq_disable();
     #[cfg(any(feature = "qemu-exit", feature = "sim"))]
     crate::semihost::exit(0);

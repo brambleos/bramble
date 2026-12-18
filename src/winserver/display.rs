@@ -192,7 +192,22 @@ impl Display {
             }
         }
         let target = gpu::base().unwrap_or(fb.base);
+        // Timed before the copy, for the Intel display trial's report, which sets its
+        // own cost against the cost of this same copy.  One `rdtsc` pair; the frame it
+        // times is already doing thousands of them worth of work.
+        #[cfg(feature = "wyse")]
+        let began = crate::timer::now();
         copy_rects(&b, &fb, target, &rects);
+        // The trial, when one is running, is told the boxes this frame changed: they
+        // are what its second picture has missed.  One load for everyone else.
+        #[cfg(feature = "wyse")]
+        if crate::igd::kern::watching(target) {
+            // The trial copies the same boxes again, out of the same cached client
+            // buffers the compositor just read from — not out of the framebuffer, which
+            // is write-combining and costs a memory operation for every load — and the
+            // time this copy took goes in the report next to the trial's own.
+            crate::igd::kern::frame(target, b.base, b.stride, &rects, crate::timer::ticks_to_us(crate::timer::now().wrapping_sub(began)));
+        }
         #[cfg(feature = "gpu-sim")]
         if gpu::active() {
             let list: Vec<Rect> = rects.iter().map(|r| Rect::new(r.0, r.1, r.2, r.3)).collect();

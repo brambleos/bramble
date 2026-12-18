@@ -16,7 +16,10 @@ import random
 import time
 import zlib
 
-TIMEOUT = 900
+# One factor for every budget (scripts/wyse-run.py passes it for the emulated
+# x86; the Pi leaves it at 1 and every wait keeps its current value).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+TIMEOUT = 900 * SLOW
 PROMPT = b"root@bramble:~# "
 HELLO = "Hello from a Bramble app"
 HASH = 64
@@ -244,7 +247,7 @@ class Guest:
         return True
 
     def wait(self, pattern, seconds, since):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while True:
             m = re.compile(pattern).search(self.out, since)
             if m or time.time() >= end or not self.read(0.05):

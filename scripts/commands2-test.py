@@ -5,7 +5,11 @@ import subprocess
 import sys
 import time
 
-TIMEOUT = 300
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+TIMEOUT = 300 * SLOW
 
 
 class Guest:
@@ -15,7 +19,7 @@ class Guest:
         self.deadline = time.time() + TIMEOUT
 
     def pump(self, until, seconds, since=0):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while time.time() < end:
             if until is not None and until.encode() in self.out[since:]:
                 return True
@@ -69,8 +73,8 @@ class Guest:
         self.expect("input test: done", "poweroff did not end the test", 20, start)
         self.proc.wait(timeout=20)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"kernel exited with {self.proc.returncode}")
+        if self.proc.returncode != ISA_EXIT:
+            self.fail(f"kernel exited with {self.proc.returncode}, expected {ISA_EXIT}")
 
     def close(self):
         if self.proc.poll() is None:
@@ -154,13 +158,22 @@ def run_checks(g):
     g.check("cksum /tmp/k2", ["4294967295 0 /tmp/k2"], "cksum of nothing")
     g.check("cksum /tmp/k3", ["930766865 9 /tmp/k3"], "cksum of 123456789")
     g.check("printf 'abc' | cksum", ["1219131554 3"], "cksum from stdin")
+    # The kernel words the notice for where the account landed: on a card or
+    # stick it just says so, in memory it says it lasts until the restart. The
+    # Pi's virt board has no store; the Wyse stick is the store.
+    notice = "" if os.environ.get("BRAMBLE_PERSIST") else " (there is no SD card, so this lasts until the next restart)"
     g.check("printf 'secret123\\nsecret123\\n' | adduser alice",
-            ["adduser: added alice (uid 1000) with the home folder /home/alice (there is no SD card, so this lasts until the next restart)"], "adding alice")
+            [f"adduser: added alice (uid 1000) with the home folder /home/alice{notice}"], "adding alice")
     g.check("sudo -u alice timesync; echo rc=$?", ["timesync: cannot set date: Operation not permitted", "rc=1"], "timesync as a user")
+    # A board without a Wi-Fi chip compiles the command down to a refusal of
+    # its own (src/shell/unavail.rs), which is what the Wyse answers, and the
+    # permission check behind it never runs there. The test says which it is.
+    stub = ["wifi: this machine has no Wi-Fi chip", "rc=1"] if os.environ.get("BRAMBLE_NO_WIFI") else None
     for action in ("connect Lab secret123", "disconnect", "forget Lab"):
-        g.check(f"sudo -u alice wifi {action}; echo rc=$?", ["wifi: only an administrator can change network settings", "rc=1"], f"wifi {action} as a user")
-    g.check("sudo -u alice wifi known", ["no remembered networks"], "wifi known as a user")
-    g.check("wifi disconnect; echo rc=$?", ["wifi: no Wi-Fi hardware on this board", "rc=1"], "wifi disconnect as root")
+        want = stub if stub else ["wifi: only an administrator can change network settings", "rc=1"]
+        g.check(f"sudo -u alice wifi {action}; echo rc=$?", want, f"wifi {action} as a user")
+    g.check("sudo -u alice wifi known", (["wifi: this machine has no Wi-Fi chip"] if stub else None) or ["no remembered networks"], "wifi known as a user")
+    g.check("wifi disconnect; echo rc=$?", stub if stub else ["wifi: no Wi-Fi hardware on this board", "rc=1"], "wifi disconnect as root")
     g.check("curl https://example.com; echo rc=$?", ["curl: (1) HTTPS is not supported yet", "rc=1"], "curl prints its errors")
     g.check("curl -s https://example.com; echo rc=$?", ["rc=1"], "curl -s hides its errors")
     g.check("curl -sS https://example.com; echo rc=$?", ["curl: (1) HTTPS is not supported yet", "rc=1"], "curl -sS shows its errors")

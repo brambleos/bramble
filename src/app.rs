@@ -86,7 +86,12 @@ fn fixed(id: usize) -> Option<Fixed> {
     .flatten()
 }
 
-const SPARSE_FROM: u64 = 4 << 20;
+// Exec reads a program through `sparse` from one ramfs piece up: a file over
+// that size is no longer one buffer inside the file system, and the whole-
+// buffer load would copy it into a buffer of its own before splitting it. The
+// head-and-table pieces `sparse` fetches are what a program needs to start;
+// ramfs itself holds nothing but pieces past this size.
+const SPARSE_FROM: u64 = 1 << 20;
 const HEAD: usize = 4096;
 const PIECE_MAX: u64 = 64 << 10;
 const BOUNCE: usize = 256 << 10;

@@ -16,8 +16,16 @@
 //!
 //! The interrupt only arrives once the local APIC timer is unmasked in
 //! stage 1 step 8; nothing parks on it before then.
+//!
+//! A core also carries one driver's hard deadline, its [`GUARD`], which is the
+//! same one-shot hardware seen through [`decide`]: a guard never moves the
+//! core's own slot, the core's own nap never takes a guard down, and every
+//! interrupt ends with `cpu::sevl` because the idle loop waits with `MWAIT`.
+//! Cost on a core with no guard is one relaxed load of its own cache line in
+//! [`arm_deadline`] and [`disarm`], and one load and one compare in the
+//! interrupt.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
@@ -43,6 +51,16 @@ pub fn ticks() -> u64 {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn on_irq() {}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn guard_arm(_at: u64, _f: fn()) -> bool {
+    false
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn guard_off() {}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn guard_on() -> bool {
+    false
+}
 #[cfg(not(target_arch = "x86_64"))]
 pub fn arm_deadline(_deadline: u64) {}
 #[cfg(not(target_arch = "x86_64"))]
@@ -89,6 +107,31 @@ static CORE_TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CO
 /// instead of reading IA32_TSC_DEADLINE back (which the SDM says is cleared
 /// when the timer fires, losing the phase).
 static DEADLINES: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+/// A driver's own hard deadline, one per core, run by [`on_irq`] through
+/// [`decide`].  It exists because a device driver's watchdog cannot live in a
+/// main loop: the Intel display trial has to give the screen back even when the
+/// loop that started it has stopped answering.  Per core because the hardware
+/// that fires it is the same one-shot this core's idle nap arms, and one core's
+/// guard must not swallow another core's wake-up.  0 is none.
+/// One core's guard, padded to a cache line so that a core which only ever reads its
+/// own slot never takes a line from another core's cache.  Without the padding the
+/// eight slots are 64 bytes and share one line, which makes the cost of "nothing is
+/// armed" a coherence miss per timer interrupt on every core — the thing this path is
+/// not allowed to cost.
+#[repr(align(64))]
+struct Guard {
+    /// The moment the callback is due, in `now` readings; 0 is none.
+    at: AtomicU64,
+    /// The callback, as a `fn()` address; 0 is none.  Stored with the deadline so the
+    /// two cannot be seen apart by an interrupt on this same core.
+    fun: AtomicUsize,
+}
+
+impl Guard {
+    const EMPTY: Guard = Guard { at: AtomicU64::new(0), fun: AtomicUsize::new(0) };
+}
+
+static GUARD: [Guard; MAX_CORES] = [const { Guard::EMPTY }; MAX_CORES];
 
 /// Upper bound on the HPET measurement spin: a few seconds of slowest
 /// plausible emulated clock. The window itself is 1 ms of HPET counts; this
@@ -174,6 +217,65 @@ pub const fn next_deadline(last: u64, period: u64, now: u64) -> u64 {
     } else {
         now.saturating_add(period)
     }
+}
+
+/// What one timer interrupt is for, decided from this core's own four words and
+/// nothing else.  Split out because the ways through it are the ways a driver's
+/// hard deadline gets lost: an interrupt that is a tick and a guard at once, an
+/// early wake, a beat that stopped with a guard still waiting.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub struct Shot {
+    /// Run the guard's callback.
+    pub run_guard: bool,
+    /// Count a tick.
+    pub count: bool,
+    /// What to leave in the core's deadline slot; 0 clears it.
+    pub slot: u64,
+    /// What to point the hardware at; 0 takes the interrupt down.  A guard still
+    /// waiting is inside this word, which is the reason [`disarm`] is not a
+    /// straight write of zero.
+    pub arm: u64,
+}
+
+/// The earlier of two arming readings, either of which may be nothing.
+pub const fn earlier(a: u64, b: u64) -> u64 {
+    if a == 0 {
+        b
+    } else if b == 0 || a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The decision.  `guard` and `deadline` are this core's slots (0 is nothing),
+/// `period` its beat (0 is one-shot), `t` the reading the interrupt arrived at.
+pub const fn decide(t: u64, guard: u64, deadline: u64, period: u64) -> Shot {
+    // A guard is due when it is armed and its moment has come.  One that is due in
+    // this interrupt is not a reason to keep the hardware pointed at it: the
+    // callback is out of the slot already and arms its next look itself.
+    let due = guard != 0 && t >= guard;
+    let left = if guard != 0 && !due { guard } else { 0 };
+    if deadline == 0 {
+        // Nothing of this core's own was armed, so there is no tick to count.  A
+        // guard still waiting keeps the hardware where it was; one that came due
+        // leaves nothing armed at all, which is what the callback expects to fix.
+        return Shot { run_guard: due, count: false, slot: 0, arm: left };
+    }
+    if deadline > t {
+        // An early wake: the one-shot fallback ran its counts out before the TSC
+        // deadline (a delta past one u32 run clamps to the maximum), or this
+        // interrupt was the guard's and not a tick at all.  The remainder goes back
+        // on the hardware, and it is still not a tick.
+        return Shot { run_guard: due, count: false, slot: deadline, arm: earlier(deadline, left) };
+    }
+    if period == 0 {
+        // The last tick of a one-shot wake.  The beat is over and the slot is empty,
+        // and the hardware goes to whatever guard is left — which may be nothing.
+        return Shot { run_guard: due, count: true, slot: 0, arm: left };
+    }
+    let next = next_deadline(deadline, period, t);
+    Shot { run_guard: due, count: true, slot: next, arm: earlier(next, left) }
 }
 
 // ---- the kernel side -------------------------------------------------------
@@ -331,29 +433,39 @@ pub fn periodic() -> bool {
 pub fn on_irq() {
     let core = cpu::core_id();
     let t = now();
-    let deadline = DEADLINES[core].load(Ordering::Relaxed);
-    if deadline == 0 {
-        // A timer interrupt we did not arm: nothing to count or re-arm.
-        cpu::sevl();
-        return;
+    // The guard comes out of its slot before anything else, so a callback that
+    // re-arms cannot be answered twice by one interrupt and cannot be lost by
+    // whatever the rest of this path decides to do — which is the fault this
+    // shape replaces: the tick path used to return without running it.
+    // Two relaxed loads of one line this core owns, and the slot is emptied before the
+    // callback runs, so a guard that re-arms itself cannot be answered twice.
+    let guard = GUARD[core].at.load(Ordering::Relaxed);
+    let fun = if guard != 0 && t >= guard {
+        GUARD[core].at.store(0, Ordering::Relaxed);
+        GUARD[core].fun.swap(0, Ordering::Relaxed)
+    } else {
+        0
+    };
+    let shot = decide(t, guard, DEADLINES[core].load(Ordering::Relaxed), PERIOD[core].load(Ordering::Relaxed));
+    if shot.count {
+        CORE_TICKS[core].fetch_add(1, Ordering::Relaxed);
     }
-    if deadline > t {
-        // Early wake: the one-shot fallback ran its counts out before the
-        // TSC deadline (a delta past one u32 run clamps to the maximum).
-        // Re-arm the remainder; this is not a tick.
-        arm_deadline(deadline);
-        return;
+    DEADLINES[core].store(shot.slot, Ordering::Relaxed);
+    match shot.arm {
+        // `shot.arm` already carries the guard, so `program` cannot pull it later.
+        0 => halt(),
+        at => program(core, at),
     }
-    CORE_TICKS[core].fetch_add(1, Ordering::Relaxed);
-    let period = PERIOD[core].load(Ordering::Relaxed);
-    if period == 0 {
-        disarm();
-        cpu::sevl();
-        return;
+    // Every path out of a timer interrupt ends with `sevl`: the idle loop waits
+    // with `MWAIT` and the event is what stops it sleeping through a wake it has
+    // already been given, including when the interrupt was only the guard's.
+    cpu::sevl();
+    if shot.run_guard && fun != 0 {
+        // Safety: written only by `guard_arm` from a `fn()` pointer.  Outside the
+        // mask-raising paths above, and after the hardware has been re-pointed, so
+        // a callback that arms itself again is not overwritten by this path.
+        unsafe { core::mem::transmute::<usize, fn()>(fun)() }
     }
-    let next = next_deadline(deadline, period, t);
-    DEADLINES[core].store(next, Ordering::Relaxed);
-    arm_deadline(next);
 }
 
 pub fn wake_at(deadline: u64) {
@@ -374,7 +486,21 @@ pub fn stop() {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn arm_deadline(deadline: u64) {
-    DEADLINES[cpu::core_id()].store(deadline, Ordering::Relaxed);
+    let core = cpu::core_id();
+    DEADLINES[core].store(deadline, Ordering::Relaxed);
+    program(core, deadline);
+}
+
+/// Point this core's one-shot timer at `deadline`, or at its guard when that is
+/// due first.  Does not touch the deadline slot, so a guard cannot shorten the
+/// nap the core itself planned.
+#[cfg(target_arch = "x86_64")]
+fn program(core: usize, deadline: u64) {
+    // One relaxed load on a path that already writes a model-specific register.
+    let deadline = match GUARD[core].at.load(Ordering::Relaxed) {
+        0 => deadline,
+        guard => deadline.min(guard),
+    };
     if DEADLINE_MODE.load(Ordering::Relaxed) {
         apic::arm_deadline(deadline);
     } else {
@@ -385,9 +511,81 @@ pub fn arm_deadline(deadline: u64) {
     }
 }
 
+/// Arm this core's guard at `at` (a [`now`] reading) to run `f` from the timer
+/// interrupt.  False when the core already has one, because a second owner
+/// would silently replace the first: a driver that wants the guard moves the
+/// existing one instead, which is what the display trial does by re-arming from
+/// its own interrupt handler.
+///
+/// Cost when nothing is armed: one relaxed load in [`arm_deadline`], which runs
+/// at most once per idle nap, and one load and one compare per timer interrupt.
+/// The guard's own arming is two stores and one write to the local APIC.
+#[cfg(target_arch = "x86_64")]
+pub fn guard_arm(at: u64, f: fn()) -> bool {
+    let core = cpu::core_id();
+    let held = GUARD[core].fun.load(Ordering::Relaxed);
+    // A second owner is refused, because it would silently replace the first;
+    // the same owner moving its own deadline is the normal case, and needs no
+    // `guard_off` first.
+    if held != 0 && held != f as usize {
+        return false;
+    }
+    GUARD[core].fun.store(f as usize, Ordering::Relaxed);
+    GUARD[core].at.store(at, Ordering::Release);
+    // Program the hardware for the earlier of the guard and whatever the core
+    // already had pending.  Going through `arm_deadline` with the slot reloaded
+    // would be the same write with the old deadline put back.
+    let deadline = DEADLINES[core].load(Ordering::Relaxed);
+    program(core, if deadline == 0 { at } else { deadline.min(at) });
+    true
+}
+
+/// Take this core's guard down.  A guard that fires is already down: the slot
+/// is cleared before the callback runs, so a callback that wants another look
+/// arms it again.
+#[cfg(target_arch = "x86_64")]
+pub fn guard_off() {
+    let core = cpu::core_id();
+    if GUARD[core].at.load(Ordering::Relaxed) == 0 {
+        // Nothing to take down, and nothing to put back on the hardware: this
+        // must not touch a nap the core armed for itself.
+        return;
+    }
+    let deadline = DEADLINES[core].load(Ordering::Relaxed);
+    GUARD[core].at.store(0, Ordering::Relaxed);
+    GUARD[core].fun.store(0, Ordering::Relaxed);
+    // Put the core's own deadline back on the hardware, which is the slot's
+    // value with the guard no longer pulling it earlier.
+    if deadline != 0 {
+        program(core, deadline);
+    } else {
+        disarm();
+    }
+}
+
+/// Whether this core's guard is armed, for its owner's own bookkeeping.
+#[cfg(target_arch = "x86_64")]
+pub fn guard_on() -> bool {
+    GUARD[cpu::core_id()].at.load(Ordering::Relaxed) != 0
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn disarm() {
+    // A guard on this core is a wake-up somebody is waiting for, so taking the
+    // core's own deadline down leaves the hardware pointed at the guard instead.
+    // This runs after every scheduler slice and every idle nap (`src/smp.rs`),
+    // which is exactly where a display trial's time limit used to disappear.
+    match GUARD[cpu::core_id()].at.load(Ordering::Relaxed) {
+        0 => halt(),
+        guard => program(cpu::core_id(), guard),
+    }
+}
+
+/// Take this core's timer interrupt down, whatever is armed.  Only [`disarm`]
+/// and [`on_irq`] call it, and only [`disarm`] does it with a guard still up.
+#[cfg(target_arch = "x86_64")]
+fn halt() {
     if DEADLINE_MODE.load(Ordering::Relaxed) {
         // Writing 0 to the deadline MSR is the documented way to drop a
         // pending deadline.

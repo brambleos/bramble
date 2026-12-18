@@ -1836,6 +1836,40 @@ pub fn prepopulate_with<B: Backend>(be: &mut B) -> (usize, usize, usize) {
     (kept, made, refused)
 }
 
+/// Change the caching type of kernel pages that are already mapped, and report
+/// what the first one became.  For a buffer whose reader is not a coherent bus
+/// master, which the display engine is (`docs/intel-gpu.md` section 3: the two
+/// public volumes say only that plane fetches are non-coherent, so the writing
+/// side has to be told).  Mapping ordinary memory write-combining is what makes
+/// a compositor's stores reach the panel without a flush per byte; the boot path
+/// already maps the framebuffer the same way, in [`boot_map`].
+///
+/// Two things this costs, both once per buffer and neither on a running path:
+/// splitting a large mapping into 2 MiB ones, which the mapper does by itself,
+/// and one round of TLB maintenance for every core that holds the table, which
+/// `replace_range` follows with its own sync.  Mapping kernel pages of a new
+/// type while other cores are up is only safe because the range belongs to the
+/// caller alone: nothing else reads it, and a stale translation on another core
+/// cannot be observed by anything that is not the caller.
+pub fn set_cache(range: (u64, u64), prot: Prot) -> Result<Cache> {
+    let root = super::entry::KERNEL_CR3.load(Ordering::Acquire);
+    if root == 0 {
+        return Err(Error::NoFrames);
+    }
+    let (start, end) = (align_up(range.0, PAGE), align_up(range.1, PAGE));
+    if start >= end || start < PAGE {
+        return Err(Error::Misaligned);
+    }
+    let mut be = HeapBackend;
+    // The live kernel root, as `map_device` uses it.  A program's own root
+    // cloned the kernel half when it started and is not touched, which is why
+    // the pages have to be ones ring 3 cannot name.
+    let mut m = Mapper::new(&mut be, root, false).boot_root();
+    m.remap_section((start, end), prot)?;
+    let got = m.translate(start).ok_or(Error::NoFrames)?;
+    Ok(got.cache())
+}
+
 pub fn map_device(va: u64, pa: u64, len: u64) -> Result<()> {
     let root = super::entry::KERNEL_CR3.load(Ordering::Acquire);
     if root == 0 {

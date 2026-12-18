@@ -221,12 +221,13 @@ pub fn sync_output() {
     set_ier(false);
 }
 
+/// Send one byte. No output post-processing here: the kernel console and the
+/// terminal layers expand `\n` to `\r\n` themselves before calling this, as
+/// on every other board, and translating here too put a second carriage
+/// return on the wire for every line (`\r\r\n`).
 pub fn putc(b: u8) {
     if ABSENT.load(Ordering::Relaxed) {
         return;
-    }
-    if b == b'\n' {
-        put(b'\r');
     }
     put(b);
 }

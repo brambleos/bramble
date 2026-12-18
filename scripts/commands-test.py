@@ -5,7 +5,11 @@ import subprocess
 import sys
 import time
 
-TIMEOUT = 300
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+TIMEOUT = 300 * SLOW
 
 SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 SHA256_EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -25,7 +29,7 @@ class Guest:
         self.deadline = time.time() + TIMEOUT
 
     def pump(self, until, seconds, since=0):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while time.time() < end:
             if until is not None and until.encode() in self.out[since:]:
                 return True
@@ -79,8 +83,8 @@ class Guest:
         self.expect("input test: done", "poweroff did not end the test", 20, start)
         self.proc.wait(timeout=20)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"kernel exited with {self.proc.returncode}")
+        if self.proc.returncode != ISA_EXIT:
+            self.fail(f"kernel exited with {self.proc.returncode}, expected {ISA_EXIT}")
 
     def close(self):
         if self.proc.poll() is None:

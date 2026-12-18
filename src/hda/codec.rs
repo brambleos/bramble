@@ -1189,6 +1189,23 @@ const PATH_DEAD: Path = Path {
 /// has no physical connection is not offered at all. For each pin kept, the
 /// candidate DAC used by the fewest pins wins (unshared DACs preferred), then
 /// the shortest chain, then connection-list order.
+/// The rank of the best output a walked codec offers ([`Port::rank`], lower is
+/// better), or `u8::MAX` when it offers none. When a controller carries several
+/// codecs the driver keeps the one this ranks first, so an analogue codec with a
+/// headphone jack is not replaced by the display codec walked after it.
+pub fn best_rank(info: &CodecInfo) -> u8 {
+    let set = select_paths(info);
+    set.paths[..set.n].iter().map(|p| p.role.rank()).min().unwrap_or(u8::MAX)
+}
+
+/// Whether a codec just walked, whose best output ranks `walked`, replaces the
+/// one kept so far, ranked `kept` (`u8::MAX` for none). Only a strictly better
+/// rank replaces it, so on a tie the codec walked first - the lower address -
+/// stays, and a codec with no output never replaces anything.
+pub const fn keeps(walked: u8, kept: u8) -> bool {
+    walked < kept
+}
+
 pub fn select_paths(info: &CodecInfo) -> PathSet {
     let mut cands = [Cand {
         pin: 0,

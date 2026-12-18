@@ -13,7 +13,16 @@ here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("apps_test", os.path.join(here, "apps-test.py"))
 at = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(at)
-at.TIMEOUT = 3000
+at.TIMEOUT = 3000 * at.SLOW
+SLOW = at.SLOW
+# The extra disks hang on the machine's USB bus: the Pi's QEMU PCI USB set and
+# the Dell's xHCI name it differently, and the Dell has no hub on the machine,
+# so the hub port-path of the Pi's ext4 stick takes a root port there. One
+# dict, and the swap partition keeps port 3 on both, which is what the device
+# names in the checks below are written against.
+USB_BUS = os.environ.get("BRAMBLE_USB_BUS", "usb-bus.0")
+USB_PORTS = {} if USB_BUS == "usb-bus.0" else {"1.2": "2"}  # port 3 and 4 are free on both
+ZIG_TARGET = os.environ.get("BRAMBLE_ZIG", "aarch64-linux-musl")
 
 START = 2048
 SWAP_SECTORS = 448 << 11
@@ -74,16 +83,12 @@ def fat_disk(path):
 
 
 def exfat_disk(path):
-    dmg = path + ".dmg"
-    stem = path + ".raw"
-    r = subprocess.run(["hdiutil", "create", "-size", "64m", "-fs", "ExFAT", "-layout", "MBRSPUD", "-volname", "SWAPEX", "-o", dmg], capture_output=True, text=True)
-    if r.returncode != 0:
-        fail(f"hdiutil create: {r.stderr or r.stdout}")
-    r = subprocess.run(["hdiutil", "convert", dmg, "-format", "UDTO", "-o", stem], capture_output=True, text=True)
-    os.remove(dmg)
-    if r.returncode != 0:
-        fail(f"hdiutil convert: {r.stderr or r.stdout}")
-    os.rename(stem + ".cdr", path)
+    # The volume is written here, not by hdiutil: the same exFAT the admin
+    # test builds in Python, 64 MiB and with the label the mount line wants.
+    spec = importlib.util.spec_from_file_location("admin_test", os.path.join(here, "admin-test.py"))
+    admin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(admin)
+    admin.exfat(path, 64 << 20, "SWAPEX")
 
 
 def ext4_disk(path, mke2fs, tmp):
@@ -137,7 +142,7 @@ def tagged(data, tags):
 
 
 def login(g):
-    if not g.wait(rb"bramble login: ", 300, 0):
+    if not g.wait(rb"bramble login: ", 300, 0):  # at.wait scales by SLOW
         fail("no login prompt")
     g.send("root\r")
     time.sleep(0.3)
@@ -169,7 +174,7 @@ def killed(g, since, what):
 
 def boot(qemu, extra, ready=None):
     g = at.Guest(qemu + extra)
-    if ready and not g.wait(ready, 300, 0):
+    if ready and not g.wait(ready, 300, 0):  # at.wait scales the budget by SLOW
         g.close()
         fail(f"no {ready!r} at start-up")
     login(g)
@@ -179,6 +184,7 @@ def boot(qemu, extra, ready=None):
 def power_off(g):
     start = len(g.out)
     g.send("poweroff\r")
+    # at.wait scales the budget by the one factor.
     if not g.wait(rb"input test: done", 60, start):
         fail("poweroff did not end the run")
     g.proc.wait(30)
@@ -204,8 +210,12 @@ def virt(tmp, cpio, initrd, qemu):
         sticks.append(("ext4", ext4, "1.2"))
     usb = []
     for name, path, port in sticks:
-        usb += ["-drive", f"if=none,id={name},format=raw,file={path}", "-device", f"usb-storage,drive={name},id={name},bus=usb-bus.0,port={port}"]
-    usb += ["-device", f"loader,file={cpio},addr={initrd},force-raw=on"]
+        usb += ["-drive", f"if=none,id={name},format=raw,file={path}",
+                "-device", f"usb-storage,drive={name},id={name},bus={USB_BUS},port={USB_PORTS.get(str(port), port)}"]
+    if str(initrd) != "0":
+        # 0 means the cpio is the boot archive of the stick the machine boots
+        # from (scripts/wyse-run.py), so there is nothing to load by hand.
+        usb += ["-device", f"loader,file={cpio},addr={initrd},force-raw=on"]
     labels = ["SWAPFAT", "SWAPEX"] + (["SWAPEXT"] if mke2fs else [])
 
     g = boot(qemu, usb)

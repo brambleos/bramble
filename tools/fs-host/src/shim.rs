@@ -4,9 +4,15 @@ pub mod clock {
     pub static FAKE: AtomicU64 = AtomicU64::new(0);
 
     pub fn now() -> u64 {
+        now_ns() / 1_000_000_000
+    }
+
+    /// Nanoseconds, like the kernel's: the ramfs pass timings subtract two
+    /// readings of this, and seconds would round every pass to zero.
+    pub fn now_ns() -> u64 {
         match FAKE.load(Ordering::Relaxed) {
-            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-            t => t,
+            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64),
+            t => t.saturating_mul(1_000_000_000),
         }
     }
 }

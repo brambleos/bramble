@@ -27,14 +27,25 @@
 
 pub mod blt;
 pub mod cursor;
+/// The command's own glue: what the engine needs from a board, and nothing
+/// anywhere else in the kernel needs from it.  Built for the Wyse only, and
+/// only where there is an x86_64 kernel to put it in — the host checks include
+/// this module by path and have no memory to map, no config space and no clock
+/// of their own.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod kern;
 pub mod flip;
 pub mod ggtt;
+/// The parts of the glue that need no board: which runs of graphics entries to take,
+/// the order a run gives them back, who owns its pictures and how big a copy may be.
+pub mod glue;
 pub mod handover;
 pub mod interrupts;
 pub mod plan;
 pub mod probe;
 pub mod regs;
 pub mod ring;
+pub mod trial;
 
 pub use cursor::Cursor;
 pub use flip::Flip;

@@ -22,7 +22,26 @@ mod fs;
 #[path = "../../../src/saved.rs"]
 mod saved;
 
-pub use shim::{clock, note, ramfs, timer};
+pub use shim::{clock, note, timer};
+// The kernel's own ramfs, compiled here against the shims below, so the
+// chunked file data is tested as the code that ships and not as a copy.
+#[path = "../../../src/ramfs.rs"]
+mod ramfs;
+// The storage as it was before the chunked file data, vendored so the
+// ramfs suite can time the two against each other in one process.
+#[path = "ramfs_base/mod.rs"]
+mod ramfs_base;
+#[path = "ramfsshim.rs"]
+mod sync;
+#[path = "ramfsvfs-shim.rs"]
+mod vfs;
+#[path = "ramfsheapshim.rs"]
+mod heap;
+#[path = "ramfsaccshim.rs"]
+mod accounts;
+#[path = "ramfssyshim.rs"]
+mod sysusers;
+mod ramfstest;
 
 use std::path::PathBuf;
 
@@ -133,6 +152,10 @@ fn main() {
     if all || what == "storegrow" {
         println!("storegrow: the store file and BrambleFS growing, with power cuts");
         bfstest::growtest::suite(&mut rep, &work);
+    }
+    if all || what == "ramfs" {
+        println!("ramfs: the kernel file data, chunked, timed and all");
+        ramfstest::suite(&mut rep);
     }
     if all || what == "ext4" {
         if ext4test::available() {

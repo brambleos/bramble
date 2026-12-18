@@ -70,13 +70,23 @@ def exfat(path, size, label):
         f.write(img)
 
 
+# The drives hang on the machine's USB bus: the Pi's QEMU PCI USB set and the
+# Dell's xHCI name it differently, and the Dell has no hub on the machine, so
+# the two hub port-paths of the Pi take root ports there. One dict per table.
+USB_BUS = os.environ.get("BRAMBLE_USB_BUS", "usb-bus.0")
+USB_PORTS = {} if USB_BUS == "usb-bus.0" else {"3": "2", "1.2": "3", "1.3": "4"}
+# Programs are built for the machine the test runs on (scripts/wyse-run.py
+# passes the x86_64 triple; the Pi default keeps the old line).
+ZIG_TARGET = os.environ.get("BRAMBLE_ZIG", "aarch64-linux-musl")
+
+
 def usb(name, path, port):
-    return ["-drive", f"if=none,id={name},format=raw,file={path}", "-device", f"usb-storage,drive={name},id={name},bus=usb-bus.0,port={port}"]
+    return ["-drive", f"if=none,id={name},format=raw,file={path}", "-device", f"usb-storage,drive={name},id={name},bus={USB_BUS},port={USB_PORTS.get(port, port)}"]
 
 
 def boot(qemu, extra):
     g = net.Guest(qemu + extra)
-    g.deadline = time.time() + 300
+    g.deadline = time.time() + net.TIMEOUT + 190 * net.SLOW
     g.login()
     return g
 
@@ -87,7 +97,7 @@ def main():
     try:
         os.makedirs(os.path.join(work, "usr", "bin"))
         program = os.path.join(work, "usr", "bin", "cadmin")
-        subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-fPIE", "-pie", "-O2", "-Wall", "-o", program, os.path.join(ROOT, "user", "linux", "cadmin", "main.c")], check=True)
+        subprocess.run(["zig", "cc", "-target", ZIG_TARGET, "-fPIE", "-pie", "-O2", "-Wall", "-o", program, os.path.join(ROOT, "user", "linux", "cadmin", "main.c")], check=True)
         subprocess.run([sys.executable, "-I", os.path.join(HERE, "mkcpio.py"), cpio, f"usr=@{os.path.join(work, 'usr')}"], check=True)
         fat, ex, bfs = (os.path.join(work, n) for n in ("fat.img", "exfat.img", "bfs.img"))
         with open(fat, "wb") as f:
@@ -102,9 +112,14 @@ def main():
         try:
             listed = g.run("lsblk", "NAME", "lsblk failed")
             names = re.findall(r"^(usb\d+-[\d.]+)\s", listed, re.M)
-            if len(names) != 3:
-                g.fail("the three disks are not all listed")
-            fat_dev, ex_dev, bfs_dev = (f"/dev/{n}" for n in names)
+            # The three are found by the port each sits on, not by position:
+            # on the Dell the boot stick is itself a USB disk and would join a
+            # count or shift an order, and "all listed" means each of the three.
+            want = [USB_PORTS.get(pt, pt) for pt in ("3", "1.2", "1.3")]
+            found = {pt: [n for n in names if n.endswith("-" + pt)] for pt in want}
+            if any(len(v) != 1 for v in found.values()):
+                g.fail("the three disks are not all listed: " + " ".join(names))
+            fat_dev, ex_dev, bfs_dev = (f"/dev/{found[pt][0]}" for pt in want)
             text = g.run("cadmin root; echo admin-done-$?", "admin-done-", "cadmin root did not finish", 60)
             if "admin root: all ok" not in text or "admin-done-0" not in text:
                 g.fail("root checks: " + "; ".join(l for l in text.splitlines() if l.startswith("BAD")))
@@ -135,8 +150,8 @@ def main():
             tail = g.out[start:].decode(errors="replace")
             if "BAD" in tail or "Shutting down." not in tail:
                 g.fail("halt checks: " + "; ".join(l for l in tail.splitlines() if l.startswith("BAD")))
-            if g.proc.returncode != 0:
-                g.fail(f"kernel exited with {g.proc.returncode}")
+            if g.proc.returncode != net.ISA_EXIT:
+                g.fail(f"kernel exited with {g.proc.returncode}, expected {net.ISA_EXIT}")
             unknown = sorted(set(re.findall(r"unknown system call \d+", g.out.decode(errors="replace"))))
         finally:
             g.close()

@@ -481,7 +481,11 @@ fn keyboard() -> Option<u8> {
     input::read_byte()
 }
 
-#[cfg(not(feature = "wyse"))]
+// Shared between the boards: the Pi's `run` path and the Wyse's session loop
+// (shell/wyse.rs) both end a session this way. It is dead code on a Wyse
+// production build, which has no caller for it; the Wyse's `qemu-exit` test
+// kernel calls it from its power-off handshake.
+#[cfg_attr(feature = "wyse", allow(dead_code))]
 fn shut_down(reboot: bool) {
     winserver::save_prefs();
     let mut s = shutdown::Shutdown::new(reboot);

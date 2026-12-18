@@ -87,6 +87,11 @@ pub struct Port {
     pub bpc: u8,
     pub lanes: u8,
     pub enabled: bool,
+    /// DDI_FUNC_CTL 17:16 sync polarity: true when the printed field
+    /// is high (1 = active high).  The Dell's DVI output reads 0011b,
+    /// both syncs high, and the probe summary says so.
+    pub hsync_high: bool,
+    pub vsync_high: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,9 +130,11 @@ pub struct PlaneState {
 /// Why there is no usable scanout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// TRANS_CONF.Transcoder State is 0 for every pipe (bit 30 RO,
-    /// "indicates the actual state of the transcoder", Kaby Vol 2c
-    /// Pt2 p.945) — or PIPECONF bit 31 is clear.
+    /// TRANS_CONF bit 30, the RO transcoder state ("indicates the
+    /// actual state of the transcoder", Kaby Vol 2c Pt2 p.945), is 0
+    /// for every pipe.  The word at the pipe base is not consulted:
+    /// on this silicon it is the display scan line counter (Dell
+    /// dump, card 0.158.0), not the "PIPECONF" the old volumes print.
     NoPipeRunning,
     /// A pipe claims to be on but its plane 1 CTL reads disabled and
     /// no other plane is on either.  Handover cannot adopt it.
@@ -135,19 +142,36 @@ pub enum Error {
 }
 
 /// Read the firmware state.  Picks the first pipe whose transcoder
-/// reports enabled (Kaby Vol 2c Pt2 p.945-946: TRANS_CONF bit 31 RW
-/// request, bit 30 RO actual state — bit 30 is the truth).
+/// reports running: TRANS_CONF bit 30, the RO state (Kaby Vol 2c Pt2
+/// p.945-946: bit 31 is the RW request, bit 30 the actual state — bit
+/// 30 is the truth).  It does not consult the word at the pipe base
+/// (0x70000): the old volumes name it "PIPECONF" with an enable in
+/// bit 31, but the Dell dump (card 0.158.0, 8086:3184) reads it as
+/// 0000023A — line 570 of 1125 — and a different value on every read,
+/// which is the pipe's display scan line counter.  That reading
+/// refused a machine whose picture is on the screen, and it is gone:
+/// a pipe runs when its state bit is up, full stop.
 pub fn read<R: Regs>(r: &mut R) -> Result<Scanout, Error> {
     for pipe in 0..3u8 {
         let conf = r.read(regs::pipe_base(pipe) + regs::TRANS_CONF);
-        // PIPECONF bit 31 must also be up (Kaby Pt2 p.531).
-        let pipeconf = r.read(regs::pipe_base(pipe) + regs::PIPECONF);
-        if conf & regs::TRANS_CONF_STATE == 0 || pipeconf & regs::PIPECONF_ENABLE == 0 {
+        if conf & regs::TRANS_CONF_STATE == 0 {
             continue;
         }
         return scanout_of(r, pipe, conf);
     }
     Err(Error::NoPipeRunning)
+}
+
+/// The line the pipe is scanning now: bits 12:0 of the scan line
+/// register at the pipe base (0x70000/0x71000/0x72000).  One register
+/// read, no wait: the value moves between two reads while the pipe is
+/// up, so it is a hint for keeping a copy off the line the scanner is
+/// on, not a fact to cache.  The trial's copy and, later, the window
+/// server's use it for that.  The old volumes call the register
+/// "PIPECONF" with an enable in bit 31; on this silicon it is the
+/// counter (Dell dump, card 0.158.0), and no bit of it is read here.
+pub fn scanline<R: Regs>(r: &mut R, pipe: u8) -> u16 {
+    (r.read(regs::pipe_base(pipe) + regs::SCANLINE) & regs::SCANLINE_MASK) as u16
 }
 
 /// Fill in the rest of a live pipe found by `read`.  Bit 31 "must
@@ -257,6 +281,8 @@ pub fn read_port<R: Regs>(r: &mut R, pipe: u8) -> Port {
         0b011 => 12,
         _ => 8,
     };
+    // 17:16 sync polarity (p.950-951): 00b both low, 11b both high.
+    let pol = (v & regs::TRANSDDI_POL_MASK) >> regs::TRANSDDI_POL_SHIFT;
     let lanes = match (v & regs::TRANSDDI_WIDTH_MASK) >> regs::TRANSDDI_WIDTH_SHIFT {
         0b000 => 1,
         0b001 => 2,
@@ -269,6 +295,8 @@ pub fn read_port<R: Regs>(r: &mut R, pipe: u8) -> Port {
         bpc,
         lanes,
         enabled: v & regs::TRANSDDI_ENABLE != 0,
+        hsync_high: pol & 0b10 != 0,
+        vsync_high: pol & 0b01 != 0,
     }
 }
 

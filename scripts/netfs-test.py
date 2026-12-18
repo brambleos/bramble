@@ -17,7 +17,11 @@ SMB_IMAGE = "bramble-netfs-samba"
 NFS_IMAGE = "bramble-netfs-nfs"
 SMB_A, SMB_B, NFS = "bnfs-smb-a", "bnfs-smb-b", "bnfs-nfs"
 BIG = 20_000_000
-TIMEOUT = 900
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+TIMEOUT = 900 * SLOW
 BOOT_LINE = "net: eth0 52:54:00:12:34:56 10.0.2.15/24 via 10.0.2.2"
 PROMPT = "# "
 LAN = "192.168.77."
@@ -75,7 +79,7 @@ class Guest:
         self.deadline = time.time() + TIMEOUT
 
     def pump(self, until, seconds, since=0):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while time.time() < end:
             if until is not None and until.encode() in self.out[since:]:
                 return True
@@ -130,8 +134,8 @@ class Guest:
             self.fail("poweroff did not end the test")
         self.proc.wait(timeout=30)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"kernel exited with {self.proc.returncode}")
+        if self.proc.returncode != ISA_EXIT:
+            self.fail(f"kernel exited with {self.proc.returncode}, expected {ISA_EXIT}")
 
     def close(self):
         if self.proc.poll() is None:

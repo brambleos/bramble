@@ -72,7 +72,7 @@ fn read(path: &str) -> Option<Vec<u8>> {
             match fs.readlink(id) {
                 Ok(target) if target.starts_with('/') => path = normal(&target),
                 Ok(target) => path = normal(&format!("{}/{target}", path.rsplit_once('/').map_or("", |p| p.0))),
-                Err(_) => return fs.read(id).ok().map(<[u8]>::to_vec),
+                Err(_) => return fs.read(id).ok().map(|d| d.into_owned()),
             }
         }
         None

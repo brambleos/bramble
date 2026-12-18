@@ -564,6 +564,19 @@ static W_ERR: AtomicU64 = AtomicU64::new(0);
 struct Table(UnsafeCell<codec::CodecInfo>);
 unsafe impl Sync for Table {}
 static W_TABLE: Table = Table(UnsafeCell::new(codec::CodecInfo::new(0)));
+/// Where each codec is walked. A controller can carry several codecs - the
+/// Wyse has its analogue codec at address 0 and the display's at address 2 -
+/// and walking the second into the published table would throw the first one's
+/// jacks away. Each finished walk is compared with the kept one and copied over
+/// it only when its best output ranks better (`keep_better`): once per codec per
+/// boot, a copy of a few kilobytes.
+static W_SCRATCH: Table = Table(UnsafeCell::new(codec::CodecInfo::new(0)));
+/// The rank ([`codec::Port::rank`]) of the kept table's best output; `u8::MAX`
+/// while nothing is kept.
+static W_KEPT_RANK: AtomicU64 = AtomicU64::new(u8::MAX as u64);
+/// What became of each codec address, for the report: bits 0-7 the best rank,
+/// bit 8 kept at the time it was walked, bit 9 walked at all. Fifteen addresses.
+static W_CODECS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// The codec the walk describes, once it has one. `None` until the walk has
 /// answered, which is why callers that cannot wait for it must be able to fail.
@@ -946,21 +959,69 @@ fn pump() {
     let mut transport = Pump { cad };
     // The walk writes the published table in place. `W_STATE` is still W_WALK
     // here, so `codec_info` refuses to hand out a half table while this runs.
-    let table = unsafe { &mut *W_TABLE.0.get() };
+    let table = unsafe { &mut *W_SCRATCH.0.get() };
     match codec::walk_into(&mut transport, cad, table) {
         Ok(()) => {
             // A walk that met a table limit and carried on is not a failure, but
             // it is not a complete picture either, and the difference has to be
             // on the console and not in the reader's head.
             print_notes(cad, table);
+            keep_better(cad, table);
             next_codec();
         }
         Err(_) if W_MISS.load(Ordering::Relaxed) => queue_verb(W_PEND.load(Ordering::Relaxed)),
         Err(e) => {
             println!("hda: codec {cad:#04x}: walk failed: {e:?}");
             print_notes(cad, table);
+            keep_better(cad, table);
             next_codec();
         }
+    }
+}
+
+/// Publish a walked codec if its best output beats the one kept so far: a jack,
+/// speaker or line out before a display pin, and on a tie the lower address,
+/// which was walked first. Runs on the walk's core with `W_STATE` still short of
+/// done, so no reader can be holding the published table.
+fn keep_better(cad: u8, walked: &codec::CodecInfo) {
+    let best = codec::best_rank(walked);
+    let kept = codec::keeps(best, W_KEPT_RANK.load(Ordering::Relaxed) as u8);
+    if kept {
+        unsafe { *W_TABLE.0.get() = *walked };
+        W_KEPT_RANK.store(u64::from(best), Ordering::Relaxed);
+    }
+    if let Some(slot) = W_CODECS.get(cad as usize) {
+        slot.store(u64::from(best) | u64::from(kept) << 8 | 1 << 9, Ordering::Relaxed);
+    }
+}
+
+/// One line per codec walked, from the report: which one the output uses and why
+/// the others are not.
+fn print_codecs() {
+    let kept_cad = unsafe { (*W_TABLE.0.get()).cad };
+    let any = W_KEPT_RANK.load(Ordering::Relaxed) != u8::MAX as u64;
+    for (cad, slot) in W_CODECS.iter().enumerate() {
+        let v = slot.load(Ordering::Relaxed);
+        if v & 1 << 9 == 0 {
+            continue;
+        }
+        let rank = (v & 0xFF) as u8;
+        let best = [
+            codec::Port::Headphone,
+            codec::Port::Speaker,
+            codec::Port::LineOut,
+            codec::Port::SpdifOut,
+            codec::Port::DigitalDisplay,
+            codec::Port::OtherOut,
+        ]
+        .into_iter()
+        .find(|p| p.rank() == rank);
+        let what = match best {
+            Some(p) => alloc::format!("best output {p}"),
+            None => alloc::string::String::from("no output"),
+        };
+        let used = if any && cad as u8 == kept_cad { "the output uses this one" } else { "not used" };
+        crate::println!("hda: codec {cad:#04x}: {what}; {used}");
     }
 }
 
@@ -1076,6 +1137,7 @@ fn print_report() {
         HDA_IRQ.load(Ordering::Relaxed),
         err_str,
     );
+    print_codecs();
     #[cfg(feature = "hda-proof")]
     if let Some(info) = codec_info() {
         print_codec(info);

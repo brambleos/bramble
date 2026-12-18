@@ -6,7 +6,11 @@ import subprocess
 import sys
 import time
 
-TIMEOUT = 600
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+TIMEOUT = 600 * SLOW
 PROMPT = b"root@bramble:~# "
 
 ARGS = """#!/bin/sh
@@ -145,8 +149,8 @@ def main():
         g.wait(rb"input test: done", 20, start)
         g.proc.wait(timeout=20)
         g.read(0.5)
-        if g.proc.returncode != 0:
-            fail(f"kernel exited with {g.proc.returncode}")
+        if g.proc.returncode != ISA_EXIT:
+            fail(f"kernel exited with {g.proc.returncode}, expected {ISA_EXIT}")
         print(f"\nPASS: {g.checks} checks: /bin/sh and /bin/zsh are zsh 5.9.2 with its function library and licence; sh -c, #!/bin/sh scripts with arguments, sh script.sh, "
               "if/for/while/case/functions, $(...), here-documents and pipes into the kernel's own commands; system(), popen() and posix_spawn of /bin/sh from C; "
               "chsh; an interactive login zsh in a pty with the prompt, history, arrow, Home, End, Delete and Option word keys, Ctrl-C, Ctrl-Z, jobs, fg and background jobs; "

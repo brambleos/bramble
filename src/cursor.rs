@@ -5,6 +5,7 @@ use crate::framebuffer::Framebuffer;
 use crate::gfx::{Rect, blend};
 use crate::gpu;
 use crate::sync::SpinLock;
+use core::sync::atomic::Ordering;
 
 pub const SIDE: i32 = 128;
 const BUFFERS: usize = 3;
@@ -118,8 +119,60 @@ impl State {
         self.drawn = Some(r);
     }
 
+    #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+    /// Hand the pointer to a driver, or take it back.  The two rules a hardware
+    /// pointer always comes with: the CPU stops drawing it into the picture,
+    /// and a move costs the driver two register writes on the core that
+    /// handled the mouse.
+    fn set_owner(&mut self, driver: Option<&'static Driver>) {
+        match driver {
+            Some(d) => {
+                // Put the picture back before the switch, so the pointer
+                // cannot be drawn twice at the handover, and drop the record of
+                // what was drawn: from here the driver is the only one who knows.
+                self.restore();
+                self.drawn = None;
+                self.stale = false;
+                HW_PLANE.store(d as *const Driver as usize, Ordering::Release);
+            }
+            None => {
+                // Straight back to the CPU's own drawing, which paints where
+                // the driver's plane was.  The word goes first so the refresh
+                // below cannot find the driver it is replacing.
+                HW_PLANE.store(0, Ordering::Release);
+                self.plane_rect = None;
+                self.refresh(None);
+            }
+        }
+    }
+
+    /// The driver that owns the pointer, if one took it.  An atomic word rather
+    /// than a lock, because this is read with the state lock held and a second
+    /// lock inside it would be a deadlock waiting for the other order.
+    fn owner(&self) -> Option<&'static Driver> {
+        let p = HW_PLANE.load(Ordering::Acquire);
+        if p == 0 {
+            None
+        } else {
+            // Safety: only `set_owner` writes the word, and only from a
+            // `&'static Driver`, which is a thin pointer to a struct of two
+            // functions.
+            Some(unsafe { &*(p as *const Driver) })
+        }
+    }
+
     fn refresh(&mut self, old: Option<Rect>) {
         if !self.on {
+            return;
+        }
+        if let Some(drv) = self.owner() {
+            // The driver's plane, the same `Plane` descriptor the Raspberry
+            // Pi's display list gets, and the same rule that the old box has
+            // to be part of the next damage.
+            let plane = self.plane();
+            let from = old.or(self.plane_rect);
+            self.plane_rect = plane.map(|p| Rect::new(p.x, p.y, p.w, p.h));
+            (drv.move_to)(plane, from);
             return;
         }
         if gpu::active() {
@@ -208,6 +261,12 @@ pub fn set_image(key: u64, px: &[u32], w: i32, h: i32, hot: (i32, i32)) -> bool 
     crate::cache::clean(buf.as_ptr() as usize, buf.len() * 4);
     s.front = next;
     (s.key, s.w, s.h, s.hot) = (key, w, h, hot);
+    // A driver that keeps its own copy of the image has to be told the picture
+    // changed; the move below only says where it is.
+    if let Some(d) = s.owner() {
+        let p = s.plane();
+        (d.redraw)(p);
+    }
     s.refresh(old);
     true
 }
@@ -268,7 +327,7 @@ pub fn begin() {
 pub fn end() {
     let mut s = STATE.lock();
     s.frozen = s.frozen.saturating_sub(1);
-    if s.frozen > 0 || !s.on || gpu::active() {
+    if s.frozen > 0 || !s.on || gpu::active() || s.owner().is_some() {
         return;
     }
     s.stale = false;
@@ -281,6 +340,56 @@ pub fn plane() -> Option<gpu::Plane> {
     let p = s.plane();
     s.plane_rect = p.map(|p| Rect::new(p.x, p.y, p.w, p.h));
     p
+}
+
+/// A driver that draws the pointer itself.  The Raspberry Pi's display engine
+/// gets the job inside `gpu`, which owns its display list; a driver that lives
+/// elsewhere — the Intel display trial is the one — hands over two functions
+/// and is given exactly the descriptor `plane()` returns, on the core that
+/// handled the mouse.  Nothing else about the pointer changes: the picture
+/// stops carrying it, and a move is the driver's own two register writes.
+///
+/// Both are called with this module's state lock *held*, which is what lets the caller
+/// hand over a descriptor that cannot change under it.  A driver may take a lock of its
+/// own inside that, and nothing may take `STATE` while holding one the driver brought:
+/// the order is this lock first, the driver's second.
+///
+/// A struct of functions rather than a trait so the word `HW_PLANE` holds is
+/// thin, which is what lets `owner()` read it without a second lock.
+pub struct Driver {
+    /// Draw the pointer here, or hide it (`None`).  `from` is where it was, for
+    /// a driver that wants the old box counted as damage.
+    pub move_to: fn(plane: Option<gpu::Plane>, from: Option<Rect>),
+    /// The pointer image changed: the old address is no longer the picture the
+    /// user will recognise, so a driver with its own copy has to reload it.
+    pub redraw: fn(plane: Option<gpu::Plane>),
+}
+
+/// The word `HW_PLANE` holds: a `*const Driver`, or zero.
+static HW_PLANE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Take the pointer over.  False when the Raspberry Pi's display engine owns
+/// it, because two owners would each be right about half the frames.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn take_plane(driver: &'static Driver) -> bool {
+    let mut s = STATE.lock();
+    if gpu::active() || s.owner().is_some() {
+        return false;
+    }
+    s.set_owner(Some(driver));
+    true
+}
+
+/// Give the pointer back to the CPU.  False when nobody had taken it, so a
+/// caller that never got the plane cannot leave the state confused.
+#[cfg_attr(not(feature = "wyse"), allow(dead_code))]
+pub fn give_plane_back() -> bool {
+    let mut s = STATE.lock();
+    if s.owner().is_none() {
+        return false;
+    }
+    s.set_owner(None);
+    true
 }
 
 #[cfg_attr(not(feature = "gpu-sim"), allow(dead_code))]

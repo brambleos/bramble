@@ -168,3 +168,94 @@ fn the_next_deadline_is_always_strictly_in_the_future() {
     // And it saturates rather than wrapping at the top of the counter.
     assert_eq!(timer::next_deadline(u64::MAX, period, u64::MAX), u64::MAX);
 }
+#[test]
+fn an_interrupt_that_is_a_tick_and_a_guard_at_once_does_both() {
+    // The fault this shape replaces: the tick path used to decide the tick and
+    // return, and the driver's hard deadline was simply lost — a display trial with
+    // nobody left to end it.  One interrupt, two jobs, and the beat keeps its phase.
+    let shot = timer::decide(1_000_000, 1_000_000, 1_000_000, 10_000);
+    assert!(shot.run_guard, "the guard ran");
+    assert!(shot.count, "and so did the tick");
+    assert_eq!(shot.slot, 1_010_000, "the beat carries on to the next period");
+    assert_eq!(shot.arm, 1_010_000, "and the guard is not left on the hardware, because it is out of its slot already");
+}
+
+#[test]
+fn a_guard_due_with_no_beat_of_its_own_leaves_the_hardware_empty_for_the_callback() {
+    // The trial's own rhythm: a core with no scheduler slice, only a guard.  The
+    // interrupt must not leave the timer pointed at the moment it just answered, or
+    // the core spins on its own deadline a thousand times a second.
+    let shot = timer::decide(2_000_000, 2_000_000, 0, 0);
+    assert!(shot.run_guard);
+    assert!(!shot.count, "a guard is not a tick, and the idle accounting must not pretend it was");
+    assert_eq!(shot.slot, 0);
+    assert_eq!(shot.arm, 0, "nothing armed, which is what the callback is expected to fix by re-arming");
+}
+
+#[test]
+fn an_early_wake_keeps_the_deadline_and_still_runs_the_guard() {
+    // A one-shot delta too big for the count register clamps to the maximum, so the
+    // interrupt arrives before the TSC deadline.  Counting that as a tick would hand
+    // the scheduler time it never gave, and dropping the guard would lose a deadline.
+    let shot = timer::decide(5_000_000, 4_000_000, 9_000_000, 0);
+    assert!(shot.run_guard, "the guard was due four seconds ago");
+    assert!(!shot.count, "the deadline has not come, so this is not a tick");
+    assert_eq!(shot.slot, 9_000_000, "the nap goes back where it was");
+    assert_eq!(shot.arm, 9_000_000, "and the hardware goes back to the nap, because the guard it just answered is out of its slot");
+    // The same wake with the guard still in the future, which is the case the hardware
+    // has to be pointed at the earlier of the two for.
+    let shot = timer::decide(5_000_000, 5_500_000, 9_000_000, 0);
+    assert!(!shot.run_guard, "not due");
+    assert_eq!(shot.arm, 5_500_000, "the guard is sooner than the nap");
+}
+
+#[test]
+fn a_beat_that_ends_leaves_the_guard_on_the_hardware() {
+    // What a scheduler slice's `disarm` must not do: this is the decision it makes
+    // from the same words, and the reason the trial's time limit survives one.
+    let shot = timer::decide(3_000_000, 2_500_000, 3_000_000, 0);
+    assert!(shot.run_guard);
+    assert!(shot.count, "the last tick of a one-shot wake is still a tick");
+    assert_eq!(shot.slot, 0, "the beat is over");
+    assert_eq!(shot.arm, 0, "the guard came due in this same interrupt, so nothing is left armed");
+    // The same interrupt one moment earlier, with the guard still in the future: the
+    // hardware goes to the guard rather than to nothing, which is `disarm` with a
+    // guard up.
+    let shot = timer::decide(3_000_000, 3_500_000, 3_000_000, 0);
+    assert_eq!(shot.arm, 3_500_000, "taking a core's own deadline down leaves its guard up");
+    assert!(!shot.run_guard, "and it is not due yet");
+}
+
+#[test]
+fn the_earlier_of_two_arms_ignores_the_one_that_is_nothing() {
+    // The helper `program` and `disarm` share, in the case that matters: a zero slot
+    // means nothing armed, not a deadline at the bottom of the counter.
+    assert_eq!(timer::earlier(0, 500), 500);
+    assert_eq!(timer::earlier(500, 0), 500);
+    assert_eq!(timer::earlier(400, 500), 400);
+    assert_eq!(timer::earlier(500, 400), 400);
+    assert_eq!(timer::earlier(0, 0), 0);
+}
+
+/// What the guard costs the paths that do not use it, measured rather than claimed.
+/// The load itself cannot be timed here (it is a kernel static, not a pure function),
+/// so this measures the largest piece the guard adds to a timer interrupt with nothing
+/// armed: `decide` and the one compare the caller does first.  A call that costs a few
+/// nanoseconds is a few cycles, which is what "one load and a branch" is supposed to
+/// mean; the load is of a line this core owns and writes to nobody else's.
+#[test]
+fn the_guard_costs_a_timer_interrupt_that_has_no_use_for_it_a_few_cycles() {
+    use std::time::Instant;
+    const N: u32 = 20_000_000;
+    let began = Instant::now();
+    let mut hits = 0u64;
+    for i in 0..N {
+        // Nothing armed: the common case on seven cores out of eight.
+        let shot = timer::decide(u64::from(i) * 1000, 0, u64::from(i) * 1000, 10_000);
+        hits += u64::from(shot.count);
+    }
+    let ns = began.elapsed().as_nanos() as u64 / u64::from(N);
+    assert!(hits + 1 >= u64::from(N), "every call but the first, which reads as nothing armed, was a tick");
+    println!("guard decision: {ns} ns per timer interrupt, nothing armed");
+    assert!(ns < 20, "the guard's whole addition to an unrelated interrupt is under 20 ns, not a memory operation: {ns} ns");
+}

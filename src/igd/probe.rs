@@ -198,17 +198,17 @@ pub fn probe<R: Regs + ?Sized>(r: &mut R, out: &mut impl core::fmt::Write) -> co
                 conf & regs::TRANS_CONF_STATE != 0
             ),
         )?;
-        let pc = r.read(pb + regs::PIPECONF);
+        // The pipe-base word is the scan line counter on this silicon, not
+        // the "PIPECONF" the old volumes print (Dell dump, card 0.158.0):
+        // line in bits 12:0, and it moves with the picture, so the decode
+        // names what it is.
+        let pc = r.read(pb + regs::SCANLINE);
         line(
             out,
-            &format!("PIPECONF_{name}"),
-            pb + regs::PIPECONF,
+            &format!("SCANLINE_{name}"),
+            pb + regs::SCANLINE,
             pc,
-            &format!(
-                "enable={} mode={:b}",
-                pc & regs::PIPECONF_ENABLE != 0,
-                pc & 0x1FF
-            ),
+            &format!("line={}", pc & regs::SCANLINE_MASK),
         )?;
         for (tn, off) in [
             ("HTOTAL", regs::TRANS_HTOTAL),
@@ -649,20 +649,22 @@ pub fn summary<R: Regs>(
         scan.mode.vtotal
     )?;
     let port = handover::read_port(r, scan.pipe);
+    let sync = syncs(port.hsync_high, port.vsync_high);
     match handover::cdclk_hz(r) {
         Some(hz) => writeln!(
             out,
-            "  clock CD {:.1} MHz; port {:?} {:?} {} bpc {} lanes",
+            "  clock CD {:.1} MHz; port {:?} {:?} {} bpc {} lanes, {}",
             hz as f64 / 1.0e6,
             port.ddi,
             port.mode,
             port.bpc,
-            port.lanes
+            port.lanes,
+            sync
         )?,
         None => writeln!(
             out,
-            "  clock not decodable; port {:?} {:?} {} bpc {} lanes",
-            port.ddi, port.mode, port.bpc, port.lanes
+            "  clock not decodable; port {:?} {:?} {} bpc {} lanes, {}",
+            port.ddi, port.mode, port.bpc, port.lanes, sync
         )?,
     }
 
@@ -755,6 +757,17 @@ pub fn summary<R: Regs>(
         }
     }
     Ok(())
+}
+
+/// DDI_FUNC_CTL 17:16 sync polarity, the way the summary says it: the
+/// Dell's DVI output reads both high.
+const fn syncs(h: bool, v: bool) -> &'static str {
+    match (h, v) {
+        (true, true) => "both syncs high",
+        (true, false) => "hsync high",
+        (false, true) => "vsync high",
+        (false, false) => "syncs low",
+    }
 }
 
 /// The aperture offset of a GGTT entry: BAR0 + 8 MB + 8 * page, the 8-byte PTE

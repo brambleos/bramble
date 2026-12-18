@@ -11,6 +11,10 @@ import tempfile
 import threading
 import time
 
+# One factor for every budget (scripts/wyse-run.py passes it on the emulated
+# x86; the Pi leaves it at 1).
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
 TIMEOUT = 150
 PROMPT = "root@bramble:~# "
 HELLO = b"hello over IPv6\n"
@@ -36,11 +40,11 @@ class Guest:
         cmd = qemu + ["-monitor", f"unix:{self.mon_path},server,nowait"]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.out = b""
-        self.deadline = time.time() + TIMEOUT
+        self.deadline = time.time() + TIMEOUT * SLOW
         self.mon = None
 
     def pump(self, until, seconds, since=0):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while time.time() < end:
             if until is not None and until.encode() in self.out[since:]:
                 return True
@@ -105,8 +109,8 @@ class Guest:
             self.fail("poweroff did not end the test")
         self.proc.wait(timeout=20)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"kernel exited with {self.proc.returncode}")
+        if self.proc.returncode != ISA_EXIT:
+            self.fail(f"kernel exited with {self.proc.returncode}, expected {ISA_EXIT}")
 
     def close(self):
         if self.mon:

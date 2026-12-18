@@ -11,7 +11,12 @@ import tempfile
 import threading
 import time
 
-TIMEOUT = 110
+# One factor for every budget: scripts/wyse-run.py passes it for the emulated
+# x86, which boots and runs several times slower than the Pi's emulator; on the
+# Pi the budgets keep their values. `pump` is the single place a wait is given.
+SLOW = int(os.environ.get("BRAMBLE_SLOW", "1"))
+ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
+TIMEOUT = 110 * SLOW
 HELLO = b"hello from the host\n"
 MOVED = b"moved to /hello.txt\n"
 BOOT_LINE = "net: eth0 52:54:00:12:34:56 10.0.2.15/24 via 10.0.2.2"
@@ -81,7 +86,7 @@ class Guest:
         self.mon = None
 
     def pump(self, until, seconds, since=0):
-        end = min(self.deadline, time.time() + seconds)
+        end = min(self.deadline, time.time() + seconds * SLOW)
         while time.time() < end:
             if until is not None and until.encode() in self.out[since:]:
                 return True
@@ -140,8 +145,8 @@ class Guest:
             self.fail("poweroff did not end the test")
         self.proc.wait(timeout=20)
         self.pump(None, 1)
-        if self.proc.returncode != 0:
-            self.fail(f"kernel exited with {self.proc.returncode}")
+        if self.proc.returncode != ISA_EXIT:
+            self.fail(f"kernel exited with {self.proc.returncode}, expected {ISA_EXIT}")
 
     def close(self):
         if self.mon:

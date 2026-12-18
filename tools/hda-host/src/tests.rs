@@ -1132,6 +1132,46 @@ fn path_selection_prefers_unshared_dacs() {
     assert!(codec::choose_path(&dset, &[NO_SENSE; 16]).is_some());
 }
 
+/// Two codecs on one controller, as on the Wyse 5070: the analogue codec with the
+/// headphone jack at the lower address and the display codec after it. Whichever
+/// order they are walked in, the analogue codec is the one kept for the output;
+/// keeping the last one walked sent the sound to a display pin with nothing on it.
+#[test]
+fn the_analogue_codec_is_kept_over_the_display_codec() {
+    let mut ctl = FakeController::new(0x3);
+    let (corb, rirb) = ring_setup(&mut ctl);
+    let mut tr = WalkTransport::new(&mut ctl, corb, rirb);
+    let analogue = codec::walk(&mut tr, 0).unwrap();
+    let display = codec::walk(&mut tr, 1).unwrap();
+    let a = codec::best_rank(&analogue);
+    let d = codec::best_rank(&display);
+    assert_eq!(a, codec::Port::Headphone.rank());
+    assert_eq!(d, codec::Port::DigitalDisplay.rank());
+    // The walk order of the controller: address 0 first, then the display codec.
+    let mut kept = u8::MAX;
+    let mut which = None;
+    for (cad, rank) in [(0u8, a), (1u8, d)] {
+        if codec::keeps(rank, kept) {
+            kept = rank;
+            which = Some(cad);
+        }
+    }
+    assert_eq!(which, Some(0), "the display codec walked second must not replace the analogue one");
+    // And the other way round, for a part that numbers them the other way.
+    let (mut kept, mut which) = (u8::MAX, None);
+    for (cad, rank) in [(1u8, d), (0u8, a)] {
+        if codec::keeps(rank, kept) {
+            kept = rank;
+            which = Some(cad);
+        }
+    }
+    assert_eq!(which, Some(0));
+    // A tie keeps the first walked, and a codec with no output replaces nothing.
+    assert!(!codec::keeps(a, a));
+    assert!(!codec::keeps(u8::MAX, u8::MAX));
+    assert!(codec::keeps(d, u8::MAX));
+}
+
 /// A pin with no Connection List pairs with the codec's only DAC: the
 /// fallback for codecs that hard-wire the path (spec 7.3.4.6 leaves the
 /// input of such a pin undefined). The power-up list still builds and ends
