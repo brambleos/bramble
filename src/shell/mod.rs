@@ -84,6 +84,14 @@ mod igd;
 // The read-only window on the firmware's ACPI tables; Wyse only.
 #[cfg(feature = "wyse")]
 mod acpi;
+// The package thermal command: status here, `limits` reads _PSV/_CRT through
+// the same interpreter; Wyse only.
+#[cfg(feature = "wyse")]
+pub mod thermal;
+// The package thermal path reads the firmware's `_PSV`/`_CRT` through the
+// same interpreter; only that function is exported.
+#[cfg(feature = "wyse")]
+pub use acpi::read_thermal_limits;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};

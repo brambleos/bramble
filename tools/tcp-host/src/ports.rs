@@ -136,8 +136,17 @@ fn udp_sockets_share_a_port_when_both_ask() {
 
     assert!(p.deliver((one(), 5353), false, packet(two(), 1)));
     assert_eq!((read(&mut p, a), read(&mut p, b)), (None, Some(1)), "one packet goes to one of them");
-    assert!(p.deliver((mapped([224, 0, 0, 251]), 5353), true, packet(two(), 2)));
-    assert_eq!((read(&mut p, a), read(&mut p, b)), (Some(2), Some(2)), "a group's packet to both");
+
+    // A datagram for a group reaches only the sockets that joined it on the interface it
+    // came in on, which is the rule RFC 4541 §3 puts on a socket; see mc_tests for the
+    // detail and udp_sockets_on_a_group for this one.
+    // 224.0.0.251 is a group a host is in without being told (RFC 6762 §3), so a socket that bound
+    // the mDNS port takes it; see `permanent` for the four addresses this is true of.
+    assert!(p.deliver((mapped([224, 0, 0, 251]), 5353), true, packet(two(), 2)), "the group every host is in");
+    assert_eq!((read(&mut p, a), read(&mut p, b)), (Some(2), Some(2)), "which is to say, to both of them");
+    p.get_mut(a).unwrap().hold(crate::net::udp::Join { group: mapped([239, 1, 2, 3]), link: 1 });
+    assert!(p.deliver((mapped([239, 1, 2, 3]), 5353), true, packet(two(), 3)), "a group of its own, joined");
+    assert_eq!((read(&mut p, a), read(&mut p, b)), (Some(3), None), "an ordinary group reaches only the socket that joined it (RFC 4541 §3)");
 
     p.close(b);
     assert!(p.deliver((one(), 5353), false, packet(two(), 3)));

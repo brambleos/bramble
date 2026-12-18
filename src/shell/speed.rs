@@ -258,6 +258,13 @@ pub fn proc_text() -> String {
     if let Some(mhz) = crate::arch::pstate::measured() {
         let _ = writeln!(out, "core0_mhz {mhz} while working, since the last look");
     }
+    // The thermal line: one status MSR read for the current package
+    // temperature, the firmware's limits, the cap state, and the interrupt
+    // count. `None` (no sensor) shows the sensor-absent line instead.
+    #[cfg(feature = "wyse")]
+    if let Some(line) = crate::thermal::speed_line() {
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(out, "calls {} core0_us {}", total, us(total_ticks));
     let _ = writeln!(out, "slices {} wait_us {} lag_us {}", slices, us(wait_ticks), us(lag_ticks));
     let _ = writeln!(out, "wait_hist <10us {} <100us {} <1ms {} <10ms {} >=10ms {}", waits[0], waits[1], waits[2], waits[3], waits[4]);

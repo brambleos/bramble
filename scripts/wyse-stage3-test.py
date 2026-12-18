@@ -412,7 +412,51 @@ CASES = [
     Case("gdb", "cattach.app --serve /tmp/gd1.txt; gdb.app -p $(cat /tmp/gd1.txt.pid) -batch -ex bt -ex detach; cattach.app --alive $(cat /tmp/gd1.txt.pid) /tmp/gd1.txt", 240, "the target kept working after its tracer went"),
     Case("gdb", "cattach.app --serve-brief /tmp/gd2.txt; gdb.app -p $(cat /tmp/gd2.txt.pid) -batch -ex bt -ex detach", 240, "#0"),
     Case("cattach", "cattach.app --timed-self /tmp/tm9.txt; cattach.app --timed /tmp/tm9.txt", 120, "cross group"),
+    Case("cpi", "cpi.app calls", 90, "cpi: all ok",
+         note="what FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI answer, and "
+              "what pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) gets"),
+    Case("cpi", "cpi.app wait", 90, "cpi: all ok",
+         note="the waiters bit, an absolute realtime time-out, EBUSY, EPERM, a signal "
+              "that leaves the wait going, a stray wake, and an unlock that picks the "
+              "better-ranked of two waiters"),
+    Case("cpi", "cpi.app dead", 120, "cpi: all ok",
+         note="a lock left by a thread that died: EOWNERDEAD over the robust list, a "
+              "hand-over marked with the death, and ESRCH for a dead owner"),
+    Case("cpi", "cpi.app shared", 90, "cpi: all ok",
+         note="a shared word locked by another program, and a ring of two locks"),
+    Case("cpi", "cpi.app cost", 120, "cpi: cost of",
+         note="10000 wait-and-wake round trips of an ordinary private futex, the number "
+              "the wait path is measured by"),
+    Case("cpi", "cpi.app inversion", 300, "cpi: all ok",
+         note="twelve busy threads beside a low holder and a real-time waiter: the "
+              "ordinary mutex against the lending one, five rounds each, medians, "
+              "the lending one at least twice as fast"),
+    Case("cpi", "cpi.app f1", 120, "cpi: all ok",
+         note="what a thread is lent is not its own: H waits for A held by M who waits "
+              "for B held by L; when H gives up, L is lent only M's own standing"),
+    Case("cpi", "cpi.app share", 120, "cpi: all ok",
+         note="while a lock is lent something for a second, a thread at nice 5 beside "
+              "one at nice 0 keeps its share within 20% of what it gets without"),
+    Case("cpi", "cpi.app cross", 120, "cpi: all ok",
+         note="a shared lock held by a thread of another program that ends: the waiter "
+              "is given it, with the mark of the death"),
+    Case("cpi", "cpi.app stale", 120, "cpi: all ok",
+         note="a lock taken through the kernel and given back leaves nothing behind: a "
+              "waiter behind a take the program made itself is served, not refused"),
+    Case("cpi", "cpi.app exec", 120, "cpi: all ok",
+         note="a shared lock held by a sibling over an execve: the waiter is given it, "
+              "with the mark of the death"),
+    Case("cpi", "cpi.app contend", 120, "cpi: all ok",
+         note="one contend with 200 threads waiting on the lock: the serving of the "
+              "queue divided by the number of waiters"),
+    Case("cpi", "cpi.app race", 300, "cpi: all ok",
+         note="20000 times the holder lets go in its own words just as the kernel puts "
+              "the other thread to sleep, and nobody is lost"),
     Case("csockopt", "csockopt.app", 60, ", 0 failed"),
+    # Group membership: joins and leaves, who is owed a copy of what is sent to a group, and
+    # the four options of each family that decide it. The program's own line ends the same way
+    # csockopt's does.
+    Case("cmulticast", "cmulticast.app", 90, ", 0 failed", needs_net=True),
     Case("csock", "csock.app 10.0.2.2 {tcp} {udp}", 90, "csock ok", needs_net=True),
     # cnet6 answers with `cnet6 ok` when everything worked; the `cnet6:` prefix belongs to
     # its error lines, so asking for that asked for a failure. It ran clean at 10:36 and was
@@ -899,6 +943,12 @@ class Guest:
             cmd += ["-netdev", f"user,id=n0,dhcpstart={DHCP_LEASE}",
                     "-device", f"virtio-net-pci,netdev=n0,mac={NIC_MAC}"]
         if self.keep_log:
+            # The log is opened afresh on every boot, so the truncation happens once, when the
+            # gate is made: a run that added itself to the previous run's file made its own lines
+            # impossible to trust.
+            if not getattr(self, "opened", False):
+                open(self.keep_log, "w").close()
+                self.opened = True
             self.log = open(self.keep_log, "a")
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1206,7 +1256,10 @@ def main():
     work = tempfile.mkdtemp(prefix="stage3-")
     monitor = os.path.join(work, "monitor")
 
-    cases = [c for c in CASES if not only or c.name in only]
+    # A name runs every row of that program; a whole command (`cpi.app exec`) or
+    # just its last word (`exec`) runs the rows it names.
+    cases = [c for c in CASES if not only or c.name in only or c.command in only
+             or c.command.split()[-1] in only]
 
     stick = flag("--stick", os.path.join(ROOT, "build/wyse/stage3-stick.img"))
     if not os.path.exists(stick):

@@ -421,7 +421,9 @@ pub unsafe fn init(caps: TimerCaps) -> Kind {
     let base_msr = unsafe { msr::rdmsr(msr::IA32_APIC_BASE) };
     let base = base_msr & APIC_BASE_MASK;
     let enabled = base_msr & (1 << 11) != 0;
-    let extended = base_msr & (1 << 10) != 0;
+    // The imitation of the 5070 runs the interface the 5070 runs, whatever the
+    // emulator's firmware picked.
+    let extended = base_msr & (1 << 10) != 0 || cfg!(feature = "wyse-likedell");
     let k = if caps.x2apic && extended && enabled {
         Kind::X2apic
     } else if enabled {

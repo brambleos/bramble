@@ -1,0 +1,31 @@
+.Dd December 18, 2026
+.Dt THERMAL 8
+.Os
+.Sh NAME
+.Nm thermal
+.Nd show the processor's temperature and its limits
+.Sh SYNOPSIS
+.Nm
+.Op Cm status | limits
+.Sh DESCRIPTION
+.Nm
+prints the temperature of the processor package on the Dell Wyse 5070, the
+limits in force, whether the speed is capped and how often a limit was crossed.
+The same line is in
+.Pa /proc/bramble/speed .
+.Pp
+Above the passive limit every core is held at its base speed until the package
+has cooled by five degrees.
+At the start the passive limit is ten degrees below the processor's own maximum
+and there is no critical limit: the processor slows itself down there.
+.Bl -tag -width limits
+.It Cm limits
+Read the passive and critical limits from the firmware
+.Pq Li _PSV No and Li _CRT
+and use them until the next start.
+At the critical limit the machine shuts down in the usual way, with files
+written.
+Only the root user may do this.
+.El
+.Sh SEE ALSO
+.Xr acpi 8

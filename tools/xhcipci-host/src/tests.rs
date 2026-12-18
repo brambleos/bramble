@@ -567,3 +567,24 @@ fn moderation_intervals_are_what_the_code_claims() {
     // keyboard or a mouse must be set to.
     assert_eq!(xhci::imod(0, 0), 0);
 }
+
+/// The report queue's head counts on past its depth: every place it gives has
+/// to lie inside the queue, a full queue gives the oldest place, and the places
+/// of the reports held are all different. (Up to 0.159.0 a full queue gave the
+/// bare head and the first overflow after four reports stopped the machine.)
+#[test]
+fn every_place_in_the_report_queue_is_inside_it() {
+    use crate::usb_xhci::stash_slot;
+    let depth = 4u8;
+    for head in 0..=u8::MAX {
+        let mut seen = [false; 4];
+        for nth in 0..depth {
+            let at = stash_slot(head, nth);
+            assert!(at < seen.len(), "head {head} nth {nth} gives {at}");
+            assert!(!seen[at]);
+            seen[at] = true;
+        }
+        assert_eq!(stash_slot(head, depth), stash_slot(head, 0));
+        assert_eq!(stash_slot(head.wrapping_add(1), 0), stash_slot(head, 1));
+    }
+}

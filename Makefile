@@ -173,7 +173,7 @@ INITRD_virt := 0x58000000
 PACK = target/pack/$(HOST)/release/pack
 PACK_APP = target/pack/$(HOST)/release/bramble-app
 
-.PHONY: test-idle-policy test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop usbstick test-boot test-wyse-boot test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
+.PHONY: test-idle-policy test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop usbstick test-boot test-wyse-boot test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-likedell test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
 
 all: $(if $(filter wyse,$(BOARD)),$(WYSE_IMG),$(IMG))
 
@@ -280,6 +280,13 @@ test-wyse-splash: FORCE
 	@python3 -I scripts/wyse-splash-test.py .
 	@python3 -I scripts/wyse-splash-test.py . --size 1280x800 --only quiet
 
+# The kernel on an emulator made to look like the real 5070: x2APIC from the
+# start, a package sensor, one plain USB interrupt. Every core online, the
+# sensor's handler run, keys and mouse moves arriving. Its stick is never a card.
+test-wyse-likedell: FORCE
+	@$(MAKE) --no-print-directory BOARD=wyse EXTRA_FEATURES=,wyse-likedell TARGET_DIR=target/wyse-likedell WYSE_IMG=build/wyse/bramble-wyse-likedell.img USBSTICK=build/wyse/likedell/stick.img usbstick
+	python3 -I scripts/wyse-likedell-test.py build/wyse/likedell/stick.img
+
 # Stage 3: launchd on the Wyse. The stick's firmware cpio carries the system
 # daemons (apps/, system/, sysapps/, daemons/); this boots it, logs in and asks
 # `ps ax`. One line per service; exit 0 only when launchd and every daemon not
@@ -305,6 +312,15 @@ test-wyse-loginitems: FORCE
 test-wyse-wget: FORCE
 	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
 	python3 -I scripts/wyse-wget-test.py $(USBSTICK)
+
+# Multicast on the wire (mcast2): one boot of the Wyse with this script's Python program as the
+# only other machine on the link, `cmulticast.app` running in the guest, and every frame the guest
+# puts on the link read back as it is. Needs the stage 3 stick, which is the image that carries the
+# program: make BOARD=wyse test-stage3 STAGE3_ONLY=cmulticast first.
+test-wyse-multicast: FORCE
+	@test -f build/wyse/stage3-stick.img || { echo "build the stage 3 stick first: make BOARD=wyse test-stage3 STAGE3_ONLY=cmulticast"; exit 1; }
+	@$(call text_stick,build/wyse/stage3-stick.img)
+	python3 -I scripts/wyse-multicast-test.py --stick build/wyse/stage3-stick-text.img --smp $(SMP) --keep-log $(CURDIR)/build/wyse/multicast.log
 
 # Stage 1 step 10: `reboot` restarts the machine; QEMU runs without -no-reboot
 # and a second `bramble-uefi: starting` after the reset is the proof.
@@ -660,6 +676,7 @@ glibc-tests: $(GLIBC_TEST_SRC)
 	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -o out/nsl nsl.c
 	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -o out/gwr gwr.c
 	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -pthread -o out/gwait gwait.c
+	cd $(DEBIAN_DIR)/gt && zig cc -target $(ZGNU) -O2 -fPIE -pie -pthread -o out/gpi gpi.c
 	$(sound_probes)
 	cp $(DEBIAN_DIR)/gt/out/* $(GLIBC_TEST_DIR)/usr/lib/glibctest/
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/glibctest/mrelay.c -o $(GLIBC_TEST_DIR)/usr/lib/glibctest/mrelay
@@ -1585,7 +1602,10 @@ test-openssh: opensshpkg dropbear launchd zsh toybox $(TEST_IMG)
 	@test -f $(LDSO) || { echo "$(LDSO) is missing; run make devtools"; exit 1; }
 	OPENSSH_TEST_ZSH=$(abspath $(PORTS_USR))/bin/zsh OPENSSH_TEST_LDSO=$(abspath $(LDSO)) OPENSSH_TEST_CPIO=$(abspath build/openssh-test.cpio) OPENSSH_TEST_INITRD=$(INITRD_$(BOARD)) SYSTEM_DIR=$(SYSTEM_DIR) DAEMONS_DIR=$(DAEMONS_DIR) python3 -I scripts/openssh-test.py $(REPO_PORTS_DIR) $(APPS_DIR) $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
 
-LIB_PORTS = zlib/lib libffi/build expat/build libpng/build libjpeg-turbo/build freetype/build fontconfig/build harfbuzz/build libwebp/build libuuid/build openssl/build pcre2/build
+# The five after pcre2 are the ones a program links rather than runs: Python's standard library
+# asks for each of them by name, and building them here is what puts sqlite3, bz2, lzma, zstd and
+# curses back into it.
+LIB_PORTS = zlib/lib libffi/build expat/build libpng/build libjpeg-turbo/build freetype/build fontconfig/build harfbuzz/build libwebp/build libuuid/build openssl/build pcre2/build sqlite/lib bzip2/lib xz/lib zstd/lib ncurses/lib libedit/lib
 LIBS_WORK := build/libs
 LIBS_DIR := $(LIBS_WORK)/pkg
 ifneq ($(PORT_ARCH),aarch64)
@@ -1914,11 +1934,11 @@ test-abi:
 STAGE3_APPS := chello cpath cposix csigchld cconc fileio cseccomp cptrace csock cnet6 smpthreads \
 	smpstress cipc cread cfiles cgrow pcache cstore cadmin ckgaps osstone clatency \
 	swaptest swappress tzc termfile fwatch netstall fwtest cpty manpty cvdso cgsbase cepoll cfpu cflags cabi csigwait cpidfd \
-	cattach cacross cleave csockopt cslic slicebench
+	cattach cacross cleave csockopt cslic slicebench cpi cmulticast
 # A folder with strace.app and gdb.app for x86_64 adds the rows that run them.
 STAGE3_SAVED_APPS ?=
 STAGE3_DBG_APPS := $(if $(STAGE3_SAVED_APPS),strace gdb,)
-STAGE3_NET := csock cnet6 netstall fwtest
+STAGE3_NET := csock cnet6 netstall fwtest cmulticast
 # What each program is packed with, beyond the network ones. Each line is what the rule that
 # runs this program on the Pi packs it with, taken from the PACK lines, so the gate is not
 # asking for more than the Pi test does. A program whose exec of a shell command is answered
@@ -1958,7 +1978,7 @@ STAGE3_PERMS := cpath=home cfiles=home cposix=home cipc=home cconc=shell csigchl
   cpty=accounts,shell manpty=shell fileio=home,drives,network,shell cgrow=home cstore=home,drives \
   fwatch=home,drives cnet6=network csock=network fwtest=network swaptest=shell swappress=shell,jit \
   cpidfd=home cabi=home,drives,accounts,network \
-  cattach=home,shell cacross=home,shell cleave=home csockopt=network
+  cattach=home,shell cacross=home,shell cleave=home csockopt=network cmulticast=network
 # The stack the pack step should give a program, when the default is not enough. The
 # packer's default is 64 KiB (tools/pack/src/main.rs STACK_DEFAULT) and the kernel
 # maps exactly app.stack_size below the top of the user window (src/task.rs

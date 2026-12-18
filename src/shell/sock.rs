@@ -44,7 +44,9 @@ const IP_PKTINFO: u64 = 8;
 const IP_RECVERR: u64 = 11;
 const IP_RECVTTL: u64 = 12;
 const IP_RECVTOS: u64 = 13;
+const IP_MULTICAST_IF: u64 = 32;
 const IP_MULTICAST_TTL: u64 = 33;
+const IP_MULTICAST_LOOP: u64 = 34;
 const IP_ADD_MEMBERSHIP: u64 = 35;
 const IP_DROP_MEMBERSHIP: u64 = 36;
 const IPV6_UNICAST_HOPS: u64 = 16;
@@ -52,7 +54,11 @@ const IPV6_RECVERR: u64 = 25;
 const IPV6_V6ONLY: u64 = 26;
 const IPV6_RECVHOPLIMIT: u64 = 51;
 const IPV6_HOPLIMIT: u64 = 52;
+const IPV6_MULTICAST_IF: u64 = 17;
 const IPV6_MULTICAST_HOPS: u64 = 18;
+const IPV6_MULTICAST_LOOP: u64 = 19;
+const IPV6_JOIN_GROUP: u64 = 20;
+const IPV6_LEAVE_GROUP: u64 = 21;
 const IPV6_RECVPKTINFO: u64 = 49;
 const IPV6_PKTINFO: u64 = 50;
 const IPV6_RECVTCLASS: u64 = 66;
@@ -116,6 +122,7 @@ const EALREADY: i64 = -114;
 const EINPROGRESS: i64 = -115;
 const ENOPROTOOPT: i64 = -92;
 const EDOM: i64 = -33;
+const ENOMEM: i64 = -12;
 const TCP_INFO: u64 = 11;
 const TCP_NODELAY: u64 = 1;
 const TCP_MAXSEG: u64 = 2;
@@ -601,11 +608,24 @@ struct Opts {
     recv_err: bool,
     /// IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS.
     group_ttl: u8,
+    /// IP_MULTICAST_IF, IPV6_MULTICAST_IF: the interface a send to a group leaves by, as the
+    /// number this machine gives it. Zero leaves the choice to the stack.
+    mc_if: u32,
+    /// IP_MULTICAST_IF in the older shape, which names the interface by one of its addresses.
+    mc_addr: net::Ip,
+    /// IP_MULTICAST_LOOP, IPV6_MULTICAST_LOOP: on until a socket says otherwise
+    /// (RFC 3493 §5.3; IPv4 has no document of its own).
+    mc_loop: bool,
+    /// The joins this socket asked for before it had a port, in the order they were asked for,
+    /// which the port takes up as soon as it exists. A program that joins and then binds is the
+    /// normal shape of a multicast client, and the join may not wait for the bind (RFC 3678 §4.1,
+    /// RFC 3493 §5.1); the list is capped at the same `mcast::PER_SOCKET` as the port's own.
+    mc_want: Vec<net::Join>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { care: TcpCare::NONE, sndtimeo: 0, linger_on: false, linger_sec: 0, tos: 0, priority: 0, oobinline: false, nodelay: false, cork: false, broadcast: false, pktinfo: false, recv_tos: false, recv_err: false, group_ttl: 1 }
+        Opts { care: TcpCare::NONE, sndtimeo: 0, linger_on: false, linger_sec: 0, tos: 0, priority: 0, oobinline: false, nodelay: false, cork: false, broadcast: false, pktinfo: false, recv_tos: false, recv_err: false, group_ttl: 1, mc_if: 0, mc_addr: [0; 4], mc_loop: true, mc_want: Vec::new() }
     }
 }
 
@@ -821,6 +841,132 @@ fn wait_to_send(s: &Socket, nonblock: bool, retry: &mut Option<u64>) -> i64 {
     wait_for(s.nonblock || nonblock, s.opts.sndtimeo, retry)
 }
 
+/// Which interface a socket's sends to a group leave by, and how far. The number and the address
+/// are both kept, for a socket is asked for one shape or the other and the stack takes whichever
+/// the send itself is made with (RFC 3493 §5.1 of RFC 3493 §5.1 and §5.3). The interface is named and answered for
+/// without bringing a port into being, because setting this option before binding is as normal as
+/// joining before binding.
+fn set_mc_if(s: &mut Socket, index: u32, addr: net::Ip) -> bool {
+    if net::mc_index(s.inet.v6, index, addr).is_err() {
+        return false;
+    }
+    s.opts.mc_if = index;
+    s.opts.mc_addr = addr;
+    s.mc_tune(index, addr, s.opts.mc_loop);
+    true
+}
+
+impl Socket {
+    /// Where a send to a group goes and who sees it, on the port if there is one. The socket's own
+    /// copy of the answer is what a `getsockopt` reads, and is kept in step here.
+    fn mc_tune(&mut self, index: u32, addr: net::Ip, loop_: bool) {
+        // The socket's own answer comes first: what a getsockopt gives back is what was set, and a
+        // socket with no port yet keeps it for the port it will get (RFC 3493 §5.1).
+        self.opts.mc_if = index;
+        self.opts.mc_addr = addr;
+        self.opts.mc_loop = loop_;
+        if let Kind::Udp { sock: Some(u), .. } = &mut self.kind {
+            u.set_mc(self.inet.v6, index, addr, loop_);
+        }
+    }
+
+    /// Take a port that has just been opened or bound, and put on it everything the socket was
+    /// told before it had anywhere to keep it.
+    fn udp_put(&mut self, u: Udp) -> Result<(), i64> {
+        match &mut self.kind {
+            Kind::Udp { sock, port, .. } => {
+                *port = u.port();
+                *sock = Some(u);
+            }
+            _ => return Err(ENOTSOCK),
+        }
+        self.mc_start()
+    }
+
+    /// Everything the socket was told about groups, put in force on the port it has just got: the
+    /// options, then the joins in the order they were asked for. A socket is created, joined and
+    /// bound in that order by the programs that answer on a well-known port, and none of what they
+    /// asked may be lost between the join and the bind (RFC 3678 §4.1 of RFC 3493 §5.1 and §5.3).
+    fn mc_start(&mut self) -> Result<(), i64> {
+        let (want, v6) = (self.opts.mc_want.clone(), self.inet.v6);
+        let (index, addr, loop_) = (self.opts.mc_if, self.opts.mc_addr, self.opts.mc_loop);
+        let (ttl, hops) = (self.inet.ttl, self.opts.group_ttl);
+        match &mut self.kind {
+            Kind::Udp { sock: Some(u), .. } => {
+                u.set_ttl(ttl, hops);
+                u.set_mc(v6, index, addr, loop_);
+                self.opts.mc_want.clear();
+                for j in want {
+                    u.join_on(j).map_err(|e| mcerr(Err(e), true))?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A membership asked for: checked at once, kept with the socket until it has a port, and put
+    /// in force on the port when it has one (RFC 3678 §4.1, §5.1).
+    fn mc_join(&mut self, group: net::Ip6, link: u32, by_number: bool) -> i64 {
+        let j = net::Join { group, link };
+        match &mut self.kind {
+            Kind::Udp { sock: Some(u), .. } => match u.join_on(j) {
+                Ok(()) => 0,
+                Err(e) => mcerr(Err(e), by_number),
+            },
+            Kind::Udp { sock: None, .. } => {
+                if !net::mc_joinable(&group) {
+                    return EINVAL;
+                }
+                if self.opts.mc_want.contains(&j) {
+                    return 0;
+                }
+                if self.opts.mc_want.len() >= net::MC_PER_SOCKET {
+                    return ENOMEM;
+                }
+                self.opts.mc_want.push(j);
+                0
+            }
+            _ => ENOTSOCK,
+        }
+    }
+
+    /// The end of a membership. A socket that does not hold the group is told so, in whichever
+    /// order it holds it (RFC 3678 §5.1).
+    fn mc_leave(&mut self, group: net::Ip6, link: u32, by_number: bool) -> i64 {
+        let j = net::Join { group, link };
+        match &mut self.kind {
+            Kind::Udp { sock: Some(u), .. } => match u.leave_on(j) {
+                Ok(()) => 0,
+                Err(e) => mcerr(Err(e), by_number),
+            },
+            Kind::Udp { sock: None, .. } => match self.opts.mc_want.iter().position(|x| *x == j) {
+                Some(i) => {
+                    self.opts.mc_want.remove(i);
+                    0
+                }
+                None => EADDRNOTAVAIL,
+            },
+            _ => ENOTSOCK,
+        }
+    }
+}
+
+/// What going wrong with a membership costs the application. Not a group, an interface that is
+/// not one of ours, and no room left are the three answers the stack gives, and a missing
+/// interface is named by number in one family and by address in the other.
+fn mcerr(out: Result<(), net::McError>, by_number: bool) -> i64 {
+    match out {
+        Ok(()) => 0,
+        Err(net::McError::Group) => EINVAL,
+        Err(net::McError::NoIface) if by_number => ENODEV,
+        Err(net::McError::NoIface) => EADDRNOTAVAIL,
+        // A group the socket never joined is not available to leave, whichever family asked.
+        Err(net::McError::NotMember) => EADDRNOTAVAIL,
+        Err(net::McError::Full) => ENOMEM,
+    }
+}
+
 fn netlink(link: &Link) -> bool {
     link.local.as_deref().is_some_and(|l| l.len() == NETLINK_ADDR && l[0] == AF_NETLINK as u8)
 }
@@ -974,16 +1120,19 @@ pub fn bind(task: &Task, table: &Table, fd: u64, at: u64, len: u64, umask: u32) 
     let at = (!unspecified(&ip)).then_some(ip);
     let here = at.is_some_and(net::is_local);
     let r = with(table, fd, |s| match &mut s.kind {
-        Kind::Udp { sock, port: want, .. } => {
+        Kind::Udp { sock, .. } => {
             if sock.is_some() {
                 return EINVAL;
             }
             match Udp::bind_on((at.filter(|_| here), port, inet.reuse || inet.reuse_port), inet.families()) {
                 Ok(u) => {
-                    *want = u.port();
-                    *sock = Some(u);
                     s.inet.addr = at;
-                    0
+                    // The joins and the options this socket was given before it had anywhere to
+                    // put them belong to the port as soon as it exists.
+                    match s.udp_put(u) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    }
                 }
                 Err(net::Error::Busy) => EADDRINUSE,
                 Err(e) => code(e),
@@ -1307,12 +1456,25 @@ fn send_bytes(s: &mut Socket, data: &[u8], (from, to): (Option<Ip6>, Option<Peer
                     }
                     Err(e) => return code(e),
                 }
+                // A port brought into being by a send is armed on the spot, the same as one made by
+                // a bind or a connect: the options the socket was given before it had anywhere to
+                // keep them, and the joins it was given, all of it before the datagram goes (RFC 3493 §5.1,
+                // RFC 3678 §4.1).
+                let u = sock.as_ref().unwrap();
+                u.set_ttl(inet.ttl, s.opts.group_ttl);
+                u.set_mc(inet.v6, s.opts.mc_if, s.opts.mc_addr, s.opts.mc_loop);
+                for j in core::mem::take(&mut s.opts.mc_want) {
+                    let _ = u.join_on(j);
+                }
             }
             if to.is_none() && udp_refused(sock, peer, true) {
                 return ECONNREFUSED;
             }
+            // The options were put on the port when the port was made, whether that was a bind, a
+            // connect or an earlier send, and this send reads nothing off the socket but the
+            // datagram: a `sendto` costs the one lock the send itself needs and not one per option
+            // the socket was told years ago (RFC 3493 §5.2 of RFC 3493 §5.1 and §5.3).
             let u = sock.as_ref().unwrap();
-            u.set_ttl(inet.ttl, s.opts.group_ttl);
             match u.send_as(from, (ip, scope, p), data) {
                 Ok(()) => data.len() as i64,
                 Err(net::Error::NotFound) => EINVAL,
@@ -1844,7 +2006,12 @@ pub fn setsockopt(task: &Task, table: &Table, fd: u64, level: u64, name: u64, at
     }
     let room = match (level, name) {
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => 16,
-        (SOL_SOCKET, SO_LINGER) | (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => 8,
+        (SOL_SOCKET, SO_LINGER) => 8,
+        // The room of an `ip_mreq` and of an `ip_mreqn`, the second of which carries the interface
+        // number that wins over the address (RFC 3493 §5.1), and of the `ipv6_mreq` of the other family.
+        (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => len.clamp(8, 12),
+        (IPPROTO_IP, IP_MULTICAST_IF) => len.clamp(4, 12),
+        (IPPROTO_IPV6, IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP) => 20,
         (SOL_SOCKET, SO_BINDTODEVICE) => len.min(IFNAMSIZ),
         // This level takes a byte for an int.
         (IPPROTO_IP, _) if (1..4).contains(&len) => 1,
@@ -1912,8 +2079,63 @@ pub fn setsockopt(task: &Task, table: &Table, fd: u64, level: u64, name: u64, at
             (IPPROTO_IPV6, IPV6_RECVPKTINFO) | (IPPROTO_IP, IP_PKTINFO) => s.opts.pktinfo = flag,
             (IPPROTO_IPV6, IPV6_RECVTCLASS) | (IPPROTO_IP, IP_RECVTOS) => s.opts.recv_tos = flag,
             (IPPROTO_IPV6, IPV6_RECVERR) | (IPPROTO_IP, IP_RECVERR) => s.opts.recv_err = flag,
-            // The stack is in this group at all times, and in no other that a socket can ask for.
-            (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) if raw[..4] == net::MDNS_GROUP => {}
+            // The groups this socket listens to and the interface it listens to them through:
+            // eight bytes, the group first and the interface address after it, either of them
+            // zero to leave the choice to us. The shape of the other family carries the group in
+            // sixteen bytes and the interface number after them (RFC 3678 §5.1, RFC 3493 §5.1).
+            (IPPROTO_IP, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => {
+                let (group, addr) = (net::ipv6::mapped([raw[0], raw[1], raw[2], raw[3]]), [raw[4], raw[5], raw[6], raw[7]]);
+                // Twelve bytes is the `ip_mreqn` of RFC 3493 §5.1, whose interface number at 8..12 wins
+                // over the address; eight is the `ip_mreq` of RFC 1112 §5, which names the
+                // interface by address alone.
+                let index = if raw.len() >= 12 { i32::from_ne_bytes(raw[8..12].try_into().unwrap()).max(0) as u32 } else { 0 };
+                let link = match net::mc_index(false, index, addr) {
+                    Ok(i) => i,
+                    Err(e) => return mcerr(Err(e), index != 0),
+                };
+                // An interface named by number that is not one is a device error; named by an
+                // address that is not ours, it is the address that is unavailable.
+                let by = index != 0;
+                let out = if name == IP_ADD_MEMBERSHIP { s.mc_join(group, link, by) } else { s.mc_leave(group, link, by) };
+                if out != 0 {
+                    return out;
+                }
+            }
+            (IPPROTO_IPV6, IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP) => {
+                let mut group = [0u8; 16];
+                group.copy_from_slice(&raw[..16]);
+                let link = i32::from_ne_bytes(raw[16..20].try_into().unwrap()).max(0) as u32;
+                let link = match net::mc_index(true, link, [0; 4]) {
+                    Ok(i) => i,
+                    Err(e) => return mcerr(Err(e), true),
+                };
+                let out = if name == IPV6_JOIN_GROUP { s.mc_join(group, link, true) } else { s.mc_leave(group, link, true) };
+                if out != 0 {
+                    return out;
+                }
+            }
+            // Which interface a send to a group leaves by, and whether the sockets of this
+            // machine see what it sends (RFC 3493 §5.1, §5.3; IPv4 has no document).
+            (IPPROTO_IP, IP_MULTICAST_IF) => {
+                let (index, addr) = if raw.len() >= 12 {
+                    (i32::from_ne_bytes(raw[8..12].try_into().unwrap()).max(0) as u32, [raw[4], raw[5], raw[6], raw[7]])
+                } else {
+                    (0, [raw[0], raw[1], raw[2], raw[3]])
+                };
+                if !set_mc_if(s, index, addr) {
+                    return EADDRNOTAVAIL;
+                }
+            }
+            (IPPROTO_IPV6, IPV6_MULTICAST_IF) if s.inet.v6 => {
+                if !set_mc_if(s, int.max(0) as u32, [0; 4]) {
+                    return ENODEV;
+                }
+            }
+            // RFC 3493 §5.3 for the IPv6 one and RFC 3493 §5.1 for both: the flag belongs to the socket,
+            // and the port that does the sending has to be told, or a change made after the bind
+            // is a change that goes nowhere.
+            (IPPROTO_IP, IP_MULTICAST_LOOP) => s.mc_tune(s.opts.mc_if, s.opts.mc_addr, flag),
+            (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) if s.inet.v6 => s.mc_tune(s.opts.mc_if, s.opts.mc_addr, flag),
             (IPPROTO_IPV6, IPV6_V6ONLY) if s.inet.v6 => {
                 let bound = match &s.kind {
                     Kind::Tcp { conn, bound, .. } => conn.is_some() || *bound != 0,
@@ -2074,6 +2296,8 @@ pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64
         (IPPROTO_IP, IP_TOS) => Ok(s.opts.tos as i32),
         (IPPROTO_IP, IP_TTL) => Ok(if s.inet.ttl == 0 { 64 } else { s.inet.ttl as i32 }),
         (IPPROTO_IP, IP_MULTICAST_TTL) => Ok(s.opts.group_ttl as i32),
+        (IPPROTO_IP, IP_MULTICAST_IF) => Ok(i32::from_ne_bytes(s.opts.mc_addr)),
+        (IPPROTO_IP, IP_MULTICAST_LOOP) => Ok(s.opts.mc_loop as i32),
         (IPPROTO_IP, IP_PKTINFO) => Ok(s.opts.pktinfo as i32),
         (IPPROTO_IP, IP_RECVTTL) => Ok(s.inet.recv_ttl as i32),
         (IPPROTO_IP, IP_RECVTOS) => Ok(s.opts.recv_tos as i32),
@@ -2082,6 +2306,8 @@ pub fn getsockopt(task: &mut Task, table: &Table, fd: u64, level: u64, name: u64
         (IPPROTO_IPV6, IPV6_TCLASS) => Ok(s.opts.tos as i32),
         (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => Ok(if s.inet.ttl == 0 { 64 } else { s.inet.ttl as i32 }),
         (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => Ok(s.opts.group_ttl as i32),
+        (IPPROTO_IPV6, IPV6_MULTICAST_IF) => Ok(s.opts.mc_if as i32),
+        (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => Ok(s.opts.mc_loop as i32),
         (IPPROTO_IPV6, IPV6_RECVPKTINFO) => Ok(s.opts.pktinfo as i32),
         (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => Ok(s.inet.recv_ttl as i32),
         (IPPROTO_IPV6, IPV6_RECVTCLASS) => Ok(s.opts.recv_tos as i32),

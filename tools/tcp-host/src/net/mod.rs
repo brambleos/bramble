@@ -4,6 +4,8 @@ pub mod tcp;
 pub mod udp;
 #[path = "../../../../src/net/wire.rs"]
 pub mod wire;
+#[path = "../../../../src/net/mcast.rs"]
+pub mod mcast;
 
 pub type Ip = [u8; 4];
 pub type Ip6 = [u8; 16];

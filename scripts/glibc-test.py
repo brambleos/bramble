@@ -232,6 +232,7 @@ def checks(port, board):
         ("writev longer than 64 KiB", "zsh -c '/usr/lib/glibctest/gwr; echo gwr-end'", [r"write 1 MiB -> 1048576", r"writev 2 MiB -> 2097152", r"pwrite 1 MiB at 5 MiB -> 1048576", r"size 6291456", r"gwr-end"]),
         ("timed sleeps under a waiting parent", "zsh -c '/usr/lib/glibctest/nsl; echo nsl-end'", [r"nsl: nanosleep r=0 took (2\d\d|3\d\d) ms", r"nsl: clock_nanosleep r=0 took", r"nsl-end"]),
         ("C++ exceptions and threads", "/usr/lib/glibctest/gexcept", [r"gexcept: 0 failed"]),
+        ("glibc priority-inheriting and robust mutexes", "/usr/lib/glibctest/gpi", [r"gpi: all ok"]),
     ]
     if board == "wyse":
         # No locales were built into the tree (see WYSE_I18N): make them here with

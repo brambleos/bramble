@@ -1,6 +1,6 @@
 [package]
 name = "bramble"
-version = "0.158.1"
+version = "0.159.1"
 edition = "2024"
 
 [features]
@@ -16,6 +16,10 @@ wyse = []
 small-rings = []
 smpstress = []
 wyse-savetest = []
+# The emulator made to look like the real 5070 where it matters: the x2APIC
+# interface from the start, and a package thermal sensor that reads 50 C. For
+# scripts/wyse-likedell-test.py only, never on a card.
+wyse-likedell = []
 hda-proof = []
 qemu = []
 qemu-exit = ["qemu"]

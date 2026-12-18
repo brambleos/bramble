@@ -38,7 +38,7 @@ libsamplerate Library for builds: libsamplerate sample rate converter
 taglib Library for builds: TagLib audio tags (C++, with a C binding)
 ffmpeg Library for builds: FFmpeg libavcodec, libavformat, libavutil, libswscale and libswresample (LGPL, decoders and demuxers)
 pkgconf Tool for builds: pkgconf, also as pkg-config, reading /usr/lib/pkgconfig
-python3 Tool for builds: Python 3.15, static, with a trimmed standard library (no ssl, sqlite3 or ctypes)
+python3 Tool for builds: Python 3.15, static, with sqlite3, bz2, lzma, zstd, uuid, curses, readline (libedit), venv, pip, epoll; no ctypes, so a wheel with machine code cannot install
 openssl Library for builds: OpenSSL 3.5 libssl and libcrypto, static, with openssl.pc
 erlang Erlang/OTP 28: erl, erlc and escript with crypto and ssl; no JIT, ssh, mnesia, wx or other GUI tools
 elixir Elixir with elixir, elixirc, iex and mix (needs erlang)

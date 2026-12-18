@@ -886,6 +886,10 @@ extern "C" fn secondary_main(core: u64) -> ! {
     cpu::mask_all();
     mmu::use_core_table(TABLE_OF[core].load(Ordering::Acquire));
     crate::irq::init_core(core);
+    // After `init_core` and not before: until then this core's local APIC is
+    // off, and an x2APIC register write stops the core with a #GP.
+    #[cfg(all(feature = "wyse", target_arch = "x86_64"))]
+    crate::thermal::init(core);
     if timer::irq_works() {
         RUNNERS.fetch_or(1 << core, Ordering::AcqRel);
     }
@@ -893,6 +897,11 @@ extern "C" fn secondary_main(core: u64) -> ! {
     let slot = &SLOTS[core];
     let mut seen = GEN.load(Ordering::Acquire);
     loop {
+        // The thermal cap: one relaxed load per pass and a compare; a
+        // register write only when the shared generation moved. Nothing while
+        // cool. Off the Wyse (no pstate cap) this compiles to nothing.
+        #[cfg(all(feature = "wyse", target_arch = "x86_64"))]
+        crate::thermal::cap_check(core);
         take_irqs(core);
         let g = GEN.load(Ordering::Acquire);
         if g != seen {

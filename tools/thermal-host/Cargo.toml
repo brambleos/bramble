@@ -1,0 +1,18 @@
+[package]
+name = "thermal-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+
+# The kernel gates its machine part on this; the host tests only need the
+# feature name to exist so the `#[cfg]` checks stay quiet.
+[features]
+wyse = []
+
+[workspace]

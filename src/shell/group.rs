@@ -15,7 +15,7 @@ use crate::process::{self, Kind};
 use crate::syscall::{self, Call, EFAULT, EINVAL};
 use crate::task::{Start, Task, Trap};
 use crate::vfs;
-use crate::{accounts, app, console, futex, println, smp, syscall as calls, timer};
+use crate::{accounts, app, console, futex, pi, println, smp, syscall as calls, timer};
 
 mod coredump;
 mod queue;
@@ -142,6 +142,10 @@ const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
 const FUTEX_PRIVATE: u64 = 128;
+/// The three a `PTHREAD_PRIO_INHERIT` mutex is built from.
+const FUTEX_LOCK_PI: u64 = 6;
+const FUTEX_UNLOCK_PI: u64 = 7;
+const FUTEX_TRYLOCK_PI: u64 = 8;
 const ETIMEDOUT: i64 = -110;
 const NEVER: u64 = u64::MAX;
 
@@ -272,6 +276,13 @@ struct Member {
     stopped: bool,
     report: Option<i32>,
     fast: Box<Fast>,
+    /// True while the thread sits in a wait for a priority-inheriting lock, so
+    /// that the wait's waking tells a grant from an ordinary FUTEX_WAKE.
+    pi_wait: bool,
+    /// Whether the runner of this thread's core was already asked to give it
+    /// back for a thread lent a standing: asked once per placement, not on
+    /// every pick, so a boost cannot hammer the runners.
+    kicked: bool,
     stamp: u32,
     queued: bool,
     touched: bool,
@@ -650,6 +661,8 @@ fn new_group(ctx: &mut Ctx, task: Task, name: &str, permissions: u32, pid: u32) 
         stopped: false,
         report: None,
         fast: Fast::new(),
+        pi_wait: false,
+        kicked: false,
         stamp: 0,
         queued: false,
         touched: false,
@@ -707,6 +720,8 @@ pub(super) fn run_stages(ctx: &mut Ctx, stages: Vec<Stage>, capture: Option<Rc<R
             stopped: false,
             report: None,
             fast: Fast::new(),
+            pi_wait: false,
+            kicked: false,
             stamp: 0,
             queued: false,
             touched: false,
@@ -799,6 +814,8 @@ impl Background {
             stopped: false,
             report: None,
             fast: Fast::new(),
+            pi_wait: false,
+            kicked: false,
             stamp: 0,
             queued: false,
             touched: false,
@@ -893,6 +910,8 @@ impl Background {
             stopped: false,
             report: None,
             fast: Fast::new(),
+            pi_wait: false,
+            kicked: false,
             stamp: 0,
             queued: false,
             touched: false,
@@ -1164,6 +1183,9 @@ impl Group {
             m.on_core = smp::post_fast(task, timer::deadline_us(AWAY_US), fast.then_some(&*m.fast));
             if m.on_core.is_some() {
                 m.wanted = 0;
+                // A fresh placement on a core: a boost may ask for this core
+                // back once while the thread runs here.
+                m.kicked = false;
                 self.q.posted += 1;
                 return true;
             }
@@ -1602,8 +1624,11 @@ impl Group {
             _ if interrupted && restarting => {
                 m.retry = None;
                 let call = syscall::call(m.task.as_mut().unwrap().regs().x[8]);
-                // What no program expects to fail with EINTR.
-                let always = matches!(call, Some(Call::Ptrace | Call::ProcessVmReadv | Call::ProcessVmWritev | Call::Close));
+                // What no program expects to fail with EINTR. A futex call
+                // that starts again after a signal is a priority-inheriting
+                // wait, whose manual page has no EINTR: the handler runs and
+                // the call is re-entered, whatever SA_RESTART says.
+                let always = matches!(call, Some(Call::Ptrace | Call::ProcessVmReadv | Call::ProcessVmWritev | Call::Close | Call::Futex));
                 let waiting = matches!(call, Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2 | Call::RtSigsuspend | Call::Semop | Call::Semtimedop | Call::Msgsnd | Call::Msgrcv));
                 if !reapable && !always && seen(word(&m.action(next), 0)) && (waiting || word(&m.action(next), 8) & SA_RESTART == 0) {
                     let t = m.task.as_mut().unwrap();
@@ -1615,14 +1640,45 @@ impl Group {
             Park::Sleep(until) if interrupted && timer::now() < until => {
                 store_result(m.task.as_mut().unwrap().regs(), syscall::EINTR as u64);
             }
-            Park::Futex(_) => {
-                let v = if futex::finish(m.fast.sleeper()) {
+            Park::Futex(until) => {
+                let woke = futex::finish(m.fast.sleeper());
+                let pi = core::mem::take(&mut m.pi_wait);
+                let mut v = None;
+                if pi {
+                    // A wait for a priority-inheriting lock ends with the lock,
+                    // which is taken up here: the new holder writes the word
+                    // at the address it waited on, its own number and the mark
+                    // of a dead owner if the giver died. A wait that was not
+                    // given the lock is cancelled here; then the time is
+                    // looked at, and what is left is a signal or a stranger's
+                    // FUTEX_WAKE. futex(2) has no EINTR for this call, so the
+                    // handler runs and the call starts again whatever
+                    // SA_RESTART says, and the time-out is absolute, so the
+                    // second start is exact.
+                    match if woke { pi::take_up(m.pid) } else { None } {
+                        Some((at, word)) => {
+                            m.task.as_mut().unwrap().update_u32(at, |_| Some(word));
+                            v = Some(0);
+                        }
+                        None => {
+                            pi::cancel(m.pid);
+                            if timer::now() >= until {
+                                v = Some(ETIMEDOUT as u64);
+                            } else {
+                                let t = m.task.as_mut().unwrap();
+                                t.regs().pc -= SYS_INSN;
+                                m.rewound = Some(t.regs().pc);
+                            }
+                        }
+                    }
+                }
+                let v = v.unwrap_or(if woke {
                     0
                 } else if interrupted {
                     syscall::EINTR as u64
                 } else {
                     ETIMEDOUT as u64
-                };
+                });
                 store_result(m.task.as_mut().unwrap().regs(), v);
             }
             _ => {}
@@ -2016,10 +2072,28 @@ impl Group {
         }
     }
 
-    /// A robust mutex the thread still holds goes to the next that wants it.
+    /// A robust mutex the thread still holds goes to the next that wants it,
+    /// and so do the priority-inheriting locks the kernel held for it.
+    ///
+    /// The order matters. A grant the thread was given and never took up is
+    /// taken up here first: the word is written at the address it waited on,
+    /// which is memory the thread still has. Then its locks go to the best of
+    /// the waiters, marked with the death: the mark and the new holder's number
+    /// are what the woken waiter writes when its wait ends. The robust list
+    /// comes last and skips every lock just handed over: that walk writes
+    /// "nobody" into the word, and a robust lock with nobody in it can be taken
+    /// by another core before the new holder has it.
     fn orphan_locks(m: &Member) {
         let Some(task) = &m.task else { return };
-        for at in task.orphan_locks(m.pid) {
+        if let Some((at, word)) = pi::take_up(m.pid) {
+            task.update_u32(at, |_| Some(word));
+        }
+        let handed = pi::thread_gone(m.pid);
+        for (key, sleeper) in handed.iter() {
+            futex::wake_one(*key, sleeper);
+        }
+        let skip: Vec<futex::Key> = handed.iter().map(|(k, _)| *k).collect();
+        for at in task.orphan_locks(m.pid, &skip) {
             if let Some(key) = task.futex_slot(at) {
                 Self::futex_wake(key, 1, futex::ALL_BITS);
             }
@@ -2073,6 +2147,179 @@ impl Group {
         files::wake();
     }
 
+    /// Whether the thread a lock word names is somewhere on this machine: one of
+    /// ours, a thread of another program, or a program of its own.
+    fn lives(tid: u32, group: &Self) -> bool {
+        group.find(tid).is_some() || super::threads::group_of(tid).is_some() || process::exists(tid)
+    }
+
+    /// Where a thread stands on its own: its class and nice value, and nothing
+    /// lent. What the table lends is the table's to say, and it is kept apart so
+    /// that a borrowed standing is never mistaken for the thread's own.
+    pub(super) fn standing(m: &Member) -> u32 {
+        let (policy, priority, _) = m.state.admin.sched();
+        pi::rank(policy, priority, m.state.nice)
+    }
+
+    /// Where a thread stands for the pick: its own standing, or what a thread
+    /// waiting behind one of its locks has lent it, whichever is better.
+    pub(super) fn rank(m: &Member) -> u32 {
+        Self::standing(m).max(pi::floor(m.pid))
+    }
+
+    /// Says what a thread's own standing now is, so that a `setpriority` or a
+    /// `sched_setscheduler` moves what it lends and what it is lent. A thread
+    /// that is not in the table has no entry to move, and pays only the lookup.
+    fn note_rank(&mut self, k: usize) {
+        let pid = self.members[k].pid;
+        pi::note(pid, Self::standing(&self.members[k]));
+    }
+
+    /// `FUTEX_LOCK_PI`, `FUTEX_TRYLOCK_PI` and `FUTEX_UNLOCK_PI`, which futex(2)
+    /// describes as the mutex that lends the thread holding it the standing of
+    /// the thread waiting behind it.
+    ///
+    /// A take that meets no contention stays in the program's own words: musl
+    /// does that first compare-and-swap itself and calls only when it fails.
+    /// What reaches here therefore already has somebody on it, or is a give-back
+    /// with waiters, and a program that never asks for the protocol pays for
+    /// none of it.
+    fn futex_pi(&mut self, i: usize, key: futex::Key, at: u64, cmd: u64, timeout: u64) -> Done {
+        let (tid, base, sleeper) = (self.members[i].pid, Self::standing(&self.members[i]), self.members[i].fast.sleeper().clone());
+        if cmd == FUTEX_UNLOCK_PI {
+            let Some(word) = self.members[i].task.as_ref().unwrap().peek_u32(at) else { return Done::Value(EFAULT) };
+            // The give-back belongs to the thread the word names and to no
+            // other: anything else is EPERM, whatever the kernel's table holds.
+            if word & pi::TID != tid {
+                return Done::Value(syscall::EPERM);
+            }
+            return match pi::unlock(key, tid, base) {
+                pi::Given::Held => Done::Value(syscall::EPERM),
+                pi::Given::Empty => {
+                    self.members[i].task.as_mut().unwrap().update_u32(at, |_| Some(0));
+                    Done::Value(0)
+                }
+                pi::Given::Next { sleeper } => {
+                    // The word keeps naming the giver with the waiters bit: the
+                    // waiter that was given the lock writes its own number when
+                    // its wait ends, at the address it waits on. Until then no
+                    // one can take the word, and a FUTEX_LOCK_PI that arrives in
+                    // between queues behind the grant.
+                    futex::wake_one(key, &sleeper);
+                    Done::Value(0)
+                }
+            };
+        }
+        // A grant the kernel has given this thread, standing while its wait is
+        // not ended: take it up here, since the wait is over. The word goes to
+        // the address the thread waited on, which is the memory it still owns.
+        if let Some((at, word)) = pi::take_up(tid) {
+            if self.members[i].task.as_mut().unwrap().update_u32(at, |_| Some(word)).is_none() {
+                return Done::Value(EFAULT);
+            }
+            return Done::Value(0);
+        }
+        // A wait may not pass the time the caller gave it: absolute, and on the
+        // realtime clock, which is the clock this operation is defined against.
+        let until = if timeout == 0 {
+            NEVER
+        } else {
+            let Some(spec) = self.members[i].task.as_mut().unwrap().read(timeout, syscall::TIMESPEC) else { return Done::Value(EFAULT) };
+            let Some(us) = syscall::duration_us(&spec) else { return Done::Value(EINVAL) };
+            let Some(clock) = syscall::clock(0).and_then(|c| syscall::duration_us(&c)) else { return Done::Value(EINVAL) };
+            timer::deadline_us(us.saturating_sub(clock))
+        };
+        let try_lock = cmd == FUTEX_TRYLOCK_PI;
+        for _ in 0..16u8 {
+            let Some(word) = self.members[i].task.as_ref().unwrap().peek_u32(at) else {
+                pi::cancel(tid);
+                return Done::Value(EFAULT);
+            };
+            // What a word naming the caller means is the table's to say: the
+            // caller holds the lock (EDEADLK, which is what futex(2) answers a
+            // second take by its owner), or the lock was given to another
+            // waiter whose turn to write the word has not come yet, and the
+            // caller is going to wait for it like anybody else.
+            let lives = |t: u32| Self::lives(t, self);
+            match pi::lock(key, word, tid, base, at, &sleeper, try_lock, lives) {
+                pi::Locked::Err(e) => {
+                    pi::cancel(tid);
+                    return Done::Value(e);
+                }
+                pi::Locked::Wait => {
+                    // A thread waiting for a priority-inheriting lock leaves
+                    // its own mark in the word, and futex(2) says so: the
+                    // holder reads it to know that giving the lock back has to
+                    // come here rather than be a plain store. The wait is for
+                    // that marked word and no other: the holder runs on another
+                    // core and may have let go since the word was read, and a
+                    // wait for what the word says now would be a wait on a lock
+                    // that is free, or held by a thread that sees no mark.
+                    let owner = word & pi::TID;
+                    let expect = if owner == 0 {
+                        word
+                    } else {
+                        let mark = |v: u32| (v & pi::TID == owner).then_some(v | pi::WAITERS);
+                        match self.members[i].task.as_mut().unwrap().update_u32(at, mark) {
+                            Some(was) if was & pi::TID == owner => was | pi::WAITERS,
+                            Some(_) => {
+                                pi::cancel(tid);
+                                continue;
+                            }
+                            None => {
+                                pi::cancel(tid);
+                                return Done::Value(EFAULT);
+                            }
+                        }
+                    };
+                    let read = || self.members[i].task.as_ref().unwrap().peek_u32(at);
+                    match futex::wait(&sleeper, key, futex::ALL_BITS, expect, 0, read) {
+                        // The word moved while the wait was being put up:
+                        // either the lock came free or it came to us, and the
+                        // loop has a look again.
+                        futex::Queued::Changed => {
+                            pi::cancel(tid);
+                            continue;
+                        }
+                        futex::Queued::Fault => {
+                            pi::cancel(tid);
+                            return Done::Value(EFAULT);
+                        }
+                        futex::Queued::NoMemory => {
+                            pi::cancel(tid);
+                            return Done::Value(syscall::ENOMEM);
+                        }
+                        futex::Queued::Yes => {}
+                    }
+                    store_result(self.members[i].task.as_mut().unwrap().regs(), 0);
+                    self.members[i].pi_wait = true;
+                    self.members[i].park = Park::Futex(until);
+                    return Done::Keep;
+                }
+                pi::Locked::Take => {
+                    // One compare-and-swap, so that a take that raced ours stays
+                    // a take we see and not one we lost by writing over it. Only
+                    // a word with nobody in it is taken; the mark of an owner
+                    // that died is kept for the thread that takes the lock up to
+                    // report EOWNERDEAD from.
+                    let change = |v: u32| if v & pi::TID == 0 { Some((v & pi::OWNER_DIED) | tid) } else { None };
+                    let Some(was) = self.members[i].task.as_mut().unwrap().update_u32(at, change) else {
+                        pi::cancel(tid);
+                        return Done::Value(EFAULT);
+                    };
+                    if was & pi::TID == 0 {
+                        return Done::Value(0);
+                    }
+                }
+            }
+        }
+        // Sixteen takes lost to another thread is no longer a race. futex(2)
+        // answers EAGAIN for a word that will not hold still, and core 0 does
+        // not spend its time chasing one.
+        pi::cancel(tid);
+        Done::Value(syscall::EAGAIN)
+    }
+
     fn futex_wake(key: futex::Key, count: u32, bits: u32) -> i64 {
         let woke = futex::wake(key, count, bits);
         if woke < count && key.is_shared() {
@@ -2124,6 +2371,8 @@ impl Group {
                 self.members[i].park = Park::Futex(until);
                 Done::Keep
             }
+            FUTEX_LOCK_PI | FUTEX_TRYLOCK_PI => self.futex_pi(i, key, at, cmd, timeout),
+            FUTEX_UNLOCK_PI => self.futex_pi(i, key, at, cmd, timeout),
             FUTEX_WAKE => Done::Value(Self::futex_wake(key, fast::wake_count(value), futex::ALL_BITS)),
             FUTEX_WAKE_BITSET if extra as u32 == 0 => Done::Value(EINVAL),
             FUTEX_WAKE_BITSET => Done::Value(Self::futex_wake(key, fast::wake_count(value), extra as u32)),
@@ -2602,6 +2851,9 @@ impl Group {
                 };
                 self.members[k].state.admin = target.admin;
                 self.members[k].state.nice = target.nice;
+                if v == 0 && matches!(call, Call::SchedSetattr) {
+                    self.note_rank(k);
+                }
                 Done::Value(v)
             }
             Call::SchedSetattr | Call::SchedGetattr if a0 != 0 => Done::Value(syscall::ESRCH),
@@ -2614,6 +2866,9 @@ impl Group {
                 let task = self.members[i].task.as_mut().unwrap();
                 let v = super::admin::sched_on(task, &mut target, admin, call, a1, a2);
                 self.members[k].state.admin = target;
+                if v == 0 && matches!(call, Call::SchedSetparam | Call::SchedSetscheduler) {
+                    self.note_rank(k);
+                }
                 Done::Value(v)
             }
             _ => {
@@ -2655,6 +2910,13 @@ impl Group {
                         if v == syscall::EPIPE && matches!(call, Call::Write | Call::Writev | Call::Pwrite64 | Call::Sendfile | Call::Splice | Call::Tee | Call::Vmsplice) {
                             raise(m, SIGPIPE);
                         }
+                        // What a thread runs at is what it lends, so a change of
+                        // its own class or nice value moves the table too: these
+                        // are the calls that named the thread itself, which the
+                        // guards above left to the general path.
+                        if v == 0 && matches!(call, Call::Setpriority | Call::SchedSetscheduler | Call::SchedSetparam | Call::SchedSetattr) {
+                            pi::note(m.pid, Self::standing(m));
+                        }
                         Done::Value(v)
                     }
                     Err(_) if ctx.interrupted => {
@@ -2692,7 +2954,11 @@ impl Group {
         }
         let table = self.members[i].table.clone().unwrap();
         let t = table.borrow();
-        host::setpriority(&mut self.members[k].state, &t, 0, prio)
+        let v = host::setpriority(&mut self.members[k].state, &t, 0, prio);
+        if v == 0 {
+            self.note_rank(k);
+        }
+        v
     }
 
     fn signalfd_read(&mut self, i: usize, fd: u64, buf: u64, len: u64) -> Done {
@@ -3191,6 +3457,8 @@ impl Group {
             stopped: false,
             report: None,
             fast: Fast::new(),
+            pi_wait: false,
+            kicked: false,
             stamp: 0,
             queued: false,
             touched: false,

@@ -285,6 +285,8 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("tail", "[-n N|+N] [-c N] [FILE]...", "print the last lines", tail),
     ("tee", "[-a] FILE...", "copy input to files and to the output", tee),
     ("test", "EXPRESSION", "check files and compare values", test),
+    #[cfg(feature = "wyse")]
+    ("thermal", "[status] | limits", "show the package thermal line; limits reads _PSV/_CRT now (root only)", super::thermal::thermal),
     ("timesync", "[SERVER[:PORT]]", "set the clock from a time server", net::timesync),
     ("top", "[-b] [-1] [-n COUNT] [-d SECONDS] [-u USER]", "show processes and CPU use, live", super::top::top),
     ("touch", "[-c] FILE...", "create files or update their times", touch),

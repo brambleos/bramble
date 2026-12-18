@@ -8,6 +8,14 @@
 //! Registers and bits: Intel 64 and IA-32 Software Developer's Manual, volume 3,
 //! "Power and Thermal Management", and volume 4 for the model's own registers.
 //!
+//! The thermal cap (`cap`, `cap_check`): one shared setting - the base ratio
+//! while capped, the ratio `begin` asked for while released - that every core
+//! applies to its own `IA32_PERF_CTL` (or, on the HWP path, to the maximum
+//! field of its own `IA32_HWP_REQUEST`). `cap` changes a generation word and
+//! wakes each other core; each core checks the generation on its next pass of
+//! the run loop. Cost while nothing changes: one relaxed load per pass per
+//! core, and nothing else.
+//!
 //! Cost: a few register accesses per core at start-up, and nothing afterwards.
 
 const MISC_ENABLE: u32 = 0x1A0;
@@ -81,21 +89,91 @@ pub fn average(base_mhz: u32, actual: u64, steady: u64) -> Option<u32> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use machine::{begin, measured, report};
+pub use machine::{begin, cap, cap_check, measured, read, report, write};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod machine {
     use super::*;
+    use crate::thermal::{hwp_value, perf_ctl_value, ratio_for};
     use crate::arch::cpuid::{cpuid, max_basic_leaf, vendor, version};
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
     /// What core 0 found, packed: the base, top and first ratio, a byte each,
     /// then whether burst is allowed.
     static FOUND: AtomicU32 = AtomicU32::new(0);
     static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+    /// The cap: one shared setting for every core. 0 released, 1 capped.
+    static CAP: AtomicU32 = AtomicU32::new(0);
+    /// The cap generation: a counter bumped by every `cap` call. The desired
+    /// state is the `CAP` word read after a new generation is seen, so a core
+    /// that was asleep during a cap and a release applies the latest state
+    /// when it wakes (one relaxed load of the counter per pass; the `CAP`
+    /// load happens only when the counter moved).
+    static CAP_GEN: AtomicU64 = AtomicU64::new(0);
+    static CAP_AT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// What a core needs to apply the cap to its own register, packed: bit 0
+    /// HWP (Way::Own), bit 1 ratio (Way::Ratio), bits 8..15 base, bits 16..23
+    /// top. Zero when this core has no speed of ours to change.
+    static MY: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+    /// Cap every core's performance state (`on`) or release it: the shared
+    /// setting changes, the generation is bumped, and every other core is
+    /// woken, so its next pass applies it. The caller applies it at once
+    /// through `cap_check`. Cost: three IPIs per change.
+    pub fn cap(on: bool) {
+        CAP.store(u32::from(on), Relaxed);
+        // Release, with the Acquire in `cap_check`: a core that sees the new
+        // generation sees the setting. Plain moves on this processor.
+        CAP_GEN.fetch_add(1, Release);
+        let mine = crate::arch::cpu::core_id();
+        if crate::thermal::present() {
+            for core in 0..4 {
+                if core != mine {
+                    crate::irq::x86::wake(core);
+                }
+            }
+        }
+    }
+
+    /// The per-pass check, called with the core index from the run loop and
+    /// from each core's own loop before it sleeps: one relaxed load of the
+    /// generation and a compare; the setting is read and the register written
+    /// only when the generation moved.
+    pub fn cap_check(core: usize) {
+        let stamp = CAP_GEN.load(Acquire);
+        if stamp == CAP_AT[core].load(Relaxed) {
+            return;
+        }
+        CAP_AT[core].store(stamp, Relaxed);
+        apply(core, CAP.load(Relaxed) != 0);
+    }
+
+    /// Write this core's own register for the wanted state: `IA32_PERF_CTL`
+    /// with the base ratio while capped and the top ratio `begin` asked for
+    /// while released; on the HWP path the maximum field of
+    /// `IA32_HWP_REQUEST`, every other field left as it is.
+    fn apply(core: usize, capped: bool) {
+        let my = MY[core].load(Relaxed);
+        let base = ((my >> 8) & 0xFF) as u8;
+        let top = ((my >> 16) & 0xFF) as u8;
+        if my == 0 || base == 0 {
+            return;
+        }
+        let ratio = ratio_for(capped, base, top);
+        if my & 1 != 0 {
+            if let Some(cur) = read(HWP_REQUEST) {
+                let _ = write(HWP_REQUEST, hwp_value(ratio, cur));
+            }
+        } else if my & 2 != 0 {
+            let cur = read(PERF_CTL).unwrap_or(0);
+            let _ = write(PERF_CTL, perf_ctl_value(ratio, cur));
+        }
+    }
+
     /// A register this processor may not have: None instead of a stop.
-    fn read(msr: u32) -> Option<u64> {
+    pub fn read(msr: u32) -> Option<u64> {
         let (lo, hi, ok): (u32, u32, u64);
         unsafe {
             core::arch::asm!(
@@ -117,7 +195,8 @@ mod machine {
         (ok != 0).then_some((hi as u64) << 32 | lo as u64)
     }
 
-    fn write(msr: u32, value: u64) -> bool {
+    /// False when the processor refuses the write, instead of a stop.
+    pub fn write(msr: u32, value: u64) -> bool {
         let ok: u64;
         unsafe {
             core::arch::asm!(
@@ -154,7 +233,8 @@ mod machine {
         }
         let v = version();
         let (power, _, bias, _) = cpuid(6);
-        let found = match way(&vendor() == b"GenuineIntel", v.family, v.model, power, cpuid(1).2) {
+        let kind = way(&vendor() == b"GenuineIntel", v.family, v.model, power, cpuid(1).2);
+        let found = match kind {
             Way::No => return,
             Way::Own => {
                 write(HWP_ENABLE, 1);
@@ -177,6 +257,17 @@ mod machine {
         };
         if bias & 1 << 3 != 0 {
             write(ENERGY_PERF_BIAS, 0);
+        }
+        // What this core needs to apply the cap later (see `MY`). It starts at
+        // the current generation: nothing to do until a cap is asked.
+        let mine = match (kind, found) {
+            (Way::Own, Some([base, top, ..])) => 1 | (base as u32) << 8 | (top as u32) << 16,
+            (Way::Ratio, Some([base, top, ..])) => 2 | (base as u32) << 8 | (top as u32) << 16,
+            _ => 0,
+        };
+        if let Some(slot) = MY.get(core) {
+            slot.store(mine, Relaxed);
+            CAP_AT[core].store(CAP_GEN.load(Relaxed), Relaxed);
         }
         if core == 0 {
             FOUND.store(found.map_or(0, u32::from_le_bytes), Relaxed);

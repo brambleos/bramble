@@ -10,7 +10,7 @@ const QUEUED: u32 = 1;
 const WOKEN: u32 = 2;
 pub const ALL_BITS: u32 = u32::MAX;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
     pub space: u64,
     pub addr: u64,
@@ -157,6 +157,30 @@ pub fn wake(key: Key, limit: u32, bits: u32) -> u32 {
         notify(core0);
     }
     n
+}
+
+/// Takes one named thread off the waiters of a key. A priority-inheriting lock
+/// goes to the best of the threads waiting, not to whichever the hash meets
+/// first, so the one to wake is known by then and only that one is stirred.
+/// The cost is a wake of one, and a program that never asks for the protocol
+/// never comes here.
+pub fn wake_one(key: Key, me: &Arc<Sleeper>) -> bool {
+    let mut core0 = false;
+    let found = {
+        let mut b = TABLE[key.bucket()].lock();
+        let Some(at) = b.0.iter().position(|s| s.key() == key && Arc::ptr_eq(s, me)) else { return false };
+        let s = b.0.remove(at);
+        s.state.store(WOKEN, Ordering::SeqCst);
+        if s.core.load(Ordering::SeqCst) == 0 {
+            core0 = true;
+            record_woken(&s);
+        }
+        true
+    };
+    if found {
+        notify(core0);
+    }
+    found
 }
 
 pub fn requeue(from: Key, to: Key, wake: u32, limit: u32, check: Option<(u32, &dyn Fn() -> Option<u32>)>) -> Result<(u32, u32), Queued> {

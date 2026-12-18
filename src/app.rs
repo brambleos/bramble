@@ -160,6 +160,15 @@ impl Program {
         self.pieces.first().map_or(&[], |(_, d)| d.as_slice())
     }
 
+    /// The name a started program goes by. A program loaded in pieces has only its
+    /// first page in `head`, and a manifest with an icon in it runs past that, so the
+    /// manifest is taken from the piece `sparse` already fetched for it.
+    pub fn display_name(&self, path: &str) -> String {
+        let h = self.head();
+        let title = (h.len() >= HEADER).then(|| (u32_at(h, 44) as usize, u32_at(h, 48) as usize)).and_then(|(at, n)| value_in(self.get(at..at.checked_add(n)?)?, "title"));
+        named(title, path)
+    }
+
     pub fn flat(&self) -> Option<&[u8]> {
         self.get(0..self.len)
     }
@@ -956,7 +965,11 @@ pub fn manifest_value(file: &[u8], key: &str) -> Option<String> {
     }
     let at = u32_at(file, 44) as usize;
     let len = u32_at(file, 48) as usize;
-    let text = core::str::from_utf8(file.get(at..at.checked_add(len)?)?).ok()?;
+    value_in(file.get(at..at.checked_add(len)?)?, key)
+}
+
+fn value_in(manifest: &[u8], key: &str) -> Option<String> {
+    let text = core::str::from_utf8(manifest).ok()?;
     text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| String::from(v.trim()))
 }
 
@@ -1000,7 +1013,11 @@ pub fn group_name(value: &str) -> bool {
 }
 
 pub fn display_name(file: &[u8], path: &str) -> String {
-    if let Some(t) = manifest_value(file, "title").filter(|t| !t.is_empty()) {
+    named(manifest_value(file, "title"), path)
+}
+
+fn named(title: Option<String>, path: &str) -> String {
+    if let Some(t) = title.filter(|t| !t.is_empty()) {
         return t;
     }
     let base = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".app");

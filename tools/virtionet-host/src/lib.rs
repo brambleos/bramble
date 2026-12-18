@@ -167,16 +167,20 @@ pub mod dma {
 
 /// The core index the kernel reads with RDTSCP; the tests set it.
 pub mod cpu {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    extern crate std;
 
-    static CORE: AtomicUsize = AtomicUsize::new(0);
+    use std::cell::Cell;
+
+    // One per thread: the tests run side by side, and one test's core must not
+    // move under another.
+    std::thread_local!(static CORE: Cell<usize> = const { Cell::new(0) });
 
     pub fn core_id() -> usize {
-        CORE.load(Ordering::Acquire)
+        CORE.get()
     }
 
     pub fn set_core(id: usize) {
-        CORE.store(id, Ordering::Release);
+        CORE.set(id);
     }
 }
 

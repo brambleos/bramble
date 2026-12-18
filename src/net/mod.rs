@@ -15,6 +15,11 @@ pub mod dns;
 pub mod gem;
 pub mod hwaddr;
 pub mod ipv6;
+mod mcast;
+pub use udp::Join;
+/// How many groups one socket may hold, for the layer that has to say `ENOMEM` before a port
+/// exists to hold them (RFC 3678 §4.1).
+pub const MC_PER_SOCKET: usize = mcast::PER_SOCKET;
 pub mod mii;
 pub mod pf;
 mod route;
@@ -52,10 +57,12 @@ pub struct Packet {
 }
 
 const BROADCAST: Mac = [0xFF; 6];
-pub const MDNS_GROUP: Ip = [224, 0, 0, 251];
 pub const LOOPBACK: Ip = [127, 0, 0, 1];
+/// 224.0.0.251, the mDNS group, which the link browser of RFC 6762 §3 asks for by number because a
+/// name is the thing it is looking up. It is a group like any other to the stack: it is listened to
+/// only because a socket joined it (RFC 6762 §4, §12).
+pub const MDNS_GROUP: Ip = [224, 0, 0, 251];
 const LOOP_ROUNDS: usize = 64;
-const MDNS_MAC: Mac = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
 const ARP_ENTRIES: usize = 32;
 const ARP_WAITING: usize = 16;
 const ARP_TTL_US: u64 = 300_000_000;
@@ -108,6 +115,30 @@ pub trait Device: Send {
     fn speed(&self) -> Option<mii::Link> {
         None
     }
+}
+
+/// Why a socket's join or leave did not take, in the terms the socket layer has to answer with.
+/// One datagram on its way to a group, with the port it came from and the two wishes of the
+/// socket that sent it: how far it may go, and whether the sockets of this machine read it back.
+struct Group<'a> {
+    sport: u16,
+    dport: u16,
+    hops: u8,
+    mc: udp::Mc,
+    data: &'a [u8],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum McError {
+    /// The address is not a group that can be listened to.
+    Group,
+    /// No interface was found for the request: the address names no interface of ours, or the
+    /// number names nothing at all.
+    NoIface,
+    /// The socket does not hold that group on that interface, so there is nothing to leave.
+    NotMember,
+    /// The socket or the interface has no room left for another group.
+    Full,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,6 +285,8 @@ struct Iface {
     tx_since: u64,
     stats: Stats,
     v6: ipv6::V6,
+    /// The groups listened to here and the timers of their reports.
+    pub(crate) mcast: mcast::Mcast,
 }
 
 impl Iface {
@@ -267,6 +300,7 @@ impl Iface {
 
     fn forget(&mut self) {
         self.addr = None;
+        self.mcast.down();
         self.gateway = None;
         self.dns.clear();
         self.arp.clear();
@@ -315,6 +349,9 @@ struct Stack {
     next_raw: u32,
     echoes: VecDeque<Echo>,
     ip_id: u16,
+    /// How many socket memberships the whole stack holds, which is the test that
+    /// keeps the multicast walk off a machine that has none.
+    members: u16,
     seed: u64,
     backlog: bool,
     busy_until: u64,
@@ -430,6 +467,7 @@ pub fn register(dev: Box<dyn Device>) {
         tx_since: 0,
         stats: Stats::default(),
         v6: ipv6::V6::new(),
+        mcast: mcast::Mcast::new(),
     });
     COUNT.store(s.ifaces.len(), Ordering::Release);
 }
@@ -545,6 +583,49 @@ static RESOLV: AtomicU64 = AtomicU64::new(0);
 
 pub fn has_address() -> bool {
     NET.try_read().is_some_and(|s| s.ifaces.iter().any(|f| f.addr.is_some()))
+}
+
+/// The interface a multicast request names, for a socket that may not have a port to hang it on
+/// yet: the answer is the number the stack keeps groups by, and the error is the one the family of
+/// the request asks for (RFC 3493 §4.1, §5.1 of RFC 3493 §5.1 and §5.3).
+pub fn mc_index(six: bool, want: u32, addr: Ip) -> Result<u32, McError> {
+    NET.lock().mc_want(six, want, addr)
+}
+
+/// Whether an address is a group a socket may ask to listen to, which the socket layer has to know
+/// before it remembers anything, so that a bad address costs `EINVAL` and nothing else (RFC 1112
+/// §4, RFC 4291 §2.7, RFC 3493 §4.1).
+pub fn mc_joinable(g: &Ip6) -> bool {
+    mcast::joinable(g)
+}
+
+/// The clock the multicast state counts on: microseconds. Every number the RFCs give is in
+/// seconds, minutes or tenths of a second, and the state keeps its deadlines in that unit; the
+/// stack's own clock is a free-running counter, so the two are translated at the two places they
+/// meet — here when the state is asked what time it is, and in `mcast`'s `wake_ticks` when its
+/// deadline arms the stack's timer (RFC 3376 §8.2, §8.12, RFC 3810 §9.2, §9.12).
+pub fn mcast_now() -> u64 {
+    timer::ticks_to_us(timer::now())
+}
+
+/// A deadline the multicast state gave in microseconds, on the clock the stack's timers run on. A
+/// deadline of none is no wakeup at all, so an interface with nothing owed costs the stack one
+/// comparison and never wakes it (RFC 3376 §8.2, RFC 3810 §9.2).
+fn mc_deadline(m: &mcast::Mcast) -> u64 {
+    let w = m.wake();
+    if w == u64::MAX {
+        return u64::MAX;
+    }
+    timer::now() + timer::us_to_ticks(w.saturating_sub(m.base()).max(1))
+}
+
+/// The interfaces of one family that are up and have an address, by the numbers the socket
+/// options take, for a program that wants the same group on all of them. A machine with Ethernet
+/// and Wi-Fi in use at once has two, and a service that looks for peers has to ask on both.
+pub fn mc_links(six: bool) -> Vec<u32> {
+    let s = NET.read();
+    let has = |f: &Iface| if six { f.v6.ready() } else { f.addr.is_some() };
+    s.ifaces.iter().enumerate().filter(|(_, f)| f.up && has(f)).map(|(i, _)| i as u32 + 1).collect()
 }
 
 pub fn next_wake(now: u64) -> u64 {
@@ -913,14 +994,20 @@ impl Udp {
         if from.is_some_and(|ip| !s.local(&ip)) {
             return Err(Error::NotFound);
         }
-        let (ttl, group_ttl) = s.udp.get(self.1).map_or((0, None), |u| (u.ttl, u.group_ttl));
+        // The socket's own wishes, read from the port while its handle is being looked at: the
+        // send path takes no second lock to be told options that were stored here when they were
+        // set (RFC 3493 §5.2 of RFC 3493 §5.1 and §5.3).
+        let (ttl, group_ttl, mc) = s.udp.get(self.1).map_or((0, None, udp::Mc::NONE), |u| (u.ttl, u.group_ttl, u.mc()));
         let sport = self.0;
         let Some(ip) = ipv6::v4(&dst) else {
-            let hops = if ipv6::multicast(&dst) { group_ttl } else { Some(ttl).filter(|&t| t != 0) };
-            return s.send6_hops(from, &dst, scope, (17, hops), |src| wire::udp6(src, &dst, sport, port, data), now).map(|_| ());
+            if ipv6::multicast(&dst) {
+                let want = if mc.if_index != 0 { mc.if_index } else { scope };
+                return s.send6_mc(from, &dst, want, Group { sport, dport: port, hops: group_ttl.unwrap_or(1), mc, data }, now);
+            }
+            return s.send6_hops(from, &dst, scope, (17, Some(ttl).filter(|&t| t != 0)), |src| wire::udp6(src, &dst, sport, port, data), now).map(|_| ());
         };
         if wire::multicast(ip) {
-            return s.send_multicast(ip, sport, port, data, group_ttl.unwrap_or(255));
+            return s.send4_mc(ip, Group { sport, dport: port, hops: group_ttl.unwrap_or(1), mc, data }, now);
         }
         let src = match from.and_then(|a| ipv6::v4(&a)) {
             Some(src) => src,
@@ -990,11 +1077,113 @@ impl Udp {
     pub fn source_for(dst: Ip) -> Option<Ip> {
         NET.read().source4(dst).ok()
     }
+
+    /// Listen to a group of either family, on the interface the request names by number or by
+    /// address, or on the one the default route would use. The socket and the interface each keep
+    /// a reference, so a second socket asking for the same group costs a count and says nothing on
+    /// the wire (RFC 1112 §7.2, RFC 3678 §4.1, RFC 3493 §4.1, §5.1).
+    pub fn join(&self, group: Ip6, ifindex: u32, addr: Ip) -> Result<(), McError> {
+        let link = NET.lock().mc_want(ipv6::v4(&group).is_none(), ifindex, addr)?;
+        self.join_on(Join { group, link })
+    }
+
+    /// The same in the other direction: the group is off the socket's list at once, and off the
+    /// interface's, and therefore off the wire, only when the last holder lets go.
+    pub fn leave(&self, group: Ip6, ifindex: u32, addr: Ip) -> Result<(), McError> {
+        let want = NET.lock().mc_want(ipv6::v4(&group).is_none(), ifindex, addr)?;
+        self.leave_on(Join { group, link: want })
+    }
+
+    /// A join of a group already held on the interface is taken quietly, and the interface tells
+    /// the link once (RFC 3376 §8.1). Held by the socket whether or not it is the one to say so.
+    pub fn join_on(&self, j: Join) -> Result<(), McError> {
+        let mut s = NET.lock();
+        if !mcast::joinable(&j.group) {
+            return Err(McError::Group);
+        }
+        if !s.mc_usable(j.link) {
+            return Err(McError::NoIface);
+        }
+        if s.mc_holds(self.1, &j) {
+            return Ok(());
+        }
+        if !s.udp.hold(self.1, j) {
+            return Err(McError::Full);
+        }
+        let (now, rnd) = (mcast_now(), s.rand());
+        match s.ifaces[j.link as usize - 1].mcast.join(&j.group, now, rnd) {
+            Ok(()) => Ok(()),
+            Err(w) => {
+                // The socket's list and the interface's are one fact, so a join the interface
+                // refused has to come off the socket's as well.
+                s.udp.leave(self.1, j);
+                Err(mc_why(w))
+            }
+        }
+    }
+
+    /// Let go of one group-and-interface pair this socket holds. The last holder's leave puts the
+    /// goodbye on the wire, and a socket that did not hold it is told so (RFC 3678 §4.1, §5.1,
+    /// RFC 3376 §8.1).
+    pub fn leave_on(&self, j: Join) -> Result<(), McError> {
+        let mut s = NET.lock();
+        if !s.udp.leave(self.1, j) {
+            return Err(McError::NotMember);
+        }
+        s.mc_release(j.link as usize - 1, &j.group);
+        Ok(())
+    }
+
+    /// What this socket listens to, by group and interface, in the order the joins came in, for
+    /// `getsockopt(McastOpt::Memberships)`.
+    pub fn memberships(&self) -> Vec<Join> {
+        NET.read().udp.get(self.1).map(|u| u.joined.clone()).unwrap_or_default()
+    }
+
+    /// Whether this socket listens to a group, on any interface.
+    pub fn joined(&self, group: Ip6) -> bool {
+        NET.read().udp.get(self.1).is_some_and(|u| u.joined.iter().any(|j| j.group == group))
+    }
+
+    /// Whether this socket listens to a group on one named interface, which is what lets a program
+    /// that asks for a group on every interface find out which ones it is missing.
+    pub fn joined_on(&self, group: Ip6, ifindex: u32) -> bool {
+        NET.read().udp.get(self.1).is_some_and(|u| u.joined.iter().any(|j| j.group == group && j.link == ifindex))
+    }
+
+    /// What this socket does with a datagram to a group: which of our interfaces it leaves by, and
+    /// whether the sockets of this machine see what it sends. A socket that has no port yet
+    /// remembers the answer and applies it when it comes to have one. False when the interface
+    /// named is not one of ours (RFC 3493 §5.1, §5.3 of RFC 3493 §5.1 and §5.3).
+    pub fn set_mc(&self, six: bool, ifindex: u32, addr: Ip, loop_: bool) -> bool {
+        let mut s = NET.lock();
+        if s.mc_want(six, ifindex, addr).is_err() {
+            return false;
+        }
+        s.mc_tune(self.1, ifindex, addr, loop_);
+        true
+    }
+}
+
+/// Why a join failed, in the codes the socket layer gives back.
+fn mc_why(w: mcast::Why) -> McError {
+    match w {
+        mcast::Why::Full => McError::Full,
+        mcast::Why::Group => McError::Group,
+        mcast::Why::NoIface => McError::NoIface,
+        mcast::Why::NotMember => McError::NotMember,
+    }
 }
 
 impl Drop for Udp {
     fn drop(&mut self) {
-        NET.lock().udp.close(self.1);
+        // What the socket listened to goes with it, and the last one holding a group says so on
+        // the way out (RFC 3678 §4.1, §5.1). The port and the interface lists move together, in
+        // one turn of the lock, so a group cannot be off the socket's list and still on the
+        // interface's while another thread looks.
+        let mut s = NET.lock();
+        let joins = s.udp.close(self.1);
+        s.mc_closed(joins);
     }
 }
 
@@ -1357,6 +1546,7 @@ impl Stack {
             next_raw: 0,
             echoes: VecDeque::new(),
             ip_id: 0,
+            members: 0,
             seed: 0x2545_F491_4F6C_DD1D,
             backlog: false,
             busy_until: 0,
@@ -1425,6 +1615,7 @@ impl Stack {
             if self.ifaces[i].up {
                 self.arp_tick(i, now);
                 self.v6_tick(i, now);
+                self.mc_tick(i);
             }
         }
         if self.tcp.tick(now) {
@@ -1459,6 +1650,9 @@ impl Stack {
                     due = due.min(e.at + if e.mac.is_some() { ttl } else { retry });
                 }
                 due = due.min(f.v6.wake());
+                if !f.mcast.idle() {
+                    due = due.min(mc_deadline(&f.mcast));
+                }
             }
         }
         if let Some(t) = self.tcp.next_wake() {
@@ -1486,6 +1680,152 @@ impl Stack {
             wake = wake.min(now + timer::us_to_ticks(BUSY_POLL_US));
         }
         wake.max(now)
+    }
+
+    /// The interface a join names or a send leaves from: the one the socket was given, the one
+    /// whose address it was given, or the one the stack prefers for the family. `want` is the
+    /// number an application sees, one-based, as `interfaces()` and `index_of()` give it
+    /// (RFC 3678 §4.1, §5.1, RFC 3493 §5.1 and §5.3).
+    /// The interface a multicast request names: by index, by IPv4 address, or by nothing at all,
+    /// in which case it is the one the default route uses (RFC 3493 §4.1, §5.1 of RFC 3493 §5.1 and §5.3). An index
+    /// or an address that names no interface of that family is the error the call asks for, and
+    /// the family is what decides which of the two it is.
+    fn mc_want(&self, six: bool, want: u32, addr: Ip) -> Result<u32, McError> {
+        if want != 0 {
+            // Named by index, which is checked exactly as a name is: the interface has to be one of
+            // ours, up, and able to answer for the family of the socket that named it (RFC 3493
+            // §5.1's EADDRNOTAVAIL, RFC 3493 §5.1's ENODEV, and the same rule the send path applies).
+            return if self.mc_ready(want, six) { Ok(want) } else { Err(McError::NoIface) };
+        }
+        if addr != [0; 4] {
+            return match self.ifaces.iter().position(|f| f.addr.is_some_and(|(ip, _)| ip == addr)) {
+                Some(i) => Ok(i as u32 + 1),
+                None => Err(McError::NoIface),
+            };
+        }
+        // Nothing named: the first interface the routing table would use that has an address of
+        // the family, which for a machine with a default route is the interface that has it.
+        let has = |f: &Iface| if six { f.v6.ready() } else { f.addr.is_some() };
+        match self.ifaces.iter().position(|f| f.up && has(f)) {
+            Some(i) => Ok(i as u32 + 1),
+            None => Err(McError::NoIface),
+        }
+    }
+
+    /// Whether a group may be claimed on the interface with this index: it has to be one of ours,
+    /// and it has to be up. Whether it has an address of the family to answer from is a later
+    /// question, and the answer waits rather than being lost, so that an interface whose address
+    /// arrives a second later is not a group we forgot about (RFC 3590 §3).
+    fn mc_usable(&self, link: u32) -> bool {
+        // Whether a group may be *held*: the interface has to be there and up. Whether it can
+        // answer for the family yet is the next question, and the answer to a query waits rather
+        // than being lost, so that an interface whose address arrives a second later is not a group
+        // we forgot about (RFC 3590 §3).
+        self.ifaces.get(link as usize - 1).is_some_and(|f| f.up)
+    }
+
+    /// Whether an interface named by a socket could carry anything for that family: ours, up, and
+    /// with an address of the family to answer from. The join, the leave and the send all ask this
+    /// one question, so that a group cannot be held on an interface the datagrams could never leave
+    /// by (RFC 3493 §5.1 of RFC 3493 §5.1 and §5.3).
+    fn mc_ready(&self, link: u32, six: bool) -> bool {
+        self.ifaces.get(link as usize - 1).is_some_and(|f| f.up && if six { f.v6.ready() } else { f.addr.is_some() })
+    }
+
+    /// Where a socket's datagrams to a group go, and whether its own machine sees them, on the
+    /// port if it has one. A socket that has no port yet keeps the answer itself, because the
+    /// order every program that sets these options expects is before the bind (RFC 3493 §5.1).
+    fn mc_tune(&mut self, id: u64, ifindex: u32, addr: Ip, loop_: bool) {
+        if let Some(u) = self.udp.get_mut(id) {
+            u.mc_if = ifindex;
+            u.mc_addr = addr;
+            u.loop_mc = loop_;
+        }
+    }
+
+    /// Whether a socket already holds this group on this interface.
+    fn mc_holds(&self, id: u64, j: &Join) -> bool {
+        self.udp.holds(id, *j)
+    }
+
+    /// A socket let go of one group on one interface. Whether that is the last holder is not
+    /// something the interface's own list can say, because the list says what the interface listens
+    /// to and the sockets say what is wanted: the port table is asked, under the same lock the
+    /// socket's own reference was just taken off, and only a group no socket wants any more comes
+    /// off the interface and earns a goodbye (RFC 3376 §8.1, RFC 3678 §5.1).
+    fn mc_release(&mut self, i: usize, group: &Ip6) {
+        let held = self.udp.holds_group(i as u32 + 1, group);
+        let _ = self.ifaces[i].mcast.release(group, mcast_now(), held);
+    }
+
+    /// Everything a socket held when it closed (RFC 3678 §4.1, §5.1).
+    fn mc_closed(&mut self, joins: Vec<Join>) {
+        for j in joins {
+            self.mc_release(j.link as usize - 1, &j.group);
+        }
+    }
+
+    /// The join of a group this socket has just begun to hold, which is the one place the
+    /// interface's own list is touched. A group another socket already holds costs a comparison
+    /// and says nothing on the wire (RFC 3376 §8.1, §4.2.16).
+    pub(crate) fn mc_hold(&mut self, j: &Join) -> Result<(), McError> {
+        if !self.mc_usable(j.link) {
+            return Err(McError::NoIface);
+        }
+        let (now, rnd) = (mcast_now(), self.rand());
+        self.ifaces[j.link as usize - 1].mcast.join(&j.group, now, rnd).map_err(mc_why)
+    }
+
+    /// The interface came up and every group still held has to be claimed again, because a router
+    /// that has not heard from us for a while may have forgotten, and because the address the
+    /// report comes from may only now exist (RFC 3376 §5.1, §8.1).
+    fn mc_come_up(&mut self, i: usize) {
+        // The groups to claim are read from the port table and not from the interface's own list,
+        // which an interface that was torn down and rebuilt has good reason to have forgotten: the
+        // list is a copy of what the sockets want, and the sockets are the original. Joining one
+        // that is already there costs a comparison and says nothing on the wire (RFC 3376 §8.1), so
+        // this is cheap for the interface that never went away (RFC 3678 §5.1, RFC 3810 §9.1).
+        let link = i as u32 + 1;
+        for j in self.udp.joins_on(link) {
+            let rnd = self.rand();
+            let _ = self.ifaces[i].mcast.join(&j.group, mcast_now(), rnd);
+        }
+        if self.ifaces[i].mcast.has_groups() {
+            self.ifaces[i].mcast.up(mcast_now());
+        }
+    }
+
+    /// The multicast timer of an interface fired.
+    fn mc_tick(&mut self, i: usize) {
+        if self.ifaces[i].mcast.idle() {
+            return;
+        }
+        let src = mcast::Src { v4: self.ifaces[i].addr.map(|(ip, _)| ip), ll: self.ifaces[i].v6.usable_ll() };
+
+        let talk = self.ifaces[i].mcast.tick(mcast_now(), src);
+        for t in talk {
+            self.mc_say(i, t);
+        }
+    }
+
+    /// Put a message the multicast state owes onto the wire. The source is the interface's own
+    /// address of that family, the hop count is one, and the Router Alert option is on everything
+    /// the versions ask it to be on (RFC 2113 §4, RFC 3376 §9.1, RFC 3810 §7.1).
+    fn mc_say(&mut self, i: usize, t: mcast::Talk) {
+        match t {
+            mcast::Talk::Four { dst, alert, msg, .. } => {
+                let Some(src) = self.ifaces[i].addr.map(|(ip, _)| ip) else { return };
+                let id = self.next_id();
+                let frame = mcast::packet4(src, dst, id, alert, &msg);
+                let mac = mcast::group_mac(&ipv6::mapped(dst));
+                self.transmit(i, mac, 0x0800, &frame);
+            }
+            mcast::Talk::Six { dst, alert, msg } => {
+                let Some(src) = self.ifaces[i].v6.usable_ll() else { return };
+                let frame = mcast::packet6(&src, &dst, alert, &msg);
+                self.transmit(i, ipv6::multicast_mac(&dst), 0x86DD, &frame);
+            }
+        }
     }
 
     fn resolv(&self) -> Option<(u64, String)> {
@@ -1523,9 +1863,11 @@ impl Stack {
                 None => f.dhcp.start(now, xid),
             }
             self.v6_up(i, now);
+            self.mc_come_up(i);
         } else {
             f.dhcp.stop();
             self.v6_down(i);
+            self.ifaces[i].mcast.down();
         }
         happened();
     }
@@ -1555,6 +1897,7 @@ impl Stack {
                         f.gateway.map(show).unwrap_or(String::from("none")),
                         dns
                     );
+                    self.mc_come_up(i);
                 }
             }
             dhcp::Event::Lost => f.forget(),
@@ -1754,30 +2097,96 @@ impl Stack {
         Ok(())
     }
 
-    fn send_multicast(&mut self, group: Ip, sport: u16, dport: u16, data: &[u8], ttl: u8) -> Result<(), Error> {
-        // With no hop to make it stays on this machine.
-        let mut sent = ttl == 0;
-        for i in 0..self.ifaces.len() {
-            let f = &self.ifaces[i];
-            if ttl == 0 {
-                break;
-            }
-            let Some((src, _)) = f.addr.filter(|_| f.up) else { continue };
-            let u = wire::udp(src, group, sport, dport, data);
-            if self.fw_out4(i, (src, group), 17, &u).is_err() {
-                continue;
-            }
-            let id = self.next_id();
-            let packet = wire::ipv4_ttl(src, group, 17, id, ttl, &u);
-            self.transmit(i, wire::multicast_mac(group), 0x0800, &packet);
-            sent = true;
+    /// Send one datagram to a group. It goes out of the interface the socket chose, or of the one
+    /// the default route uses with no choice made, and never through a router: a group's own
+    /// Ethernet address is the destination, and the routing table has no next hop for it (RFC 1112
+    /// §6.4, RFC 2464 §7). The default of one hop is RFC 3493 §5.2 with RFC 3376 §4.1's own TTL of
+    /// one, and the copy back into the sockets of this machine is RFC 3493 §5.3 for IPv6, on unless
+    /// a socket turns it off.
+    fn send4_mc(&mut self, group: Ip, what: Group<'_>, now: u64) -> Result<(), Error> {
+        let Group { sport, dport, hops, mc, data } = what;
+        let i = self.mc_out(false, mc.if_index, mc.addr, Some(&ipv6::mapped(group)))?;
+        let Some((src, _)) = self.ifaces[i].addr else { return Err(Error::NoNetwork) };
+        if hops == 0 {
+            // With no hop to make it stays on this machine, and the sockets here are all there is.
+            self.mc_loop(i, (ipv6::mapped(src), ipv6::mapped(group)), (sport, dport), data, mc.loop_);
+            return Ok(());
         }
-        if sent {
-            Ok(())
-        } else if self.ifaces.iter().any(|f| f.addr.is_some()) {
-            Err(Error::Unreachable)
-        } else {
-            Err(Error::NoNetwork)
+        let u = wire::udp(src, group, sport, dport, data);
+        self.fw_out4(i, (src, group), 17, &u)?;
+        let id = self.next_id();
+        let packet = wire::ipv4_ttl(src, group, 17, id, hops, &u);
+        self.transmit(i, wire::multicast_mac(group), 0x0800, &packet);
+        self.mc_loop(i, (ipv6::mapped(src), ipv6::mapped(group)), (sport, dport), data, mc.loop_);
+        let _ = now;
+        Ok(())
+    }
+
+    /// The same for a group of the other family. The datagram goes to the group's own Ethernet
+    /// address, which `route6` already knows for a group of this link; what the socket names is
+    /// the interface, and with nothing named the one the routing table would use.
+    fn send6_mc(&mut self, from: Option<Ip6>, dst: &Ip6, want: u32, what: Group<'_>, now: u64) -> Result<(), Error> {
+        let Group { sport, dport, hops, mc, data } = what;
+        let i = self.mc_out(true, want, [0; 4], Some(dst))?;
+        let loop_ = mc.loop_;
+        let src = self.send6_hops(from, dst, i as u32 + 1, (17, Some(hops)), |src| wire::udp6(src, dst, sport, dport, data), now)?;
+        self.mc_loop(i, (src, *dst), (sport, dport), data, loop_);
+        Ok(())
+    }
+
+    /// The interface a datagram to a group leaves by: the one the socket named, by index or by
+    /// address, or the one the default route uses. An interface that is named and not there is the
+    /// error the call expects, and an interface that is up with no address of the family cannot
+    /// carry anything.
+    fn mc_out(&self, six: bool, want: u32, addr: Ip, to: Option<&Ip6>) -> Result<usize, Error> {
+        if want != 0 {
+            let i = want as usize - 1;
+            return match self.ifaces.get(i) {
+                Some(f) if f.up && (!six || f.v6.ready()) => Ok(i),
+                _ => Err(Error::NotFound),
+            };
+        }
+        if !six && addr != [0; 4] {
+            return match self.ifaces.iter().position(|f| f.up && f.addr.is_some_and(|(ip, _)| ip == addr)) {
+                Some(i) => Ok(i),
+                None => Err(Error::NotFound),
+            };
+        }
+        let has = |f: &Iface| if six { f.v6.ready() } else { f.addr.is_some() };
+        let ready = |i: usize| self.ifaces.get(i).is_some_and(|f| f.up && has(f));
+        // Nothing named: the interface the routing table would take this group to, which with no
+        // multicast route in it is the one the default route uses (RFC 3493 §5.2, IPv4 PARTICULARS
+        // of IP_MULTICAST_IF). Only its interface is taken from the route, never its next hop.
+        if let Some(g) = to {
+            let by_route = match ipv6::v4(g) {
+                Some(ip) => self.route_from(None, ip).ok().map(|(i, _, _)| i),
+                None => self.route6(None, g, 0).ok().map(|(i, _, _)| i),
+            };
+            if let Some(i) = by_route.filter(|i| ready(*i)) {
+                return Ok(i);
+            }
+        }
+        match self.ifaces.iter().position(|f| f.up && has(f)) {
+            Some(i) => Ok(i),
+            None => Err(Error::NoNetwork),
+        }
+    }
+
+    /// The copy a multicast send owes the sockets of this machine. It is delivered as though it
+    /// had come in on the interface the datagram left by, which is what makes the group rule of
+    /// `Ports::deliver` the one test that decides who sees it. A send whose hop limit is none is
+    /// carried by this copy and by nothing else (RFC 3678 §4.1, RFC 3493 §5.3).
+    fn mc_loop(&mut self, i: usize, (from, to): (Ip6, Ip6), (sport, dport): (u16, u16), data: &[u8], loop_: bool) {
+        // The copy back is the sending socket's to refuse, and what it refuses is the copy and not
+        // the delivery: with the switch off there is no datagram arriving anywhere, because the one
+        // that went out did not come in, which is what the switch is for on a machine that is both
+        // speaker and listener (RFC 3493 §5.3, RFC 3493 §5.1, the same switch in both families).
+        if !loop_ {
+            return;
+        }
+        let got = Packet { from, port: sport, scope: 0, hops: 1, data: data.to_vec(), to, link: i as u32 + 1, tos: 0 };
+        if self.udp.deliver((to, dport), true, got) {
+            happened();
         }
     }
 
@@ -1883,7 +2292,7 @@ impl Stack {
         let f = &mut self.ifaces[i];
         f.stats.rx_packets += 1;
         f.stats.rx_bytes += frame.len() as u64;
-        if frame.len() < 14 || (frame[0..6] != f.mac && frame[0..6] != BROADCAST && frame[0..6] != MDNS_MAC && !ipv6::multicast_frame(&frame[0..6])) {
+        if frame.len() < 14 || (frame[0..6] != f.mac && frame[0..6] != BROADCAST && !mcast::group_frame(&frame[0..6])) {
             return;
         }
         match be16(frame, 12) {
@@ -1951,9 +2360,10 @@ impl Stack {
         }
         let body = &p[ihl..total];
         let local = self.ifaces[i].addr;
+        let (group, igmp) = (wire::multicast(dst), proto == 2);
         let ours = match local {
-            Some((ip, prefix)) => dst == ip || dst == [255; 4] || dst == broadcast_of(ip, prefix) || (dst == MDNS_GROUP && proto == 17),
-            None => proto == 17,
+            Some((ip, prefix)) => dst == ip || dst == [255; 4] || dst == broadcast_of(ip, prefix) || igmp || (group && self.listens4(i, dst)),
+            None => proto == 17 || (igmp && self.ifaces[i].up),
         };
         if !ours || !self.fw_in4(i, &p[..total], now) {
             return;
@@ -1966,7 +2376,47 @@ impl Stack {
                 happened();
             }
             17 => self.udp_input(i, (src, dst), (ttl, p[1]), body, now),
+            2 => {
+                self.igmp_in(i, (src, dst), ttl, ihl, p)
+            }
             _ => {}
+        }
+    }
+
+    /// Whether this interface listens to a group, which is the test the address filter makes
+    /// before it lets a datagram for a group through (RFC 1112 §7.2, RFC 4541 §2.1.2). The count
+    /// is looked at first so that an interface with none costs one comparison.
+    fn listens4(&self, i: usize, dst: Ip) -> bool {
+        let f = &self.ifaces[i];
+        // Every host listens to the all-systems address whether or not a socket asked, and a host
+        // that has joined nothing still has to hear a query to know there is a querier (RFC 1112
+        // §3.2.1, RFC 2236 §2, §6). Nothing else gets through that is not a group this interface is
+        // a member of, so that no address is let in on every interface by a rule of the filter (RFC
+        // 4541 §2.1.2).
+        dst == mcast::ALL_SYSTEMS || f.mcast.member(&ipv6::mapped(dst))
+    }
+
+    /// An IGMP message. Every check it has to stand is made in `mcast::hear4`, which is where
+    /// those checks are tested; what is left here is to let the interface answer a query or to
+    /// note that somebody else has already reported a group.
+    fn igmp_in(&mut self, i: usize, (src, dst): (Ip, Ip), ttl: u8, ihl: usize, p: &[u8]) {
+        // Whether this came from this interface's own address, which is the one thing that stops a
+        // report speaking for us (RFC 2236 §5, and the checks themselves in `mcast::hear4`).
+        let own = self.ifaces[i].addr.is_some_and(|(ip, _)| ip == src);
+        let Some(heard) = mcast::hear4(ttl, dst, mcast::router_alert4(&p[..ihl]), src, own, &p[ihl..]) else {
+            return;
+        };
+        match heard {
+            mcast::In::Query(q) => {
+                let rnd = self.rand();
+                self.ifaces[i].mcast.query(&q, mcast_now(), rnd);
+            }
+            mcast::In::Heard(v) if !own => {
+                for g in v {
+                    self.ifaces[i].mcast.reported(&g);
+                }
+            }
+            mcast::In::Heard(_) => {}
         }
     }
 

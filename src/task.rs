@@ -2652,7 +2652,12 @@ impl Task {
     /// owner that died, and answers the ones with a thread to wake: what
     /// get_robust_list(2) promises when a thread ends. The list is the
     /// program's own and can be a ring, so the walk has a limit.
-    pub fn orphan_locks(&self, tid: u32) -> Vec<u64> {
+    ///
+    /// Every lock whose futex key is in `skip` is left alone: a
+    /// priority-inheriting lock the kernel has already handed to a new owner
+    /// is one the walk must not write "nobody" into, since a robust word with
+    /// nobody in it can be taken by another core before the new holder has it.
+    pub fn orphan_locks(&self, tid: u32, skip: &[crate::futex::Key]) -> Vec<u64> {
         const ENTRIES: usize = 2048;
         const TID: u32 = 0x3fff_ffff;
         const OWNER_DIED: u32 = 0x4000_0000;
@@ -2668,6 +2673,9 @@ impl Task {
         // in `pending`; given back but nobody woken yet, it reads 0.
         let mut leave = |entry: u64, last: bool| {
             let lock = (entry & !1).wrapping_add(offset);
+            if !skip.is_empty() && self.futex_slot(lock).is_some_and(|k| skip.contains(&k)) {
+                return;
+            }
             let was = self.update_u32(lock, |v| (v & TID == tid).then_some(v & WAITERS | OWNER_DIED));
             if was.is_some_and(|v| if v & TID == tid { v & WAITERS != 0 } else { last && v == 0 }) {
                 wake.push(lock);
@@ -2692,7 +2700,7 @@ impl Task {
     }
 
     /// Changes a word of the program's memory in one step and answers what it was.
-    fn update_u32(&self, va: u64, change: impl Fn(u32) -> Option<u32>) -> Option<u32> {
+    pub fn update_u32(&self, va: u64, change: impl Fn(u32) -> Option<u32>) -> Option<u32> {
         let mut mm = self.mm.borrow_mut();
         if !va.is_multiple_of(4) || !mm.populate(va, 4, true) {
             return None;

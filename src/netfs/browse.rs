@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use super::link::Wait;
 use super::mdns::{Cache, Ip, PORT, SERVICES, Server, T_A, T_PTR, parse, query};
-use crate::net::{MDNS_GROUP, Udp};
+use crate::net::{self, MDNS_GROUP, Udp, ipv6};
 use crate::sync::SpinLock;
 use crate::timer;
 
@@ -58,17 +58,48 @@ pub fn tick(now: u64) {
         return;
     }
     let Some(sock) = s.sock.as_ref() else { return };
+    // The answers come back to the group, so this is the one group the machine listens to by
+    // itself, and it is a join like any other (RFC 6762 §6, RFC 3678 §6.1). It is taken on every
+    // interface that can carry it and asked out of each of them, because a machine with Ethernet
+    // and Wi-Fi in use at once has two, and the printer may be on either. A join is held once it
+    // is taken, so what is asked for each round is the list the stack gives now, and an interface
+    // that came up since the last round is picked up by this one (RFC 3678 §6.1, ip(7)).
+    let group = ipv6::mapped(MDNS_GROUP);
+    let links = net::mc_links(false);
+    let mut fresh = false;
+    for &i in &links {
+        if !sock.joined_on(group, i) {
+            let _ = sock.join(group, i, [0; 4]);
+            fresh = true;
+        }
+    }
     let t = secs();
     while let Some((_, _, data)) = sock.recv() {
         if let Some(recs) = parse(&data) {
             s.cache.add(&recs, t);
         }
     }
+    // With nothing up there is no interface to join, none to ask out of, and nobody to hear; the
+    // round is repeated when the next gap comes round.
+    let unicast = s.sock.as_ref().is_some_and(|u| u.port() != PORT);
+    let ask = |sock: &Udp, qs: &Vec<(&str, u16)>, first: bool, retune: bool| {
+        for &i in &links {
+            if retune || first {
+                let _ = sock.set_mc(false, i, [0; 4], true);
+            }
+            let _ = sock.send(MDNS_GROUP, PORT, &query(qs, first || unicast));
+        }
+    };
     s.cache.expire(t);
-    let unicast = sock.port() != PORT;
+    if fresh {
+        // An interface joined since the last round is asked out of at once, rather than at the
+        // end of a back-off that was timed for the interfaces there before.
+        s.follow = now;
+    }
     if now >= s.next {
         let qs: Vec<(&str, u16)> = SERVICES.iter().map(|(_, n)| (*n, T_PTR)).collect();
-        let _ = sock.send(MDNS_GROUP, PORT, &query(&qs, s.gap == FIRST_GAP_US || unicast));
+        let first = s.gap == FIRST_GAP_US;
+        ask(sock, &qs, first, true);
         s.next = now + timer::us_to_ticks(s.gap);
         s.gap = (s.gap * 3).min(MAX_GAP_US);
     }
@@ -81,7 +112,7 @@ pub fn tick(now: u64) {
         }
         if !miss.is_empty() {
             let qs: Vec<(&str, u16)> = miss.iter().take(8).map(|(n, k)| (n.as_str(), *k)).collect();
-            let _ = sock.send(MDNS_GROUP, PORT, &query(&qs, true));
+            ask(sock, &qs, true, false);
         }
         s.follow = now + timer::us_to_ticks(FOLLOW_US);
     }

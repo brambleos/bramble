@@ -141,6 +141,9 @@ fn run(session: &mut Session, selftest_ok: bool) -> ! {
     smp::pass_start();
     loop {
         smp::count_pass(0);
+        // The thermal cap on core 0: one relaxed load and a compare per pass,
+        // the PERF_CTL write only when the shared generation moved.
+        crate::thermal::cap_check(0);
         let now = timer::now();
         smp::note_pass();
         crate::polls(now);
@@ -164,6 +167,14 @@ fn run(session: &mut Session, selftest_ok: bool) -> ! {
             });
         }
         let _console = smp::section(smp::LAP_CONSOLE);
+        // The thermal event the handler (core 1, interrupts off) left: one
+        // relaxed load per pass here; the line is printed once, in thread
+        // context, and a critical trip powers off through the normal path.
+        if crate::thermal::event_pending() {
+            if let Some(line) = crate::thermal::take_event() {
+                crate::println!("{line}");
+            }
+        }
         let mut action = shell::take_action();
         // While the desktop holds the input it takes the power key itself and
         // asks before shutting down; taking it here would switch off at once.

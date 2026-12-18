@@ -6,7 +6,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use super::{bit, files, Group, Member, Park, NEVER, PICKS, SIGKILL};
-use crate::{futex, println, smp, timer};
+use crate::{futex, pi, println, smp, timer};
 
 const UNPLACED_US: u64 = 1_000;
 const CHECK: bool = false;
@@ -172,6 +172,16 @@ impl Group {
         }
         let ev = files::events();
         self.settle(now, ev, nested);
+        // One load of a counter for the whole machine: a machine where nobody
+        // is lent a standing runs the loop below exactly as it was. A machine
+        // with lending in it runs the same loop, except that a thread lent a
+        // standing goes ahead of the queue: the best-ranked of the lent ones
+        // that are ready and can run is picked; if there is none, the queue
+        // picks exactly as it would without the protocol.
+        let boosted = pi::lending();
+        let mut best: Option<(u32, usize)> = None;
+        let mut fallback: Option<usize> = None;
+        let mut held: Option<(u32, u64)> = None;
         let mut k = 0;
         while k < self.q.run.len() {
             let i = self.q.run[k];
@@ -191,7 +201,38 @@ impl Group {
                 self.enlist(i);
                 continue;
             }
+            if boosted {
+                let lent = pi::floor(self.members[i].pid);
+                if lent > 0 {
+                    let rank = Self::rank(&self.members[i]);
+                    if Self::placeable(&self.members[i]) {
+                        if best.is_none_or(|(top, _)| rank > top) {
+                            best = Some((rank, i));
+                        }
+                    } else {
+                        // A thread lent a standing that finds no core: the
+                        // runner of a core it may run on, of a lower rank, is
+                        // asked to give that core back (below), once per
+                        // placement of that runner.
+                        let mask = self.members[i].task.as_ref().map_or(0, |t| crate::shell::cores::effective(t.affinity(), smp::usable()));
+                        if held.is_none_or(|(top, _)| rank > top) {
+                            held = Some((rank, mask));
+                        }
+                    }
+                    k += 1;
+                    continue;
+                }
+            }
             if !Self::placeable(&self.members[i]) {
+                k += 1;
+                continue;
+            }
+            if boosted {
+                // Not lent: goes only when nothing lent can. The first such in
+                // queue order, exactly the pick the loop would make.
+                if fallback.is_none() {
+                    fallback = Some(i);
+                }
                 k += 1;
                 continue;
             }
@@ -202,8 +243,40 @@ impl Group {
             PICKS[7].fetch_add(1, Relaxed);
             return Some(i);
         }
+        if let Some((_, i)) = best.or_else(|| fallback.map(|i| (0, i))) {
+            if let Some(at) = self.q.run.iter().position(|&j| j == i) {
+                self.q.run.remove(at);
+            }
+            self.members[i].queued = false;
+            self.q.last = Some(i);
+            self.next = (i + 1) % self.members.len();
+            PICKS[7].fetch_add(1, Relaxed);
+            return Some(i);
+        }
         if self.q.lost {
             return self.scan(nested);
+        }
+        if let Some((rank, mask)) = held {
+            // The lowest-ranked runner that the lent thread's affinity allows:
+            // the core comes back for it now, once per placement of that
+            // runner, so a boost cannot hammer the runners on every pick.
+            let mut low: Option<(u32, usize)> = None;
+            for m in self.members.iter() {
+                let Some(core) = m.on_core else { continue };
+                if mask & 1 << core == 0 || m.kicked {
+                    continue;
+                }
+                let r = Self::rank(m);
+                if r < rank && low.is_none_or(|(top, _)| r < top) {
+                    low = Some((r, core));
+                }
+            }
+            if let Some((_, core)) = low
+                && let Some(k) = self.members.iter().position(|m| m.on_core == Some(core))
+            {
+                self.members[k].kicked = true;
+                smp::kick(core);
+            }
         }
         PICKS[6].fetch_add(1, Relaxed);
         None
@@ -459,19 +532,40 @@ impl Group {
     fn scan_at(&mut self, now: u64, ev: u64, nested: bool) -> Option<usize> {
         let n = self.members.len();
         let began = timer::now();
+        // A thread lent a standing is the one to pick when one is ready and
+        // can run, the best of them; with none, the scan picks the first it
+        // would have picked without the protocol.
+        let boosted = pi::lending();
+        let mut best: Option<(u32, usize)> = None;
+        let mut first: Option<usize> = None;
         for k in 0..n {
             let i = (self.next + k) % n;
             if !Self::eligible(&self.members[i]) {
                 continue;
             }
-            if self.ready(i, now, ev, nested) && Self::placeable(&self.members[i]) {
-                self.next = (i + 1) % n;
-                PICKS[9].fetch_add(timer::now() - began, Relaxed);
-                return Some(i);
+            if !self.ready(i, now, ev, nested) || !Self::placeable(&self.members[i]) {
+                continue;
+            }
+            if boosted && pi::floor(self.members[i].pid) > 0 {
+                let rank = Self::rank(&self.members[i]);
+                if best.is_none_or(|(top, _)| rank > top) {
+                    best = Some((rank, i));
+                }
+                continue;
+            }
+            if first.is_none() {
+                first = Some(i);
+            }
+            if !boosted {
+                break;
             }
         }
+        let picked = best.map(|(_, i)| i).or(first);
         PICKS[9].fetch_add(timer::now() - began, Relaxed);
-        None
+        if let Some(i) = picked {
+            self.next = (i + 1) % n;
+        }
+        picked
     }
 
     fn check(&mut self, nested: bool) -> Option<usize> {

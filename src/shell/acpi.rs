@@ -432,6 +432,42 @@ fn temp_lines(interp: &mut Interpreter) -> String {
     text
 }
 
+/// The firmware's thermal limits, for the package thermal path: `_PSV`
+/// (passive) and `_CRT` (critical) of the first thermal zone, in whole degrees
+/// Celsius. `None` when there is no thermal zone or the methods do not read as
+/// numbers, in which case the caller uses the Tjmax fallback.
+pub fn read_thermal_limits() -> Option<crate::thermal::Limits> {
+    let mut interp = build_namespace().ok()?;
+    let zone = {
+        let mut found = None;
+        let mut stack = vec![aml::ROOT];
+        while let Some(node) = stack.pop() {
+            let (kind, _path, children) = classify(&mut interp, node);
+            if matches!(kind, Some(Kind::Zone)) {
+                found = Some(node);
+                break;
+            }
+            for &c in children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        found
+    }?;
+    let passive = member_tenths(&mut interp, zone, &PSV)?;
+    let critical = member_tenths(&mut interp, zone, &CRT)?;
+    Some(crate::thermal::Limits {
+        passive: tenths_to_celsius(passive),
+        critical: tenths_to_celsius(critical),
+        firm: true,
+    })
+}
+
+/// Whole degrees Celsius from the ACPI tenths of a kelvin the zone methods
+/// return: `tenths / 10 - 273`, the integer form of [`celsius`].
+fn tenths_to_celsius(tenths_kelvin: u64) -> i32 {
+    (tenths_kelvin as i64 / 10 - 273) as i32
+}
+
 /// `acpi report` runs `list`, `eval \_S5`, and `temp` against one namespace
 /// load, then `save`, and writes the combined text to `acpi-report.txt` in the
 /// saved folder. The file is the offline record of what the firmware's tables

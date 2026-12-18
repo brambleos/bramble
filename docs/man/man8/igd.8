@@ -1,4 +1,4 @@
-.Dd December 17, 2026
+.Dd December 18, 2026
 .Dt IGD 8
 .Os
 .Sh NAME
@@ -7,10 +7,17 @@
 .Sh SYNOPSIS
 .Nm
 .Cm probe | plan
+.Nm
+.Cm try
+.Op Cm cursor | flip | all
+.Op Ar seconds
 .Sh DESCRIPTION
 .Nm
 is a tool for work on the graphics driver of the Dell Wyse 5070.
-Only the root user may use it, and neither command changes a register.
+Only the root user may use it.
+Only
+.Cm try
+changes a register, and it puts every one back.
 .Bl -tag -width probe
 .It Cm probe
 Print how the firmware left the display engine: its planes, pipes, outputs and
@@ -23,6 +30,11 @@ folder of the boot volume.
 .It Cm plan
 Print the register writes the driver would make to show another picture,
 without making them.
+.It Cm try
+Show the desktop for a while (20 seconds) with pictures changed at the screen's
+own refresh, with a pointer drawn by the display engine, or with both, and
+print what it measured.
+It refuses when the display is not in the state it expects.
 .El
 .Sh SEE ALSO
 .Xr acpi 8 ,

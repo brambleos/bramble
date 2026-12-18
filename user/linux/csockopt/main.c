@@ -127,9 +127,13 @@ static void values(void) {
     refused(u, IPPROTO_TCP, TCP_NODELAY, "TCP_NODELAY on UDP");
     struct ip_mreq m = {{0}, {0}};
     inet_pton(AF_INET, "239.1.2.3", &m.imr_multiaddr);
-    check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) < 0 && errno == ENOPROTOOPT, "a group the stack is not in", 0);
+    check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) == 0, "a group to listen to", 0);
+    check(setsockopt(u, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m) == 0, "and left again", 0);
     inet_pton(AF_INET, "224.0.0.251", &m.imr_multiaddr);
     check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) == 0, "the mDNS group", 0);
+    inet_pton(AF_INET, "192.168.5.7", &m.imr_multiaddr);
+    errno = 0;
+    check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) < 0 && errno == EINVAL, "an address that is not a group", 0);
 
     errno = 0;
     check(setsockopt(t, SOL_SOCKET, SO_KEEPALIVE, &v, 2) < 0 && errno == EINVAL, "two bytes for an int", 0);

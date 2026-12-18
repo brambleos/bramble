@@ -430,7 +430,7 @@ impl Proc {
         let task = Task::load(&parsed, &file, &start, random, limit).map_err(|why| format!("{name}: {why}"))?;
         let mut table = files::Table::new(&ctx, permissions);
         table.exe = full.clone();
-        let display = app::display_name(file.head(), &full);
+        let display = file.display_name(&full);
         let pid = if given != 0 { given } else { crate::process::start(1, user.uid, &name, crate::process::Kind::Window) };
         if full.starts_with("/System/") {
             crate::swap::protect(pid);
@@ -1054,7 +1054,7 @@ impl Proc {
             self.end_slot((status & 0xff) << 8, status);
             return;
         }
-        for lock in self.task.orphan_locks(self.tid as u32) {
+        for lock in self.task.orphan_locks(self.tid as u32, &[]) {
             if let Some(key) = self.task.futex_key(lock) {
                 self.futex_wake(key, 1);
             }

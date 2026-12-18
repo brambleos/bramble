@@ -2,6 +2,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::mcast as mld;
 use super::wire::{self, be16, be32};
 use super::{Error, Ip, Mac, Packet, Stack, happened};
 use crate::timer;
@@ -150,13 +151,10 @@ fn solicited(a: &Ip6) -> Ip6 {
     [0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, a[13], a[14], a[15]]
 }
 
-fn multicast_mac(a: &Ip6) -> Mac {
+pub(super) fn multicast_mac(a: &Ip6) -> Mac {
     [0x33, 0x33, a[12], a[13], a[14], a[15]]
 }
 
-pub fn multicast_frame(mac: &[u8]) -> bool {
-    mac[0] == 0x33 && mac[1] == 0x33
-}
 
 fn eui64(mac: Mac) -> [u8; 8] {
     [mac[0] ^ 2, mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]]
@@ -328,12 +326,18 @@ impl V6 {
         dropped
     }
 
-    fn usable_ll(&self) -> Option<Ip6> {
+    pub(super) fn usable_ll(&self) -> Option<Ip6> {
         self.addrs.iter().find(|a| a.state.usable() && link_local(&a.ip)).map(|a| a.ip)
     }
 
     pub fn owns(&self, ip: &Ip6) -> bool {
         self.addrs.iter().any(|a| a.ip == *ip && a.state.usable())
+    }
+
+    /// Whether the interface has an address of this family that a report or a datagram could
+    /// come from (RFC 3590 §3).
+    pub(super) fn ready(&self) -> bool {
+        self.addrs.iter().any(|a| a.state.usable())
     }
 
     pub fn global(&self) -> bool {
@@ -522,7 +526,10 @@ impl Stack {
                     None => continue,
                 },
             };
-            if link_scope(dst) || v6.on_link(dst) {
+            // A group is reached on the link, whatever scope its address carries: a host with no
+            // multicast route sends it out with the hop limit of one that stops it there
+            // (RFC 3493 §5.2, RFC 3810 §5.1, RFC 4541 §2.1.2).
+            if link_scope(dst) || multicast(dst) || v6.on_link(dst) {
                 return Ok((i, *dst, from));
             }
             if via.is_none()
@@ -705,7 +712,8 @@ impl Stack {
         let p = &p[..40 + len];
         let (src, dst, hops) = (at16(p, 8), at16(p, 24), p[7]);
         let v6 = &self.ifaces[i].v6;
-        if src == LOOPBACK || multicast(&src) || v4(&src).is_some() || !(v6.owns(&dst) || (multicast(&dst) && v6.wants(&dst))) {
+        let joined = self.ifaces[i].mcast.count() != 0 && self.ifaces[i].mcast.member(&dst);
+        if src == LOOPBACK || multicast(&src) || v4(&src).is_some() || !(v6.owns(&dst) || joined || (multicast(&dst) && v6.wants(&dst))) {
             return;
         }
         let Some((next, off, ptr)) = headers(p[6], &p[40..]) else { return };
@@ -714,7 +722,18 @@ impl Stack {
             return;
         }
         match next {
-            58 => self.icmp6_input(i, smac, (src, dst), hops, data, now),
+            58 => {
+                // The Router Alert option in the Hop-by-Hop header is what makes a querier
+                // look at an MLD message at all, and it has to be the first extension header
+                // for us to look (RFC 2710 §3.7, RFC 3810 §5.1, §5.2, RFC 2113).
+                // RFC 3810 §7.1 and RFC 2710 §6 ask for the Router Alert where RFC 2113 §4 says to
+                // put it, in the Hop-by-Hop options header. The next-header value is what says the
+                // header is there; the option itself may sit behind another one, so the header's
+                // options are walked and both the type and the length of the one we want are checked
+                // (RFC 2113 §2.1, §3, and RFC 2460 §4.3.1's Pad1, PadN and End).
+                let alert = router_alert6(p);
+                self.icmp6_input(i, (smac, alert), (src, dst), hops, data, now);
+            }
             6 if !multicast(&dst) => {
                 let rnd = self.rand();
                 self.tcp.input(src, dst, data, now, rnd);
@@ -752,7 +771,7 @@ impl Stack {
         let _ = self.send6(Some(dst), &src, scope_of(&src, i), 58, |from| finish(from, &src, m), now);
     }
 
-    fn icmp6_input(&mut self, i: usize, smac: Mac, (src, dst): (Ip6, Ip6), hops: u8, m: &[u8], now: u64) {
+    fn icmp6_input(&mut self, i: usize, (smac, alert): (Mac, bool), (src, dst): (Ip6, Ip6), hops: u8, m: &[u8], now: u64) {
         if m.len() < 4 || wire::checksum6(&src, &dst, 58, m) != 0 {
             return;
         }
@@ -766,11 +785,33 @@ impl Stack {
                 let _ = self.send6(from, &src, scope, 58, |s| finish(s, &src, r), now);
             }
             129 if m.len() >= 8 => self.echo_in(src, (be16(m, 4), be16(m, 6)), hops, m.len(), now),
-            130 if m.len() >= 24 && hops == 1 => {
-                let delay = us(self.rand() as u64 % 500_000);
-                let v6 = &mut self.ifaces[i].v6;
-                v6.reports = v6.reports.max(1);
-                v6.report_at = v6.report_at.min(now + delay);
+            130 | 131 | 132 | 143 => {
+                // What a query or a report has to stand is checked in `mcast::hear6`, where those
+                // checks are tested. A message that fails them is not acted on (RFC 2710 §4, §6,
+                // RFC 3810 §6.2, §7).
+                match mld::hear6(hops, alert, &src, &dst, self.ifaces[i].v6.owns(&src), m) {
+
+                    Some(mld::In::Query(q)) => {
+                        // The answer to a query goes out somewhere inside the delay it gave, at a
+                        // moment drawn from ours, so that the hosts of a link do not all answer in
+                        // the same microsecond (RFC 2710 §4, RFC 3810 §8.2, RFC 3376 §9.1).
+                        let (rnd, delay) = (self.rand(), us(self.rand() as u64 % 500_000));
+                        let f = &mut self.ifaces[i];
+                        f.v6.reports = f.v6.reports.max(1);
+                        f.v6.report_at = f.v6.report_at.min(now + delay);
+                        f.mcast.query6(&q, crate::net::mcast_now(), rnd);
+                    }
+                    Some(mld::In::Heard(v)) => {
+                        // A report of another host stands for the group it names, in the versions
+                        // that suppress at all and for nothing else; which reports count as
+                        // another host's is decided in `mld::hear6` (RFC 2710 §4, RFC 3810 §8.2.2).
+                        let f = &mut self.ifaces[i];
+                        for g in v {
+                            f.mcast.reported(&g);
+                        }
+                    }
+                    None => {}
+                }
             }
             134 if hops == 255 && m[1] == 0 && link_local(&src) => self.ra_input(i, src, m, now),
             135 if hops == 255 && m[1] == 0 => self.ns_input(i, smac, (src, dst), m, now),
@@ -946,4 +987,42 @@ impl Stack {
         }
         v
     }
+}
+
+/// The Router Alert in the Hop-by-Hop options header of an IPv6 datagram, which is RFC 2711 §3's
+/// option: type 5, length 2, and a value of zero, RFC 2113 §2.2 having made the one value that means
+/// "every router on the subnet, look at this" and 0x0001 the reserved one that means nobody. MLD
+/// requires it of every message (RFC 2710 §6, RFC 3810 §7.1) and IGMP of the IPv4 datagrams that
+/// need it (RFC 2113 §4), and RFC 2113 §4 is explicit that a datagram whose option is not understood
+/// is forwarded and not attended to, which for us means not taken for a query at all. The option may
+/// sit behind another one, so the header's options are walked (RFC 2460 §4.3.1's Pad1, PadN and End
+/// of Options) instead of one fixed offset being trusted.
+fn router_alert6(p: &[u8]) -> bool {
+    if p.len() < 48 || p[6] != 0 {
+        return false;
+    }
+    // The header is type, the length in 8-octet units over and above the first, then the options.
+    let mut at = 40 + 2;
+    let end = 40 + 8 * (usize::from(p[41]) + 1);
+    let end = end.min(p.len());
+    while at + 2 <= end {
+        match p[at] {
+            1 => at += 1,                             // Pad1, one octet long by §4.3.1
+            0 => break,                              // End of Options
+            5 => {
+                if p[at + 1] == 2 && at + 5 <= end && p[at + 2] == 0 && p[at + 3] == 0 {
+                    return true;
+                }
+                at += 2 + usize::from(p[at + 1]);
+            }
+            n => {
+                let len = usize::from(p[at + 1]);
+                if len == 0 && n != 0 {
+                    break;                           // a zero length that is not End is a broken walk
+                }
+                at += 2 + len;
+            }
+        }
+    }
+    false
 }

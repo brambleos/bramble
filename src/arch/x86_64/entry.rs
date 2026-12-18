@@ -465,6 +465,12 @@ pub extern "C" fn entry_main(bootinfo: u64) -> ! {
     let (vendor, brand) = cpu_text();
     println!("bramble: board Wyse 5070, {} cpu {}", core::str::from_utf8(&vendor).unwrap_or("?"), core::str::from_utf8(&brand).unwrap_or("?"));
     println!("bramble: memory {} MiB usable in {} regions, ram top {:#x}, identity map on, boot slab {:#x}, GDT/IDT loaded", map.total_usable >> 20, nram, map.ram_top, slab.0);
+    // The package thermal path on core 0: the CPUID check and the Tjmax
+    // read (two MSR reads at most, no AML), the Tjmax fallback limits and the
+    // absent line. Core 1 arms the sensor itself once its local APIC is on
+    // (`smp::secondary_main`). The firmware's `_PSV`/`_CRT` are read only on
+    // demand, `thermal limits`, in thread context.
+    crate::thermal::boot();
     // The shared start in the Pi's order (kernel_main): interrupts on,
     // cores join the scheduler, every self-test runs, then the ready line.
     // Cost: the self-tests cost the allocator a few hundred KiB of churn,

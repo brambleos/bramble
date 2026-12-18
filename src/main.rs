@@ -73,6 +73,7 @@ mod notify;
 mod pci;
 #[cfg(all(not(feature = "pi3"), not(feature = "wyse")))]
 mod pcie;
+mod pi;
 mod power;
 mod prefs;
 mod process;
@@ -96,6 +97,8 @@ mod sync;
 mod syscall;
 mod sysusers;
 mod task;
+#[cfg(target_arch = "x86_64")]
+mod thermal;
 mod tz;
 #[cfg(not(feature = "wyse"))]
 mod uart;

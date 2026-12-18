@@ -14,6 +14,13 @@ pub mod timer {
 pub mod net;
 
 #[cfg(test)]
+#[cfg(test)]
+mod mc_cost;
+#[cfg(test)]
+mod mc_tests;
+#[cfg(test)]
+mod mc_wire;
+#[cfg(test)]
 mod ports;
 #[cfg(test)]
 mod tests;

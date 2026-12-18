@@ -613,6 +613,13 @@ const STASH: usize = 64;
 /// apart and a full stash means the endpoint stays off the bus until the reader
 /// comes back, which is how a key gets thrown away.
 const STASH_DEPTH: usize = 4;
+
+/// The place in the queue of the report `nth` after the oldest. With `nth` the
+/// number held it is where the next one goes: behind the newest, or over the
+/// oldest when the queue is full.
+pub const fn stash_slot(head: u8, nth: u8) -> usize {
+    (head as usize + nth as usize) % STASH_DEPTH
+}
 /// `stashed` with nothing in the stash.
 const NOTHING: u32 = u32::MAX;
 
@@ -1460,9 +1467,10 @@ impl Xhci {
         // the newest. Reading the newest instead would hand the reader the key
         // release before the key press, and the input layer would see a key let go
         // that it was never told about and then keep the one it is still holding.
-        let slot = if room {
-            (self.pipes[i].stash_head as usize + self.pipes[i].stash_count as usize) % STASH_DEPTH
-        } else {
+        // Nothing but `stash_slot` may turn these counts into a place: `stash_head`
+        // counts on past the depth.
+        let slot = stash_slot(self.pipes[i].stash_head, self.pipes[i].stash_count);
+        if !room {
             // Nowhere to put it without taking something out. What goes is the
             // oldest report, not this one: a queue this deep means the reader is
             // behind, and the reports at the front of it are the ones the person
@@ -1474,8 +1482,7 @@ impl Xhci {
             // never told about. That is a dropped key with the driver's own signature
             // on it, and it is the reason the endpoint is never left waiting.
             self.stash_full += 1;
-            self.pipes[i].stash_head as usize
-        };
+        }
         let base = slot * STASH;
         self.dma.copy_out(at, &mut self.pipes[i].stash[base..base + got]);
         self.pipes[i].stashed[slot] = got as u32;
@@ -2421,8 +2428,14 @@ impl Host for Xhci {
         // is the whole handover, and it is why nothing here queues on the way out:
         // a second token on a ring with room for one overwrites the first, and the
         // endpoint is only ever unarmed by a failure.
+        // The imitation of the 5070 has a reader that is late for 60 ms of every
+        // second, as behind a busy core 0: the queue overflows while the mouse moves.
+        #[cfg(all(feature = "wyse-likedell", target_os = "none"))]
+        if p.stash_count > 0 && crate::timer::ticks_to_us(_now) % 1_000_000 < 60_000 {
+            return Poll::Pending;
+        }
         if p.stash_count > 0 {
-            let slot = (p.stash_head as usize) % STASH_DEPTH;
+            let slot = stash_slot(p.stash_head, 0);
             let base = slot * STASH;
             // The length is the one the completion recorded for THIS report.
             // Truncating it by the residual of whichever completion last set the

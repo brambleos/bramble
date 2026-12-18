@@ -457,7 +457,7 @@ impl Stack {
             Verdict::Pass => match proto {
                 _ if s.echo_request => false,
                 6 => self.tcp.accepts((&dst, s.dport), (&src, s.sport)),
-                17 => state::group(&dst) || self.udp.accepts(&dst, s.dport, !v6),
+                17 => self.udp.accepts(&dst, s.dport, !v6, i as u32 + 1),
                 1 | 58 => true,
                 _ => !v6,
             },
