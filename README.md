@@ -1,6 +1,6 @@
 # Bramble
 
-A Unix-compatible operating system for Raspberry Pi 3, 4 and 5, written from scratch in Rust. See [PLAN.md](PLAN.md).
+A Unix-compatible operating system for Raspberry Pi 3, 4 and 5 and the Dell Wyse 5070, written from scratch in Rust. Website: [brambleos.org](https://brambleos.org). See [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -387,3 +387,7 @@ A pointer the app may not read or write gives -EFAULT (-14). Any other number gi
 **Sandboxing.** `seccomp` (filters in classic BPF, strict mode, TSYNC, every action but user notification) and `prctl` `PR_SET_NO_NEW_PRIVS` work as on Linux, with `Seccomp:` and `NoNewPrivs:` in `/proc/PID/status`, so programs that sandbox themselves, Firefox's content processes among them, run with their sandbox on. `make test-seccomp` (BOARD=virt or pi3) checks it; see [docs/seccomp.md](docs/seccomp.md).
 
 **Not yet.** IPv6, AF_UNIX sockets with paths, shared memory and job control (stopping and resuming with Ctrl-Z).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Firmware, fonts and a few files by others keep their own licences: [THIRD-PARTY.md](THIRD-PARTY.md).

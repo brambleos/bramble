@@ -1,6 +1,7 @@
 [package]
 name = "bramble"
 version = "0.159.1"
+license = "MIT"
 edition = "2024"
 
 [features]
