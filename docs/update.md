@@ -52,7 +52,7 @@ To build one (nothing is published):
 make system-release RELEASE_KEY=/path/to/repo.key RELEASE_VERSION=0.7.1 RELEASE_NOTES="One line"
 ```
 
-This runs `make sdcard` and then `scripts/sysrelease.py`, and leaves the folder in `build/system-release`. `RELEASE_SERIAL` defaults to the time. Publishing means copying `build/system-release/system` next to `index` and `pool/` in `/media/drive3/bramble` on midi-serv, and letting nginx serve `system/` too (today it serves only `index`, `index.sig` and `pool/`). Both need a go-ahead.
+This runs `make sdcard` and then `scripts/sysrelease.py`, and leaves the folder in `build/system-release`. `RELEASE_SERIAL` defaults to the time. Publishing means copying `build/system-release/system` next to `index` and `pool/` on the repository host, and letting nginx serve `system/` too (today it serves only `index`, `index.sig` and `pool/`). Both need a go-ahead.
 
 ## What happens on the card
 
@@ -192,7 +192,7 @@ You need a Mac and the Pi on the same network, a serial console or screen, and a
    Then on the Pi run `softwareupdate -i --restart`. The screen stays black. Power-cycle. Expect `update: Bramble 0.7.2 did not start, so this card went back to 0.7.1`, and `softwareupdate --status` shows `phase failed`.
    If the Pi 3B instead shows that line straight after the restart, with no black screen and no `trying` line, its firmware ignored the tryboot flag. Write that down: updates stay safe on such a firmware but can never be tried.
 5. Settings: open System Settings › General, press Check for Updates, then Update Now (enter the password if `sudo` asks), then Restart Now. Expect the same log lines.
-6. Afterwards: `pkg repo http://62.31.7.76:8471/` puts the real repository back.
+6. Afterwards: `pkg repo http://pkg.brambleos.org/` puts the real repository back.
 
 On the Pi 4 rev 1.0 or 1.1, check first that the EEPROM is not write-protected; on those boards the tryboot flag is kept in it.
 

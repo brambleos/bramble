@@ -62,7 +62,7 @@ cat /proc/bramble/network
 - **`/proc/bramble/network`** has one line per server: `name<TAB>host<TAB>address<TAB>port<TAB>services`. For example:
 
   ```
-  Test NAS	testnas.local	192.168.77.10	445	smb:445,nfs:2049
+  Test NAS	testnas.local	192.0.2.10	445	smb:445,nfs:2049
   ```
 
   The first read browses for about 1.5 s. Later reads, for five minutes, return what has been heard since, and queries keep going out in the background (1 s, 3 s, 9 s … up to 60 s apart). After five minutes with no reads, the socket closes and nothing more is sent.

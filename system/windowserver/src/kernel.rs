@@ -447,6 +447,8 @@ pub mod input {
     pub const KEY_SHOT_SCREEN_CLIP: u8 = 0x8E;
     pub const KEY_SHOT_AREA_CLIP: u8 = 0x8F;
     pub const KEY_SHOT_PANEL_CLIP: u8 = 0x90;
+    pub const KEY_MENUBAR: u8 = 0x91;
+    pub const KEY_FORCE_QUIT: u8 = 0x92;
 
     const KEY: u8 = 1;
     const SHORTCUT: u8 = 2;
@@ -482,24 +484,29 @@ pub mod input {
         STATE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn fetch(out: &mut Vec<Item>) {
+    /// Every event that has come, each with the modifiers that were held for it.
+    pub fn fetch(out: &mut Vec<(u8, Item)>) {
         let mut buf = vec![0u8; 16 << 10];
         let n = crate::sys::call(crate::sys::WS_INPUT, [0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]);
         if n <= 0 {
             return;
         }
-        let mut s = state();
         for r in buf[..n as usize * RECORD].as_chunks::<RECORD>().0 {
             let v = |i: usize| i32::from_le_bytes([r[4 + i * 4], r[5 + i * 4], r[6 + i * 4], r[7 + i * 4]]);
-            s.mods = r[2];
-            out.push(match r[0] {
+            let item = match r[0] {
                 KEY => Item::Key(r[1]),
                 SHORTCUT => Item::Shortcut(r[1]),
                 POWER => Item::Power,
                 MOUSE => Item::Mouse(Mouse { buttons: r[1], dx: v(0), dy: v(1), wheel: v(2), x: v(3), y: v(4) }),
                 _ => continue,
-            });
+            };
+            out.push((r[2], item));
         }
+    }
+
+    /// The modifiers of the event that is being handled.
+    pub fn hold(mods: u8) {
+        state().mods = mods;
     }
 
     pub fn modifiers() -> u8 {
@@ -527,6 +534,10 @@ pub mod shell {
         pub const EV_OPEN: u32 = 9;
         pub const EV_MENU: u32 = 10;
         pub const EV_DROP: u32 = 11;
+        /// A window can be seen (1) or cannot (0): not the same question as EV_FOCUS,
+        /// which is only whether this window is the one in front. Sent once each time
+        /// the answer changes, from the desktop's own pass over the windows.
+        pub const EV_SHOWN: u32 = 12;
 
         pub const M_PROC: u32 = 1;
         pub const M_EXIT: u32 = 2;

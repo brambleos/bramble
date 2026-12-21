@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 START = 2048
 SECTORS = 522240
 BOARD = "pi3"
-DHCP = "dhcp: eth0 received an acknowledgement"
+DHCP = "net: eth0 leased"
 OWN = {"config.txt", "tryboot.txt", "bramble-update.txt"} | {f"bramble-{BOARD}-{s}.{e}" for s in "ab" for e in ("img", "cpio")}
 JUNK = (".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", ".DS_Store")
 

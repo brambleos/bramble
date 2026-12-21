@@ -86,4 +86,8 @@ pub mod timer {
     pub fn ticks_to_us(t: u64) -> u64 {
         t / 1000
     }
+
+    pub fn us_to_ticks(us: u64) -> u64 {
+        us * 1000
+    }
 }

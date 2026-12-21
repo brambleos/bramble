@@ -131,7 +131,7 @@ static void values(void) {
     check(setsockopt(u, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m) == 0, "and left again", 0);
     inet_pton(AF_INET, "224.0.0.251", &m.imr_multiaddr);
     check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) == 0, "the mDNS group", 0);
-    inet_pton(AF_INET, "192.168.5.7", &m.imr_multiaddr);
+    inet_pton(AF_INET, "192.0.2.7", &m.imr_multiaddr);
     errno = 0;
     check(setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) < 0 && errno == EINVAL, "an address that is not a group", 0);
 

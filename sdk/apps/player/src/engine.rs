@@ -30,7 +30,9 @@ struct Info {
 
 unsafe extern "C" {
     fn pl_open(path: *const c_char, threads: c_int, info: *mut Info, err: *mut c_char, len: c_int) -> *mut c_void;
-    fn pl_step(m: *mut c_void, pts: *mut f64) -> c_int;
+    fn pl_step(m: *mut c_void, want_audio: c_int, pts: *mut f64) -> c_int;
+    fn pl_frame_step(m: *mut c_void) -> f64;
+    fn pl_discard(m: *mut c_void, on: c_int);
     fn pl_audio(m: *mut c_void, pcm: *mut *const i16) -> c_int;
     fn pl_video(m: *mut c_void, dst: *mut u32, w: c_int, h: c_int, stride: c_int) -> c_int;
     fn pl_seek(m: *mut c_void, t: f64) -> c_int;
@@ -41,6 +43,13 @@ const SOFT_FRAMES: usize = 4;
 const HARD_FRAMES: usize = 12;
 const AUDIO_LOW: f64 = 0.25;
 const AUDIO_HIGH: f64 = 4.0;
+/* Below half a second of sound in the queue the next thing this thread makes is
+   sound, and it keeps making sound until a second is queued. The old threshold
+   decided what pictures were worth decoding, not what came next, so a film could
+   sit behind a picture that had already missed its time. */
+const SOUND_LOW: f64 = 0.5;
+const SOUND_FILL: f64 = 1.0;
+const PICTURE_FLOOR: Duration = Duration::from_millis(250);
 const DSP: &str = "/dev/dsp";
 const SETFMT: u64 = 0xc004_5005;
 const CHANNELS: u64 = 0xc004_5006;
@@ -58,6 +67,23 @@ const O_NONBLOCK: i32 = 0o4000;
 fn text(raw: &[u8]) -> String {
     let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).trim().to_string()
+}
+
+/// The playback clock as the decode thread sees it, or -1.0 when there is nothing to
+/// compare a picture's time against: not playing, no sound device, or no clock written
+/// yet. A paused film is never late, and neither is the first picture after a seek.
+fn clock_of(s: &Shared) -> f64 {
+    if !s.playing.load(Ordering::Relaxed) || s.dsp_failed.load(Ordering::Relaxed) {
+        return -1.0;
+    }
+    let (base, at, _) = *s.clock_at.lock().unwrap();
+    let limit = f64::from_bits(s.written.load(Ordering::Relaxed));
+    let t = base + at.elapsed().as_secs_f64();
+    if limit > base {
+        t.min(limit)
+    } else {
+        base
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +171,9 @@ struct Shared {
     written: AtomicU64,
     audio_frames: AtomicU64,
     dsp_failed: AtomicBool,
+    dry: AtomicU64,
+    late: AtomicU64,
+    decoded: AtomicU64,
 }
 
 pub struct Engine {
@@ -175,6 +204,9 @@ impl Engine {
             written: AtomicU64::new(0),
             audio_frames: AtomicU64::new(0),
             dsp_failed: AtomicBool::new(false),
+            dry: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
         });
         let rate = media.audio.unwrap_or(0);
         let mut threads = Vec::new();
@@ -202,6 +234,21 @@ impl Engine {
 
     pub fn audio_written(&self) -> u64 {
         self.shared.audio_frames.load(Ordering::Relaxed)
+    }
+
+    /// The one line a run leaves behind. `dry` counts the times the sound device had
+    /// nothing left to play while the file was still running, `late` the pictures that
+    /// were already behind the clock before they were converted, `decoded` and `shown`
+    /// the two halves of the picture path that say what the machine managed to do.
+    pub fn summary(&self) -> String {
+        let s = &self.shared;
+        format!(
+            "player: sound ran dry {} time(s), {} picture(s) late, {} decoded, {} shown",
+            s.dry.load(Ordering::Relaxed),
+            s.late.load(Ordering::Relaxed),
+            s.decoded.load(Ordering::Relaxed),
+            self.shown
+        )
     }
 
     pub fn dsp_failed(&self) -> bool {
@@ -356,6 +403,15 @@ impl Drop for Engine {
 
 fn decode_loop(dec: Decoder, s: Arc<Shared>, rate: u32, has_video: bool) {
     let mut q = s.q.lock().unwrap();
+    let mut prev_gen = 0u64;
+    let mut was_playing = false;
+    let mut exempt = true;
+    let mut filling = false;
+    let mut last_conv = Instant::now();
+    let mut behind_since: Option<Instant> = None;
+    let mut back_at: Option<Instant> = None;
+    let mut discarding = false;
+    let mut sound_blocked = false;
     loop {
         if q.quit {
             return;
@@ -371,27 +427,105 @@ fn decode_loop(dec: Decoder, s: Arc<Shared>, rate: u32, has_video: bool) {
         }
         let failed = s.dsp_failed.load(Ordering::Relaxed);
         let audio_secs = if rate > 0 && !failed { q.queued_audio as f64 / rate as f64 } else { f64::MAX };
-        let video_full = has_video && (q.frames.len() >= HARD_FRAMES || (q.frames.len() >= SOFT_FRAMES && audio_secs >= AUDIO_LOW));
+        if audio_secs >= SOUND_FILL {
+            filling = false;                            // a second queued: pictures
+        } else if audio_secs < SOUND_LOW && !sound_blocked {
+            filling = true;
+        }
+        // "No sound before pictures are taken" holds until a picture has been taken: asking again
+        // earlier would stand still.
+        let generation = q.generation;
+        let playing = s.playing.load(Ordering::Relaxed);
+        if generation != prev_gen || (playing && !was_playing) {
+            // The first picture after a seek or after a pause is the one the screen has to
+            // answer with, whatever its time says, so it is never treated as late. The
+            // measure of "still behind" starts again from that picture too: time spent
+            // behind before a seek says nothing about where the film is now.
+            exempt = true;
+            behind_since = None;
+        }
+        prev_gen = generation;
+        was_playing = playing;
+        // Sound comes first only while the film plays and no picture is owed: after a seek or a pause
+        // the first picture is what the screen waits for.
+        let want_audio = filling && !sound_blocked && playing && !exempt && rate > 0 && !failed;
+        /* A full picture queue used to stop this thread, which is exactly the case
+           where the sound is starving and pictures are piling up. Sound keeps being
+           fetched while that is true, and the queue is drained by the screen. */
+        let video_full = has_video && !want_audio && (q.frames.len() >= HARD_FRAMES || (q.frames.len() >= SOFT_FRAMES && audio_secs >= AUDIO_LOW));
         let audio_full = rate > 0 && !failed && audio_secs >= AUDIO_HIGH;
-        if q.ended || video_full || audio_full || (has_video && q.target.0 <= 0) {
+        if q.ended || video_full || audio_full || (has_video && !want_audio && q.target.0 <= 0) {
             q = s.wake.wait_timeout(q, Duration::from_millis(100)).unwrap().0;
             continue;
         }
         let (w, h) = q.target;
-        let generation = q.generation;
         let mut buf = q.spare.pop().unwrap_or_default();
+        let frames_queued = q.frames.len() as i32;
         drop(q);
         let mut pts = 0.0;
-        let r = unsafe { pl_step(dec.0, &mut pts) };
+        let r = unsafe { pl_step(dec.0, c_int::from(want_audio), &mut pts) };
         match r {
             1 => {
-                buf.resize((w * h) as usize, 0xFF00_0000);
-                let ok = unsafe { pl_video(dec.0, buf.as_mut_ptr(), w, h, w) } == 0;
-                q = s.q.lock().unwrap();
-                if ok && q.generation == generation && q.seek.is_none() {
-                    q.frames.push_back(Frame { pts, w, h, px: buf });
-                    s.wake.notify_all();
+                sound_blocked = false;      // the queue that refused has moved
+                s.decoded.fetch_add(1, Ordering::Relaxed);
+                /* The clock, once per picture, is what the audio thread already does
+                   once per write: it costs a mutex the audio loop holds for a
+                   microsecond, and it is the only way to know whether this picture
+                   is still worth the conversion. */
+                let clock = clock_of(&s);
+                let step = unsafe { pl_frame_step(dec.0) };
+                let behind = if clock >= 0.0 && step > 0.0 { clock - pts } else { -1.0 };
+                // Two frame times: a picture only one behind is still the one the screen would show.
+                let late = !exempt && behind > step * 2.0;
+                exempt = false;
+                if late {
+                    s.late.fetch_add(1, Ordering::Relaxed);
+                }
+                // A late picture is not converted when enough others wait for the screen, but at least
+                // four a second are, so a slow machine still shows the film moving.
+                let deep = frames_queued >= SOFT_FRAMES as i32;
+                if late && deep && last_conv.elapsed() < PICTURE_FLOOR {
+                    q = s.q.lock().unwrap();
+                    q.spare.push(buf);
                 } else {
+                    last_conv = Instant::now();
+                    buf.resize((w * h) as usize, 0xFF00_0000);
+                    let ok = unsafe { pl_video(dec.0, buf.as_mut_ptr(), w, h, w) } == 0;
+                    q = s.q.lock().unwrap();
+                    if ok && q.generation == generation && q.seek.is_none() {
+                        q.frames.push_back(Frame { pts, w, h, px: buf });
+                        s.wake.notify_all();
+                    } else {
+                        q.spare.push(buf);
+                    }
+                }
+                /* Still behind after a while: stop decoding pictures that are only
+                   reference material and stop filtering the ones that are. dav1d has
+                   no such knob, and there the skipping above is all there is. */
+                if behind > 0.25 {
+                    let since = *behind_since.get_or_insert_with(Instant::now);
+                    if !discarding && since.elapsed() >= Duration::from_millis(500) {
+                        unsafe { pl_discard(dec.0, 1) };
+                        discarding = true;
+                        back_at = Some(Instant::now() + Duration::from_secs(1));
+                    }
+                } else {
+                    behind_since = None;
+                }
+                if discarding && back_at.is_some_and(|at| Instant::now() >= at) {
+                    unsafe { pl_discard(dec.0, 0) };
+                    discarding = false;
+                    behind_since = None;
+                }
+            }
+            0 => {
+                /* Asked for sound, and none can be reached without taking pictures
+                   first - or none is left in the file. Asking again would spin, so
+                   pictures get their turn until the queue runs down again. */
+                filling = false;
+                sound_blocked = true;
+                q = s.q.lock().unwrap();
+                if !buf.is_empty() {
                     q.spare.push(buf);
                 }
             }
@@ -472,6 +606,8 @@ fn audio_loop(s: Arc<Shared>, rate: u32) {
     let mut volume = u32::MAX;
     let mut running: Option<bool> = None;
     let mut carry: Option<(f64, Vec<u8>, u64)> = None;
+    let mut last_gen = u64::MAX;
+    let mut gen_writes = 0u32;
     let mut q = s.q.lock().unwrap();
     loop {
         if q.quit {
@@ -502,6 +638,10 @@ fn audio_loop(s: Arc<Shared>, rate: u32) {
             continue;
         }
         let generation = q.generation;
+        if generation != last_gen {
+            last_gen = generation;
+            gen_writes = 0;
+        }
         let (end, bytes, frames) = match carry.take() {
             Some(c) if c.2 == generation => c,
             _ => {
@@ -514,9 +654,19 @@ fn audio_loop(s: Arc<Shared>, rate: u32) {
         };
         drop(q);
         s.wake.notify_all();
+        // Was anything left to play when this thread came looking for work? Sampled
+        // before the write: read after a write the device always holds the bytes that
+        // were just pushed into it, so the check there cannot read zero, and that is
+        // how the first build of this line reported "ran dry 0 time(s)" on a run
+        // whose tone table arrived four seconds late. An ioctl that does not answer
+        // counts as not dry.
+        let waiting = ioctl(fd, GETODELAY, 0).unwrap_or(1) as f64 / bytes_per_sec;
         let sent = send(fd, &s, &bytes, generation);
         let delay = ioctl(fd, GETODELAY, 0).unwrap_or(0) as f64 / bytes_per_sec;
         q = s.q.lock().unwrap();
+        if waiting == 0.0 && gen_writes >= 1 && s.playing.load(Ordering::Relaxed) && !q.ended {
+            s.dry.fetch_add(1, Ordering::Relaxed);
+        }
         match sent {
             Sent::Done => {}
             Sent::Stopped(at) => {
@@ -537,6 +687,7 @@ fn audio_loop(s: Arc<Shared>, rate: u32) {
             }
         }
         s.audio_frames.fetch_add(frames, Ordering::Relaxed);
+        gen_writes += 1;
         if q.generation == generation && q.seek.is_none() && !q.flush_audio && s.playing.load(Ordering::Relaxed) {
             let mut at = s.clock_at.lock().unwrap();
             *at = (end - delay, Instant::now(), generation);
@@ -553,7 +704,9 @@ pub fn probe(path: &Path, frames: u32) -> Result<String, String> {
     let mut buf = vec![0u32; (w * h).max(1) as usize];
     while v < frames && a < 48_000 * 4 {
         let mut pts = 0.0;
-        match unsafe { pl_step(dec.0, &mut pts) } {
+        // A probe wants both kinds of item and has no clock to keep, so it asks for
+        // pictures and takes whatever the file gives in order.
+        match unsafe { pl_step(dec.0, 0, &mut pts) } {
             1 => {
                 if unsafe { pl_video(dec.0, buf.as_mut_ptr(), w, h, w) } == 0 {
                     v += 1;

@@ -28,6 +28,11 @@ typedef struct {
     char format[32];
 } pl_info;
 
+typedef struct vnode {
+    struct vnode *next;
+    AVPacket *pkt;
+} vnode;
+
 typedef struct {
     AVFormatContext *fmt;
     AVCodecContext *vdec;
@@ -42,6 +47,15 @@ typedef struct {
     AVRational atb;
     int64_t start;
     AVPacket *pkt;
+    int pkt_ready;
+    vnode *vq;
+    vnode *vq_tail;
+    unsigned vq_n;
+    size_t vq_bytes;
+    int64_t vq_first_pts;
+    int64_t vq_last_pts;
+    unsigned vq_drops;
+    int vflushed;
     AVFrame *vframe;
     AVFrame *aframe;
     int have_vframe;
@@ -360,7 +374,8 @@ static int take_video(pl_media *m, double *pts) {
             if (r == 0) break;
             if (r != DAV1D_ERR(EAGAIN)) return 0;
             if (m->pending.sz) continue;
-            if (!m->read_eof) return 0;
+            /* The end of the file is not the end of the film: packets may still wait in the queue. */
+            if (!m->read_eof || m->vq) return 0;
             if (++idle > 1) {
                 m->veof = 1;
                 return 0;
@@ -411,48 +426,206 @@ static int take_audio(pl_media *m, double *pts) {
     return got ? 1 : -1;
 }
 
-int pl_step(pl_media *m, double *pts) {
-    drop_picture(m);
-    for (int spins = 0; spins < 100000; spins++) {
-        int r = take_video(m, pts);
-        if (r > 0) return 1;
-        if (r < 0) continue;
-        r = take_audio(m, pts);
+/* Picture packets wait here while the demuxer runs ahead to the next sound packet. Only references
+   are held, at most three seconds or 24 MiB of them. Pictures are always taken from this queue
+   first; the file is read for a picture only when the queue is empty. */
+#define VFIFO_BYTES (24u << 20)
+#define VFIFO_SECS 3.0
+
+static void vfifo_drop_head(pl_media *m) {
+    vnode *n = m->vq;
+    if (!n) return;
+    m->vq = n->next;
+    if (!m->vq) {
+        m->vq_tail = NULL;
+        m->vq_first_pts = m->vq_last_pts = AV_NOPTS_VALUE;
+    } else {
+        int64_t p = m->vq->pkt->pts != AV_NOPTS_VALUE ? m->vq->pkt->pts : m->vq->pkt->dts;
+        m->vq_first_pts = p;
+    }
+    m->vq_bytes -= n->pkt->size;
+    if (m->vq_bytes > (size_t)-1 / 2) m->vq_bytes = 0;   /* the counter went below zero */
+    m->vq_n--;
+    av_packet_free(&n->pkt);
+    free(n);
+}
+
+static void vfifo_clear(pl_media *m) {
+    while (m->vq) vfifo_drop_head(m);
+    m->vq_first_pts = m->vq_last_pts = AV_NOPTS_VALUE;
+    if (m->pkt_ready) {
+        av_packet_unref(m->pkt);
+        m->pkt_ready = 0;
+    }
+}
+
+static int vfifo_full(pl_media *m) {
+    if (m->vq_bytes >= VFIFO_BYTES) return 1;
+    if (m->vq_first_pts != AV_NOPTS_VALUE && m->vq_last_pts != AV_NOPTS_VALUE) {
+        double span = (double)(m->vq_last_pts - m->vq_first_pts) * av_q2d(m->vtb);
+        if (span >= VFIFO_SECS) return 1;
+    }
+    return 0;
+}
+
+static void vfifo_push(pl_media *m) {
+    vnode *n = calloc(1, sizeof *n);
+    if (!n) {
+        av_packet_unref(m->pkt);
+        m->pkt_ready = 0;
+        return;
+    }
+    n->pkt = av_packet_alloc();
+    if (!n->pkt) {
+        free(n);
+        av_packet_unref(m->pkt);
+        m->pkt_ready = 0;
+        return;
+    }
+    av_packet_move_ref(n->pkt, m->pkt);
+    if (m->vq_tail) m->vq_tail->next = n;
+    else m->vq = n;
+    m->vq_tail = n;
+    m->vq_n++;
+    m->vq_bytes += n->pkt->size;
+    int64_t p = n->pkt->pts != AV_NOPTS_VALUE ? n->pkt->pts : n->pkt->dts;
+    if (m->vq_first_pts == AV_NOPTS_VALUE) m->vq_first_pts = p;
+    if (p != AV_NOPTS_VALUE) m->vq_last_pts = p;
+    m->pkt_ready = 0;
+}
+
+/* Hands held packets to the picture decoder while it takes them, and says how many went in. One it
+   refuses stays at the head, so the order is kept. dav1d gets one at a time, when the last is gone. */
+static int vfifo_pump(pl_media *m) {
+    int n = 0;
+    while (m->vq) {
+        vnode *h = m->vq;
+        if (m->vdec) {
+            int r = avcodec_send_packet(m->vdec, h->pkt);
+            if (r == AVERROR(EAGAIN)) break;
+            vfifo_drop_head(m);
+            if (r < 0) m->vq_drops++;
+            n++;
+            continue;
+        }
+        if (!m->dav1d || m->pending.sz) break;
+        uint8_t *buf = dav1d_data_create(&m->pending, h->pkt->size);
+        if (buf) {
+            memcpy(buf, h->pkt->data, h->pkt->size);
+            m->pending.m.timestamp = h->pkt->pts != AV_NOPTS_VALUE ? h->pkt->pts : h->pkt->dts;
+        } else {
+            m->vq_drops++;
+        }
+        vfifo_drop_head(m);
+        n++;
+        if (buf) break;
+    }
+    return n;
+}
+
+/* The packet av_read_frame left behind when its decoder was not accepting one.
+   Returns 1 when it went in, 0 when the decoder is still full. */
+static int feed_held(pl_media *m) {
+    if (!m->pkt_ready) return -1;
+    if (m->pkt->stream_index == m->vindex && (m->vdec || m->dav1d)) {
+        vfifo_push(m);
+        return 1;
+    }
+    if (m->pkt->stream_index == m->aindex && m->adec) {
+        if (avcodec_send_packet(m->adec, m->pkt) == AVERROR(EAGAIN)) return 0;
+    }
+    av_packet_unref(m->pkt);
+    m->pkt_ready = 0;
+    return 1;
+}
+
+/* One packet from the file: sound goes to its decoder at once, pictures are put
+   on the queue. Returns 1 on a packet, 0 when the queue is at its limit, -1 at
+   the end of the file. */
+static int demux_one(pl_media *m) {
+    if (m->read_eof) return -1;
+    if (vfifo_full(m)) return 0;
+    int r = av_read_frame(m->fmt, m->pkt);
+    if (r < 0) {
+        m->read_eof = 1;
+        /* Sound is flushed here and now. The picture decoder is not: the queue in
+           front of it still holds the end of the film, and flushing before those
+           packets are sent would silently lose the last seconds of it. pl_step
+           empties the queue and then flushes, once. */
+        if (m->adec) avcodec_send_packet(m->adec, NULL);
+        return -1;
+    }
+    int v = m->pkt->stream_index == m->vindex && (m->vdec || m->dav1d);
+    int a = m->pkt->stream_index == m->aindex && m->adec;
+    if (v) {
+        vfifo_push(m);
+        return 1;
+    }
+    if (a && avcodec_send_packet(m->adec, m->pkt) == AVERROR(EAGAIN)) {
+        m->pkt_ready = 1;        /* the sound decoder is full; it stays here */
+        return 1;
+    }
+    av_packet_unref(m->pkt);
+    return 1;
+}
+
+/* One item out of the file. want_audio asks for sound and nothing else: the demuxer runs forward
+   and the picture packets met on the way are queued, so the next sound never waits behind a
+   picture. 1 is a picture ready for pl_video, 2 sound ready for pl_audio, 0 no sound can be had
+   before pictures are taken, -1 the end, -2 no progress after too many turns. */
+int pl_step(pl_media *m, int want_audio, double *pts) {
+    if (!want_audio) drop_picture(m);
+    for (int spins = 0; spins < 200000; spins++) {
+        if (!want_audio) {
+            int fed = vfifo_pump(m);
+            int r = take_video(m, pts);
+            if (r > 0) return 1;
+            if (r < 0) continue;
+            if (m->vq) {
+                /* The queue comes before the file. A decoder that takes nothing and gives nothing
+                   is broken: one packet is given up, and the film goes on. */
+                if (!fed) {
+                    vfifo_drop_head(m);
+                    m->vq_drops++;
+                }
+                continue;
+            }
+        }
+        int r = take_audio(m, pts);
         if (r > 0) return 2;
         if (r < 0) continue;
-        if (m->read_eof) {
-            if (m->veof && m->aeof) return -1;
+        if (feed_held(m) == 0) continue;
+        if (demux_one(m) > 0) continue;
+        if (!m->read_eof) return 0;             /* the picture queue is full */
+        if (want_audio) {
+            if (m->aeof) return 0;              /* no sound is left, pictures may be */
             continue;
         }
-        r = av_read_frame(m->fmt, m->pkt);
-        if (r < 0) {
-            m->read_eof = 1;
-            if (m->vdec) avcodec_send_packet(m->vdec, NULL);
-            if (m->adec) avcodec_send_packet(m->adec, NULL);
+        if (m->vdec && !m->vflushed && !m->veof) {
+            avcodec_send_packet(m->vdec, NULL); /* the queue is empty here: the film's last pictures */
+            m->vflushed = 1;
             continue;
         }
-        if (m->pkt->stream_index == m->vindex) {
-            if (m->vdec) {
-                avcodec_send_packet(m->vdec, m->pkt);
-            } else if (m->dav1d) {
-                if (m->pending.sz) dav1d_data_unref(&m->pending);
-                uint8_t *buf = dav1d_data_create(&m->pending, m->pkt->size);
-                if (buf) {
-                    memcpy(buf, m->pkt->data, m->pkt->size);
-                    m->pending.m.timestamp = m->pkt->pts != AV_NOPTS_VALUE ? m->pkt->pts : m->pkt->dts;
-                }
-            }
-        } else if (m->pkt->stream_index == m->aindex) {
-            avcodec_send_packet(m->adec, m->pkt);
-        }
-        av_packet_unref(m->pkt);
+        if ((m->veof || (!m->vdec && !m->dav1d)) && m->aeof) return -1;
     }
     return -2;
+}
+
+/* While the machine is behind, pictures nobody refers to are not filtered. They are still decoded
+   and shown: skipping them as well was measured, and it took a third of the pictures away. */
+void pl_discard(pl_media *m, int on) {
+    if (!m->vdec) return;        /* dav1d has no discard knob; skipping is done above */
+    m->vdec->skip_loop_filter = on ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
 }
 
 int pl_audio(pl_media *m, const int16_t **pcm) {
     *pcm = m->pcm;
     return m->pcm_frames;
+}
+
+
+double pl_frame_step(pl_media *m) {
+    return m->vstep > 0 ? m->vstep : 0.04;
 }
 
 int pl_video(pl_media *m, uint32_t *dst, int dw, int dh, int stride) {
@@ -486,6 +659,8 @@ int pl_seek(pl_media *m, double t) {
         dav1d_flush(m->dav1d);
     }
     if (m->swr) swr_free(&m->swr);
+    vfifo_clear(m);
+    m->vflushed = 0;
     m->read_eof = 0;
     m->veof = !m->vdec && !m->dav1d;
     m->aeof = !m->adec;
@@ -498,6 +673,7 @@ int pl_seek(pl_media *m, double t) {
 void pl_close(pl_media *m) {
     if (!m) return;
     drop_picture(m);
+    vfifo_clear(m);
     if (m->dav1d) {
         if (m->pending.sz) dav1d_data_unref(&m->pending);
         dav1d_close(&m->dav1d);

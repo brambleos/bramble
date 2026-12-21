@@ -5,8 +5,10 @@
 .Nm bramble
 .Nd overview of the Bramble operating system
 .Sh DESCRIPTION
-Bramble is a Unix-like operating system for the Raspberry Pi 3, 4 and 5,
-written from scratch in Rust.
+Bramble is a Unix-like operating system for the Raspberry Pi 3, 4 and 5.
+Its kernel is written new in Rust and implements the Linux system call
+interface, so unmodified Linux programs run on it; a few parts come from
+other projects under permissive licences (see THIRD-PARTY.md).
 It also runs in QEMU.
 .Ss The desktop and the shell
 With a screen attached Bramble starts a desktop with a menu bar, Dock,

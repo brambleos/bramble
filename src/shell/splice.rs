@@ -66,6 +66,7 @@ fn put(ctx: &mut Ctx, out: &mut Out, table: &mut Table, fd: u64, data: &[u8], at
             Err(e) => e,
         },
         Desc::Device(dv) => dv.write(data.len()),
+        Desc::Tun(t) => crate::net::tun::write(t.token, data).map_or(syscall::EINVAL, |n| n as i64),
         Desc::Socket(_) | Desc::Terminal | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) | Desc::Sound(_) => EINVAL,
     }
 }

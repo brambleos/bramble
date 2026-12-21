@@ -223,7 +223,8 @@ pub struct Top {
     pub activated: bool,
     pub zoomed: bool,
     pub full: bool,
-    pub close_at: Option<u64>,
+    /// The serial of the ping sent with a close request, and when the client counts as hung.
+    pub close_at: Option<(u32, u64)>,
     pub hidden: bool,
     pub canvas: Vec<u32>,
     pub composed: bool,

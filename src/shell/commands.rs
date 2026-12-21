@@ -3,14 +3,16 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::fmt::Write as _;
 
 use super::net;
-use super::pattern::{self, Regex};
+use super::pkg::card;
+use super::pattern::{self, Mode, Regex};
 use super::{Action, Poll, Tick, Utf8, Want};
 use crate::accounts::{self, Account};
+use crate::fiber;
 use crate::vfs::{self, Error, Kind, Node, ROOT, Vfs};
 #[cfg(not(feature = "wyse"))]
 use crate::{clock, console, heap, print, println, sha512, timer, usb};
@@ -20,7 +22,6 @@ use crate::{clock, console, heap, print, println, sha512, timer, usb};
 pub(super) const OUT_MAX: usize = 8 << 20;
 const CHUNK: usize = 512;
 const TERMINAL_MAX: usize = 1 << 20;
-const POLL_LINES: usize = 4096;
 const COPY_STEP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]
@@ -193,8 +194,8 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("find", "[PATH]... [-name PAT] [-iname PAT] [-type f|d|l] [-maxdepth N] [-mindepth N]", "search for files", find),
     ("fold", "[-w N] [-s] [FILE]...", "wrap each line to N columns", super::more::fold),
     ("free", "[-b|-k|-m|-g|-h]", "show memory use", free),
-    ("grep", "[-iEFvnclLhHrqs] [-e PATTERN] PATTERN [FILE]...", "print lines that match a pattern", grep),
-    ("groups", "", "print the user's groups", groups),
+    ("grep", "[-iEFvnclLhHrqswox] [-m N] [-e PATTERN] PATTERN [FILE]...", "print lines that match a pattern", grep),
+    ("groups", "[USER]", "print the groups of a user", groups),
     ("halt", "", "shut down", poweroff),
     ("head", "[-n N] [-c N] [FILE]...", "print the first lines", head),
     ("help", "[COMMAND]", "list the commands, or show how to use one", help),
@@ -213,19 +214,21 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     #[cfg(feature = "wyse")]
     ("igd", "probe | plan | try [cursor|flip|all] [SECONDS]", "read the display engine's registers, preview the writes the first flip makes, or run the pointer and the flips for real (root)", super::igd::igd),
     ("htop", "[-C] [-d TENTHS] [-u USER]", "interactive process viewer", super::top::htop),
-    ("id", "[-u] [-g] [-n]", "print the user and group ids", id),
+    ("id", "[-u] [-g] [-n] [USER]", "print the user and group ids", id),
     ("ifconfig", "[DEVICE [dhcp | ADDRESS[/PREFIX] [netmask MASK] [gateway IP] [dns IP,...]]]", "show network devices, or give one a fixed address or DHCP", net::ifconfig),
-    ("ip", "[-4|-6] addr|link|route [show] [dev DEVICE]", "show addresses, links and routes", net::ip),
+    ("ip", "[-4|-6] addr|link|route [show] [dev DEVICE] | route add|change|replace|del DEST [via GATEWAY] dev DEVICE", "show addresses, links and routes, and change routes", net::ip),
+    ("netstat", "[-r | -i] [-4 | -6]", "show the routing table or per-interface counters", net::netstat),
     ("join", "[-t C] FILE1 FILE2", "join lines of two sorted files on a common field", super::extra::join),
     ("keychain", "[list | forget smb://SERVER [USER]]", "list or forget the network passwords you saved", super::netfs::keychain),
     #[cfg(not(feature = "wyse"))]
     ("ctl", "hat [status | on | off | test | touch [N] | detect | calibrate | speed MHZ | orientation 0-3 | colour rgb|bgr | invert on|off] | hdmi [regs | status]", "show or change the 3.5-inch screen on the GPIO pins (changes are root only); on a Pi 5, show the HDMI audio registers", super::hatctl::ctl),
     #[cfg(feature = "wyse")]
-    ("ctl", "whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | dhcp DEVICE | manual DEVICE ADDRESS ... | kiosk [apps | set | restart] | packages | eject ID | clock SECONDS | install ...", "ask or change a setting, the same request the settings panes make", ctl),
+    ("ctl", "whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | vnc [on|off [PORT]] | dhcp DEVICE | manual DEVICE ADDRESS ... | kiosk [apps | set | restart] | packages | eject ID | clock SECONDS | install ...", "ask or change a setting, the same request the settings panes make", ctl),
     ("kioskctl", "[status] | apps | on | off | app NAME | args [ARG...] | user NAME | screen on | screen off [SECONDS]", "show or change kiosk mode, which starts one app full-screen at boot (changes are root only)", super::kioskctl::kioskctl),
     #[cfg(feature = "wyse")]
     ("install", "[-l] [DISK] | -r DISK -y CONFIRM | -e DISK [-y CONFIRM] [-n NAME] | status | cancel", "install Bramble from the startup disk onto this machine's own disk, or erase a disk", install),
     ("logout", "", "log out", exit),
+    ("killall", "[-delmqsvz] [-u USER] [-t TTY] [-c NAME] [-SIGNAL] [NAME...]", "signal processes by name", super::procps::killall),
     ("ln", "[-s] [-f] [-n] [-v] TARGET [LINK] | TARGET... DIR", "make links between files", super::extra::ln),
     ("ls", "[-aAdFhlrRStr1] [PATH]...", "list files", ls),
     ("lsblk", "[-b]", "list block devices such as USB sticks", super::lsblk::lsblk),
@@ -243,16 +246,19 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("od", "[-c] [FILE]...", "print files in octal and character forms", super::more::od),
     ("open", "smb://[USER@]SERVER/SHARE | nfs://SERVER/PATH", "connect to a network share and print where it is mounted", super::netfs::open),
     ("passwd", "[USER]", "change your password, or another user's as root", super::users::passwd),
+    ("vncpasswd", "", "set the password for Screen Sharing (root only)", super::users::vncpasswd),
     ("paste", "[-d LIST] [-s] FILE...", "merge lines of files", super::more::paste),
     ("pfctl", "[-denvz] [-a ANCHOR] [-F rules|states|info|all] [-f FILE] [-s rules|states|info|timeouts|memory|Anchors|all]", "control the packet filter: turn it on and off, load rules, show rules, states and counters", super::pfctl::pfctl),
+    ("pgrep", "[-afilnoqvx] [-d DELIM] [-P PPIDS] [-u USERS] [-g GROUPS] [-t TTYS] PATTERN...", "find processes by name or command line", super::procps::pgrep),
     ("ping", "[-4|-6] [-c COUNT] [-s SIZE] HOST", "send ICMP echo requests to a host", net::ping),
     ("ping6", "[-c COUNT] [-s SIZE] HOST", "send ICMPv6 echo requests to a host", net::ping6),
     ("poweroff", "", "shut down", poweroff),
     ("printenv", "[NAME]...", "print environment variables", printenv),
+    ("pkill", "[-SIGNAL] [-afilnovx] [-P PPIDS] [-u USERS] [-g GROUPS] [-t TTYS] PATTERN...", "signal processes found by name or command line", super::procps::pkill),
     ("play", "[-q] FILE.wav...", "play WAV sound files", super::sound::play),
     ("pkg", "update | list | installed | search TEXT | info NAME | install NAME... | remove NAME... | upgrade | verify | repo [URL [KEY]]", "install apps from the signed package repository", super::pkg::pkg),
     ("printf", "FORMAT [ARG]...", "print formatted text", printf),
-    ("ps", "[-e|-A] [-f] [aux]", "list processes", super::top::ps),
+    ("ps", "[aux] [-AaCcefjlmrvwx] [-o COLUMNS | -O COLUMNS] [-p PIDS] [-u USERS] [-g GROUPS] [-t TTYS]", "list processes; -L lists the names of the columns", super::ps::ps),
     ("pwd", "", "print the working directory", pwd),
     ("readlink", "[-f|-e|-m] [-n] FILE...", "print where a symbolic link points", super::extra::readlink),
     ("realpath", "[-m] [-s] PATH...", "print the resolved path of each argument", super::extra::realpath),
@@ -274,7 +280,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("socketfilterfw", "--getglobalstate | --setglobalstate on|off | --getblockall | --setblockall on|off | --getstealthmode | --setstealthmode on|off | --listapps | --add|--remove|--blockapp|--unblockapp|--getappblocked SERVICE", "show or change the firewall settings, as in System Settings", super::pfctl::socketfilterfw),
     ("sort", "[-bfnru] [-k FIELD] [-t SEP] [FILE]...", "sort lines", sort),
     ("source", "FILE [ARG]...", "run the commands in FILE in this shell (also .)", super::script::source),
-    ("stat", "FILE...", "show file details", stat),
+    ("stat", "[-FLnq] [-f FORMAT | -l | -r | -s | -x] [-t TIMEFORMAT] | [-L] -c FORMAT FILE...", "show file details, all or the ones a format names", super::stat::stat),
     ("sudo", "[-u USER] [-k] [-v] [-l] COMMAND [ARG]...", "run a command as root (or another user) with your own password", super::users::sudo),
     ("swapctl", "[-l] [-s] [default [auto|off|SIZE]]", if cfg!(feature = "wyse") { "list swap areas, or show or set the disk's swap file" } else { "list swap areas, or show or set the card's swap file" }, super::swapcmd::swapctl),
     ("swapoff", "[-a] FILE|/dev/DEVICE...", "stop swapping to a file or device, bringing its pages back (root only)", super::swapcmd::swapoff),
@@ -466,66 +472,11 @@ pub(super) fn dispatch(ctx: &mut Ctx, args: &[String], input: Option<&[u8]>, out
     f(ctx, rest, input, out)
 }
 
-pub struct Opts {
-    pub flags: Vec<(char, String)>,
-    pub ops: Vec<String>,
-}
+pub use pattern::Opts;
 
-impl Opts {
-    pub fn has(&self, c: char) -> bool {
-        self.flags.iter().any(|f| f.0 == c)
-    }
-
-    pub fn get(&self, c: char) -> Option<&str> {
-        self.flags.iter().rev().find(|f| f.0 == c).map(|f| f.1.as_str())
-    }
-
-    fn last_of(&self, set: &str) -> Option<char> {
-        self.flags.iter().rev().map(|f| f.0).find(|c| set.contains(*c))
-    }
-}
-
-const LONG: &[(&str, &str)] = &[
-    ("all", "a"),
-    ("almost-all", "A"),
-    ("append", "a"),
-    ("bytes", "c"),
-    ("characters", "c"),
-    ("chars", "m"),
-    ("count", "c"),
-    ("decode", "d"),
-    ("delete", "d"),
-    ("delimiter", "d"),
-    ("directory", "d"),
-    ("extended-regexp", "E"),
-    ("fields", "f"),
-    ("files-with-matches", "l"),
-    ("files-without-match", "L"),
-    ("fixed-strings", "F"),
-    ("force", "f"),
-    ("human-readable", "h"),
-    ("ignore-case", "if"),
-    ("invert-match", "v"),
-    ("line-number", "n"),
-    ("lines", "ln"),
-    ("no-create", "c"),
-    ("no-filename", "h"),
-    ("number", "n"),
-    ("numeric-sort", "n"),
-    ("parents", "p"),
-    ("quiet", "q"),
-    ("recursive", "rR"),
-    ("regexp", "e"),
-    ("reverse", "r"),
-    ("separator", "s"),
-    ("silent", "q"),
-    ("squeeze-repeats", "s"),
-    ("summarize", "s"),
-    ("unique", "u"),
-    ("utc", "u"),
-    ("with-filename", "H"),
-    ("words", "w"),
-];
+/// The long options, in pattern.rs next to the parser that reads them, so that
+/// the host harness the check runs goes by the same table.
+const LONG: &[(&str, &str)] = pattern::LONG_OPTS;
 
 pub fn usage_error(cmd: &str, msg: &str) {
     println!("{cmd}: {msg}");
@@ -533,74 +484,11 @@ pub fn usage_error(cmd: &str, msg: &str) {
 }
 
 pub fn opts(cmd: &str, args: &[String], flags: &str, valued: &str) -> Option<Opts> {
-    let mut o = Opts { flags: Vec::new(), ops: Vec::new() };
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        i += 1;
-        if a == "--" {
-            o.ops.extend_from_slice(&args[i..]);
-            break;
-        }
-        if let Some(long) = a.strip_prefix("--") {
-            let (name, inline) = match long.split_once('=') {
-                Some((n, v)) => (n, Some(v)),
-                None => (long, None),
-            };
-            let found = LONG
-                .iter()
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, cs)| cs.chars().find(|c| flags.contains(*c) || valued.contains(*c)));
-            let Some(c) = found else {
-                usage_error(cmd, &format!("unrecognized option '{a}'"));
-                return None;
-            };
-            let value = if !valued.contains(c) {
-                String::new()
-            } else if let Some(v) = inline {
-                v.to_string()
-            } else if i < args.len() {
-                i += 1;
-                args[i - 1].clone()
-            } else {
-                usage_error(cmd, &format!("option '--{name}' requires an argument"));
-                return None;
-            };
-            o.flags.push((c, value));
-            continue;
-        }
-        if a.len() < 2 || !a.starts_with('-') {
-            o.ops.push(a.clone());
-            continue;
-        }
-        let body = &a[1..];
-        if flags.contains('#') && body.bytes().all(|b| b.is_ascii_digit()) {
-            o.flags.push(('n', body.to_string()));
-            continue;
-        }
-        for (j, c) in body.char_indices() {
-            if valued.contains(c) {
-                let rest = &body[j + c.len_utf8()..];
-                let value = if !rest.is_empty() {
-                    rest.to_string()
-                } else if i < args.len() {
-                    i += 1;
-                    args[i - 1].clone()
-                } else {
-                    usage_error(cmd, &format!("option requires an argument -- '{c}'"));
-                    return None;
-                };
-                o.flags.push((c, value));
-                break;
-            }
-            if c == '#' || !flags.contains(c) {
-                usage_error(cmd, &format!("invalid option -- '{c}'"));
-                return None;
-            }
-            o.flags.push((c, String::new()));
-        }
-    }
-    Some(o)
+    pattern::getopt(args, flags, valued, LONG).map_err(|e| {
+        usage_error(cmd, &e.text());
+        e
+    })
+    .ok()
 }
 
 pub(super) fn here(fs: &Vfs, cwd: &str) -> usize {
@@ -655,7 +543,8 @@ fn read_with(ctx: &Ctx, path: &str, needs: &[u16], program: bool) -> Result<crat
         return r.map(crate::app::Program::whole);
     }
     let (uid, gid) = ctx.ids();
-    crate::netfs::patient(|| {
+    let big = Cell::new(None);
+    let read = crate::netfs::patient(|| {
         vfs::with(|fs| {
             let id = if program && !path.is_empty() { fs.resolve_as((uid, gid, &[]), None, here(fs, ctx.cwd), path, true) } else { locate(fs, ctx.cwd, path) }?;
             let n = node(fs, id)?;
@@ -671,10 +560,39 @@ fn read_with(ctx: &Ctx, path: &str, needs: &[u16], program: bool) -> Result<crat
             {
                 return Ok(p);
             }
+            if !program && n.len > card::CHUNK as u64 && !remote(fs, id) {
+                big.set(Some((id, n.len)));
+                return Ok(crate::app::Program::whole(Vec::new()));
+            }
             fs.read(id).map(crate::app::Program::whole)
         })
         .unwrap_or(Err(Error::NotFound))
-    })
+    })?;
+    match big.get() {
+        Some((id, len)) => read_big(id, len).map(crate::app::Program::whole),
+        None => Ok(read),
+    }
+}
+
+/// A file piece by piece, with a turn for the desktop after each: one read of a file of many
+/// megabytes is seconds on a stick.
+fn read_big(id: usize, len: u64) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len as usize).map_err(|_| Error::NoSpace)?;
+    while data.len() < len as usize {
+        let at = data.len();
+        data.resize((at + card::CHUNK).min(len as usize), 0);
+        let n = vfs::with(|fs| fs.read_at(id, at as u64, &mut data[at..])).unwrap_or(Err(Error::Busy))?;
+        if n < data.len() - at {
+            data.truncate(at + n);
+            if n == 0 {
+                break;
+            }
+        }
+        fiber::share();
+        crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
+    }
+    Ok(data)
 }
 
 pub fn write_file(ctx: &Ctx, path: &str, data: &[u8], append: bool) -> Result<(), Error> {
@@ -702,9 +620,19 @@ pub fn write_file(ctx: &Ctx, path: &str, data: &[u8], append: bool) -> Result<()
             }
             Err(e) => return Err(e),
         };
-        fs.write(fs.raise(id, append)?, data, append)
+        let id = fs.raise(id, append)?;
+        let first = if remote(fs, id) { data.len() } else { data.len().min(card::CHUNK) };
+        fs.write(id, &data[..first], append)?;
+        Ok((id, first, fs.volume_of(id).is_none()))
     })
     .unwrap_or(Err(Error::NotFound))
+    .and_then(|(id, first, local)| {
+        // The rest piece by piece, with a turn for the desktop after each.
+        for piece in data[first..].chunks(card::CHUNK) {
+            card::add(id, piece, local)?;
+        }
+        Ok(())
+    })
 }
 
 fn erase_char(data: &mut Vec<u8>, start: usize) -> bool {
@@ -863,7 +791,7 @@ fn shown_name(name: &str) -> &str {
     if name == "-" { "standard input" } else { name }
 }
 
-fn user_name(uid: u32) -> String {
+pub(super) fn user_name(uid: u32) -> String {
     let mut name = None;
     accounts::each(|a| {
         if name.is_none() && a.uid == uid {
@@ -873,7 +801,7 @@ fn user_name(uid: u32) -> String {
     name.unwrap_or_else(|| uid.to_string())
 }
 
-fn group_name(gid: u32) -> String {
+pub(super) fn group_name(gid: u32) -> String {
     let mut name = None;
     accounts::each(|a| {
         if name.is_none() && a.gid == gid && a.uid == gid {
@@ -1265,6 +1193,29 @@ fn tail(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32
     head_tail(ctx, "tail", a, input, out)
 }
 
+/// The first `left` bytes or lines of a device that has no end.
+fn head_endless(ctx: &mut Ctx, d: super::dev::Device, bytes: bool, mut left: usize, out: &mut Out) -> i32 {
+    while left > 0 {
+        let mut some = d.read(if bytes { left.min(card::CHUNK) } else { card::CHUNK });
+        if bytes {
+            left -= some.len();
+        } else {
+            let end = some.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).take(left).inspect(|_| left -= 1).last();
+            if left == 0 {
+                some.truncate(end.unwrap_or(0));
+            }
+        }
+        if !ctx.emit(out, &some) {
+            return 1;
+        }
+        fiber::share();
+        if ctx.poll() {
+            return ctx.end(130);
+        }
+    }
+    0
+}
+
 fn head_tail(ctx: &mut Ctx, cmd: &str, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
     let Some(o) = opts(cmd, a, "#qv", "nc") else { return 1 };
     let bytes = o.last_of("nc") == Some('c');
@@ -1273,6 +1224,13 @@ fn head_tail(ctx: &mut Ctx, cmd: &str, a: &[String], input: Option<&[u8]>, out: 
         println!("{cmd}: invalid number of {}: '{value}'", if bytes { "bytes" } else { "lines" });
         return 1;
     };
+    if let [one] = o.ops.as_slice()
+        && cmd == "head"
+        && sign != '-'
+        && let Some(d) = super::dev::Device::by_path(&if one.starts_with('/') { one.clone() } else { join(ctx.cwd, one) })
+    {
+        return head_endless(ctx, d, bytes, k, out);
+    }
     let mut status = 0;
     let files = gather(ctx, cmd, &o.ops, input, &mut status);
     let many = (files.len() > 1 && !o.has('q')) || o.has('v');
@@ -1317,17 +1275,17 @@ fn wc(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
     let mut rows: Vec<([usize; 4], String)> = Vec::new();
     let mut total = [0usize; 4];
     for (name, data) in &files {
-        let lines = data.iter().filter(|&&b| b == b'\n').count();
-        let mut words = 0;
-        let mut in_word = false;
-        for &b in data {
-            let space = b.is_ascii_whitespace();
-            if !space && !in_word {
-                words += 1;
+        let (mut lines, mut words, mut chars, mut in_word) = (0, 0, 0, false);
+        for piece in data.chunks(card::CHUNK) {
+            lines += piece.iter().filter(|&&b| b == b'\n').count();
+            chars += piece.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+            for &b in piece {
+                let space = b.is_ascii_whitespace();
+                words += usize::from(!space && !in_word);
+                in_word = !space;
             }
-            in_word = !space;
+            fiber::share();
         }
-        let chars = data.iter().filter(|&&b| b & 0xC0 != 0x80).count();
         let counts = [lines, words, chars, data.len()];
         for (t, c) in total.iter_mut().zip(counts) {
             *t += c;
@@ -1528,8 +1486,198 @@ pub(super) fn join(dir: &str, name: &str) -> String {
     } else if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") }
 }
 
+
+// ---------------------------------------------------------------------------
+// sed
+// ---------------------------------------------------------------------------
+
+// Not in the command table: /usr/bin/sed (toybox) also has -i, -r and -s, and a built-in command would hide it.
+#[allow(dead_code)]
+fn sed(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
+    let Some(o) = opts("sed", a, pattern::SED_FLAGS, pattern::SED_VALUED) else {
+        return 2;
+    };
+    let quiet = o.has('n');
+    let mode = if o.has('E') { Mode::Ere } else { Mode::Bre };
+
+    // The script, kept as the pieces the options gave rather than one text: the
+    // text of an `a` ends where its piece ends, and a message names the piece
+    // and the line inside it. With -e or -f every other argument is a file to
+    // read, and none of them is the script: `sed -e 's/a/b/' FILE` edits FILE.
+    let mut texts: Vec<(Option<String>, String)> = Vec::new();
+    let mut given = false;
+    let mut seen_script = false;
+    for f in o.flags.iter() {
+        let piece = match f.0 {
+            'e' => (None, f.1.clone()),
+            'f' => match read_file(ctx, &f.1) {
+                Ok(d) => (Some(f.1.clone()), String::from_utf8_lossy(&d).into_owned()),
+                Err(e) => {
+                    println!("sed: {}: {}", f.1, e.text());
+                    return 2;
+                }
+            },
+            _ => continue,
+        };
+        given = true;
+        texts.push(piece);
+    }
+    let mut files: Vec<String> = Vec::new();
+    for p in o.ops.iter() {
+        // The first positional argument is the script only when no -e or -f
+        // gave one. A `-` among the files keeps its place.
+        if !given && !seen_script {
+            seen_script = true;
+            texts.push((None, p.clone()));
+            continue;
+        }
+        files.push(p.clone());
+    }
+    if files.is_empty() {
+        files.push("-".to_string());
+    }
+    if texts.iter().all(|(_, t)| t.trim().is_empty()) {
+        usage_error("sed", "no script given");
+        return 2;
+    }
+    let pieces: Vec<pattern::SedPiece<'_>> = texts
+        .iter()
+        .map(|(f, t)| match f {
+            Some(n) => pattern::SedPiece::named(n, t),
+            None => pattern::SedPiece::arg(t),
+        })
+        .collect();
+    let cmds = match pattern::parse_sed_scripts(&pieces, mode) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e.display());
+            return 1;
+        }
+    };
+    // The files a `w` command names are opened before a line is read, in the
+    // order the script gives them, and the first opening of a name empties the
+    // file. Doing it here is what makes a `w` onto an input file empty that
+    // file, and a name that cannot be opened end the run with nothing out.
+    let mut opened: Vec<Vec<u8>> = Vec::new();
+    for name in pattern::sed_wfiles(&cmds) {
+        if opened.contains(&name) {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&name).into_owned();
+        match write_file(ctx, &path, &[], false) {
+            Ok(()) => opened.push(name),
+            Err(e) => {
+                println!("sed: {}: {}", path, e.text());
+                return 1;
+            }
+        }
+    }
+    // The files are one stream: the line count goes on across them, and `$`
+    // is the last line of the last.
+    let mut run = pattern::SedRun::new(&cmds);
+    let mut input = input;
+    let mut status = 0;
+    for (fi, name) in files.iter().enumerate() {
+        let last_file = fi + 1 == files.len();
+        // A name the script writes to was opened before this file was read, so
+        // an input of that name stands empty by now.
+        let data = if name == "-" {
+            match input.take() {
+                Some(d) => d.to_vec(),
+                None => read_terminal(ctx).unwrap_or_default(),
+            }
+        } else {
+            match read_file(ctx, name) {
+                Ok(d) => d,
+                // A file that is not there is said once and walked past; the
+                // rest of the input is still edited, as in BSD sed.
+                Err(e) => {
+                    println!("sed: {}: {}", name, e.text());
+                    status = 1;
+                    continue;
+                }
+            }
+        };
+        // Output is handed to the shell as the buffer fills, so a long stream
+        // costs 64 KiB and not the size of the file.
+        let mut alive = true;
+        // Only one closure may hold the context, so the one that writes the
+        // output also asks whether the run was interrupted, and leaves the
+        // answer where the other can read it.
+        let stopped = core::cell::Cell::new(false);
+        let mut put = |b: &[u8]| {
+            if ctx.poll() {
+                stopped.set(true);
+            }
+            if stopped.get() || !ctx.emit(out, b) {
+                alive = false;
+                return false;
+            }
+            true
+        };
+        let mut sink = pattern::Sink::new(&mut put);
+        let r = pattern::sed_run(&cmds, &data, quiet, &mut run, last_file, &mut sink, || stopped.get());
+        sink.flush();
+        if !write_wfiles(ctx, &r.wrote, &mut status) {
+            break;
+        }
+        if let Some(e) = r.err {
+            println!("{}", e.display());
+            status = 1;
+            break;
+        }
+        if r.quit || !alive {
+            break;
+        }
+        if r.stopped || ctx.interrupted {
+            status = 130;
+            break;
+        }
+    }
+    status
+}
+
+/// Put the lines a `w` command collected into their files, at the end of each
+/// one they were written in, which is what the Mac's sed keeps for a name that
+/// two commands in a script both write to.
+fn write_wfiles(ctx: &mut Ctx, wrote: &[(Vec<u8>, Vec<u8>)], status: &mut i32) -> bool {
+    for (name, data) in wrote {
+        let path = String::from_utf8_lossy(name).into_owned();
+        // The file was opened, and emptied, when the script was read, so what
+        // is added now always goes at the end of what is already there.
+        match write_file(ctx, &path, data, true) {
+            Ok(()) => {}
+            Err(e) => {
+                // A name that cannot be opened ends the run, with the lines it
+                // was to have said still held back.
+                println!("sed: {}: {}", path, e.text());
+                *status = 1;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// grep
+// ---------------------------------------------------------------------------
+
 fn grep(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32 {
-    let Some(mut o) = opts("grep", a, "iyEFGvnclLhHrRqs", "e") else { return 2 };
+    let Some(mut o) = opts("grep", a, pattern::GREP_FLAGS, pattern::GREP_VALUED) else {
+        return 2;
+    };
+    // `-m` wants a number: what it is not is refused the way BSD grep refuses it.
+    let limit = match o.get('m') {
+        Some(v) => match pattern::parse_max(v) {
+            Ok(n) => Some(n),
+            Err(m) => {
+                println!("grep: {m}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     let patterns: Vec<String> = if o.has('e') {
         o.flags.iter().filter(|f| f.0 == 'e').map(|f| f.1.clone()).collect()
     } else if o.ops.is_empty() {
@@ -1590,13 +1738,22 @@ fn grep(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32
     let mut matched = false;
     let piped = input.is_some();
     let mut input = input;
-    let list: Vec<String> = if files.is_empty() { vec!["-".to_string()] } else { files };
+    let list: Vec<String> = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    };
+    let refs: Vec<&Regex> = res.iter().collect();
     for name in &list {
         if ctx.interrupted {
             break;
         }
         let data = if name == "-" {
-            if piped { Some(input.take().map(<[u8]>::to_vec).unwrap_or_default()) } else { read_terminal(ctx) }
+            if piped {
+                Some(input.take().map(<[u8]>::to_vec).unwrap_or_default())
+            } else {
+                read_terminal(ctx)
+            }
         } else {
             match read_file(ctx, name) {
                 Ok(d) => Some(d),
@@ -1609,66 +1766,69 @@ fn grep(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -> i32
                 }
             }
         };
-        let Some(data) = data else { continue };
+        let Some(data) = data else {
+            continue;
+        };
         let shown = if name == "-" { "(standard input)" } else { name.as_str() };
-        let mut count = 0;
-        let mut text = Vec::new();
-        for (i, line) in lines(&data).enumerate() {
-            if i % POLL_LINES == POLL_LINES - 1 && ctx.poll() {
-                break;
-            }
-            let hit = res.iter().any(|r| r.find(line)) != o.has('v');
-            if !hit {
-                continue;
-            }
-            count += 1;
-            matched = true;
-            if o.has('q') {
-                return 0;
-            }
-            if o.has('l') || o.has('L') || o.has('c') {
-                if o.has('l') {
-                    break;
-                }
-                continue;
-            }
-            if prefix {
-                let _ = write!(Bytes(&mut text), "{shown}:");
-            }
-            if o.has('n') {
-                let _ = write!(Bytes(&mut text), "{}:", i + 1);
-            }
-            text.extend_from_slice(line);
-            text.push(b'\n');
-            if text.len() > 64 << 10 {
-                if !ctx.emit(out, &text) {
-                    break;
-                }
-                text.clear();
-            }
+        let gf = pattern::GrepFlags {
+            invert: o.has('v'),
+            only_match: o.has('o'),
+            line_no: o.has('n'),
+            whole: o.has('x'),
+            word: o.has('w'),
+            count: o.has('c'),
+            quiet: o.has('q'),
+            list: o.has('l'),
+            no_match: o.has('L'),
+            max: limit,
+            prefix: if prefix { shown } else { "" },
+        };
+        let gr = pattern::grep_input(&refs, &gf, &data, || ctx.poll());
+        if refs.iter().any(|r| r.over()) {
+            // The pattern is legal but too costly to answer with back
+            // references; that is reported as a bad pattern, with the exit
+            // status used for one.
+            println!("grep: regular expression too complex");
+            return 2;
         }
-        if o.has('c') {
+        if gr.matched {
+            matched = true;
+        }
+        let mut text = gr.out;
+        if o.has('q') {
+            // -q suppresses all output, trailers included.
+        } else if o.has('c') {
             if prefix {
                 let _ = write!(Bytes(&mut text), "{shown}:");
             }
-            let _ = writeln!(Bytes(&mut text), "{count}");
-        } else if (o.has('l') && count > 0) || (o.has('L') && count == 0) {
+            let _ = writeln!(Bytes(&mut text), "{}", gr.count);
+        } else if (o.has('l') && gr.count > 0) || (o.has('L') && gr.count == 0) {
             let _ = writeln!(Bytes(&mut text), "{shown}");
         }
         if !ctx.emit(out, &text) {
             break;
         }
+        // `-m` ends the reading of one file and not of the run: the next file
+        // gets its own count, as the Mac's grep was found to do. Only `-q`,
+        // which wants nothing more of anything, ends the whole thing.
+        if gr.quit {
+            break;
+        }
+    }
+    if o.has('q') {
+        return if matched { 0 } else { 1 };
     }
     if ctx.interrupted {
         return 130;
     }
-    if status == 2 && !(o.has('q') && matched) {
+    if status == 2 {
         return 2;
     }
-    if o.has('L') {
-        return if matched { 1 } else { 0 };
+    if matched {
+        0
+    } else {
+        1
     }
-    if matched { 0 } else { 1 }
 }
 
 fn ranges(list: &str) -> Option<Vec<(usize, usize)>> {
@@ -1851,7 +2011,12 @@ fn sha512sum(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, out: &mut Out) -
     let mut status = 0;
     let mut text = String::new();
     for (name, data) in gather(ctx, "sha512sum", &o.ops, input, &mut status) {
-        for b in sha512::digest(&data) {
+        let mut sum = sha512::Sha512::new();
+        for piece in data.chunks(card::CHUNK) {
+            sum.update(piece);
+            fiber::share();
+        }
+        for b in sum.finish() {
             let _ = write!(text, "{b:02x}");
         }
         let _ = writeln!(text, "  {name}");
@@ -2399,21 +2564,20 @@ fn entry(fs: &Vfs, id: usize, name: &str) -> Option<Entry> {
 }
 
 fn mode_string(e: &Entry) -> String {
+    mode_letters(e.kind, e.mode)
+}
+
+/// `-rw-r--r--`: the kind of a file and who may do what with it.
+pub(super) fn mode_letters(kind: Kind, m: u16) -> String {
     let mut s = String::with_capacity(10);
-    s.push(if e.dir {
-        'd'
-    } else if e.target.is_some() {
-        'l'
-    } else if e.null {
-        'c'
-    } else if e.kind == Kind::Fifo {
-        'p'
-    } else if e.kind == Kind::Socket {
-        's'
-    } else {
-        '-'
+    s.push(match kind {
+        Kind::Dir => 'd',
+        Kind::Link => 'l',
+        Kind::Null => 'c',
+        Kind::Fifo => 'p',
+        Kind::Socket => 's',
+        Kind::File => '-',
     });
-    let m = e.mode;
     for (shift, special, set, unset) in [(6, 0o4000, 's', 'S'), (3, 0o2000, 's', 'S'), (0, 0o1000, 't', 'T')] {
         let bits = (m >> shift) & 7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
@@ -2768,87 +2932,188 @@ fn remote(fs: &Vfs, id: usize) -> bool {
     fs.volume_of(id).is_some() && !vfs::cacheable(id)
 }
 
-fn copy_bytes(ctx: &mut Ctx, src: usize, dst: usize) -> Result<(), Error> {
-    let local = vfs::with(|fs| fs.volume_of(dst).is_none()).ok_or(Error::Busy)?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(COPY_STEP).map_err(|_| Error::NoSpace)?;
-    buf.resize(COPY_STEP, 0);
+/// The bytes of one file, piece by piece: a big file is seconds of work, and the desktop has its
+/// turn after every piece. `Ok(false)`: stopped by Ctrl-C.
+fn copy_bytes(ctx: &mut Ctx, src: usize, dst: usize, buf: &mut Vec<u8>) -> Result<bool, Error> {
+    let (local, far) = vfs::with(|fs| (fs.volume_of(dst).is_none(), remote(fs, src) || remote(fs, dst))).ok_or(Error::Busy)?;
+    let piece = if far { COPY_STEP } else { card::CHUNK };
+    if buf.len() < piece {
+        buf.try_reserve_exact(piece - buf.len()).map_err(|_| Error::NoSpace)?;
+        buf.resize(piece, 0);
+    }
     crate::netfs::patient(|| vfs::with(|fs| fs.truncate(dst, 0)).unwrap_or(Err(Error::Busy)))?;
     let mut off = 0u64;
-    while !ctx.poll() {
-        let n = crate::netfs::patient(|| vfs::with(|fs| fs.read_at(src, off, &mut buf)).unwrap_or(Err(Error::Busy)))?;
+    loop {
+        if ctx.poll() {
+            return Ok(false);
+        }
+        let n = crate::netfs::patient(|| vfs::with(|fs| fs.read_at(src, off, &mut buf[..piece])).unwrap_or(Err(Error::Busy)))?;
         if n == 0 {
             break;
         }
         let chunk = &buf[..n];
-        crate::netfs::patient(|| vfs::with(|fs| if local { fs.write(dst, chunk, true) } else { fs.write_at(dst, off, chunk) }).unwrap_or(Err(Error::Busy)))?;
+        if far {
+            crate::netfs::patient(|| vfs::with(|fs| if local { fs.write(dst, chunk, true) } else { fs.write_at(dst, off, chunk) }).unwrap_or(Err(Error::Busy)))?;
+        } else if local {
+            card::add(dst, chunk, true)?;
+        } else {
+            card::save(dst, off, chunk)?;
+        }
         off += n as u64;
+        crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
     }
-    crate::netfs::patient(|| vfs::with(|fs| fs.flush(dst)).unwrap_or(Err(Error::Busy)))
+    if far {
+        crate::netfs::patient(|| vfs::with(|fs| fs.flush(dst)).unwrap_or(Err(Error::Busy)))?;
+    }
+    if !local {
+        vfs::with(|fs| fs.written(dst));
+    }
+    Ok(true)
 }
 
-fn copy_tree(fs: &mut Vfs, src: usize, parent: usize, name: &str, uid: u32, gid: u32, later: Option<&RefCell<Vec<(usize, usize)>>>) -> Result<(), Error> {
-    let mut stack = vec![(src, parent, name.to_string())];
-    while let Some((s, p, n)) = stack.pop() {
-        let node = node(fs, s)?;
-        if !node.allows(uid, gid, 4) {
-            return Err(Error::Permission);
-        }
-        let mode = node.mode & 0o777;
-        if node.kind == Kind::Link {
-            let to = fs.readlink(s)?;
-            if let Ok(old) = fs.lookup(p, &n) {
-                if old == s {
-                    continue;
-                }
-                if fs.node(old).is_some_and(|o| o.is_dir()) {
-                    return Err(Error::IsDirectory);
-                }
-                may_unlink(fs, old, uid, gid)?;
-                fs.remove(old, false)?;
-            }
-            may_add(fs, p, uid, gid)?;
-            fs.symlink(p, &n, &to, uid, gid)?;
-            continue;
-        }
-        if node.is_dir() {
-            let target = match fs.lookup(p, &n) {
-                Ok(t) if fs.node(t).is_some_and(|n| n.is_dir()) => t,
-                Ok(_) => return Err(Error::NotDirectory),
-                Err(_) => {
-                    may_add(fs, p, uid, gid)?;
-                    let t = fs.create(p, &n, true, uid, gid)?;
-                    fs.set_mode(t, mode)?;
-                    t
-                }
-            };
-            for (c, kn) in sorted_children(fs, s).into_iter().rev() {
-                stack.push((c, target, kn));
-            }
-        } else {
-            let target = match fs.lookup(p, &n) {
-                Ok(t) if fs.node(t).is_some_and(|n| n.is_dir()) => return Err(Error::IsDirectory),
-                Ok(t) => {
-                    if !node_allows(fs, t, uid, gid, 2) {
-                        return Err(Error::Permission);
+/// One thing to copy, and what it was called on the command line.
+struct Tree {
+    from: usize,
+    /// What is still to be made: the original, the folder it goes to, its name there.
+    stack: Vec<(usize, usize, String)>,
+    op: String,
+    dest: String,
+}
+
+impl Tree {
+    fn new(from: usize, parent: usize, name: &str, op: &str, dest: &str) -> Self {
+        Self { from, stack: vec![(from, parent, name.to_string())], op: op.to_string(), dest: dest.to_string() }
+    }
+}
+
+/// How many names one hold of the volume makes before the desktop has its turn.
+const NAMES_STEP: usize = 8;
+
+/// Copies whole trees, a few names and then their bytes at a time. With `take` the original of
+/// each goes away (`mv` to another volume), but only when every byte of its copy is on the disk.
+fn copy_trees(ctx: &mut Ctx, cmd: &str, trees: Vec<Tree>, take: bool) -> i32 {
+    let (uid, gid) = ctx.ids();
+    let mut status = 0;
+    let mut buf = Vec::new();
+    let (mut saved, mut done) = (0, Vec::new());
+    let mut last = None;
+    for mut t in trees {
+        let (mut good, mut files) = (true, Vec::new());
+        while good && !t.stack.is_empty() {
+            let made = crate::netfs::patient(|| vfs::with(|fs| copy_names(fs, &mut t.stack, &mut files, uid, gid)).unwrap_or(Err(Error::Busy)));
+            for (src, dst) in files.drain(..) {
+                match copy_bytes(ctx, src, dst, &mut buf) {
+                    Ok(true) => (saved, last) = (saved + 1, Some(dst)),
+                    Ok(false) => return ctx.end(status),
+                    Err(e) => {
+                        let shown = vfs::with(|fs| fs.path(dst)).unwrap_or_default();
+                        println!("{cmd}: cannot copy to '{shown}': {}", e.text());
+                        good = false;
                     }
-                    t
-                }
-                Err(_) => {
-                    may_add(fs, p, uid, gid)?;
-                    let t = fs.create(p, &n, false, uid, gid)?;
-                    fs.set_mode(t, mode)?;
-                    t
-                }
-            };
-            if target != s {
-                match later {
-                    Some(l) if remote(fs, s) || remote(fs, target) => l.borrow_mut().push((s, target)),
-                    _ => fs.copy_data(s, target)?,
                 }
             }
+            if let Err(e) = made {
+                println!("{cmd}: cannot {} '{}' to '{}': {}", if take { "move" } else { "copy" }, t.op, t.dest, e.text());
+                good = false;
+            }
+            fiber::share();
+            if ctx.poll() {
+                return ctx.end(status);
+            }
+        }
+        if good { done.push(t.from) } else { status = 1 }
+    }
+    // One wait for the disk after the last file, not one after each.
+    let settled = match last {
+        None => Ok(()),
+        Some(one) if saved == 1 => match vfs::with(|fs| fs.volume_of(one).is_none() || remote(fs, one)) {
+            Some(true) => Ok(()),
+            _ => card::on_disk(one),
+        },
+        Some(_) => vfs::sync(),
+    };
+    if let Err(e) = settled {
+        println!("{cmd}: cannot save: {}", e.text());
+        return 1;
+    }
+    for from in done.into_iter().filter(|_| take) {
+        if let Err(e) = vfs::with(|fs| fs.remove(from, true)).unwrap_or(Err(Error::Busy)) {
+            println!("{cmd}: copied, but the original stays: {}", e.text());
+            status = 1;
         }
     }
+    ctx.end(status)
+}
+
+/// The next few names of a tree; the files among them are left in `files`, still without bytes.
+fn copy_names(fs: &mut Vfs, stack: &mut Vec<(usize, usize, String)>, files: &mut Vec<(usize, usize)>, uid: u32, gid: u32) -> Result<(), Error> {
+    for _ in 0..NAMES_STEP {
+        let Some((s, p, n)) = stack.last().cloned() else { break };
+        copy_name(fs, stack, files, (s, p, &n), (uid, gid))?;
+    }
+    Ok(())
+}
+
+/// Makes one name. It leaves the stack when that has worked, so a network volume may ask again.
+fn copy_name(fs: &mut Vfs, stack: &mut Vec<(usize, usize, String)>, files: &mut Vec<(usize, usize)>, (s, p, n): (usize, usize, &str), (uid, gid): (u32, u32)) -> Result<(), Error> {
+    let node = node(fs, s)?;
+    if !node.allows(uid, gid, 4) {
+        return Err(Error::Permission);
+    }
+    let mode = node.mode & 0o777;
+    if node.kind == Kind::Link {
+        let to = fs.readlink(s)?;
+        if let Ok(old) = fs.lookup(p, n) {
+            if old == s {
+                stack.pop();
+                return Ok(());
+            }
+            if fs.node(old).is_some_and(|o| o.is_dir()) {
+                return Err(Error::IsDirectory);
+            }
+            may_unlink(fs, old, uid, gid)?;
+            fs.remove(old, false)?;
+        }
+        may_add(fs, p, uid, gid)?;
+        fs.symlink(p, n, &to, uid, gid)?;
+        stack.pop();
+        return Ok(());
+    }
+    if node.is_dir() {
+        let target = match fs.lookup(p, n) {
+            Ok(t) if fs.node(t).is_some_and(|n| n.is_dir()) => t,
+            Ok(_) => return Err(Error::NotDirectory),
+            Err(_) => {
+                may_add(fs, p, uid, gid)?;
+                let t = fs.create(p, n, true, uid, gid)?;
+                fs.set_mode(t, mode)?;
+                t
+            }
+        };
+        let inside = sorted_children(fs, s);
+        stack.pop();
+        stack.extend(inside.into_iter().rev().map(|(c, name)| (c, target, name)));
+        return Ok(());
+    }
+    let target = match fs.lookup(p, n) {
+        Ok(t) if fs.node(t).is_some_and(|n| n.is_dir()) => return Err(Error::IsDirectory),
+        Ok(t) => {
+            if !node_allows(fs, t, uid, gid, 2) {
+                return Err(Error::Permission);
+            }
+            t
+        }
+        Err(_) => {
+            may_add(fs, p, uid, gid)?;
+            let t = fs.create(p, n, false, uid, gid)?;
+            fs.set_mode(t, mode)?;
+            t
+        }
+    };
+    if target != s {
+        files.push((s, target));
+    }
+    stack.pop();
     Ok(())
 }
 
@@ -2863,8 +3128,8 @@ fn last_name(path: &str) -> &str {
 fn cp(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     let Some(o) = opts("cp", a, "rRafpvi", "") else { return 1 };
     let recursive = o.has('r') || o.has('R') || o.has('a');
-    let later = RefCell::new(Vec::new());
-    let mut status = move_or_copy(ctx, "cp", &o.ops, !recursive, |fs, src, parent, name, uid, gid, op, dest| {
+    let trees = RefCell::new(Vec::new());
+    let status = move_or_copy(ctx, "cp", &o.ops, !recursive, |fs, src, parent, name, _, _, op, dest| {
         let n = node(fs, src)?;
         if n.is_dir() && !recursive {
             println!("cp: -r not specified; omitting directory '{op}'");
@@ -2874,21 +3139,16 @@ fn cp(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
             println!("cp: cannot copy a directory, '{op}', into itself, '{dest}'");
             return Err(None);
         }
-        Ok(copy_tree(fs, src, parent, name, uid, gid, Some(&later))?)
+        trees.borrow_mut().push(Tree::new(src, parent, name, op, dest));
+        Ok(())
     });
-    for (src, dst) in later.into_inner() {
-        if let Err(e) = copy_bytes(ctx, src, dst) {
-            let shown = vfs::with(|fs| fs.path(dst)).unwrap_or_default();
-            println!("cp: cannot copy to '{shown}': {}", e.text());
-            status = 1;
-        }
-    }
-    status
+    copy_trees(ctx, "cp", trees.into_inner(), false).max(status)
 }
 
 fn mv(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     let Some(o) = opts("mv", a, "fvin", "") else { return 1 };
-    move_or_copy(ctx, "mv", &o.ops, false, |fs, src, parent, name, uid, gid, op, dest| {
+    let trees = RefCell::new(Vec::new());
+    let status = move_or_copy(ctx, "mv", &o.ops, false, |fs, src, parent, name, uid, gid, op, dest| {
         if src == ROOT {
             return Err(Some(Error::Busy));
         }
@@ -2905,12 +3165,13 @@ fn mv(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
         }
         match fs.rename(src, parent, name) {
             Err(Error::CrossDevice) => {
-                copy_tree(fs, src, parent, name, uid, gid, None)?;
-                Ok(fs.remove(src, true)?)
+                trees.borrow_mut().push(Tree::new(src, parent, name, op, dest));
+                Ok(())
             }
             r => Ok(r?),
         }
-    })
+    });
+    copy_trees(ctx, "mv", trees.into_inner(), true).max(status)
 }
 
 fn move_or_copy(
@@ -3107,71 +3368,62 @@ fn chmod(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, _: &mut Out) -> i32 {
     status
 }
 
-fn stat(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    if a.is_empty() {
-        usage_error("stat", "missing operand");
-        return 1;
-    }
-    let mut status = 0;
-    let mut text = String::new();
-    for op in a {
-        let found = vfs::with(|fs| locate_link(fs, ctx.cwd, op).and_then(|id| entry(fs, id, op).map(|e| (id, e)).ok_or(Error::NotFound)))
-            .unwrap_or(Err(Error::NotFound));
-        let (id, e) = match found {
-            Ok(x) => x,
-            Err(err) => {
-                println!("stat: cannot statx '{op}': {}", err.text());
-                status = 1;
-                continue;
-            }
-        };
-        let kind = if e.dir {
-            "directory"
-        } else if e.target.is_some() {
-            "symbolic link"
-        } else if e.null {
-            "character special file"
-        } else if e.size == 0 {
-            "regular empty file"
-        } else {
-            "regular file"
-        };
-        let off = crate::tz::offset(e.mtime);
-        let c = clock::civil((e.mtime as i64 + off as i64).max(0) as u64);
-        match &e.target {
-            Some(t) => {
-                let _ = writeln!(text, "  File: {} -> {t}", e.name);
-            }
-            None => {
-                let _ = writeln!(text, "  File: {}", e.name);
-            }
+/// The block `stat FILE` prints, when no format was asked for.
+pub(super) fn plain_stat(ctx: &Ctx, op: &str, follow: bool, text: &mut String) -> i32 {
+    let found = vfs::with(|fs| if follow { locate(fs, ctx.cwd, op) } else { locate_link(fs, ctx.cwd, op) }.and_then(|id| entry(fs, id, op).map(|e| (id, e)).ok_or(Error::NotFound)))
+        .unwrap_or(Err(Error::NotFound));
+    let (id, e) = match found {
+        Ok(x) => x,
+        Err(err) => {
+            println!("stat: cannot statx '{op}': {}", err.text());
+            return 1;
         }
-        let _ = writeln!(text, "  Size: {:<15} Blocks: {:<10} IO Block: 4096   {kind}", e.size, e.size.div_ceil(512));
-        let _ = writeln!(text, "Device: 0,1\tInode: {:<11} Links: {}", id + 1, e.links);
-        let _ = writeln!(
-            text,
-            "Access: ({:04o}/{})  Uid: ({:>5}/{:>8})   Gid: ({:>5}/{:>8})",
-            e.mode,
-            mode_string(&e),
-            e.uid,
-            user_name(e.uid),
-            e.gid,
-            group_name(e.gid)
-        );
-        let _ = writeln!(
-            text,
-            "Modify: {}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 {}",
-            c.year,
-            c.month,
-            c.day,
-            c.hour,
-            c.minute,
-            c.second,
-            crate::tz::numeric(off)
-        );
+    };
+    let kind = if e.dir {
+        "directory"
+    } else if e.target.is_some() {
+        "symbolic link"
+    } else if e.null {
+        "character special file"
+    } else if e.size == 0 {
+        "regular empty file"
+    } else {
+        "regular file"
+    };
+    let off = crate::tz::offset(e.mtime);
+    let c = clock::civil((e.mtime as i64 + off as i64).max(0) as u64);
+    match &e.target {
+        Some(t) => {
+            let _ = writeln!(text, "  File: {} -> {t}", e.name);
+        }
+        None => {
+            let _ = writeln!(text, "  File: {}", e.name);
+        }
     }
-    ctx.emit(out, text.as_bytes());
-    status
+    let _ = writeln!(text, "  Size: {:<15} Blocks: {:<10} IO Block: 4096   {kind}", e.size, e.size.div_ceil(512));
+    let _ = writeln!(text, "Device: 0,1\tInode: {:<11} Links: {}", vfs::inode(id), e.links);
+    let _ = writeln!(
+        text,
+        "Access: ({:04o}/{})  Uid: ({:>5}/{:>8})   Gid: ({:>5}/{:>8})",
+        e.mode,
+        mode_string(&e),
+        e.uid,
+        user_name(e.uid),
+        e.gid,
+        group_name(e.gid)
+    );
+    let _ = writeln!(
+        text,
+        "Modify: {}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 {}",
+        c.year,
+        c.month,
+        c.day,
+        c.hour,
+        c.minute,
+        c.second,
+        crate::tz::numeric(off)
+    );
+    0
 }
 
 fn du(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
@@ -3629,9 +3881,19 @@ fn whoami(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     0
 }
 
+/// The user a command was asked about, by name or number, or the one asking.
+fn whose(cmd: &str, ctx: &Ctx, ops: &[String]) -> Option<accounts::Account> {
+    let Some(w) = ops.first() else { return Some(ctx.user) };
+    let found = accounts::find(w).or_else(|| accounts::by_uid(w.parse().ok()?));
+    if found.is_none() {
+        println!("{cmd}: {w}: no such user");
+    }
+    found
+}
+
 fn id(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     let Some(o) = opts("id", a, "ugnrG", "") else { return 1 };
-    let u = ctx.user;
+    let Some(u) = whose("id", ctx, &o.ops) else { return 1 };
     let text = match (o.has('u'), o.has('g') || o.has('G'), o.has('n')) {
         (true, _, true) => u.name.to_string(),
         (true, _, false) => u.uid.to_string(),
@@ -3646,9 +3908,10 @@ fn id(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
     0
 }
 
-fn groups(ctx: &mut Ctx, _: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    let g = group_name(ctx.user.gid);
-    let extra = if ctx.user.uid != 0 && accounts::listed_sudoer(ctx.user.name) { " admin" } else { "" };
+fn groups(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    let Some(u) = whose("groups", ctx, a) else { return 1 };
+    let g = group_name(u.gid);
+    let extra = if u.uid != 0 && accounts::listed_sudoer(u.name) { " admin" } else { "" };
     out!(ctx, out, "{g}{extra}\n");
     0
 }

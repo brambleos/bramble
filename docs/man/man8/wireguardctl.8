@@ -1,0 +1,157 @@
+.Dd August 14, 2026
+.Dt WIREGUARDCTL 8
+.Os
+.Sh NAME
+.Nm wireguardctl
+.Nd the hands of the WireGuard app: tunnels, keys and the job at boot
+.Sh SYNOPSIS
+.Nm Cm status
+.Nm Cm up Ar name
+.Nm Cm down Ar name
+.Nm Cm boot Ar name Cm on | off
+.Nm Cm apply Ar name
+.Nm Cm delete Ar name
+.Nm Cm new Ar name address endpoint pubkey allowed Oo Ar keepalive Oc
+.Nm Cm import Ar file name Op Cm boot
+.Nm Cm export Ar name file uid
+.Sh DESCRIPTION
+.Nm
+does the parts of WireGuard that need root, one short command at a time, so that
+the WireGuard app, installed as
+.Pa /Packages/wireguard-app.app ,
+can ask for them without being root itself.
+Every command ends by doing what
+.Cm status
+does: printing one line per tunnel, and writing the same table to
+.Pa /var/run/wireguard/ui
+for the app to read.
+The commands are idempotent: doing one twice is doing it once.
+.Pp
+Everything but
+.Cm status
+needs root.
+.Bl -tag -width Ds
+.It Cm status
+For every configuration in
+.Pa /etc/wireguard ,
+in name order: the tunnel's name, whether its daemon answers, whether a boot job
+names it, whether its file is readable only by root, and, from the daemon, the
+port, endpoint, the number of allowed prefixes, when the peer was last heard of
+and the bytes gone and come.
+Rows are tab-separated, no column count promised.
+.It Cm up Ar name
+Start the tunnel now, by enabling and starting its boot job, the one way
+a tunnel gets started: a hand-started daemon is asked to leave first, so the
+running tunnel and the job agree about which file they come from.
+Where there is no
+.Xr launchd 8
+to oblige,
+.Xr wg-quick 8
+is asked instead.
+.It Cm down Ar name
+Stop the tunnel the clean way, which puts the resolver and the routes back.
+Nothing is said about the next boot.
+.It Cm boot Ar name Cm on
+Start the tunnel at every boot, and start it now if it is not running.
+The job is
+.Pa /Library/LaunchDaemons/com.wireguard.name.plist ,
+made from the configuration file, and
+.Ic launchctl
+is told to
+.Cm enable
+and
+.Cm bootstrap
+it.
+This is the box in the window, and the switch survives a restart.
+.It Cm boot Ar name Cm off
+Stop the tunnel, take the job away, and
+.Cm disable
+the name, so a job that is still in the package's own folder under
+.Pa /usr
+does not come back either.
+.It Cm apply Ar name
+Reread
+.Pa /etc/wireguard/name.conf
+into the running tunnel, keys and peers and all, without dropping the tunnel.
+A tunnel that is not up is started instead.
+.It Cm delete Ar name
+Stop the tunnel, take away its configuration and its job.
+It is the one command that forgets a tunnel; the log under
+.Pa /var/log
+stays.
+.It Cm new Ar name address endpoint pubkey allowed Oo Ar keepalive Oc
+Make a tunnel from what a peer's side of one needs: a fresh key pair, made here,
+in a file this program itself writes 0600, and an
+.Pa /etc/wireguard/name.conf
+holding it.
+The public key of the pair is printed, since it is the one half the other side
+has to be told about, and the peer's
+.Cm Endpoint
+is the one that must be reachable.
+.Cm keepalive
+is seconds, 25 by default, for a peer behind something that forgets.
+.It Cm import Ar file name Op Cm boot
+Take a configuration the user was given \(em a file from a provider, one
+saved elsewhere \(em into
+.Pa /etc/wireguard/name.conf ,
+written 0600.
+The file is read before anything is written, and one that is not a usable
+configuration is refused with the tunnel left as it was.
+With
+.Cm boot
+the tunnel is started at every boot too.
+The name need not be the one the file was saved under.
+.It Cm export Ar name file uid
+Copy a configuration out for the app to show or edit, owned by
+.Ar uid
+and readable only by that account and root.
+.El
+.Pp
+No key is ever in an argument, a log line or the process table: keys move in
+files
+.Nm
+itself made 0600, and over the daemon's socket.
+The app's own working copy, under
+.Pa /.wireguard/
+and named
+.Pa .edit.conf ,
+is deleted once the import has gone through, so an edited file does not sit
+around in a home folder.
+.Pp
+Eight tunnels at the most, which is what the network stack will take; the ninth
+is refused with that reason.
+A peer must be reached over IPv4: an endpoint that resolves only to IPv6 is
+refused when the file is read, and a running tunnel keeps the endpoint it had.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/wireguard/name.conf
+one configuration per tunnel, 0600, root.
+.It Pa /var/run/wireguard/ui
+the table
+.Cm status
+writes, which the app reads to stay fresh.
+.It Pa /Library/LaunchDaemons/com.wireguard.name.plist
+the boot job of a tunnel that is told to start at boot.
+.It Pa /var/log/wireguard.name.log
+what the daemon said.
+.El
+.Sh EXIT STATUS
+0 when the tunnel is as the command asked, 1 when it could not be made so, 2 for
+a command line
+.Nm
+could not make sense of.
+A command that did not go through says so in the same line.
+.Sh EXAMPLES
+.Dl $ wireguardctl status
+.Dl # wireguardctl import ~/Downloads/provider.conf wg0
+.Dl # wireguardctl boot wg0 on
+.Dl # wireguardctl new wg1 10.9.0.2/24 wg.example.com:51820 Yw5xC0... 0.0.0.0/0
+.Dl # wireguardctl export wg0 /tmp/wg0.conf 501
+.Sh SEE ALSO
+.Xr launchd 8 ,
+.Xr pkg 8 ,
+.Xr wg 8 ,
+.Xr wg-quick 8 ,
+.Xr wireguardd 8
+.Pp
+WireGuard is a registered trademark of Jason A. Donenfeld.

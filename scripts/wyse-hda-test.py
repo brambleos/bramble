@@ -261,6 +261,16 @@ def run_transcript(lines, expect_cores=4):
     return c
 
 
+# The shell's prompt renders "root@bramble:<path># ", with "~" only under the
+# home directory - so a trigger of plain "~# " fires at home and nowhere else,
+# and a command typed after a `cd` elsewhere is never sent (the harness waits
+# for a prompt that is no longer printed). This matches the prompt by its
+# whole shape instead: user@host, any path, then "# "; a plain string such as
+# "root@bramble:" elsewhere in output does not match, because the "# " is
+# required. Talk accepts this compiled bytes regex as a trigger.
+PROMPT = re.compile(rb"root@bramble:[^\r\n]*?# ")
+
+
 class Talk:
     """Keystroke delivery for --login/--send, against the RAW serial stream.
 
@@ -271,7 +281,9 @@ class Talk:
     it. This matches the trigger in the raw stream instead and walks the
     stream with a mark: each trigger is searched only after the previous
     one, so the echo of a typed command cannot re-trigger the prompt it was
-    typed at, and a trigger split across two reads is still found.
+    typed at, and a trigger split across two reads is still found. A trigger
+    is a plain str/bytes (found with bytes.find), or a compiled bytes regex
+    (matched with re.search; the mark moves to the end of its match).
     """
 
     def __init__(self, steps, write):
@@ -296,12 +308,19 @@ class Talk:
         self.buf += chunk
         while not self.finished:
             trigger, text, anywhere = self.steps[self.i]
-            pos = self.buf.find(trigger, 0 if anywhere else self.mark)
-            if pos < 0:
-                break
+            if isinstance(trigger, re.Pattern):
+                m = trigger.search(self.buf, 0 if anywhere else self.mark)
+                if m is None:
+                    break
+                pos, end = m.start(), m.end()
+            else:
+                pos = self.buf.find(trigger, 0 if anywhere else self.mark)
+                if pos < 0:
+                    break
+                end = pos + len(trigger)
             # A line that had already gone by moves the mark to now: whatever comes
             # next has to answer what is typed here, not what was printed before it.
-            self.mark = pos + len(trigger) if pos >= self.mark else len(self.buf)
+            self.mark = end if pos >= self.mark else len(self.buf)
             self.written.append(text)
             self.write(text)
             self.i += 1
@@ -428,7 +447,7 @@ def check_wav(path, hz, seconds):
     return "PASS", note
 
 
-def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0, login=False, send=(), wav_path=None, hda="none", hda_debug=False, tone=None, idle_secs=5.0):
+def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0, login=False, send=(), wav_path=None, hda="none", hda_debug=False, tone=None, idle_secs=5.0, mixer="on"):
     preflight()
     if not os.path.exists(stick):
         sys.exit(f"wyse-hda-test: no such stick image: {stick}")
@@ -451,6 +470,9 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
     # codec's ADC fails to open ("no host audio driver") and can block the whole
     # audiodev. Off by default so the stock script keeps its machine.
     if hda != "none":
+        # With its mixer on the codec has real amplifiers, muted at reset, and is
+        # silent until the driver opens them, as a codec on a board is. Off, it plays
+        # whatever arrives, which once hid a driver that could not find them.
         # The controller is intel-hda either way; the codec model decides what the
         # driver can talk to. `output` takes the wav backend (the only one that
         # works headless) and proves the outbound stream and its completion
@@ -468,16 +490,16 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
             # to the codec it walked last records silence.
             first = f"wav,id=snd0,path={wav_path}" if wav_path else "none,id=snd0"
             cmd += ["-audiodev", first, "-audiodev", "none,id=snd2"] + dev + [
-                "-device", "hda-output,audiodev=snd0,mixer=off,cad=0",
-                "-device", "hda-output,audiodev=snd2,mixer=off,cad=2"]
+                "-device", f"hda-output,audiodev=snd0,mixer={mixer},cad=0",
+                "-device", f"hda-output,audiodev=snd2,mixer={mixer},cad=2"]
         elif wav_path:
             # The wav backend is output-only, so a codec with an input side needs the
             # capture voice told off explicitly or it fails to open its audiodev and
             # takes the output voice down with it.
-            codec_dev = f"hda-{hda},audiodev=snd0,mixer=off" + (",use-timer=false" if False else "")
+            codec_dev = f"hda-{hda},audiodev=snd0,mixer={mixer}"
             cmd += ["-audiodev", f"wav,id=snd0,path={wav_path}", "-audiodev", "none,id=sndin0"] + dev + ["-device", codec_dev]
         elif hda == "output":
-            cmd += ["-audiodev", "none,id=snd0"] + dev + ["-device", "hda-output,audiodev=snd0,mixer=off"]
+            cmd += ["-audiodev", "none,id=snd0"] + dev + ["-device", f"hda-output,audiodev=snd0,mixer={mixer}"]
         else:
             cmd += dev + ["-device", "hda-duplex"]
     # QEMU emulates no RTL8111, so the NIC for the sim is virtio-net-pci: the
@@ -518,7 +540,7 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
     talk = None
     if login:
         steps = [("login: ", "root\n"), ("Password: ", "root\n")]
-        steps += [("~# ", line + "\n") for line in send]
+        steps += [(PROMPT, line + "\n") for line in send]
         if tone is not None:
             hz, secs = tone
             # Not at the first prompt: the login prompt is up while the card's
@@ -529,7 +551,7 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
             # that never got its card mounted stalls at step one and says so in the
             # verdict rather than running the wrong command.
             steps.append(("packages are read in place", "\n", True))
-            steps.append(("~# ", f"osstone.app -r 48000 -c 2 {hz:g} {secs:g}\n"))
+            steps.append((PROMPT, f"osstone.app -r 48000 -c 2 {hz:g} {secs:g}\n"))
             # Wait the tone out, then play a shorter one after IDLE_SECONDS. Each run
             # ends with the kernel's own accounting line, and the spurious count on
             # the second one includes everything the controller raised during the
@@ -537,7 +559,7 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
             # then, so a typed command's answer is not evidence and the kernel's
             # prints are. The second tone also proves the stopped stream starts
             # again, which the start count on that line shows.
-            steps.append(("~# ", "sleep %.0f; osstone.app -r 48000 -c 2 %g %.0f\n"
+            steps.append((PROMPT, "sleep %.0f; osstone.app -r 48000 -c 2 %g %.0f\n"
                           % (idle_secs, hz, max(1.0, secs / 2))))
         talk = Talk(steps, lambda t: (proc.stdin.write(t), proc.stdin.flush()))
     run_boot.talk_steps = talk
@@ -741,6 +763,31 @@ def selftest():
         print(f"selftest: keystroke delivery: FAIL (finished={talk.finished}, written={talk.written})")
     else:
         print("selftest: keystroke delivery: ok")
+    # The prompt after a `cd` elsewhere is "root@bramble:/path# ", not "~# ":
+    # the compiled prompt trigger must fire there (a plain "~# " substring
+    # would not), when it is split across two reads, and without firing on an
+    # echoed command that merely contains "root@bramble:".
+    talk = Talk([("login: ", "root\n"), ("Password: ", "root\n"),
+                 (PROMPT, "cd /tmp\n"), (PROMPT, "echo root@bramble: hi\n"),
+                 (PROMPT, "pwd\n")],
+                lambda t: None)
+    typed = []          # steps typed after each read: a trigger that fires early shows here
+    for chunk in [
+        b"Bramble 0.133.0 on Wyse 5070\r\n\r\nbramble login: root\r\n"
+        b"Password: ****\r\nWelcome to Bramble 0.133.0.\r\nroot@bramble:~# ",
+        b"cd /tmp\r\nroot@bramble:/tm",
+        b"p# ",
+        b"echo root@bramble: hi\r\nroot@bramble: hi\r\n",
+        b"root@bramble:/tmp# ",
+    ]:
+        talk.feed(chunk)
+        typed.append(len(talk.written))
+    want = [b"root\n", b"root\n", b"cd /tmp\n", b"echo root@bramble: hi\n", b"pwd\n"]
+    if typed != [3, 3, 4, 4, 5] or talk.written != want:
+        ok = False
+        print(f"selftest: prompt after cd: FAIL (typed={typed}, written={talk.written})")
+    else:
+        print("selftest: prompt after cd: ok")
     print(f"selftest: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
@@ -758,6 +805,7 @@ def main():
     ap.add_argument("--nic", choices=("none", "virtio"), default="none", help="add a PCI Ethernet controller to the sim (default none)")
     ap.add_argument("--wav", default=None, metavar="FILE", help="capture what the kernel plays into FILE (implies --hda output)")
     ap.add_argument("--hda", choices=("none", "output", "duplex", "two"), default=None, metavar="MODEL", help="put an intel-hda on the machine with this codec model (default output with --wav, else none)")
+    ap.add_argument("--mixer", choices=("on", "off"), default="on", help="whether the codec model has amplifiers to open (default on, as real ones do)")
     ap.add_argument("--hda-debug", action="store_true", help="ask the QEMU model for its own register logging (floods the transcript; for the model, not the driver)")
     ap.add_argument("--tone", metavar="HZ[,SECS]", default=None, help="log in, play HZ for SECS seconds (2) through /dev/dsp, and check what the wav capture got back (needs a capture, so --wav or --hda output)")
     ap.add_argument("--idle", type=float, default=5.0,
@@ -782,7 +830,7 @@ def main():
         args.linger = max(args.linger, tone[1] + 4)
     sys.exit(run_boot(args.stick, args.timeout, args.smp, expect, args.keep_log, args.nic,
                       args.linger, args.login, tuple(args.send), args.wav, hda,
-                      args.hda_debug, tone, args.idle))
+                      args.hda_debug, tone, args.idle, args.mixer))
 
 
 if __name__ == "__main__":

@@ -5,10 +5,10 @@ use alloc::vec::Vec;
 
 use super::shelf::Shelf;
 use super::ui::Key;
-use super::{M, art, prefs, veil};
+use super::{M, art, glass, prefs, theme, veil};
 use crate::app;
 use crate::gfx::font::{self, Face};
-use crate::gfx::{Rect, Surface, rgba};
+use crate::gfx::{Mask, Rect, Surface, rgb, rgba, with_alpha};
 use crate::sync::SpinLock;
 use crate::vfs;
 
@@ -19,6 +19,29 @@ const NAME_MAX: usize = 32;
 const OPEN_US: f32 = 250_000.0;
 const CLOSE_US: f32 = 200_000.0;
 const ZOOM: f32 = 0.1;
+/// The search field of the old style, in design pixels.
+const FIELD_W: f32 = 240.0;
+const FIELD_H: f32 = 30.0;
+/// Liquid Glass, as macOS draws its Apps view: a capsule to type in and, under
+/// it, a sheet with the apps. Both float over the desktop, which stays as it is.
+const PILL_W: f32 = 519.0;
+const PILL_H: f32 = 86.0;
+const PILL_GAP: f32 = 11.0;
+const CELL_W: f32 = 115.0;
+const CELL_H: f32 = 120.0;
+const SHEET_SIDE: f32 = 19.0;
+const SHEET_HEAD: f32 = 6.0;
+const SHEET_FOOT: f32 = 30.0;
+const SHEET_ROUND: f32 = 45.0;
+/// The shadow the two throw: how soft, how strong of 255, and how far down.
+const SHADE_BLUR: f32 = 14.0;
+const SHADE: u32 = 80;
+const SHADE_DROP: f32 = 6.0;
+/// How far below their place the sheets start to appear. They rise by whole
+/// pixels: a zoom would have to work out every pixel of them in every frame.
+const RISE: f32 = 10.0;
+/// How far above the Dock the sheet has to stop.
+const DOCK_CLEAR: f32 = 16.0;
 /// The most an animation moves on in one step: a frame and a half. The first
 /// frame takes longer than the rest, and the curve is steepest at the start:
 /// on the plain clock the second frame was already half way there.
@@ -95,6 +118,8 @@ struct Drag {
 
 struct Fold {
     blurred: Surface,
+    /// Where `blurred` lies: the whole screen, or the sheet in glass.
+    sheet: Rect,
     panel: Surface,
     at: Rect,
     from: Rect,
@@ -173,6 +198,53 @@ pub struct Launchpad {
     size: (i32, i32),
     pub whole: bool,
     faded: bool,
+    /// The style the grid surface was drawn in. Set by `draw`. `fresh()` is not
+    /// fresh when the style has changed since: the layout and the sheet differ.
+    glass: bool,
+    /// The appearance the grid surface was drawn in, the same way: the sheet's
+    /// ink is black on the light sheet and white on the dark one, so a grid
+    /// kept from the other look would hold the wrong ink when the Apps view is
+    /// opened again after the appearance changed.
+    dark: bool,
+    /// Which backdrop the grid surface was drawn over: `back_gen` goes up in
+    /// `open` whenever a new backdrop is handed in (a new wallpaper), `draw`
+    /// records the one it drew over. A kept grid from the old wallpaper holds
+    /// the old sheet in it, so it is not fresh either.
+    back_gen: u64,
+    drawn_back: u64,
+    /// In glass: the part of the screen the view touches, shadow and all. The
+    /// rest of the desktop is neither covered nor drawn again.
+    reach: Rect,
+    /// What the last draw may have left on the grid surface.
+    inked: Rect,
+    rise: f32,
+    sheets: Option<Sheets>,
+    shades: Option<Shades>,
+}
+
+/// The two empty sheets over what is behind them, on their shadow, as big as the
+/// view's reach. Made once per opening: typing and hovering copy it.
+struct Sheets {
+    pill: Arc<Surface>,
+    panel: Arc<Surface>,
+    dark: bool,
+    s: Surface,
+}
+
+struct Shades {
+    pill: (i32, i32, Mask),
+    panel: (i32, i32, Mask),
+}
+
+/// Where the two sheets stand, and the grid in the lower one.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub pill: Rect,
+    pub panel: Rect,
+    cols: i32,
+    rows: i32,
+    cw: i32,
+    ch: i32,
 }
 
 struct Head {
@@ -207,11 +279,15 @@ fn head_at(path: &str, stamp: (u64, u64, u64)) -> Option<Arc<Vec<u8>>> {
 fn peek(path: &str, stamp: (u64, u64, u64)) -> Option<Installed> {
     let head = head_at(path, stamp)?;
     let perms = app::manifest_value(&head, "permissions").unwrap_or_default();
+    let shelf = app::manifest_value(&head, "launchpad");
     Some(Installed {
         title: app::display_name(&head, path),
         path: String::from(path),
-        window: perms.split(',').any(|p| p.trim() == "window"),
-        hidden: app::manifest_value(&head, "launchpad").is_some_and(|v| v == "no"),
+        // `launchpad = yes` without `window` is a program that draws through Wayland: it opens on
+        // the desktop, and the kernel starts it outside the window layer (`relay.rs`, `start_program`).
+        // Only a program that says nothing about the Launchpad opens in a Terminal.
+        window: perms.split(',').any(|p| p.trim() == "window") || shelf.as_deref() == Some("yes"),
+        hidden: shelf.as_deref() == Some("no"),
         group: app::manifest_value(&head, "group").filter(|g| app::group_name(g)),
         stamp,
     })
@@ -287,24 +363,35 @@ fn storable(name: &str) -> bool {
 }
 
 fn fit(name: &str, size: f32, width: i32) -> String {
-    let mut shown = String::from(name);
-    while font::measure(Face::Regular, size, &shown) > width && shown.chars().count() > 2 {
-        shown.pop();
-        while shown.ends_with(' ') {
-            shown.pop();
-        }
-        shown.truncate(shown.trim_end_matches('…').len());
-        shown.push('…');
+    if font::measure(Face::Regular, size, name) <= width {
+        return String::from(name);
     }
-    shown
+    // A name that does not fit keeps losing a letter of its own until what is
+    // left plus the ellipsis does. The old loop popped the ellipsis it had just
+    // put on, so the second pass saw the same string again and the desktop sat
+    // here for ever - the Apps view's narrower cells (172 against the old 208)
+    // were the first layout to ask for an ellipsis at all.
+    let mut chars: Vec<char> = name.chars().collect();
+    loop {
+        chars.pop();
+        while chars.last() == Some(&' ') {
+            chars.pop();
+        }
+        let mut shown: String = chars.iter().collect();
+        shown.push('…');
+        if chars.len() <= 1 || font::measure(Face::Regular, size, &shown) <= width {
+            return shown;
+        }
+    }
 }
 
 impl Launchpad {
     pub fn new(m: &M, backdrop: Arc<Surface>, shelf: Option<&Shelf>) -> Self {
         let (w, h) = (backdrop.w, backdrop.h);
+        let still = if theme::glass() { Surface::new(1, 1, 0xFF00_0000) } else { Surface::new(w, h, 0xFF00_0000) };
         let mut l = Self {
             grid: Surface::new(w, h, 0),
-            still: Surface::new(w, h, 0xFF00_0000),
+            still,
             backdrop,
             items: Vec::new(),
             entries: Vec::new(),
@@ -333,9 +420,18 @@ impl Launchpad {
             size: (w, h),
             whole: false,
             faded: false,
+            glass: theme::glass(),
+            dark: theme::get().dark,
+            back_gen: 0,
+            drawn_back: 0,
+            reach: Rect::new(0, 0, w, h),
+            inked: Rect::default(),
+            rise: m.f(RISE),
+            sheets: None,
+            shades: None,
         };
         l.stock(m, shelf);
-        l.spans = veil::spans(&l.grid);
+        l.measure();
         l
     }
 
@@ -383,13 +479,94 @@ impl Launchpad {
         if self.show.opening {
             self.log_open(m);
         } else {
-            self.spans = veil::spans(&self.grid);
+            self.measure();
         }
         true
     }
 
+    /// Which columns of each row hold anything, for the zoom.
+    fn measure(&mut self) {
+        if !self.glass {
+            self.spans = veil::spans(&self.grid);
+            return;
+        }
+        self.spans.clear();
+    }
+
+    /// Whether the view floats over the desktop, as it does in glass, and does
+    /// not cover it with a frosted copy.
+    pub fn floats(&self) -> bool {
+        self.glass
+    }
+
+    /// The part of the screen the view draws on.
+    pub fn reach(&self) -> Rect {
+        self.reach
+    }
+
+    /// The glass of the two sheets. The desktop behind is meant to be seen
+    /// through it: what is dark behind stays dark and what is white comes out as
+    /// a grey that white names can still be read on.
+    pub fn ink() -> glass::Ink {
+        let mut i = glass::ink();
+        if theme::get().dark {
+            i.lift = 158;
+            i.mix = 12;
+        }
+        i
+    }
+
+    /// What lies behind the two sheets, blurred. Asked for at every opening; when
+    /// nothing has moved since the last one these are the same two surfaces, and
+    /// the view is ready as it stands.
+    pub fn set_plates(&mut self, m: &M, pill: Arc<Surface>, panel: Arc<Surface>) {
+        let dark = theme::get().dark;
+        if self.sheets.as_ref().is_some_and(|s| Arc::ptr_eq(&s.pill, &pill) && Arc::ptr_eq(&s.panel, &panel) && s.dark == dark) {
+            return;
+        }
+        let b = self.grid.bounds();
+        let at = Launchpad::place(b, m);
+        let reach = reach_of(b, m, &at);
+        self.shade(m, &at);
+        let mut s = match self.sheets.take() {
+            Some(mut old) => super::reuse(&mut old.s, reach.w, reach.h, 0),
+            None => Surface::new(reach.w, reach.h, 0),
+        };
+        let all = s.bounds();
+        let blur = m.p(SHADE_BLUR);
+        if let Some(sh) = &self.shades {
+            for (r, (_, _, mask)) in [(at.pill, &sh.pill), (at.panel, &sh.panel)] {
+                let (x, y) = (r.x - reach.x - 2 * blur, r.y - reach.y - 2 * blur + m.p(SHADE_DROP));
+                share(&mut s, all, &|s, part| s.mask(mask, x, y, rgb(0, 0, 0), part));
+            }
+        }
+        let ink = Launchpad::ink();
+        for (plate, r, round) in [(&pill, at.pill, glass::capsule(at.pill.h)), (&panel, at.panel, m.f(SHEET_ROUND))] {
+            let r = r.offset(-reach.x, -reach.y);
+            // The shape is worked out by the first caller and kept, so one line
+            // goes ahead of the rest.
+            glass::sheet_over_rows(&mut s, plate, r, round, m, &ink, 0..1);
+            share(&mut s, Rect::new(r.x, r.y + 1, r.w, r.h - 1), &|s, part| glass::sheet_over_rows(s, plate, r, round, m, &ink, part.y - r.y..part.bottom() - r.y));
+            glass::edge(&mut s, r, round, m, &ink);
+        }
+        self.sheets = Some(Sheets { pill, panel, dark, s });
+        // Nothing on the grid surface is of use now; `fresh` sees it.
+        self.grid.fill(self.inked, 0);
+        self.inked = Rect::default();
+    }
+
+    /// The two shadows, made when the sheets get a new size and kept.
+    fn shade(&mut self, m: &M, at: &Place) {
+        let of = |s: &(i32, i32, Mask), r: Rect| (s.0, s.1) == (r.w, r.h);
+        if self.shades.as_ref().is_some_and(|s| of(&s.pill, at.pill) && of(&s.panel, at.panel)) {
+            return;
+        }
+        let make = |r: Rect, radius: f32| (r.w, r.h, Mask::shadow(r.w, r.h, radius, m.p(SHADE_BLUR), SHADE));
+        self.shades = Some(Shades { pill: make(at.pill, glass::capsule(at.pill.h)), panel: make(at.panel, m.f(SHEET_ROUND)) });
+    }
+
     fn fresh(&self) -> bool {
-        self.query.is_empty() && self.page == 0 && self.sel == 0 && self.hover.is_none() && self.pressed.is_none() && self.folder.is_none() && self.fold.is_none() && self.drag.is_none() && self.drag_start.is_none()
+        self.query.is_empty() && self.page == 0 && self.sel == 0 && self.hover.is_none() && self.pressed.is_none() && self.folder.is_none() && self.fold.is_none() && self.drag.is_none() && self.drag_start.is_none() && self.glass == theme::glass() && self.dark == theme::get().dark && self.drawn_back == self.back_gen && !self.inked.is_empty()
     }
 
     pub fn shed(&mut self) {
@@ -410,18 +587,21 @@ impl Launchpad {
         self.drag_start = None;
         self.filter();
         self.draw(m);
-        self.spans = veil::spans(&self.grid);
+        self.measure();
     }
 
     pub fn open(&mut self, m: &M, backdrop: Arc<Surface>, level: f32, desk: Option<&Surface>) {
+        if !Arc::ptr_eq(&self.backdrop, &backdrop) {
+            self.back_gen = self.back_gen.wrapping_add(1);
+        }
         self.backdrop = backdrop;
         self.reset(m);
         if self.spans.is_empty() {
-            self.spans = veil::spans(&self.grid);
+            self.measure();
         }
         let level = level.clamp(0.0, 1.0);
         let from = 1.0 - (1.0 - level).cbrt();
-        let under = match desk.filter(|d| level <= 0.0 && (d.w, d.h) == self.size) {
+        let under = match desk.filter(|d| !self.glass && level <= 0.0 && (d.w, d.h) == self.size) {
             Some(d) => {
                 if (self.still.w, self.still.h) != (d.w, d.h) {
                     self.still = Surface::new(d.w, d.h, 0);
@@ -432,7 +612,7 @@ impl Launchpad {
             None => Under::Live,
         };
         self.show = Show { opening: true, start: 0, last: 0, from, pos: from, shown: level, frames: Vec::new(), done: false, under };
-        self.damage = Some(self.grid.bounds());
+        self.damage = Some(self.reach);
         self.log_open(m);
     }
 
@@ -444,6 +624,33 @@ impl Launchpad {
             .map(|(r, &t)| format!("{}@{},{}", self.tile_name(t), r.x + m.p(8.0) + self.icon / 2, r.y + m.p(6.0) + self.icon / 2))
             .collect();
         crate::println!("launchpad: tiles {}", tiles.join("; "));
+    }
+
+    /// The geometry the page is drawn with, for the log: the search field, the
+    /// sheet behind the grid (glass only), and the rectangle of every icon on
+    /// the page. Taken from the same layout `draw` uses - `grid`, `cell_at`,
+    /// `icon_rect`, `field_rect`, `panel` - so the log and the drawing cannot
+    /// disagree. The desktop prints it on the `Launchpad opened` line.
+    pub fn layout_log(&self, m: &M) -> String {
+        let b = self.grid.bounds();
+        let (area, cols, _, cw, ch) = self.grid(m);
+        let per = self.per_page(m);
+        let start = self.page * per;
+        let end = (start + per).min(self.shown.len());
+        let panel = if theme::glass() { Launchpad::panel(b, m) } else { Rect::default() };
+        let f = field_rect(b, m);
+        let mut out = format!("field {} {} {} {}", f.x, f.y, f.w, f.h);
+        if theme::glass() {
+            out += &format!(" panel {} {} {} {}", panel.x, panel.y, panel.w, panel.h);
+        }
+        let icons: Vec<String> = (start..end)
+            .map(|n| {
+                let r = self.icon_rect(cell_at(area, cols, cw, ch, n - start), m);
+                format!("{} {} {} {}", r.x, r.y, r.w, r.h)
+            })
+            .collect();
+        out += &format!(" icons {}", icons.join(";"));
+        out
     }
 
     fn layout(&self, spec: &str) -> Vec<Entry> {
@@ -504,8 +711,9 @@ impl Launchpad {
         let Some(Entry::Folder(f)) = self.entries.get(e) else { return };
         let mut s = Surface::new(n, n, 0);
         let r = Rect::new(0, 0, n, n).grow(-(n / 12));
-        s.rounded(r, art::squircle_radius(r.w as f32), rgba(255, 255, 255, 70));
-        s.rounded_border(r, art::squircle_radius(r.w as f32), 1.0, rgba(255, 255, 255, 60));
+        let (fill, line) = if theme::glass() && !theme::get().dark { (rgba(90, 96, 110, 70), rgba(255, 255, 255, 120)) } else { (rgba(255, 255, 255, 70), rgba(255, 255, 255, 60)) };
+        s.rounded(r, art::squircle_radius(r.w as f32), fill);
+        s.rounded_border(r, art::squircle_radius(r.w as f32), 1.0, line);
         let pad = r.w * 14 / 100;
         let gap = r.w * 5 / 100;
         let bounds = s.bounds();
@@ -557,7 +765,38 @@ impl Launchpad {
         }
     }
 
+    /// The two sheets on this screen. The desktop gathers what is behind them
+    /// from this and the Launchpad draws them from it, so neither can end up with
+    /// a place the other does not know about. Seven columns at most, four lines
+    /// at most, and fewer where the menu bar and the Dock leave less room.
+    pub fn place(screen: Rect, m: &M) -> Place {
+        let (cw, ch) = (m.p(CELL_W), m.p(CELL_H));
+        let side = m.p(SHEET_SIDE);
+        let (ph, gap) = (m.p(PILL_H), m.p(PILL_GAP));
+        let top = m.menu_h + m.p(6.0);
+        let room = super::dock_top(screen, m) - m.p(DOCK_CLEAR) - top;
+        let rest = ph + gap + m.p(SHEET_HEAD) + m.p(SHEET_FOOT);
+        let cols = ((screen.w - 2 * side - m.p(40.0)) / cw).clamp(3, 7);
+        let rows = ((room - rest) / ch).clamp(1, 4);
+        let y = top + (room - rest - rows * ch).max(0) * 2 / 5;
+        let wide = cols * cw + 2 * side;
+        let pw = m.p(PILL_W).min(wide);
+        let pill = Rect::new((screen.w - pw) / 2, y, pw, ph).intersect(&screen);
+        let panel = Rect::new((screen.w - wide) / 2, y + ph + gap, wide, m.p(SHEET_HEAD) + rows * ch + m.p(SHEET_FOOT)).intersect(&screen);
+        Place { pill, panel, cols, rows, cw, ch }
+    }
+
+    /// The sheet the apps stand on, in screen coordinates.
+    pub fn panel(screen: Rect, m: &M) -> Rect {
+        Launchpad::place(screen, m).panel
+    }
+
     fn grid(&self, m: &M) -> (Rect, i32, i32, i32, i32) {
+        if theme::glass() {
+            let p = Launchpad::place(self.grid.bounds(), m);
+            let area = Rect::new(p.panel.x + m.p(SHEET_SIDE), p.panel.y + m.p(SHEET_HEAD), p.cols * p.cw, p.rows * p.ch);
+            return (area, p.cols, p.rows, p.cw, p.ch);
+        }
         let b = self.grid.bounds();
         let top = m.p(110.0);
         let bottom = m.p(120.0);
@@ -575,28 +814,63 @@ impl Launchpad {
         (cols * rows) as usize
     }
 
+    /// Where a tile's icon sits inside its cell. The drawing and the log line
+    /// that names every icon's rectangle both take it from here.
+    fn icon_rect(&self, cell: Rect, m: &M) -> Rect {
+        Rect::new(cell.x + (cell.w - self.icon) / 2, cell.y + m.p(8.0), self.icon, self.icon)
+    }
+
+    /// The colours of what stands on the sheets: the ink, the same ink for the
+    /// second rank, and the ring round the icon in use. White over frost in the
+    /// old style and on dark glass, black on light glass.
+    fn marks(&self) -> (u32, u32, u32) {
+        if self.glass && !self.dark {
+            let ink = rgb(0, 0, 0);
+            (ink, with_alpha(ink, 190), with_alpha(ink, 56))
+        } else if self.glass {
+            (WHITE, rgba(255, 255, 255, 205), rgba(255, 255, 255, 80))
+        } else {
+            (WHITE, rgba(255, 255, 255, 170), rgba(255, 255, 255, 40))
+        }
+    }
+
+    /// The line that shows where a dragged app will land.
+    fn draw_gap(&self, s: &mut Surface, m: &M, cell: Rect) {
+        let ink = if self.glass { prefs::accent() } else { rgba(255, 255, 255, 200) };
+        s.rounded(Rect::new(cell.x - m.p(2.0), cell.y + m.p(10.0), m.p(4.0), self.icon), m.f(2.0), ink);
+    }
+
     fn draw_tile(&self, s: &mut Surface, m: &M, cell: Rect, t: Tile, (lit, pressed, into): (bool, bool, bool)) -> Rect {
         let b = s.bounds();
-        let ix = cell.x + (cell.w - self.icon) / 2;
-        let iy = cell.y + m.p(8.0);
+        let ir = self.icon_rect(cell, m);
+        let (ix, iy) = (ir.x, ir.y);
+        let (ink, _, ring) = self.marks();
         let label = m.font * 0.95;
         let (lasc, _) = font::metrics(Face::Regular, label);
         if into {
             let r = Rect::new(ix, iy, self.icon, self.icon).grow(m.p(6.0) - self.icon / 12);
-            s.rounded(r, art::squircle_radius(r.w as f32), rgba(255, 255, 255, 90));
+            s.rounded(r, art::squircle_radius(r.w as f32), with_alpha(ink, 90));
+        } else if lit && self.glass {
+            // A ring round the icon's own shape, which leaves a twelfth of its
+            // square free on each side.
+            let r = ir.grow(m.p(4.0) - self.icon / 12);
+            s.rounded(r, art::squircle_radius(r.w as f32), ring);
         } else if lit {
-            s.rounded(Rect::new(ix - m.p(8.0), iy - m.p(6.0), self.icon + m.p(16.0), self.icon + m.p(12.0)), m.f(16.0), rgba(255, 255, 255, 40));
+            s.rounded(Rect::new(ix - m.p(8.0), iy - m.p(6.0), self.icon + m.p(16.0), self.icon + m.p(12.0)), m.f(16.0), ring);
         }
         s.blit(self.tile_icon(t), ix, iy, b);
         if pressed {
             let r = Rect::new(ix, iy, self.icon, self.icon).grow(-(self.icon / 12));
             s.rounded(r, art::squircle_radius(r.w as f32), rgba(0, 0, 0, 80));
         }
-        let shown = fit(self.tile_name(t), label, cell.w - m.p(12.0));
+        let (room, drop) = if self.glass { (cell.w, m.p(4.0)) } else { (cell.w - m.p(12.0), m.p(8.0)) };
+        let shown = fit(self.tile_name(t), label, room);
         let tw = font::measure(Face::Regular, label, &shown);
-        let ly = iy + self.icon + m.p(8.0) + lasc;
-        font::draw(s, (cell.x + (cell.w - tw) / 2) as f32 + m.f(0.5), ly + m.p(1.0), Face::Regular, label, &shown, rgba(0, 0, 0, 120), b);
-        font::draw(s, (cell.x + (cell.w - tw) / 2) as f32, ly, Face::Regular, label, &shown, WHITE, b);
+        let ly = iy + self.icon + drop + lasc;
+        if ink == WHITE {
+            font::draw(s, (cell.x + (cell.w - tw) / 2) as f32 + m.f(0.5), ly + m.p(1.0), Face::Regular, label, &shown, rgba(0, 0, 0, 120), b);
+        }
+        font::draw(s, (cell.x + (cell.w - tw) / 2) as f32, ly, Face::Regular, label, &shown, ink, b);
         Rect::new(ix - m.p(8.0), iy - m.p(6.0), self.icon + m.p(16.0), self.icon + m.p(16.0) + lasc * 2)
     }
 
@@ -604,35 +878,112 @@ impl Launchpad {
         self.drag.as_ref().map(|d| d.src)
     }
 
+    fn draw_field(&self, s: &mut Surface, m: &M, field: Rect) {
+        let fh = field.h;
+        s.rounded(field, fh as f32 / 2.0, rgba(255, 255, 255, 46));
+        s.rounded_border(field, fh as f32 / 2.0, 1.0, rgba(255, 255, 255, 70));
+        let (cx, cy, r) = (field.x as f32 + m.f(16.0), field.y as f32 + fh as f32 / 2.0 - m.f(1.0), m.f(5.5));
+        super::ui::search_glass(s, cx, cy, r, m.f(1.6), rgba(255, 255, 255, 200));
+        let (asc, desc) = font::metrics(Face::Regular, m.font);
+        let base = field.y + (fh + asc - desc) / 2;
+        let tx = field.x + m.p(30.0);
+        let clip = Rect::new(tx, field.y, field.w - m.p(40.0), fh);
+        if self.query.is_empty() {
+            font::draw(s, tx as f32, base, Face::Regular, m.font, "Search", rgba(255, 255, 255, 170), clip);
+        } else {
+            let end = font::draw(s, tx as f32, base, Face::Regular, m.font, &self.query, WHITE, clip);
+            s.fill(Rect::new(end as i32 + 1, base - asc, m.p(1.5).max(1), asc + desc.max(0)), WHITE);
+        }
+    }
+
+    /// What stands in the capsule: the mark of the apps, and what has been typed.
+    fn draw_pill(&self, s: &mut Surface, m: &M, pill: Rect) {
+        let (ink, second, _) = self.marks();
+        let mid = pill.y + pill.h / 2;
+        let x = pill.x + m.p(32.0);
+        let wide = apps_mark(s, m, x, mid, second);
+        let big = m.font * 1.7;
+        let (asc, desc) = font::metrics(Face::Regular, big);
+        let base = mid + (asc - desc) / 2;
+        let tx = x + wide + m.p(16.0);
+        let clip = Rect::new(tx, pill.y, pill.right() - m.p(32.0) - tx, pill.h);
+        let mut at = tx;
+        if self.query.is_empty() {
+            font::draw(s, tx as f32, base, Face::Regular, big, "Search", second, clip);
+        } else {
+            at = font::draw(s, tx as f32, base, Face::Regular, big, &self.query, ink, clip) as i32;
+        }
+        // Before the word that stands for an empty field, not through its first letter.
+        let gap = if self.query.is_empty() { -m.p(3.0) } else { m.p(1.0) };
+        s.fill(Rect::new(at + gap, base - asc, m.p(2.0).max(1), asc + desc.max(0) + m.p(2.0)).intersect(&pill), prefs::accent());
+    }
+
+    /// The pointer went from one app to another, or a button went down or up on
+    /// one: in glass only those cells are drawn again, not the whole view.
+    fn touch(&mut self, m: &M, old: Option<usize>, new: Option<usize>) {
+        let ready = self.glass && self.glass == theme::glass() && self.dark == theme::get().dark && self.inked == self.reach;
+        let ready = ready && self.folder.is_none() && self.fold.is_none() && self.drag.is_none();
+        let Some(sheets) = (if ready { self.sheets.take() } else { None }) else {
+            self.draw(m);
+            return;
+        };
+        let (area, cols, _, cw, ch) = self.grid(m);
+        let start = self.page * self.per_page(m);
+        let reach = self.reach;
+        let mut s = core::mem::replace(&mut self.grid, Surface::new(0, 0, 0));
+        for at in [old, new.filter(|n| Some(*n) != old)].into_iter().flatten() {
+            let (Some(&t), Some(n)) = (self.shown.get(at), at.checked_sub(start).filter(|&n| n < self.cells.len())) else { continue };
+            let cell = cell_at(area, cols, cw, ch, n);
+            s.copy_from(&sheets.s, reach.x, reach.y, cell);
+            let lit = self.hover == Some(at) || (!self.query.is_empty() && at == self.sel);
+            self.draw_tile(&mut s, m, cell, t, (lit, self.pressed == Some(at), false));
+            self.damage = Some(self.damage.map_or(cell, |d| d.union(&cell)));
+        }
+        self.grid = s;
+        self.sheets = Some(sheets);
+    }
+
     pub fn draw(&mut self, m: &M) {
         if self.folder.is_some() && self.fold.is_some() {
             self.draw_panel(m);
             return;
         }
+        let glass = theme::glass();
+        let dark = theme::get().dark;
+        if (self.glass, self.dark) != (glass, dark) {
+            (self.glass, self.dark) = (glass, dark);
+            for e in 0..self.entries.len() {
+                self.refresh_folder(e);
+            }
+        }
+        self.drawn_back = self.back_gen;
         let (area, cols, _, cw, ch) = self.grid(m);
         let per = self.per_page(m);
         self.pages = self.shown.len().div_ceil(per).max(1);
         self.page = self.page.min(self.pages - 1);
         let b = self.grid.bounds();
         let mut s = core::mem::replace(&mut self.grid, Surface::new(0, 0, 0));
-        s.fill(b, 0);
-        let fw = m.p(240.0);
-        let fh = m.p(30.0);
-        let field = Rect::new((b.w - fw) / 2, m.p(44.0), fw, fh);
-        s.rounded(field, fh as f32 / 2.0, rgba(255, 255, 255, 46));
-        s.rounded_border(field, fh as f32 / 2.0, 1.0, rgba(255, 255, 255, 70));
-        let (cx, cy, r) = (field.x as f32 + m.f(16.0), field.y as f32 + fh as f32 / 2.0 - m.f(1.0), m.f(5.5));
-        super::ui::search_glass(&mut s, cx, cy, r, m.f(1.6), rgba(255, 255, 255, 200));
-        let (asc, desc) = font::metrics(Face::Regular, m.font);
-        let base = field.y + (fh + asc - desc) / 2;
-        let tx = field.x + m.p(30.0);
-        let clip = Rect::new(tx, field.y, field.w - m.p(40.0), fh);
-        if self.query.is_empty() {
-            font::draw(&mut s, tx as f32, base, Face::Regular, m.font, "Search", rgba(255, 255, 255, 170), clip);
-        } else {
-            let end = font::draw(&mut s, tx as f32, base, Face::Regular, m.font, &self.query, WHITE, clip);
-            s.fill(Rect::new(end as i32 + 1, base - asc, m.p(1.5).max(1), asc + desc.max(0)), WHITE);
+        let field = field_rect(b, m);
+        let reach = if glass { reach_of(b, m, &Launchpad::place(b, m)) } else { b };
+        match &self.sheets {
+            Some(sh) if glass && (sh.s.w, sh.s.h) == (reach.w, reach.h) => {
+                if self.inked != reach {
+                    s.fill(self.inked, 0);
+                }
+                s.copy_from(&sh.s, reach.x, reach.y, reach);
+            }
+            _ => s.fill(b, 0),
         }
+        self.inked = reach;
+        self.reach = reach;
+        if glass {
+            // A view made ahead of time has its shadows ready when it is opened.
+            self.shade(m, &Launchpad::place(b, m));
+            self.draw_pill(&mut s, m, field);
+        } else {
+            self.draw_field(&mut s, m, field);
+        }
+        let (ink, second, _) = self.marks();
         self.cells.clear();
         let start = self.page * per;
         let end = (start + per).min(self.shown.len());
@@ -640,50 +991,51 @@ impl Launchpad {
         let dragged = self.dragged();
         let folder_open = self.folder.is_some();
         for (n, &t) in self.shown[start..end].iter().enumerate() {
-            let (col, row) = (n as i32 % cols, n as i32 / cols);
-            let cell = Rect::new(area.x + col * cw, area.y + row * ch, cw, ch);
+            let cell = cell_at(area, cols, cw, ch, n);
             let at = start + n;
             let hidden = matches!((dragged, t), (Some(Src::Top(e)), Tile::Entry(f)) if e == f);
             if hidden {
-                let ix = cell.x + (cw - self.icon) / 2;
-                let iy = cell.y + m.p(8.0);
-                self.cells.push(Rect::new(ix - m.p(8.0), iy - m.p(6.0), self.icon + m.p(16.0), self.icon + m.p(30.0)));
+                let ir = self.icon_rect(cell, m);
+                self.cells.push(Rect::new(ir.x - m.p(8.0), ir.y - m.p(6.0), self.icon + m.p(16.0), self.icon + m.p(30.0)));
                 continue;
             }
             let lit = !folder_open && self.drag.is_none() && (self.hover == Some(at) || (!self.query.is_empty() && at == self.sel));
             let into = target == Target::Into(at);
             if target == Target::Before(at) {
-                s.rounded(Rect::new(cell.x - m.p(2.0), cell.y + m.p(10.0), m.p(4.0), self.icon), m.f(2.0), rgba(255, 255, 255, 200));
+                self.draw_gap(&mut s, m, cell);
             }
             let rect = self.draw_tile(&mut s, m, cell, t, (lit, !folder_open && self.pressed == Some(at) && self.drag.is_none(), into));
             self.cells.push(rect);
         }
         if target == Target::End && end == self.shown.len() {
-            let n = (end - start) as i32;
-            let cell = Rect::new(area.x + (n % cols) * cw, area.y + (n / cols) * ch, cw, ch);
-            s.rounded(Rect::new(cell.x - m.p(2.0), cell.y + m.p(10.0), m.p(4.0), self.icon), m.f(2.0), rgba(255, 255, 255, 200));
+            let cell = cell_at(area, cols, cw, ch, end - start);
+            self.draw_gap(&mut s, m, cell);
         }
         if self.shown.is_empty() {
             let msg = "No Results";
             let big = m.font * 1.6;
             let tw = font::measure(Face::Regular, big, msg);
-            font::draw(&mut s, ((b.w - tw) / 2) as f32, area.y + area.h / 3, Face::Regular, big, msg, rgba(255, 255, 255, 190), b);
+            font::draw(&mut s, ((b.w - tw) / 2) as f32, area.y + area.h / 3, Face::Regular, big, msg, if glass { second } else { rgba(255, 255, 255, 190) }, b);
         }
         self.dots.clear();
         if self.pages > 1 {
             let d = m.p(8.0);
             let gap = m.p(10.0);
             let total = self.pages as i32 * d + (self.pages as i32 - 1) * gap;
-            let y = b.h - m.p(110.0);
+            let y = if glass { area.bottom() + m.p(SHEET_FOOT) / 2 } else { b.h - m.p(110.0) };
             for p in 0..self.pages {
                 let x = (b.w - total) / 2 + p as i32 * (d + gap);
-                s.circle(x as f32 + d as f32 / 2.0, y as f32, d as f32 / 2.0, if p == self.page { WHITE } else { rgba(255, 255, 255, 90) });
+                s.circle(x as f32 + d as f32 / 2.0, y as f32, d as f32 / 2.0, if p == self.page { ink } else { with_alpha(ink, 90) });
                 self.dots.push(Rect::new(x - gap / 2, y - d, d + gap, 2 * d));
             }
         }
         self.grid = s;
-        self.damage = Some(b);
-        self.spans = if self.show.done { Vec::new() } else { veil::spans(&self.grid) };
+        self.damage = Some(reach);
+        if self.show.done {
+            self.spans.clear();
+        } else {
+            self.measure();
+        }
     }
 
     fn draw_panel(&mut self, m: &M) {
@@ -701,15 +1053,23 @@ impl Launchpad {
         let dots_h = if pages > 1 { m.p(28.0) } else { m.p(8.0) };
         let pw = FOLDER_COLS as i32 * cw + 2 * pad;
         let ph = title_h + rows * ch + dots_h + pad / 2;
-        let panel = Rect::new((b.w - pw) / 2, (b.h - ph) / 2, pw, ph);
+        // In glass a folder opens over the sheet it stood on.
+        let on = if self.glass { Launchpad::panel(b, m) } else { b };
+        let panel = Rect::new(on.x + (on.w - pw) / 2, on.y + (on.h - ph) / 2, pw, ph);
         let at = panel.grow(m.p(2.0));
+        let (ink, _, _) = self.marks();
+        let (fill, line) = match (self.glass, self.dark) {
+            (false, _) => (rgba(255, 255, 255, 46), rgba(255, 255, 255, 110)),
+            (true, true) => (rgba(52, 55, 62, 190), rgba(255, 255, 255, 60)),
+            (true, false) => (rgba(252, 252, 254, 180), rgba(255, 255, 255, 200)),
+        };
         let (ox, oy) = (at.x, at.y);
         let mut canvas = Surface::new(at.w, at.h, 0);
         let s = &mut canvas;
         let b = s.bounds();
         let radius = m.f(30.0);
-        s.rounded(panel.offset(-ox, -oy), radius, rgba(255, 255, 255, 46));
-        s.rounded_border(panel.offset(-ox, -oy), radius, 1.0, rgba(255, 255, 255, 110));
+        s.rounded(panel.offset(-ox, -oy), radius, fill);
+        s.rounded_border(panel.offset(-ox, -oy), radius, 1.0, line);
         let big = m.font * 1.75;
         let (basc, bdesc) = font::metrics(Face::Bold, big);
         let o = self.folder.as_mut().expect("open folder");
@@ -723,13 +1083,15 @@ impl Launchpad {
         let lt = title.offset(-ox, -oy);
         let base = lt.y + m.p(6.0) + basc;
         if o.rename.is_some() {
-            s.rounded(lt, m.f(10.0), rgba(255, 255, 255, 50));
-            s.rounded_border(lt, m.f(10.0), 1.0, rgba(255, 255, 255, 120));
+            s.rounded(lt, m.f(10.0), with_alpha(ink, 50));
+            s.rounded_border(lt, m.f(10.0), 1.0, with_alpha(ink, 120));
         }
-        font::draw(s, (lt.x + m.p(12.0)) as f32 + m.f(0.8), base + m.p(1.0), Face::Bold, big, &text, rgba(0, 0, 0, 90), b);
-        let end = font::draw(s, (lt.x + m.p(12.0)) as f32, base, Face::Bold, big, &text, WHITE, b);
+        if ink == WHITE {
+            font::draw(s, (lt.x + m.p(12.0)) as f32 + m.f(0.8), base + m.p(1.0), Face::Bold, big, &text, rgba(0, 0, 0, 90), b);
+        }
+        let end = font::draw(s, (lt.x + m.p(12.0)) as f32, base, Face::Bold, big, &text, ink, b);
         if o.rename.is_some() {
-            s.fill(Rect::new(end as i32 + 1, base - basc, m.p(2.0).max(1), basc + bdesc.max(0)), WHITE);
+            s.fill(Rect::new(end as i32 + 1, base - basc, m.p(2.0).max(1), basc + bdesc.max(0)), ink);
         }
         let (page, hover, pressed, sel) = (o.page, o.hover, o.pressed, o.sel);
         let dragging = match self.drag.as_ref().map(|d| (d.src, d.target)) {
@@ -747,7 +1109,7 @@ impl Launchpad {
             }
             let cell = cell.offset(-ox, -oy);
             if dragging.is_some_and(|(_, t)| t == Target::Before(n)) {
-                s.rounded(Rect::new(cell.x - m.p(2.0), cell.y + m.p(10.0), m.p(4.0), self.icon), m.f(2.0), rgba(255, 255, 255, 200));
+                self.draw_gap(s, m, cell);
             }
             let lit = dragging.is_none() && (hover == Some(n) || sel == n && hover.is_none());
             cells.push(self.draw_tile(s, m, cell, Tile::Item(i), (lit, dragging.is_none() && pressed == Some(n), false)).offset(ox, oy));
@@ -760,7 +1122,7 @@ impl Launchpad {
             let y = panel.bottom() - m.p(18.0);
             for p in 0..pages {
                 let x = panel.x + (panel.w - total) / 2 + p as i32 * (d + gap);
-                s.circle((x - ox) as f32 + d as f32 / 2.0, (y - oy) as f32, d as f32 / 2.0, if p == page { WHITE } else { rgba(255, 255, 255, 90) });
+                s.circle((x - ox) as f32 + d as f32 / 2.0, (y - oy) as f32, d as f32 / 2.0, if p == page { ink } else { with_alpha(ink, 90) });
                 dots.push(Rect::new(x - gap / 2, y - d, d + gap, 2 * d));
             }
         }
@@ -780,6 +1142,40 @@ impl Launchpad {
         if let Some(f) = self.fold.take() {
             self.frost_spare = f.blurred;
         }
+    }
+
+    /// The sheet with its apps out of focus, for a folder to stand on: as big as
+    /// the sheet, and open outside its rounded edge, so the rim stays sharp.
+    fn frost_sheet(&self, m: &M) -> Surface {
+        let at = Launchpad::panel(self.grid.bounds(), m);
+        // The corners outside the sheet are open; what is behind the sheet stands
+        // in for them, or they would go into the blur as black.
+        let mut cut = match &self.sheets {
+            Some(s) if (s.panel.w, s.panel.h) == (at.w, at.h) => copy(&s.panel),
+            _ => Surface::new(at.w, at.h, 0xFF80_8080),
+        };
+        let all = cut.bounds();
+        cut.blit(&self.grid, -at.x, -at.y, all);
+        let mut small = veil::shrink(&cut);
+        veil::blur(&mut small, veil::RADIUS, veil::PASSES);
+        veil::grow_rows(&small, at.w, at.h, if self.dark { 200 } else { 256 }, &mut cut.px, 0, at.h);
+        let rim = m.p(2.0);
+        let (w, h, round) = (at.w - 2 * rim, at.h - 2 * rim, m.f(SHEET_ROUND) - rim as f32);
+        let corner = round as i32 + 1;
+        for y in 0..at.h {
+            let row = (y * at.w) as usize;
+            let line = &mut cut.px[row..row + at.w as usize];
+            let edge = if y < rim + corner || y >= at.h - rim - corner { rim + corner } else { rim + 1 };
+            for x in (0..edge).chain(at.w - edge..at.w) {
+                let (ix, iy) = (x - rim, y - rim);
+                let c = if ix < 0 || iy < 0 || ix >= w || iy >= h { 0.0 } else { bramble_draw::rounded_coverage(w, h, round, ix, iy) };
+                line[x as usize] = with_alpha(line[x as usize], (c * 255.0 + 0.5) as u32);
+            }
+            if y < rim || y >= at.h - rim {
+                line.fill(0);
+            }
+        }
+        cut
     }
 
     fn frost(&mut self) -> Surface {
@@ -832,14 +1228,31 @@ impl Launchpad {
             f.start_pos = f.pos;
             f.frames.clear();
         }
-        self.damage = Some(self.grid.bounds());
+        self.damage = Some(self.reach);
     }
 
     pub fn animating(&self) -> bool {
         !self.show.done || self.fold.as_ref().is_some_and(|f| !f.opening || f.pos < 1.0)
     }
 
+    /// An open folder drawn into the grid for good. It goes with the view, and
+    /// `fresh` sees the folder and has everything drawn again for the next time.
+    fn flatten(&mut self) {
+        let Some(f) = self.fold.take() else { return };
+        let r = self.reach;
+        let mut g = core::mem::replace(&mut self.grid, Surface::new(0, 0, 0));
+        veil::scaled_into(&mut g, &f.blurred, sides(f.sheet), level255(f.shown), r);
+        if f.shown > 0.0 {
+            veil::scaled_into(&mut g, &f.panel, veil::lerp_rect(f.from, f.at, f.shown), level255(f.shown * 1.6), r);
+        }
+        self.grid = g;
+    }
+
     pub fn hide(&mut self, desk: Option<&mut Surface>) {
+        if self.glass {
+            self.flatten();
+            self.show.under = Under::Live;
+        }
         let under = match &mut self.fold {
             Some(f) if f.shown >= 1.0 => {
                 let mut cover = core::mem::replace(&mut f.blurred, Surface::new(1, 1, 0));
@@ -857,7 +1270,7 @@ impl Launchpad {
         let s = &mut self.show;
         let at = if s.opening { s.shown.clamp(0.0, 1.0).cbrt() } else { s.pos };
         let under = match (under, desk) {
-            (Under::Desk | Under::Live, Some(d)) if (d.w, d.h) == self.size => {
+            (Under::Desk | Under::Live, Some(d)) if !self.glass && (d.w, d.h) == self.size => {
                 core::mem::swap(&mut self.still, d);
                 Under::Desk
             }
@@ -866,9 +1279,9 @@ impl Launchpad {
         };
         *s = Show { opening: false, start: 0, last: 0, from: at.clamp(0.0, 1.0), pos: at, shown: s.shown, frames: Vec::new(), done: false, under };
         if self.spans.is_empty() {
-            self.spans = veil::spans(&self.grid);
+            self.measure();
         }
-        self.damage = Some(self.grid.bounds());
+        self.damage = Some(self.reach);
     }
 
     pub fn gone(&self) -> bool {
@@ -899,7 +1312,7 @@ impl Launchpad {
         if self.whole {
             self.faded = true;
         } else {
-            self.damage = Some(self.grid.bounds());
+            self.damage = Some(self.reach);
         }
         if if s.opening { s.pos < 1.0 } else { s.pos > 0.0 } {
             return;
@@ -931,7 +1344,7 @@ impl Launchpad {
         let dt = now.saturating_sub(f.start) as f32;
         f.pos = if f.opening { (f.start_pos + dt / veil::OPEN_US).min(1.0) } else { (f.start_pos - dt / veil::CLOSE_US).max(0.0) };
         f.shown = veil::ease(f.pos);
-        self.damage = Some(self.grid.bounds());
+        self.damage = Some(self.reach);
         let done = if f.opening { f.pos >= 1.0 } else { f.pos <= 0.0 };
         if done {
             let mut v = f.frames.clone();
@@ -1012,7 +1425,44 @@ impl Launchpad {
         }
     }
 
+    /// The view over the live desktop, in glass: the sheets alone, and while they
+    /// come and go at part of their strength and a little smaller.
+    fn paint_float(&self, back: &mut Surface, r: Rect) {
+        let r = r.intersect(&self.reach);
+        let v = self.show.shown.clamp(0.0, 1.0);
+        if r.is_empty() || v <= 0.0 {
+            return;
+        }
+        if v < 1.0 {
+            let down = (self.rise * (1.0 - v)) as i32;
+            let t = (v * 256.0) as u32;
+            let g = &self.grid;
+            let mut line = Surface::new(r.w, 1, 0);
+            for y in r.y.max(self.reach.y + down)..r.bottom() {
+                let from = ((y - down) * g.w + r.x) as usize;
+                for (o, &p) in line.px.iter_mut().zip(&g.px[from..from + r.w as usize]) {
+                    *o = (((p & 0x00FF_00FF) * t) >> 8) & 0x00FF_00FF | (((p >> 8) & 0x00FF_00FF) * t) & 0xFF00_FF00;
+                }
+                back.blit(&line, r.x, y, r);
+            }
+            return;
+        }
+        back.blit(&self.grid, 0, 0, r);
+        if let Some(f) = self.fold.as_ref().filter(|f| f.shown > 0.0) {
+            if f.shown >= 1.0 {
+                back.blit(&f.blurred, f.sheet.x, f.sheet.y, r);
+                back.blit(&f.panel, f.at.x, f.at.y, r);
+            } else {
+                veil::scaled_into(back, &f.blurred, sides(f.sheet), level255(f.shown), r);
+                veil::scaled_into(back, &f.panel, veil::lerp_rect(f.from, f.at, f.shown), level255(f.shown * 1.6), r);
+            }
+        }
+    }
+
     pub fn opaque(&self) -> bool {
+        if self.glass {
+            return false;
+        }
         matches!(self.show.under, Under::Desk) || self.show.shown >= 1.0
     }
 
@@ -1064,6 +1514,10 @@ impl Launchpad {
     }
 
     pub fn paint(&self, back: &mut Surface, r: Rect) {
+        if self.glass {
+            self.paint_float(back, r);
+            return;
+        }
         let v = self.show.shown;
         if let Under::Cover(cover) = &self.show.under {
             if v > 0.0 {
@@ -1123,11 +1577,12 @@ impl Launchpad {
         self.drop_fold();
         self.draw(m);
         let started = crate::timer::now();
-        let blurred = self.frost();
+        let blurred = if self.glass { self.frost_sheet(m) } else { self.frost() };
         let made_us = crate::timer::now().saturating_sub(started);
-        self.fold = Some(Fold { blurred, panel: Surface::new(1, 1, 0), at: Rect::default(), from, opening: true, start: crate::timer::now(), last: 0, start_pos: 0.0, pos: 0.0, shown: 0.0, made_us, frames: Vec::new() });
+        let sheet = if self.glass { Launchpad::panel(self.grid.bounds(), m) } else { self.grid.bounds() };
+        self.fold = Some(Fold { blurred, sheet, panel: Surface::new(1, 1, 0), at: Rect::default(), from, opening: true, start: crate::timer::now(), last: 0, start_pos: 0.0, pos: 0.0, shown: 0.0, made_us, frames: Vec::new() });
         self.draw_panel(m);
-        self.damage = Some(self.grid.bounds());
+        self.damage = Some(self.reach);
         if let Some(Entry::Folder(f)) = self.entries.get(e) {
             crate::println!("launchpad: opened folder {} with {} apps", f.name, f.apps.len());
         }
@@ -1344,8 +1799,8 @@ impl Launchpad {
         }
         let h = self.at(m, x, y);
         if h != self.hover {
-            self.hover = h;
-            self.draw(m);
+            let old = core::mem::replace(&mut self.hover, h);
+            self.touch(m, old, h);
             return true;
         }
         false
@@ -1382,7 +1837,7 @@ impl Launchpad {
         }
         self.pressed = self.at(m, x, y);
         if self.pressed.is_some() {
-            self.draw(m);
+            self.touch(m, None, self.pressed);
         }
     }
 
@@ -1516,6 +1971,11 @@ impl Launchpad {
             (Some(_), _) => {
                 self.draw(m);
                 Action::None
+            }
+            (None, None) if self.glass => {
+                let p = Launchpad::place(self.grid.bounds(), m);
+                let beside = |(x, y): (i32, i32)| !p.pill.contains(x, y) && !p.panel.contains(x, y);
+                if beside((x, y)) && beside(self.press_at) { Action::Close } else { Action::None }
             }
             (None, None) if y > m.p(80.0) => Action::Close,
             _ => Action::None,
@@ -1660,4 +2120,56 @@ impl Launchpad {
         self.draw(m);
         Action::None
     }
+}
+
+/// How far below the top of the sheet the first line of cells stands: the
+/// margin, the field, and the gap under it - the same gap the old style's grid
+/// leaves below its own field.
+/// Where the view draws: the two sheets and the shadow they throw.
+fn reach_of(b: Rect, m: &M, at: &Place) -> Rect {
+    let out = 2 * m.p(SHADE_BLUR);
+    let r = at.pill.union(&at.panel).grow(out);
+    Rect::new(r.x, r.y, r.w, r.h + m.p(SHADE_DROP)).intersect(&b)
+}
+
+/// The search field's rectangle in the view's own surface: the capsule in glass,
+/// and the small field at the top of the screen in the old style.
+fn field_rect(b: Rect, m: &M) -> Rect {
+    if theme::glass() {
+        return Launchpad::place(b, m).pill;
+    }
+    let (fw, fh) = (m.p(FIELD_W), m.p(FIELD_H));
+    Rect::new((b.w - fw) / 2, m.p(44.0), fw, fh)
+}
+
+/// Which cell of the grid, on the page, index `n` of the shown tiles stands in.
+fn cell_at(area: Rect, cols: i32, cw: i32, ch: i32, n: usize) -> Rect {
+    let (col, row) = (n as i32 % cols, n as i32 / cols);
+    Rect::new(area.x + col * cw, area.y + row * ch, cw, ch)
+}
+
+/// Nine small squares: the mark of the apps, as on the Dock.
+fn apps_mark(s: &mut Surface, m: &M, x: i32, cy: i32, ink: u32) -> i32 {
+    let (d, step) = (m.p(6.5), m.p(9.5));
+    let wide = 2 * step + d;
+    for n in 0..9 {
+        s.rounded(Rect::new(x + n % 3 * step, cy - wide / 2 + n / 3 * step, d, d), m.f(2.0), ink);
+    }
+    wide
+}
+
+fn sides(r: Rect) -> (f32, f32, f32, f32) {
+    (r.x as f32, r.y as f32, r.right() as f32, r.bottom() as f32)
+}
+
+fn level255(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0) * 255.0) as u32
+}
+
+/// Work on a rectangle of a surface, shared out to the cores in strips.
+fn share(s: &mut Surface, r: Rect, work: &(dyn Fn(&mut Surface, Rect) + Sync)) {
+    let parts = super::bands(&[r], crate::pool::online());
+    let out = super::Shared(s as *mut Surface as *const Surface);
+    // Safety: the strips do not overlap, and each job writes inside its own.
+    crate::pool::parallel(parts.len(), &|i| work(unsafe { &mut *(out.get() as *mut Surface) }, parts[i]));
 }

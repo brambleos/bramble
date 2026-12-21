@@ -9,6 +9,9 @@ use crate::timer;
 
 const CALLS: usize = 1152;
 const THREADS_MAX: usize = 2048;
+/// How many threads the report lists: the ones that took the most time. Writing a line for
+/// each of 2048 kept core 0 for 27 ms.
+const THREADS_SHOWN: usize = 256;
 const BUCKETS: [u64; 5] = [10, 100, 1_000, 10_000, u64::MAX];
 
 #[derive(Clone, Copy, Default)]
@@ -118,9 +121,26 @@ fn bucket(ticks: u64) -> usize {
     BUCKETS.iter().position(|&b| us < b).unwrap_or(BUCKETS.len() - 1)
 }
 
+/// Keeps the `keep` threads that took the most time, and forgets the others: most have ended.
+fn busiest(threads: &mut BTreeMap<u32, Thread>, keep: usize) {
+    if threads.len() > keep {
+        let mut took: Vec<u64> = threads.values().map(|t| t.away + t.call_ticks).collect();
+        took.sort_unstable_by(|a, b| b.cmp(a));
+        let (least, mut left) = (took[keep], keep);
+        threads.retain(|_, t| {
+            let stays = left > 0 && t.away + t.call_ticks > least;
+            left -= usize::from(stays);
+            stays
+        });
+    }
+}
+
 fn thread(s: &mut Stats, tid: u32, tgid: u32, window: bool) -> Option<&mut Thread> {
-    if !WATCHING.load(Ordering::Relaxed) || (!s.threads.contains_key(&tid) && s.threads.len() >= THREADS_MAX) {
+    if !WATCHING.load(Ordering::Relaxed) {
         return None;
+    }
+    if s.threads.len() >= THREADS_MAX && !s.threads.contains_key(&tid) {
+        busiest(&mut s.threads, THREADS_MAX / 2);
     }
     let t = s.threads.entry(tid).or_default();
     t.tgid = tgid;
@@ -222,7 +242,7 @@ pub fn due_now(source: usize) {
 pub fn proc_text() -> String {
     WATCHING.store(true, Ordering::Relaxed);
     let mut out = String::new();
-    let (since, calls, threads, waits, wait_ticks, lags, lag_ticks, callers) = {
+    let (since, calls, mut threads, waits, wait_ticks, lags, lag_ticks, callers) = {
         let g = STATS.lock();
         let Some(s) = g.as_ref() else { return String::from("speed: nothing counted yet\n") };
         (s.since, s.calls, s.threads.clone(), s.waits, s.wait_ticks, s.lags, s.lag_ticks, s.callers.clone())
@@ -511,6 +531,11 @@ pub fn proc_text() -> String {
     let _ = writeln!(out, "calls_on_cores {} parks {parks} handed {handed} futex_wakes {} faults_on_cores {} file_reads_on_cores {file_reads} file_writes_on_cores {file_writes}", crate::smp::quick_calls(), crate::futex::wakes(), crate::smp::quick_faults());
     let g = crate::task::gate_counters();
     let _ = writeln!(out, "mm_gate enter_spins {} enter_spin_iters {} enter_spin_us {} enter_worst_us {} away_gave_main {} away_ran_out {}", g[0], g[1], us(g[2]), us(g[3]), g[4], g[5]);
+    out.push_str("mm_away");
+    for (name, [count, ticks, most]) in crate::task::AWAY_NAMES.iter().zip(crate::task::away_times()) {
+        let _ = write!(out, " {name} {count} {}us most {}us", us(ticks), us(most));
+    }
+    let _ = writeln!(out, " areas_most {}", crate::task::areas_most());
     let _ = writeln!(out, "file_pages {} file_us {}", FILE_PAGES.load(Ordering::Relaxed), us(FILE_TICKS.load(Ordering::Relaxed)));
     let [issued, waits, claimed, failed, issue_us, swap] = crate::task::pagein::stats();
     let _ = writeln!(out, "file_async reads {issued} waits {waits} done {claimed} failed {failed} wait_us {issue_us} swap {swap} fell_back {} vfs_busy {}", crate::task::pagein::fallbacks(), crate::vfs::busy_count());
@@ -533,6 +558,8 @@ pub fn proc_text() -> String {
     let _ = writeln!(out, "write_kinds socket {} {} event {} {} pipe {} {} terminal {} {} file {} {} pty {} {} other {} {}", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]);
     let d = crate::block::dev_parts();
     let _ = writeln!(out, "device_us read {} {} write {} {} flush {} {} queue {} {} progress {} {}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+    let r = crate::block::refusals();
+    let _ = writeln!(out, "device_refused bad {} busy {} full {}", r[0], r[1], r[2]);
     let mp = super::app::map_parts();
     let _ = writeln!(out, "map_file shared {} {} private_exec {} {} private_data {} {} exec_check {} {} eager {} path {} {} scans {} {} kept {}", mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7], mp[8], mp[10], mp[11], mp[12], mp[13], mp[14]);
     let sh = crate::vfs::device_share();
@@ -554,6 +581,9 @@ pub fn proc_text() -> String {
     for (nr, c) in by.iter().take(64) {
         let _ = writeln!(out, "call {} {} {}", nr, c.n, us(c.ticks));
     }
+    let all = threads.len();
+    busiest(&mut threads, THREADS_SHOWN);
+    let _ = writeln!(out, "threads {all} seen, {} shown", threads.len());
     for (tid, t) in threads.iter() {
         let _ = writeln!(
             out,

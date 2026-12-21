@@ -290,11 +290,24 @@ pub fn shown() -> bool {
     s.on && s.shown
 }
 
+/// The pointer picture: key, size, hot spot, and the trimmed pixels.
+pub fn picture() -> (u64, i32, i32, (i32, i32), Option<Vec<u32>>) {
+    let s = STATE.lock();
+    let px = s.buffers.get(s.front).map(|b| {
+        let mut v = vec::Vec::with_capacity((s.w * s.h) as usize);
+        for y in 0..s.h as usize {
+            v.extend_from_slice(&b[y * SIDE as usize..y * SIDE as usize + s.w as usize]);
+        }
+        v
+    });
+    (s.key, s.w, s.h, s.hot, px)
+}
+
 pub fn warp(x: i32, y: i32) {
     let mut s = STATE.lock();
     let old = s.rect();
-    s.x = x.clamp(0, s.fb.width as i32 - 1) as f32;
-    s.y = y.clamp(0, s.fb.height as i32 - 1) as f32;
+    s.x = x.clamp(0, (s.fb.width as i32 - 1).max(0)) as f32;
+    s.y = y.clamp(0, (s.fb.height as i32 - 1).max(0)) as f32;
     s.refresh(Some(old));
 }
 

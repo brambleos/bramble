@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use super::check::{self, Buffer, Placed};
 use crate::framebuffer::Framebuffer;
 use crate::gfx::Rect;
+use super::vnc;
 use super::ENODEV;
 use crate::syscall::{EFAULT, EINVAL, ENOMEM, EPERM};
 use crate::task::{Object, Task};
@@ -127,12 +128,13 @@ impl Display {
             return EINVAL;
         }
         let id = self.next.wrapping_add(1).max(1);
-        let Some(info) = check::buffer(id, 0, w as u32, h as u32) else { return EINVAL };
-        let size = info.bytes() as u64;
+        let Some(info0) = check::buffer(id, 0, w as u32, h as u32, 0) else { return EINVAL };
+        let size = info0.bytes() as u64;
         if size.next_multiple_of(4096) > task.room() {
             return ENOMEM;
         }
         let Some(object) = Object::contiguous(size) else { return ENOMEM };
+        let info = check::buffer(id, 0, w as u32, h as u32, object.key()).unwrap();
         let Some(base) = object.base() else { return ENOMEM };
         let Ok(at) = task.map_object(0, size, PROT_RW, MAP_SHARED, (object.clone(), 0, true)) else { return ENOMEM };
         task.lock(at, size.next_multiple_of(4096), true, true);
@@ -213,6 +215,9 @@ impl Display {
             let list: Vec<Rect> = rects.iter().map(|r| Rect::new(r.0, r.1, r.2, r.3)).collect();
             gpu::scanout(&list);
         }
+        // Screen Sharing reads the same picture out of the same buffers: the
+        // damage is this list and the backing is the whole composited screen.
+        vnc::frame_cpu(&b, &rects, fb.width, fb.height);
         rects.len() as i64
     }
 
@@ -243,6 +248,10 @@ impl Display {
                 return EINVAL;
             }
         };
+        // Screen Sharing blends the same planes itself.
+        if let Some(fb) = gpu::framebuffer() {
+            vnc::frame_gpu(&placed, &owned, fb.width, fb.height);
+        }
         let keep: Vec<Rc<Object>> = placed.iter().filter_map(|p| self.owned.iter().find(|o| o.info.id == p.buffer)).map(|o| o.object.clone()).collect();
         let old = core::mem::replace(&mut self.shown, keep);
         self.retired.extend(old.into_iter().map(|o| (seq, o)));
@@ -256,6 +265,11 @@ impl Display {
         }
         self.planes = now;
         seq as i64
+    }
+
+    /// The buffer's object, for a screen-sharing daemon that maps it to read.
+    pub fn buffer_object(&self, id: u32) -> Option<(Buffer, Rc<Object>)> {
+        self.owned.iter().find(|o| o.info.id == id).map(|o| (o.info.clone(), o.object.clone()))
     }
 
     pub fn orphan(&mut self) {

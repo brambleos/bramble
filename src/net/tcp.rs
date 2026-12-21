@@ -87,7 +87,22 @@ fn us(v: u64) -> u64 {
 }
 
 fn mss_cap(remote: &Ip6) -> usize {
-    if super::ipv6::v4(remote).is_some() { MSS } else { MSS6 }
+    // A tunnel that is up caps the segment: with none the load is one atomic and the
+    // answer is the full 1460 or 1440. The cap is the smallest tunnel MTU, so a
+    // connection that could carry the full size over the physical link is one MSS
+    // shorter while the tunnel is up, and the ordinary size the moment it is down.
+    let mtu = super::tun::min_mtu() as usize;
+    if mtu >= 1500 {
+        return if super::ipv6::v4(remote).is_some() { MSS } else { MSS6 };
+    }
+    // The reserve is the IP header and a full 60-byte TCP header, the largest there is
+    // with timestamps and selective acknowledgements on it. Counting a bare 20-byte one
+    // makes segments the tunnel cannot take, and it drops those without a word.
+    if super::ipv6::v4(remote).is_some() {
+        MSS.min(mtu.saturating_sub(80).max(88))
+    } else {
+        MSS6.min(mtu.saturating_sub(100).max(1220))
+    }
 }
 
 /// What a program asked of a connection's end: SO_KEEPALIVE with the three TCP_KEEP values (`idle`
@@ -584,6 +599,20 @@ impl Tcb {
         }
     }
 
+    /// Whether a new SYN with this number may take the addresses and ports of this entry:
+    /// a finished connection in TIME-WAIT for a later number (RFC 9293, 3.10.7.4), a half-open
+    /// one for a different number. Never a connection that is up, not even one that is closing:
+    /// a single forged packet could cut it. That SYN is acknowledged (RFC 5961, 4), and a peer
+    /// that really did start again answers with the reset that ends the old connection.
+    fn gives_way(&self, seq: u32) -> bool {
+        self.released
+            && match self.state {
+                State::TimeWait => lt(self.rcv_nxt, seq),
+                State::SynReceived => seq.wrapping_add(1) != self.rcv_nxt,
+                _ => false,
+            }
+    }
+
     fn segment(&mut self, h: &Header, payload: &[u8], now: u64, out: &mut Vec<Segment>) {
         let Header { seq, ack, flags, window, options } = *h;
         let window = if flags & SYN != 0 { window } else { window << self.snd_shift };
@@ -1005,9 +1034,15 @@ impl Table {
     fn passive(&mut self, (src, sport): (Ip6, u16), (dst, dport): (Ip6, u16), h: &Header, now: u64, rnd: u32) {
         let Some(l) = self.listeners.iter().find(|l| l.takes(dport, &dst)) else { return };
         let listener = l.id;
-        let half = self.slots.iter().flatten().filter(|t| t.listener == listener && t.state == State::SynReceived).count();
+        let waiting = |t: &Tcb| t.listener == listener && t.state == State::SynReceived;
+        let half = self.slots.iter().flatten().filter(|t| waiting(t)).count();
         if l.queue.len() + half >= l.backlog {
-            return;
+            // A full queue drops the SYN and the other side tries again. The exception is an
+            // entry that has not answered us for two rounds: it makes room for the newcomer.
+            match self.slots.iter().position(|s| s.as_ref().is_some_and(|t| waiting(t) && t.tries > 1)) {
+                Some(i) => self.slots[i] = None,
+                None => return,
+            }
         }
         let Some(idx) = self.free_slot() else { return };
         self.number();
@@ -1308,7 +1343,13 @@ impl Table {
             return;
         }
         let header = Header { seq, ack, flags, window, options: &seg[20..off] };
-        let at = self.slots.iter().position(|s| s.as_ref().is_some_and(|t| t.local == dst && t.lport == dport && t.remote == src && t.rport == sport));
+        let mut at = self.slots.iter().position(|s| s.as_ref().is_some_and(|t| t.local == dst && t.lport == dport && t.remote == src && t.rport == sport));
+        if flags & (SYN | ACK | RST) == SYN {
+            if let Some(i) = at.filter(|&i| self.slots[i].as_ref().is_some_and(|t| t.gives_way(seq))) {
+                self.slots[i] = None;
+                at = None;
+            }
+        }
         if at.is_none() && flags & (SYN | ACK | RST) == SYN && self.listeners.iter().any(|l| l.takes(dport, &dst)) {
             self.passive((src, sport), (dst, dport), &header, now, rnd);
             return;
@@ -1454,6 +1495,11 @@ impl Table {
                 self.out.push(s);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn slots_in_use(&self) -> usize {
+        self.slots.iter().flatten().count()
     }
 
     pub fn next_wake(&self) -> Option<u64> {

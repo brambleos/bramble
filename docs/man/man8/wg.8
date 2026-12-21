@@ -1,0 +1,121 @@
+.Dd August 14, 2026
+.Dt WG 8
+.Os
+.Sh NAME
+.Nm wg
+.Nd show a running tunnel, change its peers, and make keys
+.Sh SYNOPSIS
+.Nm
+.Nm Cm show Op Ar name
+.Nm Cm showconf Ar name
+.Nm Cm set Ar name
+.Op Cm private-key Ar file
+.Op Cm listen-port Ar port
+.Op Cm fwmark Ar mark
+.Op Cm replace-peers
+.Oo Cm peer Ar key
+.Op Cm endpoint Ar host Ns \&: Ns Ar port
+.Op Cm allowed-ips Ar prefix Ns Op , Ns Ar prefix ...
+.Op Cm persistent-keepalive Ar seconds
+.Op Cm preshared-key Ar file
+.Op Cm replace-peers
+.Op Cm remove
+.Oc ...
+.Nm Cm setconf Ar name Ar file
+.Nm Cm genkey | Cm pubkey | Cm genpsk
+.Sh DESCRIPTION
+.Nm
+talks to the
+.Xr wireguardd 8
+of a running tunnel over its socket at
+.Pa /var/run/wireguard/name.sock ,
+and asks the machine for keys.
+It is the same command set as the WireGuard tools of other systems, in the shape
+this one runs: what a peer is called, what a key is called, and what a
+configuration looks like.
+.Pp
+With no argument
+.Nm
+lists every tunnel that is up and what it knows of each peer.
+.Bl -tag -width Ds
+.It Cm show Op Ar name
+Print the tunnel's public key, the port it listens on, and one block per peer:
+its endpoint, the addresses traffic for it goes to, when it was last heard of,
+the bytes gone and come, and its keepalive, if it has one.
+An endpoint the tunnel learned from a packet is printed, and is the one traffic
+goers to; the one the configuration named is what comes back after a restart.
+A peer that has sent nothing yet shows
+.Ql never
+for the handshake; that is not an error, and the first packet to it starts the
+handshake that will change the line.
+.It Cm showconf Ar name
+Print the running tunnel as a configuration file, the form
+.Xr wg-quick 8
+reads, private key included \(em which is why the socket it is asked over sits
+under
+.Pa /var/run/wireguard ,
+a folder only root may enter, and why the command is a root one.
+Redirect it somewhere a key can be read back, and not into a log.
+.It Cm set Ar name ...
+Change one running tunnel.
+.Cm private-key
+and
+.Cm preshared-key
+name files, never the keys themselves, so no key sits in an argument or in the
+process table; each is read, used, and the file it came from is left alone.
+.Cm peer
+begins a peer, by the public key in base64, and the options after it belong to
+that peer until the next
+.Cm peer ,
+or until
+.Cm remove
+takes the peer out.
+.Cm replace-peers
+drops the peers that are not named.
+An endpoint may be an address with a port or a name with a port; a name that has
+only an IPv6 address is refused, because the tunnel's packets go out over IPv4.
+.It Cm setconf Ar name Ar file
+Set a whole configuration at once, reading the same grammar
+.Xr wg-quick 8
+describes.
+Peers missing from the file are left as they were; add
+.Cm replace-peers
+to
+.Ar name
+by hand, or restart the tunnel, to start from the file alone.
+.It Cm genkey
+Print a new private key, base64 on one line.
+Pipe it to
+.Cm pubkey
+for the matching public key.
+.It Cm pubkey
+Read a private key from standard input, or from the named file, and print the
+public key.
+.It Cm genpsk
+Print a new pre-shared key, for a peer's
+.Cm PresharedKey .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/run/wireguard/name.sock
+the socket of the tunnel spoken to.
+.El
+.Sh EXIT STATUS
+0 when the command went through, 1 when the tunnel was not there or refused the
+change, 2 for a command line
+.Nm
+could not make sense of.
+.Sh EXAMPLES
+.Dl $ wg
+.Dl $ wg show wg0
+.Dl # wg genkey | tee wg0.key | wg pubkey
+.Dl # wg set wg0 peer WCrHm9r3uBmlL... endpoint wg.example.com:51820 allowed-ips 10.8.0.0/24
+.Dl # wg setconf wg0 /etc/wireguard/wg0.conf
+.Dl $ wg showconf wg0
+.Sh SEE ALSO
+.Xr ifconfig 8 ,
+.Xr wg-quick 8 ,
+.Xr wireguardctl 8 ,
+.Xr wireguardd 8
+.Pp
+WireGuard is a registered trademark of Jason A. Donenfeld.

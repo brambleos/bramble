@@ -11,12 +11,16 @@ use crate::sync::SpinLock;
 
 pub use bramble_draw::art::Wallpaper;
 pub use bramble_draw::keymap::Layout;
+pub use bramble_draw::theme::Style;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
     pub wallpaper: Wallpaper,
     pub accent: usize,
     pub appearance: u8,
+    /// Which material the desktop draws. The kernel owns the file; this is the
+    /// window server's copy of it, and both write the same lines.
+    pub style: Style,
     pub dock_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -60,6 +64,7 @@ const DEFAULT: Prefs = Prefs {
     wallpaper: Wallpaper::Theme(0),
     accent: 0,
     appearance: 0,
+    style: Style::Classic,
     dock_size: 0.5,
     magnify: true,
     magnify_size: 0.5,
@@ -104,6 +109,7 @@ fn fetch(g: u64) -> Prefs {
     }
     FETCHED.store(crate::timer::now(), Ordering::Relaxed);
     bramble_draw::theme::set_accent(ACCENTS[p.accent].1);
+    bramble_draw::theme::set_style(p.style);
     *CACHE.lock() = Some((g, p.clone()));
     p
 }
@@ -189,6 +195,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
         Wallpaper::Image(_) => String::from("theme 0"),
     };
     let appearance = ["light", "dark", "auto"][p.appearance.min(2) as usize];
+    let style = p.style.name();
     let dock_order = dock_line("dock order", &p.dock_order);
     let dock_keep = dock_line("dock keep", &p.dock_keep);
     let dock_hidden = dock_line("dock hidden", &p.dock_hidden);
@@ -200,6 +207,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
          wallpaper = {wallpaper}\n\
          accent = {}\n\
          appearance = {appearance}\n\
+         style = {style}\n\
          dock size = {:.3}\n\
          magnification = {}\n\
          magnification size = {:.3}\n\
@@ -279,6 +287,16 @@ pub fn from_text(text: &str) -> (Prefs, Option<u64>) {
     }
     if let Some(i) = get("appearance").and_then(|v| ["light", "dark", "auto"].iter().position(|a| a.eq_ignore_ascii_case(v))) {
         p.appearance = i as u8;
+    }
+    if let Some(v) = get("style") {
+        // As in the kernel: the number and the name both land.
+        p.style = match v {
+            "1" => Style::Glass,
+            "0" => Style::Classic,
+            v if v.eq_ignore_ascii_case(Style::Glass.name()) => Style::Glass,
+            v if v.eq_ignore_ascii_case(Style::Classic.name()) => Style::Classic,
+            _ => p.style,
+        };
     }
     for (k, slot) in [
         ("dock size", &mut p.dock_size),

@@ -821,6 +821,7 @@ impl Background {
             touched: false,
         };
         process::set_group(pid, pid, pid);
+        process::set_args(pid, &["sh"]);
         let group = Group {
             members: alloc::vec![member],
             root: pid,
@@ -919,6 +920,8 @@ impl Background {
         };
         process::set_group(pid, pid, pid);
         process::rename(pid, &base);
+        let dash = alloc::format!("-{base}");
+        process::set_args(pid, &[&dash]);
         let group = Group {
             members: alloc::vec![member],
             root: pid,
@@ -1272,7 +1275,14 @@ impl Group {
         let now = timer::now();
         let mut sums: Vec<(u32, u64, u64, u64, u64, Option<usize>)> = Vec::new();
         for m in self.members.iter_mut().filter(|m| m.alive()) {
-            let Some(t) = &m.task else { continue };
+            let Some(t) = &m.task else {
+                // One of the kernel's own commands: its time is core 0's, and counted there.
+                if m.shell.is_some() {
+                    let (away, local, span) = m.usage.take(now);
+                    process::account(m.pid, away + local, 0, span, 0, None);
+                }
+                continue;
+            };
             let (away, local, span) = m.usage.take(now);
             let on = m.on_core.filter(|&c| !smp::waits(c));
             match sums.iter_mut().find(|s| s.0 == m.tgid) {
@@ -1324,12 +1334,15 @@ impl Group {
         m.park = Park::Busy;
         let seen = files::events();
         SHELLS.lock().push(pid);
+        let from = timer::now();
         let turn = sh.resume();
+        let ran = timer::now().saturating_sub(from);
         SHELLS.lock().retain(|&p| p != pid);
         let exec = if turn.is_some() { take_exec(pid) } else { None };
         let Some(k) = self.find(pid).filter(|&k| self.members[k].alive()) else { return };
         self.q.mark(k);
         let m = &mut self.members[k];
+        m.usage.local += ran;
         if m.shell.as_ref().is_some_and(|s| s.take_stop()) {
             raise(m, SIGTSTP);
         }
@@ -1403,11 +1416,16 @@ impl Group {
         m.name = loaded.name;
         m.away = false;
         m.park = Park::Run;
-        process::rename(m.pid, host::comm(&m.name.clone()));
+        let name = m.name.clone();
+        let comm = host::comm(&name);
+        process::rename(m.pid, comm);
+        process::set_args(m.pid, &[comm]);
         self.changed = true;
     }
 
-    fn become_shell(&mut self, ctx: &mut Ctx, i: usize, once: Option<String>, env: &[String], login: bool) -> Done {
+    /// The kernel's own commands run on in the process that asked for them, under the name and
+    /// with the arguments (`asked`) it asked with.
+    fn become_shell(&mut self, ctx: &mut Ctx, i: usize, once: Option<String>, asked: (&str, &[String]), env: &[String], login: bool) -> Done {
         let terminal = self.members[i].table().desc(0).is_some_and(|d| matches!(&*d.borrow(), files::Desc::Terminal | files::Desc::Pty(_)));
         let (uid, interactive) = (self.members[i].table().uid(), once.is_none() && (terminal || super::script::asked_interactive(self.members[i].tgid)));
         let Some(account) = accounts::by_uid(uid) else { return Done::Value(syscall::EACCES) };
@@ -1441,13 +1459,19 @@ impl Group {
             cooked = Some(d.clone());
         }
         m.state.sigactions.retain(|(_, a)| word(a, 0) == SIG_IGN);
-        m.name = String::from("sh");
+        let name = host::comm(asked.0.rsplit('/').next().unwrap_or(asked.0));
+        m.name = String::from(name);
         m.away = false;
         let job = once.is_some();
         let table = m.table.clone().unwrap();
         m.shell = Some(Box::new(Shell::new(session, slot, table, pid, once, job, cooked)));
         m.park = Park::Shell(u64::MAX);
-        process::rename(pid, "sh");
+        process::rename(pid, name);
+        let mut args: Vec<&str> = asked.1.iter().map(String::as_str).collect();
+        if args.is_empty() {
+            args.push(name);
+        }
+        process::set_args(pid, &args);
         self.changed = true;
         self.release_vfork(pid);
         Done::Keep
@@ -3313,7 +3337,10 @@ impl Group {
             if p.pid <= 1 || p.kind == Kind::Kernel || self.find(p.pid).is_some() || !hits(p.pid, p.pgid) {
                 continue;
             }
-            if uid != 0 && p.uid != uid && p.uid != ruid {
+            // The one rule for signalling rights, shared with pkill, killall and the
+            // window-signal queue: the kernel is never signalled, a user without root
+            // reaches only their own processes.
+            if process::may_signal(uid, ruid, &p).is_err() {
                 denied = true;
                 continue;
             }
@@ -3323,7 +3350,7 @@ impl Group {
             }
             if p.kind == Kind::Window {
                 let name = self.members[i].name.clone();
-                super::procfs::signal(&name, uid, p.pid as i64, sig as i64);
+                super::procfs::signal(&name, uid, ruid, p.pid as i64, sig as i64);
             } else {
                 posted |= process::post(p.pid, sig as u32, me, ruid);
             }
@@ -3399,7 +3426,14 @@ impl Group {
         };
         let copied = timer::now();
         let uid = parent.table().uid();
-        let pid = if thread { process::next_id() } else { process::start(parent.tgid, uid, host::comm(&parent.name), Kind::App) };
+        let pid = if thread {
+            process::next_id()
+        } else {
+            let pid = process::start(parent.tgid, uid, host::comm(&parent.name), Kind::App);
+            // A fork carries its parent's command line until an execve replaces it.
+            process::copy_args(parent.tgid, pid);
+            pid
+        };
         if thread {
             super::threads::add(pid, parent.tgid, host::comm(&parent.name));
         }
@@ -3517,7 +3551,7 @@ impl Group {
         let Some(path) = super::compat::path_of(task, path_at) else { return Done::Value(EFAULT) };
         let table = m.table();
         let mut total = 0;
-        let mut argv = match Self::strings(task, argv_at, &mut total) {
+        let argv = match Self::strings(task, argv_at, &mut total) {
             Ok(v) => v,
             Err(e) => return Done::Value(e),
         };
@@ -3532,73 +3566,50 @@ impl Group {
         // and gzip was out of reach of any app that forks it. The table the shell consults for a bare
         // name - /Packages, then /Applications, then /usr/bin from the devtools archive - is consulted
         // here too, so an installed app can be reached from another installed app. `sh` and `zsh` are
-        // zsh from /usr/bin when it is there and the built-in shell when it is not.
-        let jailed = table.root != "/";
-        let mut path = path;
-        let mut hops = 0;
-        let (full, file, real) = loop {
-            let mut full = if jailed { files::real_path(&table, &path) } else if path.starts_with('/') { path.clone() } else { commands::join(&table.cwd, &path) };
-            if !jailed && (path.starts_with("/bin/") || path.starts_with("/usr/bin/")) {
-                let base = path.rsplit('/').next().unwrap_or("");
-                if base == "sh" || base == "zsh" {
-                    full = String::from(if host::zsh() { host::ZSH } else { "/bin/sh" });
-                } else if let Some(found) = super::app::find(base) {
-                    full = found;
-                }
-            }
-            if let Some(once) = shell_job(m.tgid, &full, &argv) {
+        // zsh from /usr/bin when it is there and the built-in shell when it is not. The windowed
+        // engine resolves through this same function, so a program forked from an app answers the
+        // way a program forked from the terminal does.
+        let caller = m.name.clone();
+        let tgid = m.tgid;
+        let shell = |full: &str, argv: &[String]| shell_job(tgid, full, argv);
+        let res = match super::exe::resolve(ctx, &table, &path, &argv, &shell) {
+            super::exe::Outcome::Shell { once } => {
                 if table.permissions & app::PERM_SHELL == 0 || m.state.seccomp.on() {
                     return Done::Value(syscall::EACCES);
                 }
                 drop(table);
                 let login = host::comm(m.name.rsplit('/').next().unwrap_or(&m.name)) == "dropbear";
-                return self.become_shell(ctx, i, once, &env, login);
+                return self.become_shell(ctx, i, once, (&path, &argv), &env, login);
             }
-            if !table.may(&full, false) {
-                println!("exec: {full} is outside what {caller} may see", caller = m.name);
-                return Done::Value(syscall::EACCES);
-            }
-            if let Err(e) = table.may_exec(if jailed { &path } else { &full }) {
-                return Done::Value(files::code(e));
-            }
-            let file = match commands::read_program(ctx, &full) {
-                Ok(f) => f,
-                Err(e) => {
-                    if !matches!(e, vfs::Error::NotFound) {
-                        println!("exec: {full}: cannot read the program ({e:?})");
-                    }
-                    return Done::Value(files::code(e));
+            super::exe::Outcome::Rejected(super::exe::Rejection::NoAccess { path: p, from }) => {
+                match from {
+                    Some(f) => println!("exec: {p} (resolved from {f}) is outside what {caller} may see"),
+                    None => println!("exec: {p} is outside what {caller} may see"),
                 }
-            };
-            let real = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or_else(|| full.clone());
-            if !table.may(&real, false) {
-                println!("exec: {real} (resolved from {full}) is outside what {caller} may see", caller = m.name);
                 return Done::Value(syscall::EACCES);
             }
-            let Some(rest) = file.head().strip_prefix(b"#!") else { break (full, file, real) };
-            let line = String::from_utf8_lossy(rest.split(|&b| b == b'\n').next().unwrap_or(&[])).into_owned();
-            let line = line.trim();
-            let (interp, arg) = line.split_once([' ', '\t']).map_or((line, ""), |(a, b)| (a, b.trim()));
-            if interp.is_empty() || hops == 4 {
-                return Done::Value(ENOEXEC);
+            super::exe::Outcome::Rejected(super::exe::Rejection::NoExec(e)) => return Done::Value(e),
+            super::exe::Outcome::Rejected(super::exe::Rejection::Unreadable { errno, path: p, detail }) => {
+                if let Some(why) = detail {
+                    println!("exec: {p}: cannot read the program ({why})");
+                }
+                return Done::Value(errno);
             }
-            let mut next = alloc::vec![String::from(interp)];
-            if !arg.is_empty() {
-                next.push(String::from(arg));
+            super::exe::Outcome::Rejected(super::exe::Rejection::Pkg { real, why }) => {
+                println!("exec: {real}: {why}");
+                if let Some(err) = table.desc(2) {
+                    let _ = files::put_output(&err, alloc::format!("{real}: {why}\n").as_bytes());
+                }
+                return Done::Value(syscall::EACCES);
             }
-            next.push(path.clone());
-            next.extend(argv.into_iter().skip(1));
-            argv = next;
-            path = String::from(interp);
-            hops += 1;
+            super::exe::Outcome::Rejected(super::exe::Rejection::NoInterpreter) => return Done::Value(ENOEXEC),
+            super::exe::Outcome::Resolved(res) => res,
         };
-        if let Err(why) = super::pkg::check(&real, &file) {
-            println!("exec: {real}: {why}");
-            if let Some(err) = table.desc(2) {
-                let _ = files::put_output(&err, alloc::format!("{real}: {why}\n").as_bytes());
-            }
-            return Done::Value(syscall::EACCES);
-        }
+        let full = res.program;
+        let file = res.file;
+        let real = res.real;
+        let argv = res.argv;
+        let path = res.path;
         let parsed = match app::open_program(&file, app::PERM_PROGRAM, &real) {
             Ok(a) => a,
             Err(_) => return Done::Value(ENOEXEC),
@@ -3608,7 +3619,7 @@ impl Group {
                 return Done::Value(syscall::EACCES);
             }
             drop(table);
-            return self.become_shell(ctx, i, Some(quoted(&quote(&full), &argv)), &env, false);
+            return self.become_shell(ctx, i, Some(quoted(&quote(&full), &argv)), (&real, &argv), &env, false);
         }
         let (uid, gid) = (table.uid(), table.gid());
         let mut random = [0u8; 16];
@@ -3627,6 +3638,8 @@ impl Group {
         // CoreServices, not sealed by seccomp. The Wyse grants it like the
         // Pi boards since launchd arrived there.
         let server = crate::winserver::granted(table.permissions & app::PERM_SYSTEM != 0, &real, table.uid()) && !m.state.seccomp.nnp;
+        // The screen-sharing role: its own grant, checked the same way.
+        let sharing = crate::winserver::vnc::granted(table.permissions & app::PERM_SYSTEM != 0, &real, table.uid()) && !m.state.seccomp.nnp;
         drop(table);
         let (pid, tgid) = (m.pid, m.tgid);
         let former = pid;
@@ -3648,6 +3661,9 @@ impl Group {
         if server {
             m.table().permissions |= app::PERM_SERVER;
         }
+        if sharing {
+            m.table().permissions |= app::PERM_VNC;
+        }
         m.table().exe = exe;
         m.table().limit(m.task.as_ref().unwrap());
         self.changed = true;
@@ -3659,6 +3675,8 @@ impl Group {
         m.away = false;
         let pid = m.pid;
         process::rename(pid, host::comm(&m.name.clone()));
+        let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        process::set_args(pid, &argv_refs);
         self.release_vfork(pid);
         self.trace_exec(i, former, secure);
         Done::Keep

@@ -198,12 +198,12 @@ def main():
             g.click(fx + nx, top + ny)
             g.expect("settings: network form for wlan0", "Manually in the Network pane did not open the address form")
             g.pump(None, 0.5)
-            g.type("192.168.1.50\t\t192.168.1.1\t1.1.1.1")
+            g.type("192.0.2.50\t\t192.0.2.1\t1.1.1.1")
             g.pump(None, 0.5)
             if os.environ.get("BRAMBLE_SHOTS"):
                 g.send(f"screendump {os.path.join(os.environ['BRAMBLE_SHOTS'], 'network-form.ppm')}", 0.6)
             g.type("\n")
-            g.expect("net: wlan0 uses a manual address 192.168.1.50/24", "Apply in the Network form did not set the address")
+            g.expect("net: wlan0 uses a manual address 192.0.2.50/24", "Apply in the Network form did not set the address")
             g.expect("net: saved network.conf", "the fixed address was not saved")
             g.pump(None, 3.0)
             g.shell()
@@ -213,7 +213,7 @@ def main():
         finally:
             g.close()
         settings, store, listing, network = inspect(tmp, sd)
-        if "[wlan0]\naddress=192.168.1.50/24\ngateway=192.168.1.1\ndns=1.1.1.1\n" not in network:
+        if "[wlan0]\naddress=192.0.2.50/24\ngateway=192.0.2.1\ndns=1.1.1.1\n" not in network:
             raise AssertionError("network.conf on the card does not hold the fixed address:\n" + network)
         if store < (32 << 20):
             raise AssertionError(f"the store is only {store} bytes")
@@ -224,7 +224,7 @@ def main():
             raise AssertionError("settings.txt on the card does not hold the dark appearance:\n" + settings)
         g = Guest(qemu, tmp, sd)
         try:
-            g.expect("net: wlan0 uses a manual address 192.168.1.50/24", "the fixed address was not loaded at the second boot")
+            g.expect("net: wlan0 uses a manual address 192.0.2.50/24", "the fixed address was not loaded at the second boot")
             g.expect("settings: loaded from the SD card", "the settings were not loaded at the second boot")
             login(g)
             if g.pixel(450, 102) > 120:
@@ -236,8 +236,8 @@ def main():
             g.expect("connected to Bramble Lab", "the simulated Wi-Fi did not join")
             g.pump(None, 1.0)
             g.serial("ifconfig wlan0\n")
-            g.expect("inet 192.168.1.50  netmask 255.255.255.0", "wlan0 did not take the saved fixed address")
-            g.expect("config manual  gateway 192.168.1.1  dns 1.1.1.1", "ifconfig did not show the manual settings")
+            g.expect("inet 192.0.2.50  netmask 255.255.255.0", "wlan0 did not take the saved fixed address")
+            g.expect("config manual  gateway 192.0.2.1  dns 1.1.1.1", "ifconfig did not show the manual settings")
             g.serial("ifconfig wlan0 dhcp\n")
             g.expect("wlan0: using DHCP; saved for the next start", "ifconfig wlan0 dhcp did not save")
             g.serial("cat /projects/a.txt\n")

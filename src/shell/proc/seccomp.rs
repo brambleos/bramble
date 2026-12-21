@@ -5,7 +5,7 @@ use super::{bit, Proc, SIGSEGV, SIG_DFL, SIG_IGN};
 
 impl Proc {
     fn seccomp_id(&self) -> u32 {
-        if !self.forked && self.tid == 1 { self.pid } else { self.tid }
+        if self.of == 0 && self.tid == 1 { self.pid } else { self.tid }
     }
 
     pub(super) fn seccomp_entry(&mut self) -> Option<Option<i64>> {
@@ -36,7 +36,7 @@ impl Proc {
     }
 
     fn seccomp_kill(&mut self, sig: u32, thread: bool) {
-        if thread && !self.forked && self.others.iter().any(|t| !t.gone && !t.forked) {
+        if thread && self.others.iter().any(|t| !t.gone && t.of == self.of) {
             self.end_thread(128 + sig as i32);
         } else {
             self.end_slot(sig as i32, 128 + sig as i32);
@@ -45,7 +45,7 @@ impl Proc {
 
     pub(super) fn seccomp_call(&mut self, args: [u64; 3]) -> i64 {
         let id = self.seccomp_id();
-        let mut others: Vec<(u32, &mut Seccomp)> = if self.forked { Vec::new() } else { self.others.iter_mut().filter(|t| !t.gone && !t.forked).map(|t| (t.tid, &mut t.seccomp)).collect() };
+        let mut others: Vec<(u32, &mut Seccomp)> = self.others.iter_mut().filter(|t| !t.gone && t.of == self.of).map(|t| (t.tid, &mut t.seccomp)).collect();
         seccomp::call(&mut self.task, (id, &mut self.state.seccomp), &self.state.admin, &self.table, args, &mut others)
     }
 

@@ -9,6 +9,7 @@ mod display;
 mod dockedit;
 mod ending;
 mod files;
+mod glass;
 mod intro;
 mod kiosk;
 mod picture;
@@ -19,6 +20,7 @@ mod shot;
 mod png;
 mod launchpad;
 mod shelf;
+mod shown;
 mod spotlight;
 mod surface;
 mod tabs;
@@ -246,6 +248,12 @@ impl Corners {
 #[derive(Default)]
 struct Damage {
     rects: Vec<Rect>,
+    /// Counts the changes to the desktop that are not the glass's own doing: a
+    /// window painted, moved, raised, opened or closed. The plates behind the
+    /// panels hold the number they were frosted at, so a surface standing over a
+    /// desktop that has not moved does not have anything blurred again. See
+    /// [`Desktop::glass_plate`].
+    scene: u64,
 }
 
 impl Damage {
@@ -292,6 +300,20 @@ impl Damage {
 
     fn is_empty(&self) -> bool {
         self.rects.is_empty()
+    }
+
+    /// The scene number, for a plate to be keyed on.
+    fn stamp(&self) -> u64 {
+        self.scene
+    }
+
+    /// Record a rectangle in which only the glass's own surfaces changed. It goes
+    /// to the compositor and nowhere near the plates: the backdrop under a panel
+    /// did not alter because the panel was drawn again, and if this moved the
+    /// scene number every glass surface would rebuild its plate each time it drew
+    /// itself, which is the one cost all the caching exists to avoid.
+    fn add_ink(&mut self, r: Rect, screen: Rect) {
+        self.add(r, screen);
     }
 }
 
@@ -464,6 +486,7 @@ enum Cmd {
     DockShowAll(String),
     DockQuit(String),
     DockForceQuit(String),
+    ForceQuit,
     Help,
     ConfirmRestart,
     ConfirmShutDown,
@@ -515,6 +538,15 @@ struct OpenMenu {
     hover: Option<usize>,
     fresh: bool,
     tiles: bool,
+    /// The letters typed since the menu opened, so that "s" then "e" (within
+    /// 0.7 s) becomes the beginning "se". Kept with the menu so a fresh menu
+    /// starts with a fresh buffer.
+    jump: String,
+    jump_at: u64,
+    /// A multibyte letter (Polish, accented) arrives across several events; this
+    /// holds the code point being assembled so the jump matches on whole letters
+    /// the way the app path does. Reset every time the menu is (re)opened.
+    jump_utf8: (u32, u8),
 }
 
 struct Alert {
@@ -528,6 +560,48 @@ struct Alert {
     ok: &'static str,
     hover: Option<usize>,
     single: bool,
+}
+
+/// The in-progress in-place rename of a selected desktop icon: the icon's full
+/// path, the editable name buffer being typed, its kept extension, and whether
+/// the stem is still pre-selected (the next key replaces it).
+struct DeskRename {
+    path: String,
+    text: String,
+    ext: String,
+    selected: bool,
+}
+
+/// The Force Quit panel (Cmd-Option-Escape, like macOS): a centred list of the
+/// running apps with a single Force Quit button. The list is re-derived and
+/// the whole panel resized on every key press, so a proc that starts or exits
+/// while it is open stays in sync without a timer and the rows never overlap
+/// the buttons.
+struct ForceQuit {
+    rect: Rect,
+    surface: Surface,
+    shadow: Mask,
+    names: Vec<String>,
+    pids: Vec<u32>,
+    sel: usize,
+    button: Rect,
+    cancel: Rect,
+    close: Rect,
+    hover: Option<usize>,
+    confirming: bool,
+}
+
+/// A proc the Force Quit panel may list: a live client that is a real GUI app
+/// (a .app bundle or one that is showing a window) but is *not* a core system
+/// service. Core services live under /System/Library (the window server's own
+/// decode/wayland/vncd bridge, …) and the sbin daemons; none of those are the
+/// signed-in user's own apps, so they are excluded here.
+fn is_force_quit_app(p: &Proc) -> bool {
+    p.exited.is_none()
+        && !p.path.starts_with("/System/Library/")
+        && !p.path.starts_with("/sbin/")
+        && !p.path.starts_with("/usr/sbin/")
+        && (p.path.ends_with(".app") || !p.windows.is_empty())
 }
 
 #[derive(Clone, Copy)]
@@ -637,13 +711,14 @@ pub struct Desktop {
     drag: Option<Drag>,
     menu: Option<OpenMenu>,
     alert: Option<Alert>,
+    force_quit: Option<ForceQuit>,
     damage: Damage,
     next_frame: u64,
     tab_groups: Vec<Vec<u32>>,
     action: Option<Action>,
     last_click: (u64, i32, i32),
     esc: u8,
-    scratch_input: Vec<input::Item>,
+    scratch_input: Vec<(u8, input::Item)>,
     tooltip: Option<(Rect, Surface)>,
     frames: u64,
     prefs: prefs::Prefs,
@@ -661,11 +736,24 @@ pub struct Desktop {
     dock_mag: f32,
     dock_mag_goal: f32,
     dock_mag_t: u64,
+    /// Frame times of the magnification run: kept while the glass or the frost
+    /// is growing or shrinking under the pointer, printed as one line when it
+    /// settles. A pointer crossing the Dock is a run; a still desk is none.
+    dock_mag_frames: Vec<u32>,
+    /// Frame times while a window is being dragged, printed as one line when
+    /// the drag ends. This is the worst-frame number for a window moving under
+    /// the Dock in glass, where the plate behind the Dock is gathered again on
+    /// every frame the dragged window covers it.
+    drag_frames: Vec<u32>,
+    /// The window's id and rectangle after the last `Drag::Move` release, printed
+    /// with the drag line and cleared there.
+    drag_rect: Option<(u32, Rect)>,
     dock_focus: f32,
     dock_bounce: Option<(usize, u64)>,
     drives: Vec<DriveIcon>,
     drives_gen: u64,
     desk_sel: Option<String>,
+    desk_rename: Option<DeskRename>,
     desk: Option<Box<Files>>,
     ghost: Option<Ghost>,
     anim: Option<anim::Anim>,
@@ -693,6 +781,11 @@ pub struct Desktop {
     pinned: Vec<(String, String)>,
     dock_sync: bool,
     focus_sent: Option<u32>,
+    /// What each client window was last told about being seen, and the scratch the
+    /// pass over the windows is built in. Both are kept so the sends of one pass cost
+    /// no allocation, which is the pass `send_focus` already makes.
+    shown_sent: Vec<(u32, bool)>,
+    shown_rows: Vec<shown::Row>,
     focus_drawn: Option<u32>,
     drag_moved: bool,
     gpu: bool,
@@ -848,6 +941,7 @@ impl Desktop {
             drag: None,
             menu: None,
             alert: None,
+            force_quit: None,
             damage: Damage::default(),
             next_frame: 0,
             tab_groups: Vec::new(),
@@ -871,12 +965,16 @@ impl Desktop {
             dock_mag: 0.0,
             dock_mag_goal: 0.0,
             dock_mag_t: 0,
+            dock_mag_frames: Vec::new(),
+            drag_frames: Vec::new(),
+            drag_rect: None,
             dock_focus: 0.0,
             dock_bounce: None,
             dock_size,
             drives: Vec::new(),
             drives_gen: u64::MAX,
             desk_sel: None,
+            desk_rename: None,
             desk: None,
             ghost: None,
             anim: None,
@@ -904,6 +1002,8 @@ impl Desktop {
             pinned: Vec::new(),
             dock_sync: false,
             focus_sent: None,
+            shown_sent: Vec::new(),
+            shown_rows: Vec::new(),
             focus_drawn: None,
             drag_moved: false,
             gpu: false,
@@ -1023,7 +1123,7 @@ impl Desktop {
             Slot::Kind(k) => self.windows.iter().filter(|w| w.app.kind() == *k).map(|w| w.id).collect(),
             Slot::App { path, .. } => {
                 let pids: Vec<u32> = self.procs.iter().filter(|p| p.path == *path && p.exited.is_none()).map(|p| p.id).collect();
-                self.windows.iter().filter(|w| match &w.app { App::Client(c) => pids.contains(&c.proc), _ => false }).map(|w| w.id).collect()
+                self.windows.iter().filter(|w| match &w.app { App::Client(c) => pids.contains(&c.owner()), _ => false }).map(|w| w.id).collect()
             }
             Slot::Bin | Slot::Doc { .. } => Vec::new(),
         }
@@ -1135,7 +1235,7 @@ impl Desktop {
         let icon = self.dock_size;
         let w = n * icon + (n - 1) * gap + 2 * pad + m.p(SEPARATOR);
         let h = icon + 2 * pad;
-        Rect::new((self.screen.w - w) / 2, self.screen.h - h - m.p(4.0), w, h)
+        Rect::new((self.screen.w - w) / 2, dock_top(self.screen, &self.m), w, h)
     }
 
     fn dock_goal(&self, x: i32, y: i32) -> f32 {
@@ -1253,6 +1353,62 @@ impl Desktop {
         self.damage.add(self.screen, self.screen);
     }
 
+    /// Mark a rectangle of the desktop's own surfaces as damaged, which is the
+    /// only thing that moves the scene number. A window that painted, moved,
+    /// opened or closed changes what the glass gathers; a glass surface drawing
+    /// itself over a backdrop that has not moved does not, and says so with
+    /// [`Damage::add_ink`] instead.
+    fn add_scene_damage(&mut self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        self.damage.scene += 1;
+        self.add_damage(r);
+    }
+
+    /// True when the desktop is in Liquid Glass. Every surface that follows the
+    /// style asks this first and then draws what it drew yesterday if the answer
+    /// is no: the setting chooses which of the two paths is taken, and nothing
+    /// else about the desktop is allowed to care.
+    fn glass(&self) -> bool {
+        theme::glass()
+    }
+
+    /// The sheet a surface standing on the wallpaper is cut from.
+    fn ink(&self) -> glass::Ink {
+        glass::ink()
+    }
+
+    /// The blurred backdrop under one rectangle, gathered from the desktop as it
+    /// stands: the wallpaper, the icons on it, and the windows that are up.
+    /// `scene` says whether the windows count - they do not behind anything that
+    /// only ever stands on the wallpaper, such as the menu bar.
+    fn glass_plate(&self, at: Rect, ink: &glass::Ink, scene: bool) -> alloc::sync::Arc<Surface> {
+        let screen = self.screen;
+        let at = at.intersect(&screen);
+        // A plate is keyed on the rectangle it serves, so that had better not be
+        // the empty one.
+        let at = Rect::new(at.x, at.y, at.w.max(1), at.h.max(1));
+        let walls = &self.walls;
+        let windows = &self.windows;
+        let drives = &self.drives;
+        let behind = if scene { glass::Behind::Scene(self.damage.stamp()) } else { glass::Behind::Wall };
+        glass::plate(behind, at, ink, screen, &|s, r| {
+            s.copy_from(&walls.sharp, -r.x, -r.y, s.bounds());
+            for d in drives {
+                if !d.rect.intersect(&r).is_empty() {
+                    s.blit(&d.surface, d.rect.x - r.x, d.rect.y - r.y, s.bounds());
+                }
+            }
+            for w in windows {
+                if w.hidden() || self.veiled(w.id) {
+                    continue;
+                }
+                s.blit(&w.surface, w.frame.x - r.x, w.frame.y - r.y, s.bounds());
+            }
+        })
+    }
+
     fn add_damage(&mut self, r: Rect) {
         self.damage.add(r, self.screen);
     }
@@ -1277,6 +1433,7 @@ impl Desktop {
             crate::println!("desktop: keyboard layout {}", p.layout.name());
         }
         if old.wallpaper != p.wallpaper {
+            glass::drop_plates();
             match self.show_wallpaper(&p.wallpaper) {
                 Ok(()) => self.wall_missing = false,
                 Err(why) if first => {
@@ -1313,6 +1470,30 @@ impl Desktop {
         if theme::set_dark(prefs::wants_dark(&p, clock::now())) || old.appearance != p.appearance {
             self.restyle();
         }
+        // The material is a look and not a layout, so like the appearance it
+        // marks every window for a redraw - clients pick it up off the same page
+        // of /proc/bramble/desktop the appearance is on - and the plates go with
+        // it, since glass frosted over a desktop that has just changed colour is
+        // holding the wrong backdrop in it.
+        if theme::set_style(p.style) || old.style != p.style {
+            glass::drop_plates();
+            self.restyle();
+            // Whatever is standing on the desktop at the moment of the change
+            // takes the new material at once, as the appearance does: the menu
+            // and the Apps view redraw themselves, Spotlight gets a plate.
+            if self.menu.is_some() {
+                self.redraw_menu();
+            }
+            if self.spot.is_some() {
+                let m = self.m;
+                if let Some(sp) = &mut self.spot {
+                    sp.redraw(&m);
+                }
+                self.spot_paint();
+                self.spot_damage();
+            }
+            crate::println!("desktop: style {}", p.style.name());
+        }
         if old.show_drives != p.show_drives {
             self.drives_gen = u64::MAX;
         }
@@ -1340,6 +1521,9 @@ impl Desktop {
     }
 
     fn restyle(&mut self) {
+        // The plates hold the wallpaper's pixels tinted, and so does every other
+        // cached surface of it, so both go when the appearance changes.
+        glass::drop_plates();
         for w in &mut self.windows {
             w.redraw = true;
         }
@@ -1348,6 +1532,24 @@ impl Desktop {
             render_alert(a, &m);
         }
         self.redraw_menu();
+        // An open Apps view takes the new look at once: its sheet's ink is black
+        // on the light sheet and white on the dark one. A closed one is kept
+        // from the last opening, and `Launchpad::fresh` sees the look has moved
+        // and draws it again when it is opened next.
+        // When the style itself changed the view is closed instead: the two styles
+        // are laid over the desktop in different ways.
+        let glass = self.glass();
+        if self.pad.as_ref().is_some_and(|lp| lp.floats() != glass) || self.pad_out.as_ref().is_some_and(|lp| lp.floats() != glass) {
+            self.pad = None;
+            self.pad_out = None;
+        }
+        if let Some(mut lp) = self.pad.take() {
+            let m = self.m;
+            self.pad_plates(&mut lp);
+            lp.draw(&m);
+            self.pad = Some(lp);
+            self.pad_damage();
+        }
         self.dock_dirty = true;
         self.menubar_dirty = true;
         self.full_damage();
@@ -1418,6 +1620,200 @@ impl Desktop {
         self.dock_dirty = true;
         self.planes_dirty = true;
         self.full_damage();
+    }
+
+    /// Force the desktop-icon layer to repaint on the next cycle.
+    fn desk_icons_dirty(&mut self) {
+        self.drives_gen = u64::MAX;
+    }
+
+    /// Move the selection to the next desktop icon (Tab). Without a selection,
+    /// the first icon is chosen; the pick cycles so every icon is reachable by
+    /// keyboard alone (the harness has no pointer).
+    fn desk_cycle_select(&mut self) {
+        // Pick up files created since the last paint, then rebuild the icons,
+        // so a fresh Tab cycles over the current contents of the desktop folder.
+        if let Some(d) = self.desk.as_mut() {
+            let _ = d.reload();
+        }
+        self.drives_gen = u64::MAX;
+        self.refresh_drives();
+        let n = self.drives.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self
+            .desk_sel
+            .as_deref()
+            .and_then(|p| self.drives.iter().position(|d| d.path == p));
+        let next = match cur {
+            Some(c) => (c + 1).rem_euclid(n),
+            None => 0,
+        };
+        self.desk_sel = Some(self.drives[next].path.clone());
+        self.desk_icons_dirty();
+    }
+
+    /// Enter on a selected icon starts an in-place rename. Only files that live
+    /// directly in the desktop folder are renamable, never a mounted volume.
+    fn desk_start_rename(&mut self) {
+        let Some(p) = self.desk_sel.clone() else {
+            return;
+        };
+        let Some(d) = self.desk.as_ref() else {
+            return;
+        };
+        if d.path != files::parent_of(&p) {
+            return;
+        }
+        let name = p.rsplit('/').next().unwrap_or("").to_string();
+        // Only the stem of a file is editable: the extension (from the last dot, when
+        // the name has one that is not a leading dot) is kept and re-appended on
+        // commit, matching "the name without its extension is selected"; an .app is
+        // split as now. A plain folder has no extension at all, so its whole name
+        // is editable.
+        let folder = d.entries().iter().any(|e| e.path == p && e.kind == files::EntryKind::Folder);
+        let (text, ext) = if folder && !name.ends_with(".app") {
+            (name.clone(), String::new())
+        } else {
+            match name.rfind('.') {
+                Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+                _ => (name.clone(), String::new()),
+            }
+        };
+        crate::println!("desktop: rename started");
+        // The stem starts pre-selected, as in macOS: the next key replaces it.
+        self.desk_rename = Some(DeskRename { path: p, text, ext, selected: true });
+        self.desk_icons_dirty();
+    }
+
+    /// Commit any in-progress desktop-icon rename, keeping whatever was typed,
+    /// because something else is taking over the input: a mouse press
+    /// anywhere, a window that gets the focus, or a menu / Spotlight /
+    /// Launchpad / Force Quit that opens. macOS commits the name on click-away.
+    /// Calling it with no rename in progress is a no-op.
+    fn commit_desk_rename(&mut self) {
+        if self.desk_rename.is_some() {
+            self.desk_rename_finish(true);
+        }
+    }
+
+    /// Commit (or give up on) the in-progress rename of a desktop icon.
+    fn desk_rename_finish(&mut self, commit: bool) {
+        let Some(r) = self.desk_rename.take() else {
+            return;
+        };
+        let old = r.path;
+        if !commit {
+            self.desk_sel = Some(old);
+            crate::println!("desktop: rename cancelled");
+            self.desk_icons_dirty();
+            return;
+        }
+        // Compared before the spaces are trimmed: "a .txt" left as it is stays "a .txt".
+        if format!("{}{}", r.text, r.ext) == picture::file_name(&old) {
+            self.desk_sel = Some(old);
+            crate::println!("desktop: rename ended, the name is the same");
+            self.desk_icons_dirty();
+            return;
+        }
+        let stem = r.text.trim().to_string();
+        if stem.is_empty() {
+            crate::println!("desktop: rename refused: an empty name");
+            self.desk_sel = Some(old);
+            self.desk_icons_dirty();
+            return;
+        }
+        let title = format!("“{}” couldn't be renamed.", picture::file_name(&old));
+        if stem.contains('/') || stem == "." || stem == ".." {
+            crate::println!("desktop: rename refused: a name with '/'");
+            self.desk_sel = Some(old);
+            self.desk_icons_dirty();
+            self.inform(&title, "A name can't contain “/” and can't be “.” or “..”.");
+            return;
+        }
+        let new_name = format!("{stem}{}", r.ext);
+        if new_name == picture::file_name(&old) {
+            self.desk_sel = Some(old);
+            crate::println!("desktop: rename ended, the name is the same");
+            self.desk_icons_dirty();
+            return;
+        }
+        match self.desk.as_mut().map(|d| d.rename_entry(&old, &new_name)) {
+            Some(Ok(new_path)) => {
+                self.desk_sel = Some(new_path);
+                crate::println!("desktop: renamed an icon");
+            }
+            Some(Err(e)) => {
+                crate::println!("desktop: rename refused: {}", files::why(&e));
+                self.desk_sel = Some(old);
+                self.inform(&title, &format!("It failed because {}.", files::why(&e)));
+            }
+            None => {
+                self.desk_sel = Some(old);
+            }
+        }
+        self.desk_icons_dirty();
+    }
+
+    /// Keys for desktop-icon navigation and in-place rename. Returns whether the
+    /// key was consumed. While a rename is in progress it captures every key;
+    /// otherwise it only reacts to Tab (select next) and Return (start rename).
+    fn desk_icon_key(&mut self, k: Key) -> bool {
+        if let Some(r) = self.desk_rename.as_mut() {
+            match k {
+                Key::Enter => {
+                    self.desk_rename_finish(true);
+                    return true;
+                }
+                Key::Esc => {
+                    self.desk_rename_finish(false);
+                    return true;
+                }
+                Key::Back => {
+                    if r.selected {
+                        r.selected = false;
+                        r.text.clear();
+                    } else {
+                        r.text.pop();
+                    }
+                }
+                Key::Char(c) if !c.is_control() => {
+                    if r.selected {
+                        r.selected = false;
+                        r.text.clear();
+                    }
+                    r.text.push(c);
+                }
+                // End and the right arrow put the caret at the end of the whole name:
+                // the extension joins the editable part, not selected, so that
+                // Backspace then goes into the extension.
+                Key::Right | Key::End => {
+                    r.text.push_str(&r.ext);
+                    r.ext.clear();
+                    r.selected = false;
+                }
+                // The other arrows and Home only break the selection (the caret
+                // moves and the text is no longer highlighted for replacement).
+                Key::Left | Key::Up | Key::Down | Key::Home => {
+                    r.selected = false;
+                }
+                _ => return true,
+            }
+            self.desk_icons_dirty();
+            return true;
+        }
+        match k {
+            Key::Tab => {
+                self.desk_cycle_select();
+                true
+            }
+            Key::Enter if self.desk_sel.is_some() => {
+                self.desk_start_rename();
+                true
+            }
+            _ => false,
+        }
     }
 
     fn refresh_drives(&mut self) {
@@ -1491,15 +1887,41 @@ impl Desktop {
             if look != thumbs::Look::Drawn {
                 s.blit(icon, (cw - icon.w) / 2, m.p(2.0), clip);
             }
-            let label = ui::ellipsize(Face::Bold, m.small, &name, cw - m.p(8.0));
-            let tw = font::measure(Face::Bold, m.small, &label);
+            let renaming = self
+                .desk_rename
+                .as_ref()
+                .is_some_and(|r| r.path == path);
             let ty = icon.h + m.p(18.0);
-            if selected {
-                s.rounded(Rect::new((cw - tw) / 2 - m.p(5.0), ty - m.p(12.0), tw + m.p(10.0), m.p(17.0)), m.f(4.0), prefs::accent());
+            if renaming {
+                // The whole name is shown: the part without the extension is
+                // marked with the accent colour behind it (as the selected name
+                // of an icon has) and the extension stays normal. No block sign.
+                let d = self.desk_rename.as_ref().unwrap();
+                let base = d.text.clone();
+                let ext = d.ext.clone();
+                let full = format!("{base}{ext}");
+                let fw = font::measure(Face::Bold, m.small, &full);
+                let bw = font::measure(Face::Bold, m.small, &base);
+                let bx = ((cw - fw) / 2).min(cw - bw - m.p(6.0)) as f32;
+                if d.selected {
+                    s.rounded(Rect::new(bx as i32 - m.p(2.0), ty - m.p(12.0), bw + m.p(4.0), m.p(17.0)), m.f(4.0), prefs::accent());
+                } else {
+                    s.rounded(Rect::new(m.p(2.0), ty - m.p(12.0), cw - m.p(4.0), m.p(17.0)), m.f(4.0), rgba(0, 0, 0, 150));
+                    s.rounded(Rect::new(bx as i32 + bw, ty - m.p(10.0), m.p(1.5).max(1), m.p(13.0)), 0.0, prefs::accent());
+                }
+                font::draw(&mut s, bx, ty, Face::Bold, m.small, &base, WHITE, clip);
+                font::draw(&mut s, bx + bw as f32, ty, Face::Bold, m.small, &ext, WHITE, clip);
             } else {
-                font::draw(&mut s, ((cw - tw) / 2) as f32 + m.f(0.8), ty + m.p(1.0), Face::Bold, m.small, &label, rgba(0, 0, 0, 160), clip);
+                let src = name.clone();
+                let label = ui::ellipsize(Face::Bold, m.small, &src, cw - m.p(8.0));
+                let tw = font::measure(Face::Bold, m.small, &label);
+                if selected {
+                    s.rounded(Rect::new((cw - tw) / 2 - m.p(5.0), ty - m.p(12.0), tw + m.p(10.0), m.p(17.0)), m.f(4.0), prefs::accent());
+                } else {
+                    font::draw(&mut s, ((cw - tw) / 2) as f32 + m.f(0.8), ty + m.p(1.0), Face::Bold, m.small, &label, rgba(0, 0, 0, 160), clip);
+                }
+                font::draw(&mut s, ((cw - tw) / 2) as f32, ty, Face::Bold, m.small, &label, WHITE, clip);
             }
-            font::draw(&mut s, ((cw - tw) / 2) as f32, ty, Face::Bold, m.small, &label, WHITE, clip);
             self.damage.add(rect, self.screen);
             out.push(DriveIcon { id, name, path, kind, rect, surface: s });
             y += ch + m.p(6.0);
@@ -1541,10 +1963,19 @@ impl Desktop {
         s.mask(&Mask::shadow(w, h, m.f(16.0), blur, 70), e - 2 * blur, e - 2 * blur + m.p(3.0), rgb(0, 0, 0), clip);
         let card = Rect::new(e, e, w, h);
         let t = theme::get();
-        s.rounded(card, m.f(16.0), solid(t.alert));
-        s.rounded_border(card, m.f(16.0), 1.0, t.menu_border);
-        if t.dark {
-            s.rounded_border(card.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 24));
+        if self.glass() {
+            // A sheet standing on the wallpaper near the top of the screen, so
+            // its plate is the wallpaper's own and stays good until the wallpaper
+            // changes: an alert costs one pass over its own pixels.
+            let ink = self.ink();
+            let plate = self.glass_plate(rect, &ink, false);
+            glass::sheet(&mut s, &plate, card, glass::panel(&m), &m, &ink);
+        } else {
+            s.rounded(card, m.f(16.0), solid(t.alert));
+            s.rounded_border(card, m.f(16.0), 1.0, t.menu_border);
+            if t.dark {
+                s.rounded_border(card.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 24));
+            }
         }
         s.blit(&icon, e + pad, e + (h - icon.h) / 2, clip);
         let tx = e + pad * 2 + icon.w;
@@ -1609,13 +2040,6 @@ impl Desktop {
         }
         if let Some(d) = self.desk.as_ref().filter(|_| matches!(self.mode, Mode::Desktop)).and_then(|d| d.deadline(now)) {
             t = Some(t.map_or(d, |v| v.min(d)));
-        }
-        for w in &self.windows {
-            if let App::Client(c) = &w.app
-                && let Some(d) = c.closing
-            {
-                t = Some(t.map_or(d, |v: u64| v.min(d)));
-            }
         }
         if let Some(k) = self.kiosk_next(now) {
             t = Some(t.map_or(k, |v| v.min(k)));
@@ -1850,6 +2274,8 @@ impl Desktop {
             lp.note_frame(spent);
         }
         self.dock_note_frame(spent);
+        self.note_magnify_frame(spent);
+        self.note_drag_frame(spent);
         self.frames += 1;
         let end = timer::now();
         self.next_frame = if core::mem::take(&mut self.plane_retry) { end + timer::us_to_ticks(planes::RETRY_US) } else { (start + timer::us_to_ticks(FRAME_US)).max(end + timer::us_to_ticks(FRAME_GAP_US)) };
@@ -1928,7 +2354,9 @@ impl Desktop {
             }
         }
         for r in damage {
-            self.add_damage(r);
+            // Windows are not glass: whatever one does is the backdrop moving
+            // under the panels, and the plates have to be told.
+            self.add_scene_damage(r);
         }
     }
 
@@ -2022,7 +2450,8 @@ impl Desktop {
     fn poll_input(&mut self, now: u64) {
         let mut items = core::mem::take(&mut self.scratch_input);
         input::fetch(&mut items);
-        for &item in &items {
+        for &(mods, item) in &items {
+            input::hold(mods);
             if !matches!(item, input::Item::Key(_)) {
                 self.lone_escape();
             }
@@ -2063,6 +2492,15 @@ impl Desktop {
         if self.alert.is_none() && self.menu.is_none() {
             return false;
         }
+        // A letter in an open menu jumps to the next item that begins with it; a
+        // letter typed less than 0.7 s after the last one lengthens the beginning
+        // ("se" finds Settings). Arrow keys and Return below break the buffer.
+        if self.menu.is_some() && self.esc == 0 {
+            if let Some(c) = self.menu_letter(b) {
+                self.jump_menu(c);
+                return true;
+            }
+        }
         match (self.esc, b) {
             (0, 0x1B) => self.esc = 1,
             (1, b'[') | (1, b'O') => self.esc = 2,
@@ -2091,6 +2529,11 @@ impl Desktop {
                         }
                     }
                     menu.hover = Some(i);
+                    // An arrow choice is deliberate navigation, not a typed prefix, so
+                    // a later letter starts a fresh beginning rather than extending
+                    // the one that led here.
+                    menu.jump.clear();
+                    menu.jump_utf8 = (0, 0);
                     self.redraw_menu();
                 }
             }
@@ -2113,12 +2556,91 @@ impl Desktop {
         true
     }
 
+    /// The letter the byte (or the byte that completes a multibyte one) stands for, or
+    /// None. ASCII letters are returned at once; a two-to-four-byte letter (Polish,
+    /// accented) is assembled here across its events before it is returned, so the jump
+    /// matches on whole letters exactly as it would for a single-byte one.
+    fn menu_letter(&mut self, b: u8) -> Option<char> {
+        let menu = self.menu.as_mut()?;
+        if b < 0x80 {
+            let c = char::from(b).to_ascii_lowercase();
+            return c.is_ascii_alphabetic().then_some(c);
+        }
+        let (code, left) = menu.jump_utf8;
+        menu.jump_utf8 = match b {
+            0x80..=0xBF if left > 0 => (code << 6 | (b & 0x3F) as u32, left - 1),
+            0xC2..=0xDF => ((b & 0x1F) as u32, 1),
+            0xE0..=0xEF => ((b & 0x0F) as u32, 2),
+            0xF0..=0xF4 => ((b & 0x07) as u32, 3),
+            _ => (0, 0),
+        };
+        match menu.jump_utf8 {
+            (c, 0) if c > 0 => Some(char::from_u32(c).unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    /// Move the open menu's highlight to the next item whose label begins with the
+    /// letters typed so far, upper or lower case, Polish or otherwise. Disabled items
+    /// and separators are passed over. Letters typed less than 0.7 s apart make a longer
+    /// beginning; a letter after the gap starts again with just that letter.
+    fn jump_menu(&mut self, c: char) {
+        let now = timer::now();
+        let Some(menu) = &mut self.menu else { return };
+        if now.saturating_sub(menu.jump_at) > 700_000 {
+            menu.jump.clear();
+        }
+        // A key within the window extends the typed prefix: start the match
+        // with the current item, so "s" then "e" stays on "Settings" when "se"
+        // still fits it. A fresh single letter (the window expired) starts with
+        // the next item, so repeating a letter cycles through the matches.
+        let continuation = !menu.jump.is_empty();
+        menu.jump.push(c);
+        menu.jump_at = now;
+        let buf: Vec<char> = menu.jump.chars().flat_map(|ch| ch.to_lowercase()).collect();
+        if buf.is_empty() {
+            return;
+        }
+        let n = menu.items.len();
+        if n == 0 {
+            return;
+        }
+        let first = match menu.hover {
+            Some(h) if continuation => h,
+            Some(h) => (h + 1) % n,
+            None => 0,
+        };
+        for step in 0..n {
+            let i = (first + step) % n;
+            let it = &menu.items[i];
+            if !it.enabled || it.label.is_empty() {
+                continue;
+            }
+            let label: Vec<char> = it.label.chars().flat_map(|ch| ch.to_lowercase()).collect();
+            let matches = label.len() >= buf.len()
+                && label[..buf.len()].iter().zip(buf.iter()).all(|(a, b)| a == b);
+            if matches {
+                if menu.hover != Some(i) {
+                    menu.hover = Some(i);
+                    self.redraw_menu();
+                }
+                return;
+            }
+        }
+    }
+
     fn key(&mut self, b: u8, now: u64) {
         if self.kiosk_key(b, now) {
             return;
         }
         if matches!(self.mode, Mode::Login(_)) {
             self.login_key(b, now);
+            return;
+        }
+        if self.force_quit.is_some() {
+            if let Some(k) = self.decode_key(b) {
+                self.force_quit_key(k);
+            }
             return;
         }
         if self.spot.is_some() || self.pad.is_some() || self.shot.is_some() {
@@ -2128,6 +2650,14 @@ impl Desktop {
             return;
         }
         if self.modal_key(b) {
+            return;
+        }
+        if self.desk_rename.is_some()
+            || (self.focused().is_none() && matches!(self.mode, Mode::Desktop))
+        {
+            if let Some(k) = self.decode_key(b) {
+                self.desk_icon_key(k);
+            }
             return;
         }
         let Some(id) = self.focused() else { return };
@@ -2215,6 +2745,15 @@ impl Desktop {
     }
 
     fn app_key(&mut self, k: Key) {
+        // The Force Quit panel is the topmost modal. decode_key produces its
+        // lone-Escape and arrow keys internally (it calls app_key rather than
+        // returning them), so route every decoded key to the panel's handler
+        // while it is open; the key() branch only sees the keys decode_key
+        // returns.
+        if self.force_quit.is_some() {
+            self.force_quit_key(k);
+            return;
+        }
         if self.shot.is_some() {
             self.shot_key(k);
             return;
@@ -2234,6 +2773,11 @@ impl Desktop {
         if self.alert.is_some() || self.menu.is_some() || !matches!(self.mode, Mode::Desktop) {
             return;
         }
+        // A lone Escape comes this way and not through key(): it gives up a rename.
+        if self.desk_rename.is_some() {
+            self.desk_icon_key(k);
+            return;
+        }
         let Some(id) = self.focused() else { return };
         let Some(i) = self.index(id) else { return };
         if let App::Client(c) = &self.windows[i].app {
@@ -2247,6 +2791,53 @@ impl Desktop {
             return;
         }
         if !matches!(self.mode, Mode::Desktop) || self.alert.is_some() {
+            return;
+        }
+        // While a name is typed, Cmd-Backspace clears the field and Cmd-A marks the whole
+        // name with its extension: neither may reach the icon (it would go to the Bin).
+        // Locking gives the rename up; every other shortcut ends it first and keeps the
+        // name.
+        if let Some(r) = self.desk_rename.as_mut() {
+            match c {
+                0x7F => {
+                    r.text.clear();
+                    r.selected = false;
+                    self.desk_icons_dirty();
+                    return;
+                }
+                b'a' => {
+                    // The extension joins the marked part, so that the next key
+                    // replaces the whole name, as on the Mac.
+                    r.text.push_str(&r.ext);
+                    r.ext.clear();
+                    r.selected = true;
+                    self.desk_icons_dirty();
+                    return;
+                }
+                b'c' | b'v' | b'V' | b'x' => return,
+                input::KEY_LOCK => {}
+                _ => {
+                    self.commit_desk_rename();
+                    if self.alert.is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+        // Ctrl+F2 focuses the menu bar: open the first (Bramble) menu exactly
+        // as a click would. Desktop and unlocked only; it is a no-op in kiosk.
+        if c == input::KEY_MENUBAR && self.kiosk.is_none() && self.menu.is_none() {
+            crate::println!("desktop: menu bar focused");
+            self.open_menu(0);
+            return;
+        }
+        // Cmd-Option-Escape toggles Force Quit, desktop and unlocked only.
+        if c == input::KEY_FORCE_QUIT && self.kiosk.is_none() {
+            if self.force_quit.is_none() {
+                self.open_force_quit();
+            } else {
+                self.close_force_quit();
+            }
             return;
         }
         if self.shot_code(c) {
@@ -2326,6 +2917,7 @@ impl Desktop {
             if let Some(sp) = &mut self.spot {
                 sp.erase(&m, screen, all);
             }
+            self.spot_paint();
             self.spot_damage();
         }
     }
@@ -2336,7 +2928,7 @@ impl Desktop {
 
     fn owner(&self, w: &Window) -> Option<String> {
         match &w.app {
-            App::Client(c) => self.procs.iter().find(|p| p.id == c.proc).map(|p| p.path.clone()),
+            App::Client(c) => self.procs.iter().find(|p| p.id == c.owner()).map(|p| p.path.clone()),
         }
     }
 
@@ -2498,6 +3090,10 @@ impl Desktop {
 
     fn lock(&mut self) {
         let Some(user) = self.user else { return };
+        // Locking takes the desktop away: close Force Quit and abandon any
+        // in-progress rename (its name stays on disk unchanged).
+        self.close_force_quit();
+        self.desk_rename_finish(false);
         self.close_menu();
         self.close_spotlight();
         self.close_launchpad();
@@ -2723,6 +3319,7 @@ impl Desktop {
                 }
                 _ => {}
             },
+            Cmd::ForceQuit => self.open_force_quit(),
             Cmd::Copy | Cmd::Paste | Cmd::SelectAll | Cmd::ClearScrollback | Cmd::Bigger | Cmd::Smaller | Cmd::ActualSize => {}
             Cmd::File(f) => self.file_command(f),
             Cmd::Help => self.open_terminal(Some("help")),
@@ -2860,7 +3457,310 @@ impl Desktop {
         }
     }
 
+    /// The running apps the Force Quit panel lists: any live proc that is a
+    /// real app (a .app, or one that is showing a window), named and sorted.
+    fn force_quit_apps(&self) -> Vec<(String, u32)> {
+        let mut rows: Vec<(String, u32)> = self
+            .procs
+            .iter()
+            .filter(|p| is_force_quit_app(p))
+            .map(|p| (p.display.clone(), p.id))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Build (or rebuild) the Force Quit panel geometry for a given row count:
+    /// the height, the centered rect, and the button/cancel/close rectangles
+    /// are all derived from the number of rows, so when apps start or exit
+    /// while the panel is open the whole panel is resized to fit and the rows
+    /// never overlap the buttons.
+    fn force_quit_panel(&self, rows: &[(String, u32)], sel: usize) -> ForceQuit {
+        let m = self.m;
+        let w = m.p(320.0);
+        let pad = m.p(16.0);
+        let title_h = m.p(30.0);
+        let row_h = m.p(24.0);
+        let button_h = m.p(28.0);
+        let close_sz = m.p(16.0);
+        let list_h = (rows.len() as i32) * row_h;
+        let h = pad + title_h + m.p(8.0) + list_h + m.p(14.0) + button_h + pad;
+        let rect = Rect::new((self.screen.w - w) / 2, (self.screen.h - h) / 2 - self.screen.h / 12, w, h);
+        let bw = m.p(110.0);
+        let button = Rect::new(w - pad - bw, h - pad - button_h, bw, button_h);
+        let cancel = Rect::new(pad, h - pad - button_h, bw, button_h);
+        let close = Rect::new(w - pad - close_sz, pad, close_sz, close_sz);
+        let blur = m.p(16.0);
+        ForceQuit {
+            rect,
+            surface: Surface::new(w, h, 0),
+            shadow: Mask::shadow(w, h, m.f(12.0), blur, 90),
+            names: rows.iter().map(|(n, _)| n.clone()).collect(),
+            pids: rows.iter().map(|(_, pid)| *pid).collect(),
+            sel,
+            button,
+            cancel,
+            close,
+            hover: None,
+            confirming: false,
+        }
+    }
+
+    fn open_force_quit(&mut self) {
+        // Opening Force Quit takes over the input, so commit any in-progress
+        // desktop-icon rename first (keeping the name), as macOS does.
+        self.commit_desk_rename();
+        if self.alert.is_some() {
+            return;
+        }
+        let rows = self.force_quit_apps();
+        if rows.is_empty() {
+            self.beep();
+            return;
+        }
+        let focus_pid = self
+            .focused()
+            .and_then(|id| self.windows.iter().find(|w| w.id == id))
+            .and_then(|w| match &w.app {
+                App::Client(c) => Some(c.proc),
+                _ => None,
+            });
+        let sel = rows.iter().position(|(_, pid)| Some(*pid) == focus_pid).unwrap_or(0);
+        crate::println!("desktop: force quit opened");
+        self.close_menu();
+        self.force_quit = Some(self.force_quit_panel(&rows, sel));
+        self.force_quit_paint();
+    }
+
+    fn close_force_quit(&mut self) {
+        if let Some(fq) = self.force_quit.take() {
+            crate::println!("desktop: force quit dismissed");
+            let blur = self.m.p(16.0);
+            self.add_damage(Rect::new(fq.rect.x - 2 * blur, fq.rect.y - 2 * blur, fq.rect.w + 4 * blur, fq.rect.h + 4 * blur + self.m.p(8.0)));
+        }
+    }
+
+    fn force_quit_refresh(&mut self) {
+        let rows = self.force_quit_apps();
+        let (old_count, prev) = match self.force_quit.as_ref() {
+            Some(fq) => (fq.pids.len(), fq.pids.get(fq.sel).copied()),
+            None => return,
+        };
+        if rows.is_empty() {
+            self.close_force_quit();
+            return;
+        }
+        let new_sel = prev
+            .and_then(|p| rows.iter().position(|(_, pid)| *pid == p))
+            .unwrap_or(0)
+            .min(rows.len() - 1);
+        if rows.len() != old_count {
+            // The row count changed, so the panel's height and its
+            // button/cancel/close rectangles are stale: rebuild the whole panel
+            // at the new size so the rows never overlap the buttons.
+            let panel = self.force_quit_panel(&rows, new_sel);
+            if let Some(old) = self.force_quit.replace(panel) {
+                let blur = self.m.p(16.0);
+                self.add_damage(Rect::new(old.rect.x - 2 * blur, old.rect.y - 2 * blur, old.rect.w + 4 * blur, old.rect.h + 4 * blur + self.m.p(8.0)));
+            }
+        } else {
+            let fq = self.force_quit.as_mut().expect("force quit still open");
+            fq.names = rows.iter().map(|(n, _)| n.clone()).collect();
+            fq.pids = rows.iter().map(|(_, pid)| *pid).collect();
+            fq.sel = new_sel;
+        }
+    }
+
+    /// Kill the selected app, for real: SIGKILL, so it ends even when the app
+    /// is hung and never answers. Only ever called once the user confirmed.
+    fn force_quit_selected(&mut self) {
+        let Some(fq) = self.force_quit.as_ref() else { return };
+        let i = fq.sel.min(fq.pids.len().saturating_sub(1));
+        let pid = fq.pids[i];
+        if let Some(p) = self.procs.iter_mut().find(|p| p.id == pid) {
+            crate::println!("desktop: force quit killed an app");
+            p.kill(137);
+        }
+    }
+
+    fn force_quit_key(&mut self, k: Key) {
+        if self.force_quit.is_none() {
+            return;
+        }
+        let confirming = self.force_quit.as_ref().unwrap().confirming;
+        if !confirming {
+            self.force_quit_refresh();
+            if self.force_quit.is_none() {
+                return;
+            }
+        }
+        if confirming && !matches!(k, Key::Esc | Key::Enter) {
+            return;
+        }
+        let n = self.force_quit.as_ref().unwrap().pids.len().saturating_sub(1);
+        match k {
+            Key::Esc => {
+                if confirming {
+                    self.force_quit.as_mut().unwrap().confirming = false;
+                    crate::println!("desktop: force quit confirm cancelled");
+                } else {
+                    self.close_force_quit();
+                    return;
+                }
+            }
+            Key::Enter => {
+                if confirming {
+                    self.force_quit_selected();
+                    self.close_force_quit();
+                    return;
+                }
+                self.force_quit.as_mut().unwrap().confirming = true;
+                crate::println!("desktop: force quit confirming");
+            }
+            // Up on the first row stays put (no wrap to the last), matching Down
+            // on the last row staying put: both directions stay at the ends.
+            Key::Up => {
+                if let Some(fq) = self.force_quit.as_mut() && fq.sel > 0 { fq.sel -= 1; }
+            }
+            Key::Down | Key::PageDown => {
+                if let Some(fq) = self.force_quit.as_mut() { fq.sel = (fq.sel + 1).min(n); }
+            }
+            Key::Home => {
+                if let Some(fq) = self.force_quit.as_mut() { fq.sel = 0; }
+            }
+            Key::End => {
+                if let Some(fq) = self.force_quit.as_mut() { fq.sel = n; }
+            }
+            Key::Char(c) if c.is_ascii_alphabetic() => {
+                let want = c.to_ascii_uppercase();
+                if let Some(fq) = self.force_quit.as_mut() {
+                    fq.sel = fq.names.iter().position(|nm| nm.chars().next().map(|x| x.to_ascii_uppercase()) == Some(want)).unwrap_or(fq.sel);
+                }
+            }
+            _ => return,
+        }
+        self.force_quit_paint();
+    }
+
+    fn force_quit_down(&mut self, x: i32, y: i32) {
+        // A click is a mouse press: it ends any in-progress desktop-icon rename
+        // first (keeping the name), then is handled by the panel.
+        self.commit_desk_rename();
+        // Compute every hit decision from a shared borrow first, then act on a
+        // fresh mutable borrow, so the panel can be repainted in place.
+        let (confirming, hit_close, hit_cancel, hit_button, row_i, outside) = {
+            let Some(fq) = self.force_quit.as_ref() else { return };
+            let close_r = fq.close.offset(fq.rect.x, fq.rect.y);
+            let cancel_r = fq.cancel.offset(fq.rect.x, fq.rect.y);
+            let button_r = fq.button.offset(fq.rect.x, fq.rect.y);
+            let row_h = self.m.p(24.0);
+            let list_top = self.m.p(16.0) + self.m.p(30.0) + self.m.p(8.0);
+            let list_r = Rect::new(fq.rect.x, fq.rect.y + list_top, fq.rect.w, fq.pids.len() as i32 * row_h);
+            let row_i = if list_r.contains(x, y) {
+                let idx = (((y - (fq.rect.y + list_top)) as f32) / (row_h as f32)) as usize;
+                Some(idx.min(fq.pids.len().saturating_sub(1)))
+            } else { None };
+            let grown = fq.rect.grow(self.m.p(16.0));
+            (fq.confirming, close_r.contains(x, y), cancel_r.contains(x, y), button_r.contains(x, y), row_i, !grown.contains(x, y))
+        };
+        if hit_close {
+            self.close_force_quit();
+            return;
+        }
+        if confirming {
+            if hit_button {
+                self.force_quit_selected();
+                self.close_force_quit();
+                return;
+            }
+            if outside {
+                self.close_force_quit();
+                return;
+            }
+            // Cancel button or any other spot on the sheet: cancel, keep the list.
+            self.force_quit.as_mut().unwrap().confirming = false;
+            crate::println!("desktop: force quit confirm cancelled");
+            self.force_quit_paint();
+            return;
+        }
+        if hit_button {
+            self.force_quit.as_mut().unwrap().confirming = true;
+            crate::println!("desktop: force quit confirming");
+            self.force_quit_paint();
+            return;
+        }
+        if let Some(i) = row_i {
+            self.force_quit.as_mut().unwrap().sel = i;
+            self.force_quit_paint();
+            return;
+        }
+        if outside {
+            self.close_force_quit();
+        }
+        let _ = hit_cancel;
+    }
+
+    fn force_quit_paint(&mut self) {
+        let Some(fq) = self.force_quit.as_mut() else { return };
+        let m = self.m;
+        let t = theme::get();
+        let s = &mut fq.surface;
+        let b = s.bounds();
+        s.px.fill(0);
+        s.rounded(b, m.f(12.0), solid(t.alert));
+        s.rounded_border(b, m.f(12.0), 1.0, t.menu_border);
+        let clip = s.bounds();
+        let pad = m.p(16.0);
+        let (asc, _desc) = font::metrics(Face::Regular, m.font);
+        // close button (top-right): a rounded square with a mark.
+        if fq.hover == Some(0) {
+            s.rounded(fq.close, m.f(5.0), rgba(0, 0, 0, 24));
+        }
+        font::draw(s, (fq.close.x + fq.close.w / 2) as f32 - (font::measure(Face::Regular, m.small, "×") as f32) / 2.0, fq.close.y + (fq.close.h + asc) / 2, Face::Regular, m.small, "×", t.dim, clip);
+        // title
+        font::draw(s, pad as f32, pad + ((m.p(30.0) as f32 + asc as f32) / 2.0) as i32, Face::Bold, m.font, "Force Quit", t.text, clip);
+        if fq.confirming {
+            // Confirm sheet: name the app, then Cancel / Force Quit.
+            let name = fq.names.get(fq.sel).cloned().unwrap_or_default();
+            let label = format!("Force {name} to quit? You will lose unsaved changes.");
+            font::draw(s, pad as f32, (pad + m.p(38.0)) as i32, Face::Regular, m.small, &label, t.dim, clip);
+            s.rounded(fq.cancel, m.f(6.0), rgba(0, 0, 0, 40));
+            if fq.hover == Some(2) {
+                s.rounded(fq.cancel, m.f(6.0), rgba(0, 0, 0, 20));
+            }
+            draw_centered(s, fq.cancel.x + fq.cancel.w / 2, fq.cancel.y + (fq.cancel.h + asc) / 2, Face::Regular, m.font, "Cancel", t.text, clip);
+            s.rounded(fq.button, m.f(6.0), 0xFFD24B4B);
+            if fq.hover == Some(1) {
+                s.rounded(fq.button, m.f(6.0), rgba(0, 0, 0, 20));
+            }
+            draw_centered(s, fq.button.x + fq.button.w / 2, fq.button.y + (fq.button.h + asc) / 2, Face::Regular, m.font, "Force Quit", 0xFFFFFFFF, clip);
+        } else {
+            // list
+            let row_h = m.p(24.0);
+            let list_top = pad + m.p(30.0) + m.p(8.0);
+            for (i, name) in fq.names.iter().enumerate() {
+                let y = list_top + i as i32 * row_h;
+                if i == fq.sel {
+                    s.rounded(Rect::new(0, y, b.w, row_h), m.f(5.0), prefs::accent());
+                }
+                font::draw(s, (pad + m.p(8.0)) as f32, y + ((row_h as f32 + asc as f32) / 2.0) as i32, Face::Regular, m.font, name, if i == fq.sel { WHITE } else { t.text }, clip);
+            }
+            s.rounded(fq.button, m.f(6.0), prefs::accent());
+            if fq.hover == Some(1) {
+                s.rounded(fq.button, m.f(6.0), rgba(0, 0, 0, 20));
+            }
+            draw_centered(s, fq.button.x + fq.button.w / 2, fq.button.y + (fq.button.h + asc) / 2, Face::Regular, m.font, "Force Quit", WHITE, clip);
+        }
+        let blur = m.p(16.0);
+        let r = Rect::new(fq.rect.x - 2 * blur, fq.rect.y - 2 * blur, fq.rect.w + 4 * blur, fq.rect.h + 4 * blur + m.p(8.0));
+        self.add_damage(r);
+    }
+
     fn log_out(&mut self) {
+        // Logging out takes the desktop away: close Force Quit and abandon any
+        // in-progress rename (its name stays on disk unchanged).
+        self.close_force_quit();
+        self.desk_rename_finish(false);
         let ids: Vec<u32> = self.windows.iter().map(|w| w.id).collect();
         for id in ids {
             self.remove_window(id);
@@ -3011,6 +3911,9 @@ impl Desktop {
     }
 
     fn focus_changed(&mut self) {
+        // A window taking the focus ends any in-progress desktop-icon rename
+        // first, keeping the name as macOS does.
+        self.commit_desk_rename();
         self.menubar_dirty = true;
         self.dock_dirty = true;
         if let Some(i) = self.focused().and_then(|id| self.index(id)) {
@@ -3092,7 +3995,7 @@ impl Desktop {
         let w = self.windows.iter().find(|w| w.id == id);
         let slot = w.and_then(|w| match &w.app {
             App::Client(c) => {
-                let path = self.procs.iter().find(|p| p.id == c.proc).map(|p| p.path.clone())?;
+                let path = self.procs.iter().find(|p| p.id == c.owner()).map(|p| p.path.clone())?;
                 self.slots.iter().position(|s| matches!(s, Slot::App { path: p, .. } if *p == path))
             }
             a => {
@@ -3941,6 +4844,9 @@ impl Desktop {
     }
 
     fn on_down(&mut self, now: u64) {
+        // A mouse press anywhere ends any in-progress desktop-icon rename
+        // first, keeping the name as macOS does.
+        self.commit_desk_rename();
         self.drag_moved = false;
         let (x, y) = (self.mx as i32, self.my as i32);
         let double = now.saturating_sub(self.last_click.0) < timer::us_to_ticks(prefs::double_click_us(&self.prefs))
@@ -3963,6 +4869,10 @@ impl Desktop {
             } else if !alert.rect.contains(x, y) {
                 self.beep();
             }
+            return;
+        }
+        if self.force_quit.is_some() {
+            self.force_quit_down(x, y);
             return;
         }
         if self.pad.is_some() && !self.dock.contains(x, y) {
@@ -4136,6 +5046,9 @@ impl Desktop {
                     self.tile_window(id, zone);
                 }
                 self.set_tile_preview(None);
+                // Where the drag left the window, so a test rig can tell whether it
+                // is back where it started or has wandered off the screen.
+                self.drag_rect = self.index(id).map(|i| (id, self.windows[i].frame));
             }
             Some(Drag::Light { id, which }) => {
                 if let Some(i) = self.index(id) {
@@ -4188,6 +5101,9 @@ impl Desktop {
             }
             _ => {}
         }
+        // A release ends the drag: print the drag line now. A quiet desktop
+        // schedules no frame after `on_up`, so the frame-time hook would miss it.
+        self.flush_drag_frames();
         self.on_move();
     }
 
@@ -4364,10 +5280,33 @@ impl Desktop {
         let mut s = reuse(&mut self.dock_surface, w, area_h, 0);
         let mut glass = reuse(&mut self.dock_glass, w, panel_h, 0);
         let gb = glass.bounds();
-        self.walls.soft.paint(&mut glass, -panel.x, -panel.y, gb, art::FROSTED);
         let dark = theme::get().dark;
-        glass.blend_fill(glass.bounds(), if dark { rgba(0, 0, 0, 90) } else { rgba(255, 255, 255, 70) });
-        let radius = m.f(18.0);
+        // The Dock's panel. In the old style it is the wallpaper frosted and
+        // tinted, exactly as it has always been. In glass it is a plate: the
+        // desktop behind the Dock, blurred, with the sheet's line laid over it.
+        // Both are then written into the Dock's surface with the same rounded
+        // coverage, which is what makes the Dock translucent either way - the
+        // plane it is laid on blends it over the live screen, and the plate only
+        // decides what the glass looks like where it is standing.
+        let radius = if self.glass() {
+            let ink = self.ink();
+            // One plate the width of the screen, at the panel's height. A plate
+            // keyed to the panel itself would re-gather on every frame of a
+            // magnification sweep, which is exactly where the old style took no
+            // cost: the frost it paints is of the wallpaper, and the wallpaper
+            // has not moved. Keyed to a fixed rectangle instead, the sweep
+            // changes what is shown through the glass and nothing else, and the
+            // plate is remade only when the scene behind the Dock changes.
+            let wide = Rect::new(0, panel.y, self.screen.w, panel.h);
+            let plate = self.glass_plate(wide, &ink, true);
+            let src = Rect::new(panel.x, 0, panel.w, panel.h);
+            glass::sheet_part(&mut glass, &plate, src, gb, glass::dock(&m), &m, &ink);
+            glass::dock(&m)
+        } else {
+            self.walls.soft.paint(&mut glass, -panel.x, -panel.y, gb, art::FROSTED);
+            glass.blend_fill(glass.bounds(), if dark { rgba(0, 0, 0, 90) } else { rgba(255, 255, 255, 70) });
+            m.f(18.0)
+        };
         let py = area_h - panel_h;
         for y in 0..panel_h {
             for x in 0..w {
@@ -4489,6 +5428,8 @@ impl Desktop {
                 item("Disk Utility", "", Cmd::Disks, true),
                 item("System Information…", "", Cmd::SystemInfo, true),
                 sep(),
+                item("Force Quit…", "⌥⌘⎋", Cmd::ForceQuit, true),
+                sep(),
                 item("Restart…", "", Cmd::Restart, true),
                 item("Shut Down…", "", Cmd::ShutDown, true),
                 sep(),
@@ -4496,8 +5437,11 @@ impl Desktop {
                 item(&format!("Log Out {user}…"), "⇧⌘Q", Cmd::LogOut, true),
             ],
         )];
+        // The name in the menu bar is the one the Dock tile carries too: the display name of the
+        // program the window is of, which for a Wayland window is the package the desktop started,
+        // not the bridge that carried the surface.
         let client_app = self.focused().and_then(|id| self.windows.iter().find(|w| w.id == id)).and_then(|w| match &w.app {
-            App::Client(c) => Some(c.app.clone()),
+            App::Client(c) => self.procs.iter().find(|p| p.id == c.owner()).map(|p| p.display.clone()).or_else(|| Some(c.app.clone())),
             _ => None,
         });
         let app = client_app.as_deref().unwrap_or(kind.map_or("Desktop", kind_name));
@@ -4596,10 +5540,20 @@ impl Desktop {
         let (w, h) = (self.screen.w, m.menu_h);
         let mut s = Surface::new(w, h, 0);
         let sb = s.bounds();
-        self.walls.soft.paint(&mut s, 0, 0, sb, art::FROSTED);
         let dark = theme::get().dark;
-        s.blend_fill(s.bounds(), if dark { rgba(0, 0, 0, 70) } else { rgba(255, 255, 255, 34) });
-        s.blend_fill(Rect::new(0, h - 1, w, 1), rgba(0, 0, 0, 40));
+        // In Liquid Glass the bar takes no frost and no tint. Blurring and
+        // tinting a strip the full width of the screen, every time anything in
+        // the bar changes, is the largest single piece of that work on the
+        // desktop, and the whole point of the material is that a bar is the
+        // backdrop seen through rather than a band drawn over it. What the bar
+        // keeps is the ability to read: the marks get a shadow behind them from
+        // [`Desktop::bar_halo`] at the end of this function instead.
+        let glass = self.glass();
+        if !glass {
+            self.walls.soft.paint(&mut s, 0, 0, sb, art::FROSTED);
+            s.blend_fill(s.bounds(), if dark { rgba(0, 0, 0, 70) } else { rgba(255, 255, 255, 34) });
+            s.blend_fill(Rect::new(0, h - 1, w, 1), rgba(0, 0, 0, 40));
+        }
         let ink = if self.walls.light_top && !dark { TEXT_ON_LIGHT } else { WHITE };
         let clip = s.bounds();
         let (asc, desc) = font::metrics(Face::Regular, m.font);
@@ -4712,8 +5666,56 @@ impl Desktop {
         }
         self.status_rects = [Rect::new(inp.x, 0, inp.w, h), Rect::new(wf.x, 0, wf.w, h), Rect::new(cc.x, 0, cc.w, h), Rect::new(vol.x, 0, vol.w, h), Rect::new(bt.x, 0, bt.w, h)];
         self.spot_icon = Rect::new(sp.x, 0, sp.w, h);
+        // The shadow behind the marks, put on once every mark is there, so the
+        // clock's digits have one too and a mark overlapping another is counted
+        // once rather than twice.
+        if glass {
+            let bar = s.bounds();
+            Self::bar_halo(&mut s, bar, if ink == WHITE { 110 } else { 150 });
+        }
         self.menubar = s;
         self.layer_damage(Layer::Menubar, Rect::new(0, 0, w, h));
+    }
+
+    /// The shadow a sheet of glass throws on the backdrop it lies on, in place of
+    /// the band of colour the old style puts behind its text. The pixels come from
+    /// the finished bar - the marks as the whole render drew them - and the region
+    /// is cleared first, so a mark is never counted twice: it takes the strongest
+    /// of its neighbours, the way a real cast shadow would.
+    ///
+    /// Two passes over the bar's own pixels, and nothing allocated bigger than the
+    /// bar, which is 128 by 2550 at the desktop's scale: around a fifth of the
+    /// cost of the frost this replaces, and it runs only when the bar is rebuilt.
+    fn bar_halo(s: &mut Surface, r: Rect, alpha: u32) {
+        let r = r.intersect(&s.bounds());
+        if r.is_empty() || alpha == 0 {
+            return;
+        }
+        let (w, h) = (r.w as usize, r.h as usize);
+        let mut cut = Surface::new(w as i32, h as i32, 0);
+        cut.copy_from(s, -r.x, -r.y, cut.bounds());
+        s.fill(r, 0);
+        for y in 0..h {
+            let row = ((r.y + y as i32) * s.w + r.x) as usize;
+            let src = y * w;
+            for x in 0..w {
+                // The shadow reaches the four neighbours and two pixels below,
+                // where a cast shadow falls, and keeps the strongest of them.
+                let mut a = 0u32;
+                for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1), (0, 2)] {
+                    let (nx, ny) = (x as isize + dx, y as isize + dy);
+                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                        continue;
+                    }
+                    a = a.max(cut.px[ny as usize * w + nx as usize] >> 24);
+                }
+                a = a * alpha / 255;
+                // The mark over its own shadow, as one ARGB pixel: the plane this
+                // surface is laid on blends by that pixel's own alpha.
+                let mark = cut.px[src + x];
+                s.px[row + x] = blend(if a > 0 { with_alpha(rgb(0, 0, 0), a) } else { 0 }, mark);
+            }
+        }
     }
 
     /// The per-minute tick. The bar's background under the clock is static
@@ -4768,6 +5770,15 @@ impl Desktop {
         };
         Self::copy_bg_rows(&mut self.menubar, &self.clock_bg, u, self.clock_bg_rect);
         font::draw(&mut self.menubar, at as f32, base, Face::Regular, m.font, text, ink, u);
+        // In glass the bar has no band to copy back, so the clock's shadow is
+        // redone with its digits, and the rectangle that has to be composited
+        // grows by the shadow's reach.
+        let u = if self.glass() {
+            Self::bar_halo(&mut self.menubar, u, if ink == WHITE { 110 } else { 150 });
+            u.grow(3)
+        } else {
+            u
+        };
         self.clock_date = prefix;
         self.clock_text_x = tx;
         self.clock_rect = new;
@@ -4804,6 +5815,8 @@ impl Desktop {
     }
 
     fn open_menu(&mut self, index: usize) {
+        // Opening a menu takes over the input: end any in-progress rename first.
+        self.commit_desk_rename();
         let m = self.m;
         let menus = self.menus();
         let Some((_, items)) = menus.into_iter().nth(index) else { return };
@@ -4828,7 +5841,7 @@ impl Desktop {
         if let Some(old) = self.menu.take() {
             self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
         }
-        self.menu = Some(OpenMenu { index, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false });
+        self.menu = Some(OpenMenu { index, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
         self.redraw_menu();
         self.menubar_dirty = true;
     }
@@ -4871,7 +5884,7 @@ impl Desktop {
         if let Some(old) = self.menu.take() {
             self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
         }
-        self.menu = Some(OpenMenu { index: usize::MAX, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false });
+        self.menu = Some(OpenMenu { index: usize::MAX, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
         self.redraw_menu();
     }
 
@@ -4895,7 +5908,7 @@ impl Desktop {
         if let Some(old) = self.menu.take() {
             self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
         }
-        self.menu = Some(OpenMenu { index: STATUS + 3, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(12.0), blur, 80), items, rows, hover: None, fresh: true, tiles: false });
+        self.menu = Some(OpenMenu { index: STATUS + 3, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(12.0), blur, 80), items, rows, hover: None, fresh: true, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
     }
 
     fn volume_track(m: &M, row: Rect) -> Rect {
@@ -4923,9 +5936,22 @@ impl Desktop {
         let m = self.m;
         let t = theme::get();
         let accent = prefs::accent();
+        // A menu is a sheet of glass in this style, and the one thing it must not
+        // be is a hole in the plate: the gathering happens out here, before the
+        // menu's own surface is cleared, so what the plate holds is the desktop
+        // and not the menu that was standing there a moment ago. It is gathered
+        // by scene number for the same reason - an open menu has the desktop
+        // behind it, not only the wallpaper.
+        let ink = glass::ink();
+        let glass_on = self.glass();
+        let plate = match (&self.menu, glass_on) {
+            (Some(menu), true) => Some((self.glass_plate(menu.rect, &ink, true), menu.rect)),
+            _ => None,
+        };
+        let ink = if glass_on { Some(ink) } else { None };
         let Some(menu) = &mut self.menu else { return };
         if menu.tiles {
-            draw_tiles(menu, &m, t, accent);
+            draw_tiles(menu, &m, t, accent, plate.as_ref().map(|(p, r)| (p.as_ref(), *r)), ink.as_ref());
             let r = menu.rect.grow(2 * m.p(9.0) + m.p(4.0));
             self.layer_damage(Layer::Menu, r);
             return;
@@ -4933,12 +5959,35 @@ impl Desktop {
         let s = &mut menu.surface;
         s.px.fill(0);
         let b = s.bounds();
-        s.rounded(b, m.f(7.0), solid(t.menu));
-        s.rounded_border(b, m.f(7.0), 1.0, t.menu_border);
-        if t.dark {
-            s.rounded_border(b.grow(-1), m.f(6.0), 1.0, rgba(255, 255, 255, 24));
+        match &plate {
+            Some((p, _)) => {
+                glass::sheet(s, p, b, glass::panel(&m), &m, ink.as_ref().expect("glass"));
+            }
+            None => {
+                s.rounded(b, m.f(7.0), solid(t.menu));
+                s.rounded_border(b, m.f(7.0), 1.0, t.menu_border);
+                if t.dark {
+                    s.rounded_border(b.grow(-1), m.f(6.0), 1.0, rgba(255, 255, 255, 24));
+                }
+            }
         }
         let clip = s.bounds();
+        // On a sheet of glass the palette's dim and faint greys (134 and 176 on
+        // a light sheet that can be as dark as the window under it, 152 and 96
+        // on a dark one) do not hold 4.5:1 against the mix the sheet comes out
+        // as: a shortcut, a disabled item or a bold heading on the panel read
+        // at 1.5-4:1 on the dark wallpapers. So the glyphs on a plate are black
+        // at the light sheet's mix and white at the dark one's, opaque for the
+        // label and translucent for the second and third rank - the same ink
+        // the Spotlight capsule uses on its plate (out/glass.md, Contrast).
+        // Dark ranks are 250 and 240 of 255, not 226 and 200: a dark sheet over
+        // the Lagoon wallpaper comes out at (42,119,142), luminance 0.156, and
+        // white at 226 on it reads at 4.2:1 (out/glass.md, Contrast).
+        let (sheet_text, sheet_dim, sheet_faint) = if plate.is_some() {
+            if t.dark { (rgb(255, 255, 255), with_alpha(rgb(255, 255, 255), 250), with_alpha(rgb(255, 255, 255), 240)) } else { (rgb(0, 0, 0), with_alpha(rgb(0, 0, 0), 214), with_alpha(rgb(0, 0, 0), 190)) }
+        } else {
+            (t.text, t.dim, t.faint)
+        };
         let (asc, desc) = font::metrics(Face::Regular, m.font);
         for (i, (it, r)) in menu.items.iter().zip(&menu.rows).enumerate() {
             if it.label.is_empty() {
@@ -4948,11 +5997,11 @@ impl Desktop {
             if it.cmd == Cmd::Volume {
                 let sound = crate::sound::settings();
                 let (ba, bd) = font::metrics(Face::Bold, m.font);
-                font::draw(s, (r.x + m.p(18.0)) as f32, r.y + m.p(4.0) + (m.p(18.0) + ba - bd) / 2, Face::Bold, m.font, &it.label, t.text, clip);
+                font::draw(s, (r.x + m.p(18.0)) as f32, r.y + m.p(4.0) + (m.p(18.0) + ba - bd) / 2, Face::Bold, m.font, &it.label, sheet_text, clip);
                 let track = Self::volume_track(&m, *r);
                 let cy = (track.y + track.h / 2) as f32;
-                art::speaker(s, (r.x + m.p(17.0)) as f32, cy, m.f(13.0), 0, false, t.dim, 0);
-                art::speaker(s, (track.right() + m.p(16.0)) as f32, cy, m.f(13.0), 3, false, t.dim, t.dim);
+                art::speaker(s, (r.x + m.p(17.0)) as f32, cy, m.f(13.0), 0, false, sheet_dim, 0);
+                art::speaker(s, (track.right() + m.p(16.0)) as f32, cy, m.f(13.0), 3, false, sheet_dim, sheet_dim);
                 ui::slider(s, &m, track, if sound.muted { 0.0 } else { sound.volume }, None, !sound.muted);
                 continue;
             }
@@ -4963,13 +6012,13 @@ impl Desktop {
             let color = if hover {
                 WHITE
             } else if it.enabled {
-                t.text
+                sheet_text
             } else {
-                t.faint
+                sheet_faint
             };
             let base = r.y + (r.h + asc - desc) / 2;
             if menu.index == STATUS + 3 && it.cmd == Cmd::Nothing && it.label == "Output" {
-                font::draw(s, (r.x + m.p(18.0)) as f32, base, Face::Bold, m.font, &it.label, t.dim, clip);
+                font::draw(s, (r.x + m.p(18.0)) as f32, base, Face::Bold, m.font, &it.label, sheet_dim, clip);
                 continue;
             }
             if it.check {
@@ -4978,7 +6027,7 @@ impl Desktop {
             font::draw(s, (r.x + m.p(18.0)) as f32, base, Face::Regular, m.font, &it.label, color, clip);
             if !it.keys.is_empty() {
                 let kw = font::measure(Face::Regular, m.font, &it.keys);
-                font::draw(s, (r.right() - m.p(10.0) - kw) as f32, base, Face::Regular, m.font, &it.keys, if hover { WHITE } else { t.dim }, clip);
+                font::draw(s, (r.right() - m.p(10.0) - kw) as f32, base, Face::Regular, m.font, &it.keys, if hover { WHITE } else { sheet_dim }, clip);
             }
         }
         let r = menu.rect.grow(2 * m.p(9.0) + m.p(4.0));
@@ -5109,7 +6158,8 @@ impl Desktop {
             if let Some(old) = self.menu.take() {
                 self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
             }
-            self.menu = Some(OpenMenu { index: STATUS + k, rect, surface: Surface::new(w, y, 0), shadow: Mask::shadow(w, y, m.f(16.0), blur, 80), items, rows, hover: None, fresh: true, tiles: true });
+            self.menu = Some(OpenMenu { index: STATUS + k, rect, surface: Surface::new(w, y, 0), shadow: Mask::shadow(w, y, m.f(16.0), blur, 80), items, rows, hover: None, fresh: true, tiles: true, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
+            crate::println!("desktop: Control Centre opened");
         } else if k == 3 {
             self.open_sound(items, anchor);
         } else {
@@ -5133,11 +6183,35 @@ impl Desktop {
         }
     }
 
+    /// The plate under Spotlight, gathered by the desktop (it is the desktop
+    /// that can see what the capsule will hide), and the capsule redraw over
+    /// it. The plate is keyed on the rectangle and the desktop's scene number,
+    /// so typing on a still desktop blurs once and reuses; only a keystroke
+    /// that changes the height of the box gathers a new one. Called before
+    /// every publish of the layer, and nowhere else: the old style draws an
+    /// opaque card and needs no backdrop at all.
+    fn spot_paint(&mut self) {
+        if !self.glass() || self.spot.is_none() {
+            return;
+        }
+        let m = self.m;
+        let at = self.spot.as_ref().map_or(Rect::default(), |sp| sp.rect);
+        let ink = self.ink();
+        let plate = self.glass_plate(at, &ink, true);
+        if let Some(sp) = &mut self.spot {
+            sp.set_backdrop(plate);
+            sp.redraw(&m);
+        }
+    }
+
     fn pad_damage(&mut self) {
         let (r, fade) = match self.pad.as_mut().map(|lp| (lp.take_damage(), lp.take_fade())) {
             Some((None, false)) => return,
             Some((r, fade)) => (r, fade),
-            None => (Some(Rect::new(0, 0, self.screen.w, self.screen.h)), false),
+            None => {
+                let full = Rect::new(0, 0, self.screen.w, self.screen.h);
+                (Some(self.pad_out.as_ref().map_or(full, |lp| lp.reach())), false)
+            }
         };
         if fade {
             self.pad_fade();
@@ -5169,7 +6243,24 @@ impl Desktop {
         }
     }
 
+    /// In glass the Apps view stands on two sheets, and each of them shows what is
+    /// behind it, blurred. Nothing is gathered when the desktop has not moved
+    /// since the last time: the plates are kept by place and by scene.
+    fn pad_plates(&mut self, lp: &mut launchpad::Launchpad) {
+        if !self.glass() {
+            return;
+        }
+        let m = self.m;
+        let at = launchpad::Launchpad::place(self.screen, &m);
+        let ink = launchpad::Launchpad::ink();
+        let pill = self.glass_plate(at.pill, &ink, true);
+        let panel = self.glass_plate(at.panel, &ink, true);
+        lp.set_plates(&m, pill, panel);
+    }
+
     fn toggle_launchpad(&mut self) {
+        // Opening Launchpad takes over the input: end any in-progress rename first.
+        self.commit_desk_rename();
         if self.pad.is_some() {
             self.close_launchpad();
             return;
@@ -5199,16 +6290,18 @@ impl Desktop {
             Some(k) if k.fits(&m, serial, self.screen.w, self.screen.h) => k,
             _ => launchpad::Launchpad::new(&m, back.clone(), stock.as_deref()),
         };
-        lp.whole = self.gpu && self.screen.area() >= WHOLE_AREA;
-        lp.open(&m, back, level, desk.as_deref().filter(|_| !self.gpu && level <= 0.0 && !matches!(self.drag, Some(Drag::Move { .. }))));
+        let glass = self.glass();
+        lp.whole = self.gpu && !glass && self.screen.area() >= WHOLE_AREA;
+        self.pad_plates(&mut lp);
+        lp.open(&m, back, level, desk.as_deref().filter(|_| !glass && !self.gpu && level <= 0.0 && !matches!(self.drag, Some(Drag::Move { .. }))));
         self.back = desk;
         if !lp.stocked() {
             crate::println!("launchpad: waiting for the apps to be prepared");
         }
+        crate::println!("desktop: Launchpad opened {} dock {}", lp.layout_log(&m), self.dock.y);
         self.pad = Some(lp);
         self.pad_damage();
         self.menubar_dirty = true;
-        crate::println!("desktop: Launchpad opened");
         self.pad_asked = Some((asked, timer::now() - asked));
     }
 
@@ -5221,11 +6314,17 @@ impl Desktop {
     }
 
     fn pad_backdrop(&mut self) -> alloc::sync::Arc<Surface> {
-        if let Some(b) = self.pad_back.as_ref().filter(|b| b.w == self.screen.w && b.h == self.screen.h) {
+        // The glass view has no backdrop of its own - the desktop stays in sight -
+        // so there it is a size and no pixels, and nothing is blurred for it.
+        let glass = self.glass();
+        if let Some(b) = self.pad_back.as_ref().filter(|b| b.w == self.screen.w && b.h == self.screen.h && b.px.is_empty() == glass) {
             return b.clone();
         }
-        let b = alloc::sync::Arc::new(launchpad::backdrop(&self.walls.soft, self.screen.w, self.screen.h));
+        let b = alloc::sync::Arc::new(if glass { Surface { w: self.screen.w, h: self.screen.h, px: Vec::new() } } else { launchpad::backdrop(&self.walls.soft, self.screen.w, self.screen.h) });
         self.pad_back = Some(b.clone());
+        // The Apps view's backdrop is a plate of a different kind - the desktop
+        // as it was, frosted - and the old one is not the wallpaper any more.
+        glass::drop_plates();
         if self.kiosk.is_none() {
             shelf::recipe(self.m, b.clone());
         }
@@ -5266,6 +6365,8 @@ impl Desktop {
         let Some(lp) = &mut self.pad_out else { return };
         lp.tick(now);
         let full = Rect::new(0, 0, self.screen.w, self.screen.h);
+        let reach = lp.reach();
+        let floats = lp.floats();
         if lp.gone() {
             let m = self.m;
             lp.reset(&m);
@@ -5274,7 +6375,9 @@ impl Desktop {
             }
             self.pad_kept = self.pad_out.take();
             self.pad_planes_off = false;
-            if self.pad_in_base {
+            if floats && !self.gpu {
+                self.add_damage(reach);
+            } else if self.pad_in_base {
                 self.add_damage(full);
             } else {
                 self.planes_dirty = true;
@@ -5287,14 +6390,14 @@ impl Desktop {
                 self.pad_area(r);
             }
         } else {
-            self.pad_area(full);
+            self.pad_area(reach);
         }
     }
 
     fn close_launchpad(&mut self) {
         let asked = timer::now();
         if let Some(mut lp) = self.pad.take() {
-            if self.pad_out.is_none() && !self.gpu {
+            if self.pad_out.is_none() && !self.gpu && !lp.floats() {
                 let mut desk = reuse(&mut self.pad_desk, self.screen.w, self.screen.h, 0);
                 let bands = bands(&[self.screen], crate::pool::online());
                 {
@@ -5339,13 +6442,15 @@ impl Desktop {
         match l {
             launchpad::Launch::App { path, window: true } => self.open_path(&path),
             launchpad::Launch::App { path, window: false } => {
-                crate::println!("desktop: opening {path} in a terminal");
+                crate::println!("desktop: opening in a terminal");
                 self.open_terminal(Some(&path));
             }
         }
     }
 
     fn toggle_spotlight(&mut self) {
+        // Opening Spotlight takes over the input: end any in-progress rename first.
+        self.commit_desk_rename();
         if self.spot.is_some() {
             self.close_spotlight();
             return;
@@ -5354,10 +6459,18 @@ impl Desktop {
             return;
         }
         self.close_menu();
+        // Keys go to an open Launchpad before Spotlight (app_key), so Spotlight
+        // opened over it would show a caret while the typing went to the
+        // Launchpad's field. Spotlight replaces the Launchpad instead.
+        if self.pad.is_some() {
+            self.close_launchpad();
+        }
         let screen = Rect::new(0, 0, self.screen.w, self.screen.h);
         self.spot = Some(spotlight::Spotlight::new(&self.m, screen, self.user.map(|u| u.home)));
+        self.spot_paint();
         self.spot_damage();
         self.menubar_dirty = true;
+        crate::println!("desktop: Spotlight opened");
     }
 
     fn close_spotlight(&mut self) {
@@ -5374,7 +6487,10 @@ impl Desktop {
         self.spot_damage();
         let Some(sp) = &mut self.spot else { return };
         match sp.key(&m, screen, k) {
-            spotlight::Action::None => self.spot_damage(),
+            spotlight::Action::None => {
+                self.spot_paint();
+                self.spot_damage()
+            }
             spotlight::Action::Close => self.close_spotlight(),
             spotlight::Action::Open(t) => {
                 self.close_spotlight();
@@ -5403,18 +6519,27 @@ impl Desktop {
     }
 }
 
-fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32) {
+fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32, plate: Option<(&Surface, Rect)>, ink: Option<&glass::Ink>) {
     let s = &mut menu.surface;
     s.px.fill(0);
     let b = s.bounds();
-    let panel = if t.dark { rgb(38, 38, 40) } else { rgb(232, 232, 235) };
-    s.rounded(b, m.f(16.0), panel);
-    s.rounded_border(b, m.f(16.0), 1.0, t.menu_border);
-    if t.dark {
-        s.rounded_border(b.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 26));
+    // The Centre stands on one plate of glass, gathered for the panel as a whole.
+    // In glass the panel is laid first, then each module is a tile on it: the
+    // module's own rounded shape, lighter or darker than the panel by a fixed
+    // amount, ringed with a hairline - and its backdrop is the one plate, read
+    // through the same mix as the panel, so the whole Centre costs one gather and
+    // one blur, not one per module. The first cut of this drew the tiles with the
+    // same sheet and the same ink as the panel, so they vanished into it; the
+    // tile is the panel's pixel pulled toward white (dark) or black (light).
+    let glass_on = matches!((plate, ink), (Some(_), Some(_)));
+    if !glass_on {
+        let panel = if t.dark { rgb(38, 38, 40) } else { rgb(232, 232, 235) };
+        s.rounded(b, m.f(16.0), panel);
+        s.rounded_border(b, m.f(16.0), 1.0, t.menu_border);
+        if t.dark {
+            s.rounded_border(b.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 26));
+        }
     }
-    let module = if t.dark { rgba(255, 255, 255, 26) } else { rgba(255, 255, 255, 190) };
-    let edge = if t.dark { rgba(255, 255, 255, 18) } else { rgba(0, 0, 0, 14) };
     let mut modules: Vec<Rect> = Vec::new();
     for (i, r) in menu.rows.iter().enumerate() {
         if i == 1 && !modules.is_empty() {
@@ -5423,11 +6548,57 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32) {
             modules.push(*r);
         }
     }
-    for r in &modules {
-        s.rounded(r.offset(0, m.p(1.0)), m.f(12.0), rgba(0, 0, 0, if t.dark { 40 } else { 12 }));
-        s.rounded(*r, m.f(12.0), module);
-        s.rounded_border(*r, m.f(12.0), 1.0, edge);
+    if !glass_on {
+        // Classic: each module is a flat tile on the panel - a lighter fill in
+        // light, a lighter one in dark, a soft shadow line under it and a
+        // hairline edge. This is the old style's own drawing, kept here word
+        // for word: the glass branch below used to replace both, which made the
+        // Classic Control Centre lose its tiles (the ref picture showed them).
+        let module = if t.dark { rgba(255, 255, 255, 26) } else { rgba(255, 255, 255, 190) };
+        let edge = if t.dark { rgba(255, 255, 255, 18) } else { rgba(0, 0, 0, 14) };
+        for r in &modules {
+            s.rounded(r.offset(0, m.p(1.0)), m.f(12.0), rgba(0, 0, 0, if t.dark { 40 } else { 12 }));
+            s.rounded(*r, m.f(12.0), module);
+            s.rounded_border(*r, m.f(12.0), 1.0, edge);
+        }
     }
+    if let (Some((p, at)), Some(ink)) = (plate, ink) {
+        glass::sheet(s, p, b, glass::panel(m), m, ink);
+        let radius = glass::tile(m);
+        // A tile is its own shape on the panel: white with a hairline in dark,
+        // white in light but with a firmer fill and a dark hairline. Tint and
+        // ring follow the tile's own rounded coverage so the corners are clean.
+        let (tint, alpha, ring_c) = if t.dark { (rgb(255, 255, 255), 30u32, rgba(255, 255, 255, 34)) } else { (rgb(255, 255, 255), 88u32, rgba(0, 0, 0, 22)) };
+        for r in &modules {
+            let src = r.offset(-at.x, -at.y);
+            glass::sheet_over_part(s, p, src, *r, radius, m, ink);
+            let rr = r.intersect(&s.bounds());
+            for y in 0..rr.h {
+                for x in 0..rr.w {
+                    let cov = (crate::gfx::rounded_coverage(r.w, r.h, radius, rr.x + x - r.x, rr.y + y - r.y) * 255.0) as u32;
+                    if cov > 0 {
+                        let o = ((rr.y + y) as usize) * (s.w as usize) + (rr.x + x) as usize;
+                        s.px[o] = blend(s.px[o], with_alpha(tint, alpha * cov / 255));
+                    }
+                }
+            }
+            s.rounded_border(*r, radius, 1.0, ring_c);
+        }
+    }
+    // The module contents - disc, glyph, title and second line - go on top of the
+    // tile in both styles. They used to be below a `return` in the glass branch,
+    // which left every glass tile blank.
+    // On a tile of glass the palette's dim grey does not hold: the light tile
+    // comes out around 195 and (134,134,139) on it reads at 2:1, the dark tile
+    // around 70 and (152,152,158) at 3:1, across all six wallpapers. So the
+    // glass tile takes its ink from the plate's own mix, the way the Spotlight
+    // capsule and the open menus do: black at the light sheet's mix with the
+    // second line translucent, white at the dark one's (out/glass.md).
+    let (title_ink, sub_ink) = if glass_on {
+        if t.dark { (rgb(255, 255, 255), with_alpha(rgb(255, 255, 255), 226)) } else { (rgb(0, 0, 0), with_alpha(rgb(0, 0, 0), 214)) }
+    } else {
+        (t.text, t.dim)
+    };
     let (sa, _) = font::metrics(Face::Regular, m.small);
     for (i, (it, r)) in menu.items.iter().zip(&menu.rows).enumerate() {
         if menu.hover == Some(i) && it.enabled {
@@ -5454,8 +6625,8 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32) {
         let lx = cx + d / 2.0 + m.f(9.0);
         let inner = Rect::new(lx as i32, r.y, r.right() - lx as i32 - m.p(6.0), r.h);
         let base = r.y + r.h / 2 - m.p(2.0);
-        font::draw(s, lx, base, Face::Bold, m.font, title, t.text, inner);
-        font::draw(s, lx, base + sa + m.p(3.0), Face::Regular, m.small, sub, t.dim, inner);
+        font::draw(s, lx, base, Face::Bold, m.font, title, title_ink, inner);
+        font::draw(s, lx, base + sa + m.p(3.0), Face::Regular, m.small, sub, sub_ink, inner);
     }
 }
 
@@ -5886,4 +7057,12 @@ fn bands(rects: &[Rect], cores: usize) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// The top of the Dock's panel: the Dock sits at the bottom of the screen with
+/// `m.p(4.0)` to spare, its icons `dock_icon_size` tall and `m.p(6.0)` of padding
+/// round them. The Apps view's sheet keeps clear of it, and the `Launchpad
+/// opened` line names it beside the sheet.
+pub(super) fn dock_top(screen: Rect, m: &M) -> i32 {
+    screen.h - (dock_icon_size(m, &prefs::get()) + 2 * m.p(6.0)) - m.p(4.0)
 }

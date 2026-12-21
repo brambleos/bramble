@@ -269,6 +269,9 @@ struct App {
     chimed: i64,
     shadow: Option<(i32, i32, Mask)>,
     list_max: i32,
+    /// Whether the window can be seen. Alarms and the countdown are timed whatever
+    /// the answer is; the drawing and the fast cadences around it are not.
+    shown: bool,
 }
 
 fn load_fonts() -> bool {
@@ -760,6 +763,7 @@ impl App {
             chimed: 0,
             shadow: None,
             list_max: 0,
+            shown: true,
         };
         a.read_desktop();
         a.load();
@@ -912,18 +916,22 @@ impl App {
 
     fn wake_ms(&self) -> i64 {
         let now = now_ms();
-        let mut w = 1000 - now.rem_euclid(1000) + 3;
-        if self.tab == 2 && self.sw.running {
+        // Out of sight, only the clocks that have to go off are still timed: the minute's
+        // edge, so an alarm is not late; the moment a countdown ends; and half a second
+        // while an alert is ringing. Nothing is drawn, so the stopwatch's thirtieths, the
+        // calendar sheet and the tenth-seconds of a countdown face wait for the window.
+        let mut w = if self.shown { 1000 - now.rem_euclid(1000) + 3 } else { 1000 };
+        if self.shown && self.tab == 2 && self.sw.running {
             w = w.min(30);
         }
         if self.timer.state == Run::Running {
             let left = (self.timer.remaining(monotonic_us()) / 1000) as i64 + 1;
-            w = w.min(if self.tab == 3 { 100 } else { left });
+            w = w.min(if self.shown && self.tab == 3 { 100 } else { left });
         }
         if !self.rings.is_empty() {
             w = w.min(500 - now.rem_euclid(500) + 3);
         }
-        if self.sheet.is_some() {
+        if self.shown && self.sheet.is_some() {
             w = w.min(530 - now.rem_euclid(530) + 3);
         }
         w.max(1)
@@ -2471,6 +2479,11 @@ fn main() {
                 app.read_desktop();
                 true
             }
+            Some(Event::Shown(on)) => {
+                app.shown = on;
+                app.read_desktop();
+                true
+            }
             Some(Event::Down { x, y, clicks, .. }) => app.click(x, y, clicks),
             Some(Event::Move { x, y, .. }) => app.hover_at(x, y),
             Some(Event::Wheel { dy, .. }) => app.wheel(dy),
@@ -2486,7 +2499,7 @@ fn main() {
             Some(_) => false,
         };
         dirty |= redraw | app.tick();
-        if dirty && !win.more() {
+        if dirty && app.shown && !win.more() {
             draw(&mut win, &mut app);
             win.set_menus(&menus(&app));
             dirty = false;

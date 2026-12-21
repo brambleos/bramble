@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.wireguard.wg0</string>
+<key>ProgramArguments</key><array>
+<string>/usr/bin/wg-quick</string><string>up</string><string>wg0</string>
+</array>
+<key>RunAtLoad</key><true/>
+<!-- Installed off. A configuration with no keys in it cannot come up, and a job
+     that tries at every boot writes its failure into the log for nothing. The
+     box in the window, or `wireguardctl boot wg0 on`, turns it on, and that
+     enable is remembered across a restart. -->
+<key>Disabled</key><true/>
+<key>StandardOutPath</key><string>/var/log/wireguard.wg0.log</string>
+<key>StandardErrorPath</key><string>/var/log/wireguard.wg0.log</string>
+</dict></plist>

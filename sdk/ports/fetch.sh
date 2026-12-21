@@ -51,7 +51,7 @@ bramble_fetch() {
     mkdir -p "$_cache"
     if [ ! -f "$_cache/$_name" ] || [ "$(bramble_sha256 "$_cache/$_name")" != "$_sum" ]; then
         rm -f "$_cache/$_name"
-        for _u in "$@" "${BRAMBLE_SOURCES:-http://62.31.7.76:8471/pool/src}/$_name"; do
+        for _u in "$@" "${BRAMBLE_SOURCES:-http://pkg.brambleos.org/pool/src}/$_name"; do
             echo "==> fetching $_name from $_u" >&2
             if curl -fsSL --retry 3 --max-time 900 -o "$_cache/$_name.part" "$_u" \
                 && [ "$(bramble_sha256 "$_cache/$_name.part")" = "$_sum" ]; then

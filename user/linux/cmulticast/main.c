@@ -192,7 +192,7 @@ static void four(const char *iface, int index) {
     check(add4(sender, G4, iface) == 0, "joined the group", 0);
     check(add4(sender, G4, iface) == 0, "and the second time as well", 0);
     errno = 0;
-    check(add4(sender, "192.168.5.7", iface) < 0 && errno == EINVAL, "an address that is not a group", 0);
+    check(add4(sender, "192.0.2.7", iface) < 0 && errno == EINVAL, "an address that is not a group", 0);
     /* The groups every host is in may be asked for, because programs ask, and are never reported:
        nothing about them is news to the link (RFC 1112 §3.2.1, RFC 2236 §6, RFC 2710 §5,
        RFC 3810 §6). */

@@ -43,11 +43,13 @@ pub(super) struct State {
     pub(super) id: usize,
     pub(super) window: u64,
     pub(super) grown: bool,
+    /// Some of what it grew by was skipped, not written.
+    pub(super) gap: bool,
 }
 
 impl Pages {
     pub(super) fn new(size: u64, slots: Vec<u64>) -> Arc<Pages> {
-        let state = State { slots, size, sums: Vec::new(), dirtied: 0, scan: 0, resident: 0, pending: 0, stamp: 0, retired: false, mirror: false, writeback: false, room: 0, touched: 0, id: 0, window: 0, grown: false };
+        let state = State { slots, size, sums: Vec::new(), dirtied: 0, scan: 0, resident: 0, pending: 0, stamp: 0, retired: false, mirror: false, writeback: false, room: 0, touched: 0, id: 0, window: 0, grown: false, gap: false };
         Arc::new(Pages { state: SpinLock::new(state) })
     }
 
@@ -192,6 +194,7 @@ impl Pages {
         st.stamp += 1;
         st.forget_sums(if grows { offset.min(st.size) } else { offset }, end);
         if grows {
+            st.gap |= offset > st.size;
             st.size = end;
             st.grown = true;
         }
@@ -210,9 +213,12 @@ impl Pages {
         Ok(data.len())
     }
 
-    pub fn take_touch(&self) -> (u64, Option<u64>) {
+    /// When it was written, and, if it grew, how long it is now and whether every byte of the
+    /// new part was written.
+    pub fn take_touch(&self) -> (u64, Option<(u64, bool)>) {
         let mut st = self.state.lock();
-        let grown = core::mem::take(&mut st.grown).then_some(st.size);
+        let whole = !core::mem::take(&mut st.gap);
+        let grown = core::mem::take(&mut st.grown).then_some((st.size, whole));
         (core::mem::take(&mut st.touched), grown)
     }
 }

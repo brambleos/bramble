@@ -202,6 +202,16 @@ def run_transcript(lines, expect_cores=4):
     return c
 
 
+# The shell's prompt renders "root@bramble:<path># ", with "~" only under the
+# home directory - so a trigger of plain "~# " fires at home and nowhere else,
+# and a command typed after a `cd` elsewhere is never sent (the harness waits
+# for a prompt that is no longer printed). This matches the prompt by its
+# whole shape instead: user@host, any path, then "# "; a plain string such as
+# "root@bramble:" elsewhere in output does not match, because the "# " is
+# required. Talk accepts this compiled bytes regex as a trigger.
+PROMPT = re.compile(rb"root@bramble:[^\r\n]*?# ")
+
+
 class Talk:
     """Keystroke delivery for --login/--send, against the RAW serial stream.
 
@@ -212,7 +222,9 @@ class Talk:
     it. This matches the trigger in the raw stream instead and walks the
     stream with a mark: each trigger is searched only after the previous
     one, so the echo of a typed command cannot re-trigger the prompt it was
-    typed at, and a trigger split across two reads is still found.
+    typed at, and a trigger split across two reads is still found. A trigger
+    is a plain str/bytes (found with bytes.find), or a compiled bytes regex
+    (matched with re.search; the mark moves to the end of its match).
     """
 
     def __init__(self, steps, write):
@@ -232,10 +244,16 @@ class Talk:
         self.buf += chunk
         while not self.finished:
             trigger, text = self.steps[self.i]
-            pos = self.buf.find(trigger, self.mark)
-            if pos < 0:
-                break
-            self.mark = pos + len(trigger)
+            if isinstance(trigger, re.Pattern):
+                m = trigger.search(self.buf, self.mark)
+                if m is None:
+                    break
+                self.mark = m.end()
+            else:
+                pos = self.buf.find(trigger, self.mark)
+                if pos < 0:
+                    break
+                self.mark = pos + len(trigger)
             self.written.append(text)
             self.write(text)
             self.i += 1
@@ -319,7 +337,7 @@ def run_boot(stick, timeout, smp, expect_cores, keep_log, nic="none", linger=0.0
     talk = None
     if login:
         steps = [("login: ", "root\n"), ("Password: ", "root\n")]
-        steps += [("~# ", line + "\n") for line in send]
+        steps += [(PROMPT, line + "\n") for line in send]
         talk = Talk(steps, lambda t: (proc.stdin.write(t), proc.stdin.flush()))
 
     why = f"timeout after {timeout:g} s"
@@ -508,6 +526,31 @@ def selftest():
         print(f"selftest: keystroke delivery: FAIL (finished={talk.finished}, written={talk.written})")
     else:
         print("selftest: keystroke delivery: ok")
+    # The prompt after a `cd` elsewhere is "root@bramble:/path# ", not "~# ":
+    # the compiled prompt trigger must fire there (a plain "~# " substring
+    # would not), when it is split across two reads, and without firing on an
+    # echoed command that merely contains "root@bramble:".
+    talk = Talk([("login: ", "root\n"), ("Password: ", "root\n"),
+                 (PROMPT, "cd /tmp\n"), (PROMPT, "echo root@bramble: hi\n"),
+                 (PROMPT, "pwd\n")],
+                lambda t: None)
+    typed = []          # steps typed after each read: a trigger that fires early shows here
+    for chunk in [
+        b"Bramble 0.133.0 on Wyse 5070\r\n\r\nbramble login: root\r\n"
+        b"Password: ****\r\nWelcome to Bramble 0.133.0.\r\nroot@bramble:~# ",
+        b"cd /tmp\r\nroot@bramble:/tm",
+        b"p# ",
+        b"echo root@bramble: hi\r\nroot@bramble: hi\r\n",
+        b"root@bramble:/tmp# ",
+    ]:
+        talk.feed(chunk)
+        typed.append(len(talk.written))
+    want = [b"root\n", b"root\n", b"cd /tmp\n", b"echo root@bramble: hi\n", b"pwd\n"]
+    if typed != [3, 3, 4, 4, 5] or talk.written != want:
+        ok = False
+        print(f"selftest: prompt after cd: FAIL (typed={typed}, written={talk.written})")
+    else:
+        print("selftest: prompt after cd: ok")
     print(f"selftest: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 

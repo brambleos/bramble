@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::commands::{Ctx, Out, here, locate, may_add, may_unlink, opts, usage_error, write_file};
+use super::pkg::card;
 use crate::net::{self, Error, Info, Ip, Ip6, Tcp, dns, ipv6, show, show_any};
 use crate::vfs::{self, Kind, Vfs};
 use crate::{print, println, smp, timer};
@@ -16,7 +17,8 @@ const STEP_US: u64 = 5_000;
 const HEADER_MAX: usize = 32 << 10;
 const REDIRECTS: usize = 10;
 /// What a body that stays in memory may grow to. A body written to the volume as it
-/// arrives is bounded by the volume instead.
+/// arrives is bounded by the volume instead. A package is the one body fetched with
+/// a higher ceiling, `fetch_package`.
 const FILE_MAX: usize = 64 << 20;
 const CHUNK: usize = 16 << 10;
 const PING_LINGER_US: u64 = 2_000_000;
@@ -103,14 +105,32 @@ pub fn ifconfig(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Ou
     let Some((list, lo)) = pick("ifconfig", &o.ops) else { return 1 };
     let mut s = String::new();
     for f in list {
-        let flags = if f.up { "UP,BROADCAST,RUNNING" } else { "BROADCAST" };
-        s += &format!("{}: flags=<{flags}>  mtu 1500\n", f.name);
+        let flags = match (f.up, f.l3) {
+            (true, true) => "POINTOPOINT,NOARP,UP,RUNNING",
+            (false, true) => "POINTOPOINT,NOARP",
+            (true, false) => "UP,BROADCAST,RUNNING",
+            (false, false) => "BROADCAST",
+        };
+        s += &format!("{}: flags=<{flags}>  mtu {}\n", f.name, f.mtu);
         if let Some((ip, p)) = f.addr {
             s += &format!("        inet {}  netmask {}  broadcast {}\n", show(ip), show(mask(p).to_be_bytes()), show(broadcast(ip, p)));
         }
         for a in v6_first(&f) {
             let state = if a.state == ipv6::State::Preferred { String::new() } else { format!("  {}", a.state.name()) };
             s += &format!("        inet6 {}  prefixlen {}  scopeid {}{state}\n", ipv6::show(a.ip), a.prefix, scopeid(&a.ip));
+        }
+        if f.tun {
+            s += "        tun /dev/net/tun";
+            if let Some(g) = f.gateway {
+                s += &format!("  gateway {}", show(g));
+            }
+            if !f.dns.is_empty() {
+                s += &format!("  dns {}", f.dns.iter().map(|d| show(*d)).collect::<Vec<_>>().join(","));
+            }
+            s += "\n";
+            s += &format!("        RX packets {}  bytes {}\n", f.stats.rx_packets, f.stats.rx_bytes);
+            s += &format!("        TX packets {}  bytes {}  dropped {}\n\n", f.stats.tx_packets, f.stats.tx_bytes, f.stats.dropped);
+            continue;
         }
         match &f.manual {
             Some(m) => {
@@ -153,7 +173,7 @@ fn set_address(ctx: &mut Ctx, ops: &[String], out: &mut Out) -> i32 {
         None
     } else {
         let Some((ip, mut prefix)) = net::parse_cidr(&ops[1]) else {
-            println!("ifconfig: {}: not an IPv4 address (like 192.168.1.50/24)", ops[1]);
+            println!("ifconfig: {}: not an IPv4 address (like 192.0.2.50/24)", ops[1]);
             return 1;
         };
         let (mut gateway, mut dns) = (None, Vec::new());
@@ -225,6 +245,9 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
     let (v4, v6) = (!o.has('6'), !o.has('4'));
     let what = o.ops.first().map_or("", String::as_str);
     let rest = o.ops.get(1..).unwrap_or(&[]);
+    if matches!(what, "r" | "ro" | "route") && matches!(rest.first().map(String::as_str), Some("add") | Some("change") | Some("replace") | Some("del") | Some("delete")) {
+        return ip_route(ctx, rest);
+    }
     let names: Vec<String> = match rest {
         [] => Vec::new(),
         [s] if matches!(s.as_str(), "show" | "list" | "ls") => Vec::new(),
@@ -269,11 +292,34 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
             if let Some((ip, p)) = f.addr {
                 s += &format!("{}/{p} dev {} proto kernel scope link src {}\n", show(net_of(ip, p)), f.name, show(ip));
             }
+            for (net, len) in &f.routes4 {
+                s += &format!("{}/{} dev {} proto static\n", show(*net), len, f.name);
+            }
+            for (net, len, gw) in &f.static4 {
+                s += &format!("{} via {} dev {} proto static\n", if *net == [0; 4] && *len == 0 { String::from("default") } else { format!("{}/{}", show(*net), len) }, show(*gw), f.name);
+            }
+            for (net, len) in &f.routes6 {
+                s += &format!("{}/{} dev {} proto static\n", ipv6::show(*net), len, f.name);
+            }
+            if f.tun && f.addrs6.iter().any(|a| !a.auto) {
+                for a in f.addrs6.iter().filter(|a| !a.auto) {
+                    s += &format!("{}/{} dev {} proto kernel src {}\n", ipv6::show(ipv6::mask_addr(&a.ip, a.prefix)), a.prefix, f.name, ipv6::show(a.ip));
+                }
+            }
             continue;
         }
-        let (flags, state) = if f.up { ("BROADCAST,UP,LOWER_UP", "UP") } else { ("BROADCAST,NO-CARRIER", "DOWN") };
-        s += &format!("{}: {}: <{flags}> mtu 1500 state {state}\n", i + 1 + lo as usize, f.name);
-        s += &format!("    link/ether {} brd ff:ff:ff:ff:ff:ff\n", mac(f.mac));
+        let (flags, state) = match (f.up, f.l3) {
+            (true, true) => ("POINTOPOINT,NOARP,UP,LOWER_UP", "UNKNOWN"),
+            (false, true) => ("POINTOPOINT,NOARP", "DOWN"),
+            (true, false) => ("BROADCAST,UP,LOWER_UP", "UP"),
+            (false, false) => ("BROADCAST,NO-CARRIER", "DOWN"),
+        };
+        s += &format!("{}: {}: <{flags}> mtu {} state {state}\n", i + 1 + lo as usize, f.name, f.mtu);
+        if f.l3 {
+            s += "    link/none\n";
+        } else {
+            s += &format!("    link/ether {} brd ff:ff:ff:ff:ff:ff\n", mac(f.mac));
+        }
         if kind == 1 {
             continue;
         }
@@ -309,6 +355,90 @@ pub fn ip(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> 
     }
     ctx.emit(out, s.as_bytes());
     ctx.end(0)
+}
+
+/// `ip route add DEST[/LEN] via GW dev NAME` and `ip route del DEST[/LEN] dev NAME`,
+/// the two forms worth carrying on a machine without netlink. The route lives on the
+/// interface named, until it goes; nothing writes to disk, as on every other system
+/// where a route is a runtime fact.
+fn ip_route(ctx: &mut Ctx, a: &[String]) -> i32 {
+    if !ctx.user.is_admin() {
+        println!("ip: only an administrator can change routes");
+        return 1;
+    }
+    let verb = a[0].as_str();
+    let add = verb != "del" && verb != "delete";
+    let mut dest = "";
+    let mut gw = None;
+    let mut dev = "";
+    let mut at = 1;
+    while at < a.len() {
+        match a[at].as_str() {
+            "via" => {
+                let Some(v) = a.get(at + 1) else {
+                    println!("ip: via needs an address");
+                    return 1;
+                };
+                match net::parse_ip(v) {
+                    Some(g) => gw = Some(g),
+                    None => {
+                        println!("ip: {v}: not an address");
+                        return 1;
+                    }
+                }
+                at += 2;
+            }
+            "dev" => {
+                let Some(v) = a.get(at + 1) else {
+                    println!("ip: dev needs an interface");
+                    return 1;
+                };
+                dev = v;
+                at += 2;
+            }
+            other if dest.is_empty() => {
+                dest = other;
+                at += 1;
+            }
+            other => {
+                println!("ip: route: unexpected {other}");
+                return 1;
+            }
+        }
+    }
+    if dest.is_empty() || dev.is_empty() {
+        println!("ip: route needs a destination and dev INTERFACE");
+        return 1;
+    }
+    let (net, prefix) = match dest {
+        "default" | "0.0.0.0/0" => ([0u8; 4], 0u8),
+        d if d.contains('/') => match net::parse_cidr(d) {
+            Some(v) => v,
+            None => {
+                println!("ip: {d}: not a route");
+                return 1;
+            }
+        },
+        d => match net::parse_ip(d) {
+            Some(ip) => (ip, 32),
+            None => {
+                println!("ip: {d}: not an address");
+                return 1;
+            }
+        },
+    };
+    let r = if add {
+        net::add_static_route(dev, net, prefix, gw.unwrap_or([0; 4]))
+    } else {
+        net::del_static_route(dev, net, prefix)
+    };
+    match r {
+        Ok(()) => ctx.end(0),
+        Err(why) => {
+            println!("ip: {why}");
+            1
+        }
+    }
 }
 
 fn find(ctx: &mut Ctx, host: &str, family: u8) -> Result<(Ip6, u32), Error> {
@@ -426,6 +556,62 @@ pub fn ping(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -
     }
     say(ctx, out, &s);
     if rx > 0 { 0 } else { 1 }
+}
+
+/// `netstat -r`: the routing table as the stack holds it. Every row is one decision
+/// the stack would make, in prefix order: the on-link nets, the statics a tunnel
+/// owner installed, and the default routes at the end.
+pub fn netstat(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
+    let Some(o) = opts("netstat", a, "rn-i", "") else { return 1 };
+    if o.has('i') {
+        let mut s = format!("{:<12} {:>8} {:>12} {:>8} {:>12} {:>8}\n", "Iface", "MTU", "RX-packets", "RX-bytes", "TX-packets", "TX-drop");
+        for f in net::interfaces() {
+            s += &format!("{:<12} {:>8} {:>12} {:>8} {:>12} {:>8}\n", f.name, f.mtu, f.stats.rx_packets, f.stats.rx_bytes, f.stats.tx_packets, f.stats.dropped);
+        }
+        ctx.emit(out, s.as_bytes());
+        return ctx.end(0);
+    }
+    let want6 = o.has('6') || !o.has('4');
+    let want4 = !o.has('6');
+    let mut rows: Vec<(u8, String)> = Vec::new();
+    for f in net::interfaces() {
+        if want4 {
+            if let Some((ip, p)) = f.addr {
+                rows.push((p, format!("{:<18} {:<18} {:<18} {:<10} {}", format!("{}/{}", show(net_of(ip, p)), p), "On-link", show(mask(p).to_be_bytes()), if f.l3 { "UH" } else { "U" }, f.name)));
+            }
+            for (net, len) in &f.routes4 {
+                rows.push((*len, format!("{:<18} {:<18} {:<18} {:<10} {}", format!("{}/{}", show(*net), len), "On-link", show(mask(*len).to_be_bytes()), if f.l3 { "U" } else { "US" }, f.name)));
+            }
+            for (net, len, gw) in &f.static4 {
+                rows.push((*len, format!("{:<18} {:<18} {:<18} {:<10} {}", if *net == [0; 4] && *len == 0 { String::from("default") } else { format!("{}/{}", show(*net), len) }, show(*gw), "--", "UG", f.name)));
+            }
+            if let Some(g) = f.gateway.filter(|_| f.addr.is_some()) {
+                rows.push((0, format!("{:<18} {:<18} {:<18} {:<10} {}", "0.0.0.0", show(g), "0.0.0.0", "UG", f.name)));
+            }
+        }
+        if want6 {
+            for a6 in f.addrs6.iter().filter(|a| !a.auto) {
+                rows.push((a6.prefix, format!("{:<34} {:<18} {:<10} {}", format!("{}/{}", ipv6::show(a6.ip), a6.prefix), "::", if f.l3 { "UH" } else { "U" }, f.name)));
+            }
+            for (net, len, _) in &f.prefixes6 {
+                rows.push((*len, format!("{:<34} {:<18} {:<10} {}", format!("{}/{}", ipv6::show(*net), len), "::", "U", f.name)));
+            }
+            for (net, len) in &f.routes6 {
+                rows.push((*len, format!("{:<34} {:<18} {:<10} {}", format!("{}/{}", ipv6::show(*net), len), "::", "U", f.name)));
+            }
+            for (r, _) in &f.routers6 {
+                rows.push((0, format!("{:<34} {:<18} {:<10} {}", "::/0", ipv6::show(*r), "UG", f.name)));
+            }
+        }
+    }
+    let mut s = String::from("Destination        Gateway            Route            Flags      Iface\n");
+    rows.sort_by_key(|(len, _)| core::cmp::Reverse(*len));
+    for (_, row) in rows {
+        s += &row;
+        s += "\n";
+    }
+    ctx.emit(out, s.as_bytes());
+    ctx.end(0)
 }
 
 pub fn host(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32 {
@@ -822,10 +1008,26 @@ fn body(ctx: &mut Ctx, conn: &Tcp, head: &Head, mut data: Vec<u8>, sink: Sink) -
 }
 
 pub fn fetch(ctx: &mut Ctx, url: &str, max: usize) -> Result<Vec<u8>, String> {
-    fetch_seen(ctx, url, max, &mut |_| {})
+    fetch_seen(ctx, url, max, &mut |_, _| {})
 }
 
-pub fn fetch_seen(ctx: &mut Ctx, url: &str, max: usize, seen: &mut dyn FnMut(usize)) -> Result<Vec<u8>, String> {
+/// A package may be larger than FILE_MAX on purpose: that is what `pool/index-large`
+/// is for. `pkg install` caps the fetch at the size the signed list names, so the
+/// list is the limit and PACKAGE_MAX is only the outer wall against a server that
+/// keeps sending. Nothing is installed from the bytes until their checksum matches.
+pub const PACKAGE_MAX: usize = 512 << 20;
+
+pub fn fetch_package(ctx: &mut Ctx, url: &str, max: u64, seen: &mut dyn FnMut(&[u8], usize)) -> Result<Vec<u8>, String> {
+    fetch_capped(ctx, url, max as usize, PACKAGE_MAX, seen)
+}
+
+pub fn fetch_seen(ctx: &mut Ctx, url: &str, max: usize, seen: &mut dyn FnMut(&[u8], usize)) -> Result<Vec<u8>, String> {
+    fetch_capped(ctx, url, max, FILE_MAX, seen)
+}
+
+/// `seen` gets each piece as it arrives and the count so far, so a checksum is ready when
+/// the last byte is: one over the whole of a large package holds the desktop for a second.
+fn fetch_capped(ctx: &mut Ctx, url: &str, max: usize, cap: usize, seen: &mut dyn FnMut(&[u8], usize)) -> Result<Vec<u8>, String> {
     let (conn, head, rest) = open(ctx, url, "pkg/1 (Bramble)", false, true).map_err(|(code, msg)| if code == 130 { String::from("interrupted") } else { msg })?;
     if !(200..300).contains(&head.status) {
         return Err(format!("{} answered {} {}", head.url.text(), head.status, head.reason));
@@ -834,13 +1036,18 @@ pub fn fetch_seen(ctx: &mut Ctx, url: &str, max: usize, seen: &mut dyn FnMut(usi
         return Err(format!("{} is larger than expected", head.url.text()));
     }
     let mut data = Vec::new();
-    let max = max.min(FILE_MAX);
+    let max = max.min(cap);
+    // The whole of it at once when the server says how long it is: growing by doubling
+    // copies everything that is there already, 100 MB in one pass near the end.
+    if let Some(n) = head.length {
+        data.try_reserve_exact(n as usize).map_err(|_| String::from("there is not enough memory for the download"))?;
+    }
     let result = body(ctx, &conn, &head, rest, &mut |_, d| {
         if data.len() + d.len() > max || data.try_reserve(d.len()).is_err() {
             return Err((23, String::from("the download is larger than expected")));
         }
         data.extend_from_slice(d);
-        seen(data.len());
+        seen(d, data.len());
         Ok(())
     });
     drop(conn);
@@ -889,6 +1096,7 @@ fn file_name(path: &str) -> String {
 /// the loop is one write. A smaller piece makes no pass shorter: the long write is the
 /// one that grows the file's buffer on a volume in memory.
 const WRITE_CHUNK: usize = CHUNK;
+const PAGE: usize = 4096;
 /// curl's own status for a body that could not be written; wget calls the same thing 3.
 const WRITE_FAILED: i32 = 23;
 
@@ -904,11 +1112,13 @@ struct ToFile {
     buf: Vec<u8>,
     started: bool,
     keep: bool,
+    /// The file being written, once there is one, and whether it is in memory.
+    file: Option<(vfs::Id, bool)>,
 }
 
 impl ToFile {
     fn new(ctx: &Ctx, path: &str) -> ToFile {
-        let mut f = ToFile { target: path.to_string(), at: path.to_string(), tmp: false, buf: Vec::with_capacity(WRITE_CHUNK + CHUNK), started: false, keep: false };
+        let mut f = ToFile { target: path.to_string(), at: path.to_string(), tmp: false, buf: Vec::with_capacity(WRITE_CHUNK + CHUNK), started: false, keep: false, file: None };
         let (uid, gid) = ctx.ids();
         let _ = vfs::with(|fs| {
             let cwd = here(fs, ctx.cwd);
@@ -945,8 +1155,13 @@ impl ToFile {
 
     fn push(&mut self, ctx: &Ctx, d: &[u8]) -> Result<(), Fail> {
         self.buf.extend_from_slice(d);
-        if self.buf.len() >= WRITE_CHUNK {
+        // Whole pages only: the rest of a page written now is a page read back from the disk
+        // for the next piece.
+        let whole = self.buf.len() & !(PAGE - 1);
+        if whole >= WRITE_CHUNK {
+            let rest = self.buf.split_off(whole);
             self.write(ctx)?;
+            self.buf = rest;
         }
         Ok(())
     }
@@ -957,8 +1172,24 @@ impl ToFile {
         if self.buf.is_empty() && self.started {
             return Ok(());
         }
-        let _w = smp::section(smp::LAP_DL_WRITE);
-        write_file(ctx, &self.at, &self.buf, self.started).map_err(|e| (WRITE_FAILED, format!("{}: {}", self.at, e.text())))?;
+        let failed = |e: vfs::Error| (WRITE_FAILED, format!("{}: {}", self.at, e.text()));
+        match self.file {
+            // At the end of the file, when the disk's queue has room: a piece that finds it full
+            // would be written with everybody waiting.
+            Some((id, local)) => card::add(id, &self.buf, local).map_err(failed)?,
+            None => {
+                let _w = smp::section(smp::LAP_DL_WRITE);
+                write_file(ctx, &self.at, &self.buf, self.started).map_err(failed)?;
+                // A volume over the network keeps to the path, and so does a device.
+                self.file = vfs::with(|fs| {
+                    let id = locate(fs, ctx.cwd, &self.at).ok()?;
+                    let local = fs.volume_of(id).is_none();
+                    let plain = fs.node(id)?.kind == Kind::File && (local || vfs::cacheable(id));
+                    plain.then_some((id, local))
+                })
+                .flatten();
+            }
+        }
         self.started = true;
         self.buf.clear();
         Ok(())
@@ -968,6 +1199,9 @@ impl ToFile {
     /// the file stays, errors or no errors.
     fn finish(&mut self, ctx: &Ctx) -> Result<(), Fail> {
         self.write(ctx)?;
+        if let Some((id, false)) = self.file {
+            vfs::with(|fs| fs.written(id));
+        }
         if self.tmp {
             self.place(ctx)?;
         }

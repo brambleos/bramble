@@ -21,7 +21,7 @@ use launchd::plist::{self, Value};
 use launchd::{CONTROL, SYSLOG, clock, kmsg, sys};
 use syslog::SystemLog;
 
-const DAEMONS: [&str; 2] = ["/System/Library/LaunchDaemons", "/Library/LaunchDaemons"];
+const DAEMONS: [&str; 3] = ["/System/Library/LaunchDaemons", "/Library/LaunchDaemons", "/usr/Library/LaunchDaemons"];
 const AGENTS: [&str; 2] = ["/System/Library/LaunchAgents", "/Library/LaunchAgents"];
 const OVERRIDES: &str = "Library/Preferences/com.bramble.launchd";
 const SESSIONS: &str = "/proc/bramble/sessions";
@@ -64,6 +64,8 @@ struct Conn {
 struct Known {
     domain: Domain,
     label: String,
+    /// The file it was read from: a job whose file is gone is not known any more.
+    path: String,
 }
 
 struct Launchd {
@@ -365,6 +367,7 @@ impl Launchd {
     }
 
     fn load_dirs(&mut self, domain: Domain, dirs: &[String]) {
+        self.known.retain(|k| k.domain != domain || fs::metadata(&k.path).is_ok());
         let mut found: Vec<(String, Spec)> = Vec::new();
         for dir in dirs {
             let Ok(entries) = fs::read_dir(dir) else { continue };
@@ -386,7 +389,7 @@ impl Launchd {
                 }
                 if self.disabled(domain, &spec) {
                     if !self.known.iter().any(|k| k.domain == domain && k.label == spec.label) {
-                        self.known.push(Known { domain, label: spec.label.clone() });
+                        self.known.push(Known { domain, label: spec.label.clone(), path: path.clone() });
                     }
                     continue;
                 }
@@ -1147,7 +1150,7 @@ impl Launchd {
 
     fn print_disabled(&self, domain: Domain) -> String {
         let mut entries: Vec<(String, bool)> = self.overrides(domain);
-        for k in self.known.iter().filter(|k| k.domain == domain) {
+        for k in self.known.iter().filter(|k| k.domain == domain && fs::metadata(&k.path).is_ok()) {
             if !entries.iter().any(|(l, _)| l == &k.label) {
                 entries.push((k.label.clone(), true));
             }

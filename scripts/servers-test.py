@@ -373,7 +373,7 @@ def main():
             if card:
                 if not g.pump("bramble login: ", 180):
                     g.fail("no login prompt")
-                if not g.pump("received an acknowledgement", 60):
+                if not g.pump("eth0 leased", 60):
                     g.fail("no DHCP lease")
                 time.sleep(0.5)
                 g.write("root\r")

@@ -18,7 +18,7 @@ Sources, all public:
   <https://www.parkytowers.me.uk/thin/wyse/5070/>.
 - QEMU 11.1.4 on this machine, probed with `-device help`, `-device …,help` and the HMP `info qtree`.
 
-No Linux `sdhci`, `sdhci-pci` or `mmc` source was consulted, and `~/Kod/bramble-refs` was not opened.
+No Linux `sdhci`, `sdhci-pci` or `mmc` source was consulted, and no reference source folders were opened.
 
 ---
 

@@ -68,7 +68,7 @@ def _on_term(*_):
 
 
 signal.signal(signal.SIGTERM, _on_term)
-TOOLS = os.path.expanduser("~/Kod/wyse-tasks/tools")
+TOOLS = os.environ.get("TOOLS", os.path.expanduser("~/wyse-tasks/tools"))
 QEMU_SLOT = os.path.join(TOOLS, "qemu-slot.py")
 FATLS = os.path.join(TOOLS, "fatls.py")
 CODE_FD = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"

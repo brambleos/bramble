@@ -673,6 +673,10 @@ fn readiness(ctx: &mut Ctx, table: &Table, desc: &Desc) -> Option<u32> {
             let (r, w, hup) = s.poll();
             bits(r, w, hup, false)
         }
+        Desc::Tun(t) => {
+            let (r, w, e) = crate::net::tun::poll_state(t.token);
+            bits(r, w, e, false)
+        }
         Desc::File(_) | Desc::Device(_) | Desc::Proc(_) | Desc::Shm(_) => bits(true, true, false, false),
     })
 }

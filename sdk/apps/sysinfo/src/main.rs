@@ -479,8 +479,11 @@ fn main() {
     println!("sysinfo: opened in window {}", win.id);
     draw(&mut win, &mut app);
     let mut dirty = false;
+    // Whether the window can be seen: a page of figures nobody can see is not worth
+    // reading /proc for twice a second, so out of sight there is no timeout at all.
+    let mut shown = true;
     while win.open {
-        let Some(e) = win.next(REFRESH_MS) else {
+        let Some(e) = win.next(if shown { REFRESH_MS } else { -1 }) else {
             let expired = app.note.as_ref().is_some_and(|&(_, at)| now_seconds().saturating_sub(at) > NOTE_S);
             if app.refresh() || expired {
                 draw(&mut win, &mut app);
@@ -495,6 +498,14 @@ fn main() {
                 app.active = on;
                 app.refresh();
                 true
+            }
+            Event::Shown(on) => {
+                shown = on;
+                if on {
+                    app.refresh()
+                } else {
+                    false
+                }
             }
             Event::Down { x, y, clicks, .. } if app.in_band(&M::scaled(win.scale), x, y) => {
                 if clicks >= 2 {
@@ -523,7 +534,7 @@ fn main() {
             _ => false,
         };
         dirty |= redraw;
-        if dirty && !win.more() {
+        if dirty && shown && !win.more() {
             draw(&mut win, &mut app);
             dirty = false;
         }

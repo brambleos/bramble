@@ -35,9 +35,15 @@ cd "$src"
     -Wno-macro-redefined -Wno-pointer-sign -static -o nc netcat.c atomicio.c socks.c "$dir/compat/compat.c" \
     >make.log 2>&1 || { tail -30 make.log; exit 1; }
 
+# The Dell stick ships its own /usr/bin/nc in package wyse-usr, so a netcat package that asks for
+# that name can never be installed there. The x86_64 package installs the program as nc.openbsd and
+# takes the man page with the same name; the Pi's package keeps plain nc.
+name=nc
+packname=nc
+if [ "$PORT_ARCH" = x86_64 ]; then name=nc.openbsd; packname=nc-openbsd; fi
 rm -rf "$stage"
-bramble_net_program "$src/nc" "$stage" nc "$version"
-bramble_man "$stage" "$src/nc.1"
+bramble_net_program "$src/nc" "$stage" "$packname" "$version" "" "$name"
+bramble_man "$stage" "$src/nc.1=$name.1"
 mkdir -p "$stage/usr/share/licenses/netcat"
 cp "$dir/LICENSE" "$stage/usr/share/licenses/netcat/"
 bramble_net_package "$stage" "$out" netcat "$version"

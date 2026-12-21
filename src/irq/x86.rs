@@ -376,6 +376,10 @@ pub struct Table {
     /// Counted here rather than recomputed from the bitmap so the choice
     /// costs four loads instead of four population counts.
     count: [AtomicUsize; MAX_CORES],
+    /// The cores that take interrupts, one bit each, set by the core itself
+    /// when it reaches its run loop. `pick_core` gives a device to no other:
+    /// a message to a core that never started is lost, and the device with it.
+    up: AtomicUsize,
     /// The fixed vectors, 0xF0..0xFF, installed rather than allocated.
     fixed: [[Slot; FIXED_SLOTS]; MAX_CORES],
     /// Spurious 0xFF arrivals per core.
@@ -401,6 +405,7 @@ impl Table {
             slots: [const { [const { Slot::new() }; DEVICE_SLOTS] }; MAX_CORES],
             bits: [const { [const { AtomicU64::new(0) }; WORDS] }; MAX_CORES],
             count: [const { AtomicUsize::new(0) }; MAX_CORES],
+            up: AtomicUsize::new(1),
             fixed: [const { [const { Slot::new() }; FIXED_SLOTS] }; MAX_CORES],
             spurious: [const { AtomicU64::new(0) }; MAX_CORES],
             unknown: [const { AtomicU64::new(0) }; MAX_CORES],
@@ -498,11 +503,16 @@ impl Table {
     /// The core with the lightest device load, core 0 counted [`CORE0_BIAS`]
     /// vectors in. Ties go to the lower index, which is not core 0 while any
     /// other core is as quiet as it is, so the driver core gets the ninth
-    /// device and not the first. Four relaxed loads, no lock.
+    /// device and not the first. A core that has not called [`Table::set_up`]
+    /// is passed over. Five loads, no lock.
     pub fn pick_core(&self) -> usize {
+        let up = self.up.load(Ordering::Acquire);
         let mut best = 0usize;
         let mut best_load = usize::MAX;
         for (core, count) in self.count.iter().enumerate() {
+            if core != 0 && up & 1 << core == 0 {
+                continue;
+            }
             let bias = if core == 0 { CORE0_BIAS } else { 0 };
             let load = count.load(Ordering::Relaxed).saturating_add(bias);
             if load < best_load {
@@ -511,6 +521,13 @@ impl Table {
             }
         }
         best
+    }
+
+    /// `core` takes interrupts from here on. One atomic OR, once per core.
+    pub fn set_up(&self, core: usize) {
+        if core < MAX_CORES {
+            self.up.fetch_or(1 << core, Ordering::AcqRel);
+        }
     }
 
     /// How many device vectors `core` holds, before the core 0 bias.
@@ -973,6 +990,11 @@ pub fn free(core: usize, vector: u8) -> bool {
 /// The core with the fewest device vectors, core 0 weighted.
 pub fn pick_core() -> usize {
     TABLE.pick_core()
+}
+
+/// `core` has reached its run loop and takes device interrupts.
+pub fn set_up(core: usize) {
+    TABLE.set_up(core);
 }
 
 /// Device vectors allocated on `core`.

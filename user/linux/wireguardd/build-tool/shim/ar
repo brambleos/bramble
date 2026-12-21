@@ -1,0 +1,12 @@
+#!/bin/sh
+# zig's archiver, with the old `cq` spelling cc-rs uses translated to llvm's `r`.
+REAL=/opt/homebrew/bin/zig
+[ -x "$REAL" ] || REAL=/usr/local/bin/zig
+flags=$1
+shift
+case "$flags" in
+    *q*) flags="r" ;;
+    *r* | *t | *x | *p | *d | *m | *s | *p) : ;;
+    *) flags="r$flags" ;;
+esac
+exec "$REAL" ar "$flags" "$@"

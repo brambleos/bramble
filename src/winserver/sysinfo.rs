@@ -81,7 +81,7 @@ fn rate(hz: Option<u32>) -> String {
 fn temp_text(t: Option<u32>) -> String {
     match t {
         Some(t) => format!("{}.{} °C", t / 1000, t % 1000 / 100),
-        None => String::from("not reported by the firmware"),
+        None => String::from(if cfg!(feature = "wyse") { "not reported by the processor" } else { "not reported by the firmware" }),
     }
 }
 
@@ -243,6 +243,7 @@ struct Facts {
     timed: Option<String>,
 }
 
+#[cfg(not(feature = "wyse"))]
 fn caps_text((cap, cap2): (u64, u64)) -> String {
     let mut held: Vec<&str> = Vec::new();
     if cap & 1 << 11 != 0 {
@@ -299,9 +300,9 @@ fn facts(info: &SysInfo, user: &str) -> Facts {
     #[cfg(not(feature = "wyse"))]
     let (revision, soc, temp, flags, arm_hz, core_hz, wifi_status) = (mailbox::board_revision().filter(|&r| r != 0), board::SOC, mailbox::temperature(), mailbox::throttled(), mailbox::clock_rate(CLOCK_ARM), mailbox::clock_rate(CLOCK_CORE), wifi::status().ok());
     #[cfg(feature = "wyse")]
-    // No mailbox, DMA pool, thermal sensor or Wi-Fi on this machine: the
-    // Hardware and Network pages show those facts as absent.
-    let (revision, soc, temp, flags, arm_hz, core_hz): (Option<u32>, &'static str, Option<u32>, Option<u32>, Option<u32>, Option<u32>) = (None, "Intel", None, None, None, None);
+    // No mailbox, DMA pool or Wi-Fi on this machine: the Hardware and Network
+    // pages leave those facts out. The temperature is the processor's own.
+    let (revision, soc, temp, flags, arm_hz, core_hz): (Option<u32>, &'static str, Option<u32>, Option<u32>, Option<u32>, Option<u32>) = (None, "Intel", crate::thermal::milli_celsius(), None, None, None);
     Facts {
         board: String::from(info.board),
         revision,
@@ -317,7 +318,10 @@ fn facts(info: &SysInfo, user: &str) -> Facts {
         part: cpu::part(),
         stepping: cpu::stepping(),
         cores: smp::online().max(1),
+        #[cfg(not(feature = "wyse"))]
         caps: caps_text(cpu::hwcap()),
+        #[cfg(feature = "wyse")]
+        caps: cpu::features(),
         ram: info.ram,
         kernel: mmu::kernel_size(),
         heap_used: heap_used as u64,
@@ -402,9 +406,9 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
             // The Wyse is one of the machines Bramble runs on, so its sentence
             // says so; on the card builds the original wording stands.
             b.note = Some(String::from(if cfg!(feature = "wyse") {
-                "Bramble is written from scratch in Rust. It runs on Raspberry Pi 3, 4 and 5 and on the Wyse 5070, and it speaks the Linux system call interface, so ordinary POSIX programs run on it."
+                "Bramble's kernel is written new in Rust and implements the Linux system call interface, so ordinary POSIX programs run on it. It runs on Raspberry Pi 3, 4 and 5 and on the Wyse 5070."
             } else {
-                "Bramble is written from scratch in Rust. It boots Raspberry Pi 3, 4 and 5 from one card and speaks the Linux system call interface, so ordinary POSIX programs run on it."
+                "Bramble's kernel is written new in Rust and implements the Linux system call interface, so ordinary POSIX programs run on it. It boots Raspberry Pi 3, 4 and 5 from one card."
             }));
             vec![b]
         }
@@ -416,6 +420,7 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("SoC", String::from(f.soc)),
                     ("Cores", format!("{} × {}", f.cores, f.core)),
                     ("Core stepping", match f.stepping {
+                        Some((model, step)) if cfg!(feature = "wyse") => format!("family 6, model {model}, stepping {step}"),
                         Some((v, r)) => format!("r{v}p{r} (part {:#05x})", f.part.unwrap_or(0)),
                         None => if cfg!(feature = "wyse") { String::from("not reported") } else { String::from("not an Arm core identity") },
                     }),
@@ -440,9 +445,18 @@ fn cards(f: &Facts, at: usize, screen: (u32, u32)) -> Vec<Block> {
                     ("Supply limit", f.milliamps.map_or_else(|| String::from("not reported"), |ma| format!("{ma} mA"))),
                 ],
             );
-            // No mailbox on the Wyse, so none of these facts exist there.
+            // No mailbox on the Wyse: its processor answers for itself, and the
+            // firmware's fields do not exist there.
+            #[cfg(feature = "wyse")]
+            {
+                power.rows = rows(vec![
+                    ("CPU temperature", temp_text(f.temp)),
+                    ("Processor clock", crate::pstate::speeds().map_or_else(|| String::from("not reported"), |(base, top)| if top > base { format!("{base} MHz, up to {top} MHz") } else { format!("{base} MHz") })),
+                    ("Fan", String::from("none; the case cools the processor")),
+                ]);
+            }
             power.note = Some(String::from(if cfg!(feature = "wyse") {
-                "This machine does not report its temperature, clocks or throttle state to the kernel, so these fields are empty."
+                "Bramble reads the temperature from the processor itself, only while this window is open."
             } else {
                 "The firmware reports temperature, clocks and throttle flags; Bramble asks it only while this window is open. The fan follows the same steps as Raspberry Pi OS."
             }));

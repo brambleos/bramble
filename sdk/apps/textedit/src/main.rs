@@ -616,6 +616,9 @@ impl App {
                 }
             }
             Event::Up { x, y, .. } => self.up(wi, x, y),
+            // TextEdit draws when it is told to and on no timer, so being unseen
+            // costs it nothing it could save.
+            Event::Shown(_) => {}
             Event::Wheel { x, y, dy } => self.wheel(wi, x, y, dy),
             Event::Key { key, mods } => self.key(wi, key, mods),
             Event::Open | Event::Drop { .. } => {

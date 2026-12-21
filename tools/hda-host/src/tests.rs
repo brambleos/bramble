@@ -38,14 +38,13 @@ fn wcaps(
     stereo: bool,
 ) -> u32 {
     (u32::from(wtype) << 20)
-        | u32::from(chan_lsb)
-        | u32::from(conn_list) << 12
         | u32::from(power) << 10
         | u32::from(digital) << 9
-        | u32::from(amp_override) << 5
-        | u32::from(out_amp) << 4
-        | u32::from(in_amp) << 3
-        | u32::from(stereo) << 2
+        | u32::from(conn_list) << 8
+        | u32::from(amp_override) << 3
+        | u32::from(out_amp) << 2
+        | u32::from(in_amp) << 1
+        | u32::from(chan_lsb || stereo)
 }
 
 /// Pin Capabilities raw word (spec 7.3.4.9, Figure 89).
@@ -62,8 +61,8 @@ const fn pcap(
 ) -> u32 {
     (hbr as u32) << 27
         | (dp as u32) << 24
-        | (hdmi as u32) << 16
-        | (eapd as u32) << 7
+        | (eapd as u32) << 16
+        | (hdmi as u32) << 7
         | (in_cap as u32) << 5
         | (out_cap as u32) << 4
         | (hp_drive as u32) << 3
@@ -253,7 +252,7 @@ impl FakeCodec {
 fn analog_codec() -> FakeCodec {
     let mut c = FakeCodec::new(0, 0x10141001);
     // Root node: vendor/device, revision, subordinate count.
-    c.param(0, 0x00, (0x2555 << 16) | 0x10EC);
+    c.param(0, 0x00, (0x10EC << 16) | 0x2555);
     c.param(0, 0x02, (1 << 20) | (0x10 << 8));
     c.param(0, 0x04, (2 << 16) | 1);
     // Audio Function Group.
@@ -324,7 +323,7 @@ fn analog_codec() -> FakeCodec {
 /// 6 converters, 7 HDMI, 8 DP, 9 HDMI2.
 fn display_codec() -> FakeCodec {
     let mut c = FakeCodec::new(1, 0x10142002);
-    c.param(0, 0x00, 0x00008086);
+    c.param(0, 0x00, 0x8086_0000);
     c.param(0, 0x02, (1 << 20) | (0x10 << 8));
     c.param(0, 0x04, (2 << 16) | 1);
     c.param(2, 0x05, 0x01);
@@ -358,7 +357,7 @@ fn display_codec() -> FakeCodec {
 /// converter at nid 6). NID map: 0 root, 2 audio FG, 4 DAC, 5 line out pin.
 fn hardwired_codec(dacs: u8) -> FakeCodec {
     let mut c = FakeCodec::new(0, 0x10EC1001);
-    c.param(0, 0x00, (0x2555 << 16) | 0x10EC);
+    c.param(0, 0x00, (0x10EC << 16) | 0x2555);
     c.param(0, 0x02, (1 << 20) | (0x10 << 8));
     c.param(0, 0x04, (2 << 16) | 1); // one function group at nid 2
     c.param(2, 0x05, 0x01);
@@ -1245,6 +1244,7 @@ fn power_up_verb_list_is_exact() {
         (0, 2, cmd(0, 2, PWR_SET, 0)),                   // AFG to D0
         (0, 4, cmd(0, 4, PWR_SET, 0)),                   // DAC1 to D0
         (0, 9, cmd(0, 9, PWR_SET, 0)),                   // selector to D0
+        (0, 10, cmd(0, 10, PWR_SET, 0)),                 // the pin to D0
         (0, 4, cmd_wide(0, 4, SET_STREAM_FMT, 0x0011)),  // DAC format
         (0, 4, cmd(0, 4, CONV_CTRL_SET, (1 << 4) | 0)),  // stream 1, chan 0
         (0, 4, cmd_wide(0, 4, SET_AMP, 0xB018)),         // DAC amp, offset 0x18
@@ -1267,6 +1267,7 @@ fn power_up_verb_list_is_exact() {
         (0, 2, cmd(0, 2, PWR_SET, 0)),                  // AFG to D0
         (0, 4, cmd(0, 4, PWR_SET, 0)),                  // DAC1 to D0
         (0, 8, cmd(0, 8, PWR_SET, 0)),                  // mixer to D0
+        (0, 12, cmd(0, 12, PWR_SET, 0)),                // the pin to D0
         (0, 4, cmd_wide(0, 4, SET_STREAM_FMT, 0x0011)), // DAC format
         (0, 4, cmd(0, 4, CONV_CTRL_SET, (1 << 4) | 0)), // stream 1, chan 0
         (0, 4, cmd_wide(0, 4, SET_AMP, 0xB018)),        // DAC amp
@@ -1568,7 +1569,7 @@ const BIG_WIDGETS: [W; 44] = [
 fn big_realtek() -> FakeCodec {
     let mut c = FakeCodec::new(0, 0x10ec0222);
     // Root: Realtek vendor id, then the one function group at node 1.
-    c.param(0, 0x00, (0x0222 << 16) | 0x10EC);
+    c.param(0, 0x00, (0x10EC << 16) | 0x0222);
     c.param(0, 0x02, (1 << 20) | 0x10EC);
     c.param(0, 0x04, (1 << 16) | 1);
     c.param(1, 0x05, 0x01);
@@ -1594,7 +1595,7 @@ fn big_realtek() -> FakeCodec {
                 w.out_amp,
                 w.in_amp,
                 stereo,
-            ) | u32::from(w.unsol) << 11,
+            ) | u32::from(w.unsol) << 7,
         );
         if w.pin != 0 {
             c.param(w.nid, 0x0C, w.pin);
@@ -1947,4 +1948,162 @@ fn an_over_grown_arena_cuts_the_list_and_says_so() {
     assert!(set.n >= 4, "only {} path(s) survived the cut", set.n);
     assert_eq!(info.holes, 0);
     assert_eq!(info.notes_lost, 0, "every note fit, so none went missing");
+}
+
+// --- Words real parts put on the link ----------------------------------------
+//
+// The codecs above are built by helpers that lay the bits out, and a helper that
+// shares the decoder's mistake hides it: both once had the widget capability bits
+// two to four places too high, every test passed, and the Dell was silent. The
+// words below are whole, as the parts answer them, and are written here as such.
+
+/// Realtek ALC255 class: DAC, mixer, speaker pin, headphone pin, microphone pin.
+#[test]
+fn widget_words_of_a_real_realtek() {
+    let dac = codec::widget_caps_decode(0x0000_041d);
+    assert_eq!(dac.wtype, WidgetType::Output);
+    assert!(dac.stereo && dac.out_amp && dac.amp_override && dac.fmt_override && dac.power_cntrl);
+    assert!(!dac.in_amp && !dac.conn_list && !dac.unsol && !dac.digital && !dac.proc);
+    assert_eq!(dac.max_chans, 2);
+
+    let hp = codec::widget_caps_decode(0x0040_058d);
+    assert_eq!(hp.wtype, WidgetType::Pin);
+    assert!(hp.stereo && hp.out_amp && hp.amp_override && hp.unsol && hp.conn_list && hp.power_cntrl);
+    assert!(!hp.in_amp && !hp.fmt_override && !hp.digital);
+
+    let mic = codec::widget_caps_decode(0x0040_048b);
+    assert!(mic.in_amp && mic.amp_override && mic.unsol && !mic.out_amp && !mic.conn_list);
+
+    let mix = codec::widget_caps_decode(0x0020_010b);
+    assert_eq!(mix.wtype, WidgetType::Mixer);
+    assert!(mix.in_amp && mix.conn_list && mix.amp_override && !mix.out_amp && !mix.unsol);
+
+    // Headphone out with EAPD and presence detect; an HDMI and DisplayPort pin.
+    let hp = codec::pin_caps_decode(0x0001_001c);
+    assert!(hp.eapd && hp.out_cap && hp.hp_drive && hp.presence && !hp.hdmi && !hp.dp);
+    let dp = codec::pin_caps_decode(0x0b00_0094);
+    assert!(dp.hdmi && dp.dp && dp.hbr && dp.out_cap && dp.presence && !dp.eapd);
+}
+
+/// The rates are asked for with parameter 0Ah, and only a list that leaves the
+/// mixer's rate out is a refusal.
+#[test]
+fn the_rate_list_is_read_as_the_specification_lays_it_out() {
+    assert_eq!(codec::PARAM_PCM_SIZES_SUPP, 0x0A);
+    // A Realtek DAC: 44.1, 48, 96 and 192 kHz at 16, 20 and 24 bits.
+    assert!(codec::rate_ok(0x000e_0560, 48_000));
+    assert!(codec::rate_ok(0x000e_0560, 44_100));
+    assert!(!codec::rate_ok(0x000e_0560, 32_000));
+    assert!(codec::rate_ok(0, 48_000), "an empty list refuses nothing");
+    assert!(!codec::rate_ok(0x0002_0020, 48_000), "44.1 kHz only");
+}
+
+/// The shape of the Dell's part: two DACs, a speaker pin through a mixer whose
+/// inputs come out of reset muted, and a headphone pin that can listen to either
+/// DAC. Whole words again, except the connection lists.
+fn mixer_and_choice_codec() -> FakeCodec {
+    let mut c = FakeCodec::new(0, 0x1028_0000);
+    c.param(0, 0x00, 0x10ec_0255);
+    c.param(0, 0x04, (1 << 16) | 1);
+    c.param(1, 0x05, 0x01);
+    c.param(1, 0x04, (2 << 16) | 5); // widgets 2 to 6
+    c.param(2, 0x09, 0x0000_041d);
+    c.param(2, 0x12, 0x0002_5757); // 0 dB at the top step, 0x57
+    c.param(3, 0x09, 0x0000_041d);
+    c.param(3, 0x12, 0x0002_5757);
+    c.param(4, 0x09, 0x0020_010b); // mixer: input 0 a loopback, input 1 DAC 2
+    c.param(4, 0x0D, 0x8000_0000); // mute only
+    c.param(4, 0x0E, 2);
+    c.conn(ConnList(4, conns(&[(6, false), (2, false)]), 2, false));
+    c.param(5, 0x09, 0x0040_058d); // headphone jack: mixer 4 or DAC 3
+    c.param(5, 0x0C, 0x0001_001c);
+    c.param(5, 0x12, 0x8000_0000);
+    c.param(5, 0x0E, 2);
+    c.conn(ConnList(5, conns(&[(4, false), (3, false)]), 2, false));
+    c.config(5, cfg(0, 0x02, 2, 1, 1, 2, 0));
+    c.param(6, 0x09, 0x0040_058d); // fixed speaker, behind the mixer
+    c.param(6, 0x0C, 0x0001_0014);
+    c.param(6, 0x12, 0x8000_0000);
+    c.param(6, 0x0E, 1);
+    c.conn(ConnList(6, conns(&[(4, false)]), 1, false));
+    c.config(6, cfg(2, 0x10, 1, 7, 1, 1, 0));
+    c
+}
+
+/// Everything between the DAC and the socket is opened: the pin is told which
+/// widget to listen to, the mixer's one used input is unmuted at its own index,
+/// the DAC runs at its 0 dB step, and the external amplifier is switched on.
+#[test]
+fn nothing_on_the_way_out_is_left_muted_or_listening_elsewhere() {
+    let c = mixer_and_choice_codec();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    assert_eq!((info.vendor, info.device), (0x10EC, 0x0255));
+    let set = select_paths(&info);
+    assert_eq!(set.n, 2);
+
+    let hp = set.paths[0];
+    assert_eq!((hp.pin, hp.dac), (5, 3), "its own converter, not the shared one");
+    let up = codec::power_upverbs(&info, &hp, 0x0011, 1, 0).unwrap();
+    let got: Vec<u32> = up.verbs[..up.n].iter().map(|v| v.cmd).collect();
+    assert_eq!(
+        got,
+        vec![
+            cmd(0, 1, PWR_SET, 0),
+            cmd(0, 3, PWR_SET, 0),
+            cmd(0, 5, PWR_SET, 0),
+            cmd_wide(0, 3, SET_STREAM_FMT, 0x0011),
+            cmd(0, 3, CONV_CTRL_SET, 0x10),
+            cmd_wide(0, 3, SET_AMP, 0xB057),
+            cmd_wide(0, 5, SET_AMP, 0xB000),
+            cmd(0, 5, CONN_SEL_SET, 1),
+            cmd(0, 5, PIN_CTRL_SET, 0xC0),
+            cmd(0, 5, EAPD_SET, 2),
+        ]
+    );
+
+    let spk = set.paths[1];
+    assert_eq!((spk.pin, spk.dac), (6, 2));
+    let up = codec::power_upverbs(&info, &spk, 0x0011, 1, 0).unwrap();
+    let got: Vec<u32> = up.verbs[..up.n].iter().map(|v| v.cmd).collect();
+    // Input 1 of the mixer: bits 14, 13, 12 and the index in bits 11:8.
+    assert!(got.contains(&cmd_wide(0, 4, SET_AMP, 0x7100)), "{got:#x?}");
+    assert!(!got.iter().any(|v| *v == cmd(0, 4, CONN_SEL_SET, 1)), "a mixer chooses nothing");
+}
+
+/// Loudspeakers plugged into the line jack win over the fixed speaker inside the
+/// case, and headphones win over both.
+#[test]
+fn a_plug_in_the_line_jack_beats_the_fixed_speaker() {
+    let c = big_realtek();
+    let mut tr = CodecTransport { codec: &c };
+    let info = codec::walk(&mut tr, 0).unwrap();
+    let set = select_paths(&info);
+    let mut sense = [NO_SENSE; MAX_PATHS];
+    sense[0] = codec::Sense { nid: 0x20, resp: 0 };
+    sense[1] = codec::Sense { nid: 0x21, resp: 0 };
+    sense[2] = codec::Sense { nid: 0x23, resp: 1 << 31 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x23);
+    sense[1] = codec::Sense { nid: 0x21, resp: 1 << 31 };
+    assert_eq!(codec::choose_path(&set, &sense).unwrap().pin, 0x21);
+}
+
+/// The answers of two batches come back as one run of words. Each batch finds its
+/// own by number, and the acknowledgements of the batch between them are nobody's.
+#[test]
+fn an_answer_is_told_by_its_number() {
+    use crate::hda::corb::answer_of;
+    // Two rate questions, nine power-up verbs, then four pins' worth of arming.
+    let (rate, arm) = (1, 1 + 2 + 9);
+    let of = |seq| (answer_of(rate, 2, seq), answer_of(arm, 8, seq));
+    assert_eq!(of(0), (Some(0), None));
+    assert_eq!(of(1), (Some(1), None));
+    for seq in 2..11 {
+        assert_eq!(of(seq), (None, None), "{seq}");
+    }
+    assert_eq!(of(11), (None, Some(0)));
+    assert_eq!(of(18), (None, Some(7)));
+    assert_eq!(of(19), (None, None));
+    // No batch sent: nothing is an answer to it.
+    assert_eq!(answer_of(0, 8, 0), None);
 }

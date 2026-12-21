@@ -667,6 +667,22 @@ impl App {
 
     fn key(&mut self, k: usize, key: Key, mods: u32) {
         if mods & CMD != 0 {
+            // Cmd-Left / Cmd-Right / Cmd-Backspace move the text cursor to the
+            // line ends and clear the line: the terminal hands the shell's
+            // own line-editing bytes (Ctrl-A / Ctrl-E / Ctrl-U + Ctrl-K), so
+            // it works with any line editor the user has.
+            let seq = match key {
+                Key::Left => Some(&[0x01][..]),
+                Key::Right => Some(&[0x05][..]),
+                Key::Back => Some(&[0x15, 0x0B][..]),
+                _ => None,
+            };
+            if let Some(bytes) = seq {
+                let w = &mut self.wins[k];
+                w.term().scroll_to_bottom();
+                w.write(bytes);
+                return;
+            }
             if let Key::Char(c) = key {
                 self.command(k, c);
             }

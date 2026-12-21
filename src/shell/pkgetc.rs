@@ -76,10 +76,14 @@ fn link(fs: &Vfs, top: &str) {
     let _ = fs.symlink(etc, top, &format!("{KEPT}/{top}"), 0, 0);
 }
 
+/// A package that is gone takes its name in /etc with it, unless what it pointed to still holds
+/// something: the settings someone made there are reached by the same name as before.
 fn unlink_gone(fs: &Vfs, tops: &[String]) {
     let Ok(etc) = fs.resolve(vfs::ROOT, ETC) else { return };
     for (name, id) in names(fs, etc) {
-        if fs.is_link(id) && !tops.contains(&name) && fs.readlink(id).is_ok_and(|t| t == format!("{KEPT}/{name}")) {
+        let kept = format!("{KEPT}/{name}");
+        let holds = fs.resolve(vfs::ROOT, &kept).ok().and_then(|d| fs.children(d).ok()).is_some_and(|c| !c.is_empty());
+        if fs.is_link(id) && !tops.contains(&name) && !holds && fs.readlink(id).is_ok_and(|t| t == kept) {
             let _ = fs.remove(id, false);
         }
     }

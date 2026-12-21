@@ -1,0 +1,10 @@
+[package]
+name = "wgpeer"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+boringtun = "=0.7.1"
+base64 = "=0.22.1"
+
+[workspace]

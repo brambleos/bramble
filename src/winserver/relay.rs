@@ -31,7 +31,8 @@ pub const M_FAILED: u32 = 15;
 pub const M_RESET: u32 = 16;
 
 const SLICE_US: u64 = 4_000;
-const CLOSE_GRACE_US: u64 = 2_000_000;
+/// How long a program has to close a window it was asked to close before it counts as hung.
+const CLOSE_GRACE_US: u64 = 5_000_000;
 const QUEUE_MAX: usize = 4 << 20;
 const PATH_MAX: u64 = 4096;
 const CLIP_MAX: u64 = 1 << 20;
@@ -58,6 +59,10 @@ struct Front {
 struct Win {
     id: u32,
     proc: u32,
+    /// The program this window is *of*, when the process that opened it only carried it: a Wayland
+    /// client's window belongs to the package the desktop started that client in. Events still go
+    /// to `proc`, which is the process that can answer them.
+    owner: Option<u32>,
     app: String,
     title: String,
     flags: u32,
@@ -208,6 +213,22 @@ impl Win {
 }
 
 impl Host {
+    /// The program a window was claimed for, if the claim holds. `Proc::open` lets only the
+    /// Wayland bridge claim: any other program could pose as System Settings. The pid is the one the kernel
+    /// wrote into the Wayland connection's credentials, so the bridge's client cannot choose it;
+    /// the walk up its parents stops at a program the desktop started, of the same user.
+    fn claim(&self, caller: u32, pid: u32) -> Option<(u32, String)> {
+        if pid == 0 {
+            return None;
+        }
+        let found = program_of(&self.programs, pid);
+        if found.is_none() {
+            let known: Vec<String> = self.programs.iter().map(|g| format!("{}:{}", g.pid, g.name)).collect();
+            println!("wayland: pid {pid} named by window process {caller} is not inside a program the desktop started (walked {}, started {})", pid_chain(pid), known.join(" "));
+        }
+        found.map(|g| (g.id, g.display.clone()))
+    }
+
     pub fn hosting(&self) -> bool {
         self.listening || self.user.is_some()
     }
@@ -334,7 +355,7 @@ impl Host {
         let Some(b) = task.read(at, 32) else { return EFAULT };
         let u = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         let e = Event { kind: u(0), window: u(4), x: u(8) as i32, y: u(12) as i32, a: u(16), b: u(20), c: u(24), d: u(28) as i32 };
-        if !(procs::EV_RESIZE..=procs::EV_DROP).contains(&e.kind) {
+        if !(procs::EV_RESIZE..=procs::EV_SHOWN).contains(&e.kind) {
             return EINVAL;
         }
         if e.window != 0 && !self.wins.iter().any(|w| w.id == e.window && w.proc == proc) {
@@ -366,7 +387,13 @@ impl Host {
         }
         let id = self.next_proc;
         self.next_proc += 1;
+        let began = crate::timer::now();
         let spawned = if given != 0 { Proc::spawn_as(id, given, path, args, user, info) } else { Proc::spawn(id, path, args, user, info) };
+        let took = crate::timer::ticks_to_us(crate::timer::now().saturating_sub(began)) / 1000;
+        if took >= 100 {
+            // Loading runs on the main core: a slow disk here holds up the whole desktop.
+            println!("desktop: loading {path} took {took} ms on the main core");
+        }
         match spawned {
             Ok(p) => {
                 if given != 0 {
@@ -574,9 +601,15 @@ impl Host {
         if self.user.is_none() {
             self.kill_all();
         }
-        let late: Vec<u32> = self.wins.iter().filter(|w| w.closing.is_some_and(|d| now >= d)).map(|w| w.proc).collect();
+        let mut late = Vec::new();
+        for w in self.wins.iter_mut().filter(|w| w.closing.is_some_and(|d| now >= d)) {
+            w.closing = None;
+            late.push(w.proc);
+        }
         for pid in late {
-            if let Some(p) = self.procs.iter_mut().find(|p| p.id == pid && p.exited.is_none()) {
+            // The bridge carries every Wayland program's windows: ending it for one that is slow, or that
+            // is asking "close all tabs?", would end them all. It watches its own clients (`Bridge::tick`).
+            if let Some(p) = self.procs.iter_mut().find(|p| p.id == pid && p.exited.is_none() && !p.hosts()) {
                 println!("desktop: {} did not close its window; stopping it", p.name);
                 p.kill(137);
             }
@@ -704,9 +737,48 @@ fn program_msg(p: &Program) -> Msg {
     Msg::new(M_PROC).u(p.id).u(p.pid).u(p.uid).text(&p.name).text(&p.display).text(&p.path)
 }
 
+/// Which program a claimed pid runs in: the desktop started it, or it is a child of something the
+/// desktop started. A browser forks helpers, so the walk goes up, and each step is checked against
+/// the uid the kernel holds for that process, so one person's process cannot borrow another's name.
+fn program_of<'a>(programs: &'a [Program], pid: u32) -> Option<&'a Program> {
+    let mut at = pid;
+    for _ in 0..6 {
+        let Some(task) = crate::process::list().into_iter().find(|p| p.pid == at) else { return None };
+        if let Some(g) = programs.iter().find(|g| g.pid == at && g.uid == task.uid) {
+            return Some(g);
+        }
+        if task.ppid == 0 || task.ppid == at {
+            return None;
+        }
+        at = task.ppid;
+    }
+    None
+}
+
+/// The pid a claimed process was started by, for the line above: what the window server saw, and
+/// what it walked, in one line.
+fn pid_chain(pid: u32) -> String {
+    let mut out = alloc::vec![alloc::format!("{pid}")];
+    let mut at = pid;
+    for _ in 0..6 {
+        match crate::process::list().into_iter().find(|p| p.pid == at).map(|p| p.ppid) {
+            Some(0) | None => break,
+            Some(up) => {
+                out.push(alloc::format!("{up}"));
+                at = up;
+            }
+        }
+    }
+    out.join("->")
+}
+
 fn open_msg(w: &Win) -> Msg {
     let h = w.hint.unwrap_or([0, 0, 0, 0, -1]);
-    Msg::new(M_OPEN).u(w.id).u(w.proc).u(w.flags).u(w.want.0).u(w.want.1).i(w.frame.0).i(w.frame.1).u(u32::from(w.hint.is_some())).i(h[0]).i(h[1]).i(h[2]).i(h[3]).i(h[4]).text(&w.app).text(&w.title)
+    // The fourteenth word is the program the window is *of*, which is not the process that opened
+    // it when a proxy carried the window: the desktop hangs its Dock tile and its menu bar name off
+    // that record, and leaves events with `proc`, which is the process that can answer them. Zero
+    // says there was no claim.
+    Msg::new(M_OPEN).u(w.id).u(w.proc).u(w.flags).u(w.want.0).u(w.want.1).i(w.frame.0).i(w.frame.1).u(u32::from(w.hint.is_some())).i(h[0]).i(h[1]).i(h[2]).i(h[3]).i(h[4]).u(w.owner.unwrap_or(0)).text(&w.app).text(&w.title)
 }
 
 fn surface_msg(window: u32, id: u32, s: &Shared) -> Msg {
@@ -718,8 +790,9 @@ impl Windows for Host {
         self.listening.then_some(self.pushed)
     }
 
-    fn open(&mut self, proc: u32, app: &str, title: &str, w: u32, h: u32, flags: u32) -> Option<Opened> {
+    fn open(&mut self, proc: u32, app: &str, title: &str, w: u32, h: u32, flags: u32, owner: u32) -> Option<Opened> {
         self.user?;
+        let claimed = self.claim(proc, owner);
         let id = self.next_window;
         self.next_window += 1;
         let (fw, fh) = check::opened(self.scale, self.area, w, h);
@@ -727,7 +800,8 @@ impl Windows for Host {
         let win = Win {
             id,
             proc,
-            app: String::from(app),
+            owner: claimed.as_ref().map(|(id, _)| *id),
+            app: claimed.map(|(_, name)| name).unwrap_or_else(|| String::from(app)),
             title: String::from(title),
             flags,
             style: 0,
@@ -888,6 +962,11 @@ impl Windows for Host {
 
     fn rename(&mut self, proc: u32, window: u32, app: &str) -> bool {
         let Some(win) = self.win(proc, window) else { return false };
+        // A Wayland client naming itself does not outvote the package the window server started
+        // that client from: the menu bar and the Dock say what the manifest says.
+        if win.owner.is_some() {
+            return true;
+        }
         win.app = String::from(app);
         self.push(Msg::new(M_APP).u(window).text(app));
         true

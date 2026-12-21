@@ -153,8 +153,8 @@ def choose_spc(part_sectors):
     """Sensible sectors per cluster for the size (Windows-like: bigger volume,
     bigger cluster), clamped so the volume keeps at least MIN_CLUSTERS."""
     size = part_sectors * SECTOR
-    if size >= (64 << 30):
-        target = 32
+    if size >= (16 << 30):
+        target = 64            # a card-sized volume: 1 MB of table for 8 GB
     elif size >= (8 << 30):
         target = 16
     elif size >= (256 << 20):

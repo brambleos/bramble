@@ -64,8 +64,12 @@ def scan(build):
     for d in dirs:
         if not os.path.isdir(d):
             continue
-        for file in sorted(os.listdir(d)):
+        # ffmpeg and mpg123 are built twice, as a library (.pkg) and as the program the sound checks
+        # use (.app); the repository publishes the library, as it does for the Pi.
+        for file in sorted(os.listdir(d), key=lambda f: (f.endswith(".app"), f)):
             if not (file.endswith(".app") or file.endswith(".pkg")):
+                continue
+            if file.endswith(".app") and os.path.exists(os.path.join(d, file[:-4] + ".pkg")):
                 continue
             name = file[: -len(".app" if file.endswith(".app") else ".pkg")]
             if name in TEST_PROGRAMS:

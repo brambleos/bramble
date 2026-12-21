@@ -123,7 +123,7 @@ fn deliver(handle: &Handle, sig: u32, uid: u32, ruid: u32, from: u32) -> i64 {
     if kind == Kind::Window {
         // A window app is signalled through the desktop, the only place that can
         // close it without leaving its windows behind.
-        super::procfs::signal("pidfd", uid, handle.pid as i64, sig as i64)
+        super::procfs::signal("pidfd", uid, ruid, handle.pid as i64, sig as i64)
     } else if process::post(handle.pid, sig, from, ruid) {
         files::wake();
         0

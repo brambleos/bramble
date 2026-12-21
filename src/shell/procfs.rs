@@ -116,13 +116,18 @@ pub fn read_at(o: &Open, at: usize, max: usize) -> &[u8] {
     &rest[..max.min(rest.len())]
 }
 
-pub fn signal(from: &str, uid: u32, pid: i64, sig: i64) -> i64 {
+pub fn signal(from: &str, uid: u32, ruid: u32, pid: i64, sig: i64) -> i64 {
     if pid <= 0 || pid > u32::MAX as i64 {
         return EPERM;
     }
     let Some(p) = process::list().into_iter().find(|p| p.pid == pid as u32) else { return ESRCH };
-    if p.kind != Kind::Window || uid != 0 && p.uid != uid {
+    if p.kind != Kind::Window {
         return EPERM;
+    }
+    // The one rule for signalling rights, shared with kill(2), pkill and killall:
+    // the kernel is never signalled, a user without root reaches only their own.
+    if let Err(e) = process::may_signal(uid, ruid, &p) {
+        return e as i64;
     }
     let force = match sig {
         0 => return 0,
@@ -145,8 +150,10 @@ fn desktop() -> String {
     let p = prefs::get();
     let now = crate::clock::now();
     alloc::format!(
-        "dark={}\naccent={:06x}\ntz_minutes={}\ntz_name={}\ntz_abbr={}\nclock_24h={}\nlayout={}\nscale={}\n",
+        "dark={}\nstyle={}\nwallpaper={}\naccent={:06x}\ntz_minutes={}\ntz_name={}\ntz_abbr={}\nclock_24h={}\nlayout={}\nscale={}\n",
         u8::from(prefs::wants_dark(&p, now)),
+        p.style.id(),
+        prefs::wallpaper_text(&p),
         bramble_draw::theme::accent() & 0xFF_FFFF,
         crate::tz::offset(now) / 60,
         crate::tz::name(),
@@ -341,8 +348,13 @@ fn per(p: &Process, f: &str) -> String {
     let (utime, stime) = if p.kind == Kind::Kernel { (0, hz(p.cpu)) } else { (hz(p.cpu), 0) };
     match f {
         "cmdline" => {
-            s.push_str(&p.name);
-            s.push('\0');
+            // The argument vector as the kernel keeps it, NUL between the arguments and a
+            // NUL after the last one, so `cat` prints the vector verbatim. A process that
+            // never ran a program (the kernel) has an empty file.
+            if !p.args.is_empty() {
+                s.push_str(&String::from_utf8_lossy(&p.args));
+                s.push('\0');
+            }
         }
         "comm" => {
             let _ = writeln!(s, "{}", p.name.chars().take(15).collect::<String>());

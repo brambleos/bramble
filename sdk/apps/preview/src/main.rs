@@ -3,7 +3,7 @@ mod pages;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bramble_gui::ui::{self, Fonts, Rect, rounded, text_centered};
 use bramble_gui::window::{ALT, CMD, Event, Key, Menu, MenuItem, SEAMLESS, Window};
@@ -58,6 +58,20 @@ struct Picture {
     format: &'static str,
     bytes: u64,
     doc: Option<Doc>,
+    /// A GIF with more than one frame: the reader, and when the next frame is
+    /// owed. Nothing else has one, and a picture that stops playing gives it up.
+    motion: Option<Motion>,
+}
+
+/// An animated GIF on screen. One canvas, one frame at a time: the reader keeps
+/// the file and decodes into the canvas when a frame comes due, so a hundred
+/// frames cost the same heap as one.
+struct Motion {
+    gif: image::Player,
+    /// When the frame after the one on screen is owed. Not a deadline to hold to
+    /// precisely: a window that stops asking for it simply picks the picture up
+    /// where it left off when it starts asking again.
+    due: Instant,
 }
 
 struct Doc {
@@ -117,7 +131,7 @@ fn load_pdf(path: &Path, data: Vec<u8>) -> Result<Picture, String> {
     let sizes = (0..pages).map(|i| pages::size(pdf.pages(), i).unwrap_or(first)).collect();
     let doc = Doc { page: 0, pages, sizes, work: pages::Renderer::new(Arc::new(pdf)), store: pages::Store::default(), tile: None, asked_tile: None, shown: None, told: usize::MAX, opened: Some(Instant::now()), settle: (0, Instant::now()), holding: false, broken: Vec::new() };
     let source = (first.0.round() as u32, first.1.round() as u32);
-    Ok(Picture { path: path.to_path_buf(), shot: Screen::new(1, 1, 0xFFFF_FFFF), source, format: "PDF document", bytes, doc: Some(doc) })
+    Ok(Picture { path: path.to_path_buf(), shot: Screen::new(1, 1, 0xFFFF_FFFF), source, format: "PDF document", bytes, doc: Some(doc), motion: None })
 }
 
 fn memory() -> String {
@@ -155,13 +169,27 @@ fn decode(path: &Path, data: &[u8], max: u32) -> Result<(Screen, &'static str, (
     Ok((Screen::from_image(&decoded, rgb(255, 255, 255)), format.name(), (w, h)))
 }
 
+/// The picture in a file, and the means to play it if it moves. A GIF is read
+/// frame by frame rather than decoded whole, which is the only way a long one
+/// fits; a GIF that turns out to hold a single frame is decoded as any other
+/// still is, which is what makes it cost nothing new.
 fn load(path: &Path) -> Result<Picture, String> {
     let data = read(path)?;
     if data.starts_with(b"%PDF") || path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return load_pdf(path, data);
     }
+    if let Some(mut gif) = image::animate(&data, rgb(255, 255, 255), MAX_SIDE) {
+        if let Some(step) = gif.play()
+            && !gif.one()
+        {
+            let (w, h) = gif.size();
+            let shot = Screen { w: w as i32, h: h as i32, px: gif.canvas().to_vec() };
+            let motion = Motion { gif, due: Instant::now() + Duration::from_millis(u64::from(step.ms)) };
+            return Ok(Picture { path: path.to_path_buf(), shot, source: (w, h), format: image::Format::Gif.name(), bytes: data.len() as u64, doc: None, motion: Some(motion) });
+        }
+    }
     let (shot, format, source) = decode(path, &data, MAX_SIDE)?;
-    Ok(Picture { path: path.to_path_buf(), shot, source, format, bytes: data.len() as u64, doc: None })
+    Ok(Picture { path: path.to_path_buf(), shot, source, format, bytes: data.len() as u64, doc: None, motion: None })
 }
 
 fn first_picture() -> Option<PathBuf> {
@@ -242,6 +270,15 @@ struct Viewer {
     inspector: bool,
     items: Vec<Item>,
     side_scroll: i32,
+    /// Whether the window can be seen at all, which is not whether it is the one in
+    /// front: a GIF behind another window is still a picture somebody might look at,
+    /// and one that is minimised or hidden is not. From `Event::Shown`, and the answer
+    /// to the second part is what the animation is there for: out of sight it stops
+    /// dead, with no timer left to run.
+    shown: bool,
+    /// What the notice and the zoom pill covered last time the window was drawn,
+    /// so a partial redraw knows to set them right underneath as well.
+    mark: Option<Rect>,
 }
 
 impl Viewer {
@@ -452,6 +489,59 @@ impl Viewer {
 
     fn rendering(&self) -> bool {
         self.pic.as_ref().and_then(|p| p.doc.as_ref()).is_some_and(|d| d.holding || d.work.busy())
+    }
+
+    /// Whether there is a frame waiting to be shown, and the window to show it in.
+    /// A picture turned sideways is held where it is: the canvas underneath it is
+    /// not turned, and starting the spin again from the front is not worth the
+    /// frames it would burn while nobody looks at it straight.
+    fn playing(&self) -> bool {
+        self.shown && self.turns == 0 && self.pic.as_ref().is_some_and(|p| p.motion.is_some())
+    }
+
+    /// The milliseconds until the next frame is owed, or None when nothing is
+    /// moving and the loop can sleep until it is told otherwise.
+    fn wake_ms(&self) -> Option<i64> {
+        if !self.playing() {
+            return None;
+        }
+        let due = self.pic.as_ref()?.motion.as_ref()?.due;
+        Some(due.saturating_duration_since(Instant::now()).as_millis().max(1) as i64)
+    }
+
+    /// Show the frame that is due, and say which part of the picture moved, in
+    /// picture pixels. None when nothing moved.
+    fn play_next(&mut self) -> Option<image::Step> {
+        if !self.playing() {
+            return None;
+        }
+        let now = Instant::now();
+        let p = self.pic.as_mut()?;
+        let m = p.motion.as_mut()?;
+        if now < m.due {
+            return None;
+        }
+        let step = m.gif.play();
+        let Some(step) = step else {
+            // The last frame of the last pass, or the end of a damaged file: the
+            // picture stands still and the reader, and the file with it, is gone.
+            p.motion = None;
+            return None;
+        };
+        m.due = now + Duration::from_millis(u64::from(step.ms));
+        let (cw, ch) = (p.shot.w as usize, p.shot.h as usize);
+        let (x0, y0) = (step.x as usize, step.y as usize);
+        let (x1, y1) = ((step.x + step.w) as usize, (step.y + step.h) as usize);
+        if x1 > cw || y1 > ch {
+            return Some(step);
+        }
+        let canvas = m.gif.canvas();
+        let px = &mut p.shot.px;
+        for y in y0..y1 {
+            let at = y * cw + x0;
+            px[at..at + x1 - x0].copy_from_slice(&canvas[at..at + x1 - x0]);
+        }
+        Some(step)
     }
 
     fn sync(&mut self, win: &Window) -> bool {
@@ -780,7 +870,7 @@ fn fit(face: &Face, size: f32, text: &str, width: i32) -> String {
     String::new()
 }
 
-fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
+fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) -> Option<Rect> {
     let u = win.scale;
     let px = |p: f32| (p * u + 0.5) as i32;
     let (bar, side, content, info) = areas(win, v);
@@ -790,7 +880,8 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
     let t = ui::theme();
     let s = &mut win.screen;
     let is_doc = v.pic.as_ref().is_some_and(|p| p.doc.is_some());
-    s.fill(content.x, content.y, content.w, content.h, if is_doc { pal().backdrop } else if ui::dark() { rgb(30, 30, 32) } else { rgb(236, 236, 238) });
+    let mark;
+    s.fill(content.x, content.y, content.w, content.h, if is_doc { pal().backdrop } else { around() });
     match &v.pic {
         Some(p) => {
             let (x, y, dw, dh) = (place.x, place.y, place.w, place.h);
@@ -832,21 +923,7 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
             text_centered(s, &mut fonts.regular, content, 13.0 * u, msg, t.dim);
         }
     }
-    if !v.error.is_empty() && v.pic.is_some() {
-        let small = 11.0 * u;
-        let tw = fonts.regular.measure(small, &v.error) + px(18.0);
-        let r = Rect::new(content.x + (content.w - tw) / 2, content.y + content.h - px(32.0), tw, px(22.0));
-        rounded(s, r, r.h as f32 / 2.0, 0xC000_0000);
-        text_centered(s, &mut fonts.regular, r, small, &v.error, rgb(240, 240, 240));
-    }
-    if let Some(z) = v.zoom {
-        let label = format!("{:.0}%", z / v.actual() * 100.0);
-        let small = 11.0 * u;
-        let tw = fonts.regular.measure(small, &label) + px(16.0);
-        let r = Rect::new(content.x + content.w - tw - px(10.0), content.y + content.h - px(30.0), tw, px(20.0));
-        rounded(s, r, r.h as f32 / 2.0, 0xB000_0000);
-        text_centered(s, &mut fonts.regular, r, small, &label, rgb(240, 240, 240));
-    }
+    mark = overlays(s, fonts, v, content, u);
 
     if side.w > 0 {
         s.fill(side.x, side.y, side.w, side.h, pal().side_bg);
@@ -945,10 +1022,87 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) {
         s.text(&mut fonts.bold, left, px(19.0), 12.5 * u, &name, t.text);
         s.text(&mut fonts.regular, left, px(35.0), 10.5 * u, &v.subtitle(), t.dim);
     }
+    mark
+}
+
+/// What shows around a picture that does not fill the window.
+fn around() -> u32 {
+    if ui::dark() { rgb(30, 30, 32) } else { rgb(236, 236, 238) }
+}
+
+/// A rectangle wide and tall enough to hold both.
+fn cover(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The notice about what went wrong and the zoom pill, over the picture. What
+/// they covered, so a redraw of one part of the window knows to lay that ground
+/// down again rather than blend the same pill onto itself.
+fn overlays(s: &mut Screen, fonts: &mut Fonts, v: &Viewer, content: Rect, u: f32) -> Option<Rect> {
+    let px = |p: f32| (p * u + 0.5) as i32;
+    let mut mark = None;
+    if !v.error.is_empty() && v.pic.is_some() {
+        let small = 11.0 * u;
+        let tw = fonts.regular.measure(small, &v.error) + px(18.0);
+        let r = Rect::new(content.x + (content.w - tw) / 2, content.y + content.h - px(32.0), tw, px(22.0));
+        rounded(s, r, r.h as f32 / 2.0, 0xC000_0000);
+        text_centered(s, &mut fonts.regular, r, small, &v.error, rgb(240, 240, 240));
+        mark = Some(r);
+    }
+    if let Some(z) = v.zoom {
+        let label = format!("{:.0}%", z / v.actual() * 100.0);
+        let small = 11.0 * u;
+        let tw = fonts.regular.measure(small, &label) + px(16.0);
+        let r = Rect::new(content.x + content.w - tw - px(10.0), content.y + content.h - px(30.0), tw, px(20.0));
+        rounded(s, r, r.h as f32 / 2.0, 0xB000_0000);
+        text_centered(s, &mut fonts.regular, r, small, &label, rgb(240, 240, 240));
+        mark = Some(mark.map_or(r, |m| cover(m, r)));
+    }
+    mark
+}
+
+/// Draw the band of the picture a GIF frame moved, and only that band: the rest
+/// of the window is still what it was, and the window server is told so too.
+fn repaint(win: &mut Window, fonts: &mut Fonts, v: &mut Viewer, step: image::Step) {
+    let u = win.scale;
+    let (_, _, content, _) = areas(win, v);
+    let (place, k) = (v.place(win, content), v.scale(win, content));
+    // Where the frame landed, in window pixels, grown by how far the sampling
+    // can reach from it and held inside the picture's own rectangle.
+    let pad = (1.0 / k).ceil() as i32 + 1;
+    let (dx0, dy0) = (place.x + (step.x as f32 * k) as i32 - pad, place.y + (step.y as f32 * k) as i32 - pad);
+    let (dx1, dy1) =
+        (place.x + ((step.x + step.w) as f32 * k).ceil() as i32 + pad, place.y + ((step.y + step.h) as f32 * k).ceil() as i32 + pad);
+    let (x0, y0) = (dx0.max(place.x).max(content.x).max(0), dy0.max(place.y).max(content.y).max(0));
+    let (x1, y1) = (
+        dx1.min(place.x + place.w).min(content.x + content.w).min(win.screen.w),
+        dy1.min(place.y + place.h).min(content.y + content.h).min(win.screen.h),
+    );
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mut r = Rect::new(x0, y0, x1 - x0, y1 - y0);
+    if let Some(m) = v.mark {
+        // A picture smaller than the window does not reach under the pill, and a
+        // pill blended onto itself gets darker with every frame.
+        win.screen.fill(m.x, m.y, m.w, m.h, around());
+        r = cover(r, m);
+    }
+    if let Some(p) = &v.pic {
+        draw_shot(&mut win.screen, &p.shot, place.x, place.y, k, r);
+    }
+    let mark = overlays(&mut win.screen, fonts, v, content, u);
+    v.mark = mark;
+    if let Some(m) = mark {
+        r = cover(r, m);
+    }
+    win.present_rect(r.x, r.y, r.w, r.h);
 }
 
 fn main() {
-    let mut v = Viewer { pic: None, error: String::new(), zoom: None, pan: (0.0, 0.0), drag: None, turns: 0, sidebar: false, inspector: false, items: Vec::new(), side_scroll: 0 };
+    let mut v = Viewer { pic: None, error: String::new(), zoom: None, pan: (0.0, 0.0), drag: None, turns: 0, sidebar: false, inspector: false, items: Vec::new(), side_scroll: 0, shown: true, mark: None };
     let start = std::env::args().nth(1).map(PathBuf::from).or_else(first_picture);
     if let Some(p) = &start {
         v.open(p);
@@ -983,16 +1137,16 @@ fn main() {
                 title = v.title();
                 win.set_title(&title);
             }
-            draw(&mut win, &mut fonts, &v);
+            v.mark = draw(&mut win, &mut fonts, &v);
             win.present();
             dirty = false;
         }
-        let wait = if v.missing_thumb(&win).is_some() {
-            0
-        } else if v.rendering() {
-            POLL
-        } else {
-            -1
+        let wait = match (v.missing_thumb(&win).is_some(), v.rendering(), v.wake_ms()) {
+            (true, _, _) => 0,
+            (_, true, Some(ms)) => POLL.min(ms),
+            (_, true, None) => POLL,
+            (_, _, Some(ms)) => ms,
+            (_, _, None) => -1,
         };
         win.set_menus(&menus(&v));
         let Some(e) = win.next(wait).map(Event::shortcut) else {
@@ -1000,11 +1154,18 @@ fn main() {
                 v.make_thumb(&win, i);
                 dirty = true;
             }
+            if let Some(step) = v.play_next() {
+                repaint(&mut win, &mut fonts, &mut v, step);
+            }
             continue;
         };
         let (_, side, content, _) = areas(&win, &v);
         match e {
             Event::Resize { .. } => {}
+            Event::Shown(on) => {
+                v.shown = on;
+                continue;
+            }
             Event::Close => break,
             Event::Open | Event::Drop { .. } => {
                 let mut got = None;

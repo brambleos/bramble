@@ -1,0 +1,2330 @@
+grep	-e~a~-	a\nb\nac\n	0	a\nac\n	
+grep	-e~ab~-	a\nab\nba\n	0	ab\n	
+grep	-e~.~-	a\n\nb\n	0	a\nb\n	
+grep	-e~a.~-	a\nab\nacx\n	0	ab\nacx\n	
+grep	-e~a*~-	a\nx\n	0	a\nx\n	
+grep	-e~a*~-	ab\n	0	ab\n	
+grep	-e~a*~-	\n	0	\n	
+grep	-e~x*a~-	xa\nxaax\nb\n	0	xa\nxaax\n	
+grep	-e~ab*~-	a\nab\nabb\n	0	a\nab\nabb\n	
+grep	-e~a*b*c*~-	aabb\nx\n	0	aabb\nx\n	
+grep	-e~^a~-	a\nxa\n\n	0	a\n	
+grep	-e~a$~-	a\nxa\nb\n	0	a\nxa\n	
+grep	-e~^a$~-	a\nab\n	0	a\n	
+grep	-e~a^~-	a\nb\n	1		
+grep	-e~^$~-	\na\nb\n	0	\n	
+grep	-e~\\\\~-	a\nb\\c\n	0	b\\c\n	
+grep	-e~\\.~-	a\n.\nb\n	0	.\n	
+grep	-e~\\*~-	a\n*\nb\n	0	*\n	
+grep	-e~^\\$~-	$\n\\$\nx\n	0	$\n	
+grep	-e~\\$~-	a$\n$\nx\n	0	a$\n$\n	
+grep	-e~\\+~-	a\n+\nab\n	0	+\n	
+grep	-e~\\?b~-	b\nab\nxx\n	1		
+grep	-e~a\\{2\\}~-	a\naa\naaa\n	0	aa\naaa\n	
+grep	-e~a\\{2,3\\}~-	a\naa\naaa\naaaa\n	0	aa\naaa\naaaa\n	
+grep	-e~a\\{,2\\}~-	a\naa\nb\n	2		grep: invalid repetition count(s)\n
+grep	-e~a\\{2,~-	aa\n	2		grep: braces not balanced\n
+grep	-e~a\\{256\\}~-	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	2		grep: maximum repetition exceeds 255\n
+grep	-e~a\\{255\\}~-	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	0	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	
+grep	-e~a\\{2,3x\\}~-	aa\n	2		grep: invalid repetition count(s)\n
+grep	-e~a\\{2,1\\}~-	aa\n	2		grep: invalid repetition count(s)\n
+grep	-e~**~-	a\n	0	a\n	
+grep	-e~*a~-	a\n	1		
+grep	-e~(a)*~-	(a)*\n	0	(a)*\n	
+grep	-e~\\(a\\)~-	a\nx\n	0	a\n	
+grep	-e~\\(a\\)*b~-	b\nab\naabb\n	0	b\nab\naabb\n	
+grep	-e~\\(ab\\)+~-	ab\nabab\nx\n	1		
+grep	-e~a\\(b\\|c\\)d~-	abd\nacd\nxd\n	0	abd\nacd\n	
+grep	-e~a\\(b\\|c\\)d\\|x~-	xb\nabd\n	0	xb\nabd\n	
+grep	-e~\\(a\\)\\1~-	aa\na\nab\n	0	aa\n	
+grep	-e~a\\(b\\)\\2~-	ab\n	2		grep: invalid backreference number\n
+grep	-e~\\(a\\)*\\1~-	aa\nbaa\na\n	0	aa\nbaa\n	
+grep	-e~a\\(b\\)\\1c\\|ab~-	abc\nab\n	0	abc\nab\n	
+grep	-e~x\\(y\\)\\2~-	xy\n	2		grep: invalid backreference number\n
+grep	-e~\\(a\\|b\\)\\1~-	aa\nb\n	0	aa\n	
+grep	-e~\\(a\\|\\(b\\)\\)\\2~-	ab\nb\n	1		
+grep	-e~\\(a\\(b\\)\\2\\)c~-	abbc\nabc\n	0	abbc\n	
+grep	-e~\\(a\\(b\\)\\)\\2c~-	abbc\nabc\n	0	abbc\n	
+grep	-e~a\\(b\\)\\1~-	ab\n	1		
+grep	-e~a\\1~-	a\n	2		grep: invalid backreference number\n
+grep	-e~\\(a\\)\\2~-	a\n	2		grep: invalid backreference number\n
+grep	-e~\\(a\\)\\1\\1~-	aaa\naa\n	0	aaa\n	
+grep	-e~a\\<~-	xa\na\n	1		
+grep	-e~<a~-	xa\na\n	1		
+grep	-e~a\\>~-	xa\na\n	0	xa\na\n	
+grep	-e~a>~-	xa\na\n	1		
+grep	-e~\\<a\\>~-	xa\na\nba\na b\n	0	a\na b\n	
+grep	-e~\\<ab\\>~-	abc\nxab\nab cd\n	0	ab cd\n	
+grep	-e~\\ba~-	a\nxa\na b\n	0	a\na b\n	
+grep	-e~a\\b~-	a\nxa\na b\n	0	a\nxa\na b\n	
+grep	-e~\\Bb~-	b\nxb\n b\n	0	xb\n	
+grep	-e~a\\Bb~-	a b\nab\n	0	ab\n	
+grep	-e~\\w~-	\\w\nx\n	0	\\w\nx\n	
+grep	-e~a\\$b~-	a$b\nab\n	0	a$b\n	
+grep	-e~[ab]~-	a\nb\nc\nx\n	0	a\nb\n	
+grep	-e~[a-c]~-	a\nb\nc\nd\n	0	a\nb\nc\n	
+grep	-e~[-a]~-	-\na\nb\n	0	-\na\n	
+grep	-e~a-]~-	a]\nx\n	1		
+grep	-e~[a-]~-	a\n-\nx\n	0	a\n-\n	
+grep	-e~[[]~-	[\nx\n	0	[\n	
+grep	-e~a[[]b~-	a[b\nab\n	0	a[b\n	
+grep	-e~[^a]~-	a\nb\n	0	b\n	
+grep	-e~[^]~-	a\n	2		grep: brackets ([ ]) not balanced\n
+grep	-e~[a-[:alpha:]]~-	a\nx\n	2		grep: invalid character range\n
+grep	-e~[:alpha:]~-	a\n:\n:\n	0	a\n:\n:\n	
+grep	-e~[[:alpha:]]~-	a\n5\nx\n	0	a\nx\n	
+grep	-e~[[:digit:]]~-	1\nx\n	0	1\n	
+grep	-e~[[:alnum:][:space:]]~-	a\n \n5\nx\n	0	a\n \n5\nx\n	
+grep	-e~[[:upper:]]~-	A\na\n	0	A\n	
+grep	-e~[[:lower:]]~-	A\na\n	0	a\n	
+grep	-e~[[:blank:]]~-	 \t\nx\n	0	 \t\n	
+grep	-e~[[:punct:]]~-	a\n-\n.	0	-\n.\n	
+grep	-e~[[:xdigit:]]~-	f\nF\ng\n	0	f\nF\n	
+grep	-e~[[:bad:]]~-	a\n	2		grep: invalid character class\n
+grep	-e~[\\b]~-	\\b\nx\n	0	\\b\n	
+grep	-e~[\\$]~-	$\n\\$\nx\n	0	$\n\\$\n	
+grep	-e~[a\\]]~-	a\n\\]\nx\n	0	\\]\n	
+grep	-e~[\\]~-	]\nx\n	1		
+grep	-e~[a-z]*~-	abc\nx\n	0	abc\nx\n	
+grep	-e~[-]~-	-\na\n	0	-\n	
+grep	-e~[]a]~-	a\n]\n	0	a\n]\n	
+grep	-e~[.]~-	.\nx\n	0	.\n	
+grep	-e~[,]~-	,\nx\n	0	,\n	
+grep	-e~[.a]~-	.\na\nx\n	0	.\na\n	
+grep	-e~a[b-c-d]e~-	abe\nace\nade\nb\n	2		grep: invalid character range\n
+grep	-e~a[\\-]b~-	a-b\nab\n	0	a-b\n	
+grep	-e~\\~-	a\n	2		grep: trailing backslash (\\)\n
+grep	-e~[a~-	a\n	2		grep: brackets ([ ]) not balanced\n
+grep	-e~a\\{2\\}\\{3\\}~-	aa\n	2		grep: repetition-operator operand invalid\n
+grep	-e~\\(~-	a\n	2		grep: parentheses not balanced\n
+grep	-e~)~-	)\n	0	)\n	
+grep	-e~a|~-	a\n	1		
+grep	-e~|a~-	a\n	1		
+grep	-e~a||b~-	a\nb\n	1		
+grep	-e~\\(\\)~-	x\n	0	x\n	
+grep	-e~b~-	a\nb\nc\n	0	b\n	
+grep	-e~a~-		1		
+grep	-i~-e~a~-	A\na\nb\n	0	A\na\n	
+grep	-i~-e~[a-z]~-	A\na\n9\n	0	A\na\n	
+grep	-i~-e~\\w~-	A\n_\nx\n	0	A\n_\nx\n	
+grep	-i~-e~\\b~-	A\n_x\n	0	A\n_x\n	
+grep	-v~-e~a~-	a\nb\nab\n	0	b\n	
+grep	-n~-e~b~-	a\nb\nc\nb\n	0	2:b\n4:b\n	
+grep	-c~-e~b~-	a\nb\nc\nb\n	0	2\n	
+grep	-ci~-e~a~-	A\na\nb\n	0	2\n	
+grep	-n~-e~~-	x\ny\n	0	1:x\n2:y\n	
+grep	-c~-e~~-	x\ny\n	0	2\n	
+grep	-e~~-	x\ny\n	0	x\ny\n	
+grep	-e~a\\|b~-	a\nb\nc\n	0	a\nb\n	
+grep	-e~a~-		1		
+grep	-q~-e~z~-	a\nz\n	0		
+grep	-q~-e~z~-	a\nb\n	1		
+grep	-m~-e~1~-	a\na\nb\n	2		grep: Invalid argument\n
+grep	-e~a~-	a	0	a\n	
+grep	-e~~-	x\n	0	x\n	
+grep	-e~a~-e~b~-	a\nb\nx\n	0	a\nb\n	
+grep	-e~a*~-e~b~-	a\nab\nb\nx\n	0	a\nab\nb\nx\n	
+grep	-e~~-e~a~-	x\na\n	0	x\na\n	
+grep	-E~-e~(a)+~-e~b~-	aa\nab\nb\n	0	aa\nab\nb\n	
+grep	-i~-e~a~-e~B~-	A\na\n	0	A\na\n	
+grep	-E~-e~a+~-	a\naa\nx\n	0	a\naa\n	
+grep	-E~-e~a?~-	a\n\nx\n	0	a\n\nx\n	
+grep	-E~-e~a|b~-	a\nb\nab\n	0	a\nb\nab\n	
+grep	-E~-e~a*~-	ab\nx\n	0	ab\nx\n	
+grep	-E~-e~(ab)+~-	ab\nabab\nx\n	0	ab\nabab\n	
+grep	-E~-e~(a|b)*c~-	c\nabc\nbac\nx\n	0	c\nabc\nbac\n	
+grep	-E~-e~a{2,3}~-	a\naa\naaa\naaaa\n	0	aa\naaa\naaaa\n	
+grep	-E~-e~a{2,}~-	a\naa\naaa\n	0	aa\naaa\n	
+grep	-E~-e~a{2}~-	a\naa\n	0	aa\n	
+grep	-E~-e~{a}~-	{a}\na\n	0	{a}\n	
+grep	-E~-e~{,2}~-	{,2}\na\n	0	{,2}\n	
+grep	-E~-e~{}~-	{}\n	0	{}\n	
+grep	-E~-e~a{,2}~-	a\naa\n	1		
+grep	-E~-e~a{2,~-	aa\n	2		grep: braces not balanced\n
+grep	-E~-e~a{2,3x}~-	aa\n	2		grep: invalid repetition count(s)\n
+grep	-E~-e~a{256}~-	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	2		grep: maximum repetition exceeds 255\n
+grep	-E~-e~a{255}~-	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	0	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n	
+grep	-E~-e~a{2,1}~-	aa\n	2		grep: invalid repetition count(s)\n
+grep	-E~-e~a**~-	a\n	2		grep: repetition-operator operand invalid\n
+grep	-E~-e~a+?~-	a\n	0	a\n	
+grep	-E~-e~()~-	x\n	0	x\n	
+grep	-E~-e~()*~-	x\n	0	x\n	
+grep	-E~-e~a|~-	a\n	2		grep: empty (sub)expression\n
+grep	-E~-e~|a~-	a\n	2		grep: empty (sub)expression\n
+grep	-E~-e~a||b~-	a\nb\n	2		grep: empty (sub)expression\n
+grep	-E~-e~a(b)\\1~-	ab\nabab\n	1		
+grep	-E~-e~(a)\\1~-	aa\na\n	0	aa\n	
+grep	-E~-e~(a\\1)~-	a\n	2		grep: invalid backreference number\n
+grep	-E~-e~(a(b)\\1)c~-	abbc\n	2		grep: invalid backreference number\n
+grep	-E~-e~(a\\2b)~-	ab\n	2		grep: invalid backreference number\n
+grep	-E~-e~(a|b)\\1~-	aa\nb\n	0	aa\n	
+grep	-E~-e~(a|b)\\2~-	ab\n	2		grep: invalid backreference number\n
+grep	-E~-e~(a|(b))\\2~-	ab\nb\n	1		
+grep	-E~-e~(a(b)\\2)c~-	abbc\n	0	abbc\n	
+grep	-E~-e~(a)\\1+~-	aa\naaa\na\n	0	aa\naaa\n	
+grep	-E~-e~(a)*\\1~-	aa\na\nbaa\n	0	aa\nbaa\n	
+grep	-E~-e~(a+)|b~-	a\nab\nb\n	0	a\nab\nb\n	
+grep	-E~-e~(a)(b)\\2\\1~-	abab\nab\n	1		
+grep	-E~-e~a\\<~-	xa\na\n	1		
+grep	-E~-e~a\\b~-	a\nxa\na b\n	0	a\nxa\na b\n	
+grep	-E~-e~\\B~-	x\nx y\n	1		
+grep	-E~-e~a{2,3}b|ab~-	abb\nab\nabbb\n	0	abb\nab\nabbb\n	
+grep	-E~-e~(a)\\1|aaa~-	aaa\n	0	aaa\n	
+grep	-E~-e~(a)\\1|aab~-	aab\n	0	aab\n	
+grep	-E~-e~(a|aa)|a~-	aa\n	0	aa\n	
+grep	-E~-o~-e~a|aa~-	aaa\n	0	aa\na\n	
+grep	-E~-o~-e~(a|aa)~-	aaa\n	0	aa\na\n	
+grep	-E~-o~-e~aa|a*~-	aaa\n	0	aaa\n	
+grep	-E~-o~-e~a{1,2}|a{2,3}~-	aaaa\n	0	aaa\na\n	
+grep	-E~-no~-e~a|ab~-	aab\n	0	1:a\n1:ab\n	
+grep	-E~-o~-e~(ab){2,3}~-	ababab\nx\n	0	ababab\n	
+grep	-E~-xo~-e~(ab)+~-	abab\nx\n	0	abab\n	
+grep	-E~-x~-e~a+~-	a\nab\n	0	a\n	
+grep	-E~-x~-e~(a|b)*c~-	abc\nx\n	0	abc\n	
+grep	-E~-wo~-e~ab~-	abc\nxab\nab c\n	0	ab\n	
+grep	-E~-o~-i~-e~a~-	bAa\n	0	A\na\n	
+grep	-o~-e~a~-	abca\n	0	a\na\n	
+grep	-o~-e~a~-	aaa\n	0	a\na\na\n	
+grep	-o~-e~ab~-	abab\n	0	ab\nab\n	
+grep	-o~-e~a+~-	aaa\n	1		
+grep	-o~-e~a*~-	aaa\n	0	aaa\n	
+grep	-o~-e~a*~-	xy\n	0		
+grep	-o~-e~a*~-	\n	0		
+grep	-o~-e~a|aa~-	aaa\n	1		
+grep	-o~-e~aa|a~-	aaa\n	1		
+grep	-o~-e~x{2,3}|x{1,2}~-	xxx\n	1		
+grep	-no~-e~a~-	x\naaa\n	0	2:a\n2:a\n2:a\n	
+grep	-vo~-e~a~-	a\nb\nab\n	0	b\n	
+grep	-wo~-e~ab~-	abc\nxab\nab\n	0	ab\n	
+grep	-wo~-e~a~-	ab\na\n	0	a\n	
+grep	-wo~-e~\\<a~-	xa\na\n	0	a\n	
+grep	-xo~-e~ab~-	ab\nxab\n	0	ab\n	
+grep	-x~-o~-e~ab~-	ab\nxab\n	0	ab\n	
+grep	-x~-e~ab*~-	ab\nabb\nxabb\n	0	ab\nabb\n	
+grep	-x~-e~[ab]+~-	ab\nx\n	1		
+grep	-x~-e~[a-z]*~-	abc\n\nx\n	0	abc\n\nx\n	
+grep	-co~-e~a~-	aaa\nb\na\n	0	2\n	
+grep	-c~-e~a~-	aaa\nb\na\n	0	2\n	
+grep	-o~-i~-e~a~-	bAa\n	0	A\na\n	
+grep	-o~-e~\\(ab\\)*~-	ababab\n	0	ababab\n	
+grep	-o~-e~a\\{2\\}~-	aaa\n	0	aa\n	
+grep	-F~-e~a.b*c(d)~-	a.b*c(d)\nx\n	0	a.b*c(d)\n	
+grep	-F~-e~~-	x\n\n	0	x\n\n	
+grep	-E~-F~-e~a|b~-	a\nb\n|\n	1		
+grep	-F~-E~-e~a|b~-	a\nb\n|\n	0	a\nb\n	
+grep	-w~-e~ab~-	abc\nxab\nab c\n	0	ab c\n	
+grep	-w~-i~-e~ab~-	Abc\nAB\nab_\n	0	AB\n	
+grep	-q~-v~-e~a~-	a\nb\n	0		
+grep	-q~-v~-e~a~-	a\n	1		
+grep	-i~-w~-e~ab~-	ab\nABc\nxab\n	0	ab\n	
+grep	-v~-c~-e~a~-	a\nb\nab\n	0	1\n	
+grep	-n~-c~-e~a~-	a\nb\n	0	1\n	
+grep	-o~-n~-c~-e~a~-	aaa\n	0	1\n	
+grep	-q~-o~-e~a~-	aaa\n	0		
+grep	-r~-e~a~-	a\nb\n	0	(standard input):a\n	
+grep	-R~-e~a~-	a\nb\n	0	(standard input):a\n	
+grep	-s~-e~a~-		1		
+grep	-h~-e~a~-	a\n	0	a\n	
+grep	-H~-e~a~-	a\n	0	(standard input):a\n	
+grep	-l~-e~a~-	a\nb\n	0	(standard input)\n	
+grep	-L~-e~a~-	a\nb\n	0		
+grep	-E~-o~-v~-e~a~-	a\nb\n	0	b\n	
+grep	-o~-e~\\(a\\)\\1~-	aaa\n	0	aa\n	
+sed	s/a/b/~-	a\nb\n	0	b\nb\n	
+sed	s/a/b/g~-	aaa\n	0	bbb\n	
+sed	s/a//~-	a\n	0	\n	
+sed	s//x/~-	a\n	1		sed: first RE may not be empty\n
+sed	s/a/x/g~-	abab\n	0	xbxb\n	
+sed	s/\\(a\\)/X/~-	a\nba\n	0	X\nbX\n	
+sed	s/\\(ab\\)*/X/g~-	ababab\n	0	X\n	
+sed	s/\\(a\\)\\1/Y/~-	aa\nab\n	0	Y\nab\n	
+sed	s/\\(a\\)*\\1/XX/~-	baa\naa\n	0	bXX\nXX\n	
+sed	s/\\(a\\)\\2/Y/~-	a\n	1		sed: 1: "s/\\(a\\)\\2/Y/\n": RE error: invalid backreference number\n
+sed	s/\\(a\\)\\0/Y/~-	a\n	0	a\n	
+sed	s/ab/X/~-	ab\na\nb\n	0	X\na\nb\n	
+sed	s/a\\|b/X/~-	a\nb\nab\n	0	a\nb\nab\n	
+sed	s/\\(a\\|b\\)/X/~-	a\nb\nab\nx\n	0	a\nb\nab\nx\n	
+sed	s/\\(a\\|\\(b\\)\\)/X/~-	b\nab\n	0	b\nab\n	
+sed	s/\\(a\\)\\{1,2\\}/X/g~-	aaa\n	0	XX\n	
+sed	s/\\(ab\\)\\{2,3\\}/X/~-	ababab\nabab\nx\n	0	X\nX\nx\n	
+sed	s/a\\+/X/g~-	aaa\n	0	aaa\n	
+sed	s/a\\?b/X/g~-	ab\nb\n	0	ab\nb\n	
+sed	s/\\(a\\|b\\)*/X/~-	ab\nx\n	0	Xab\nXx\n	
+sed	s/[ab]/X/g~-	ab\n	0	XX\n	
+sed	s/[^a]/X/g~-	aba\n	0	aXa\n	
+sed	s/\\./X/g~-	a.b\n	0	aXb\n	
+sed	s/\\$/X/~-	a$b\n$ b\n	0	aXb\nX b\n	
+sed	s/\\b/X/~-	ba\n	0	Xa\n	
+sed	s/\\B/X/~-	bB\nB\n	0	bX\nX\n	
+sed	s/\\<a/X/~-	xa\na\n	0	xa\na\n	
+sed	s/a\\>/X/~-	xa\na\n	0	xa\na\n	
+sed	s/a>/X/~-	xa\na\n	0	xa\na\n	
+sed	s/\\\\/X/g~-	a\\b\n	0	aXb\n	
+sed	s/a/\\nX/~-	a\n	0	\nX\n	
+sed	s/a/\\tX/~-	a\n	0	\tX\n	
+sed	s/a/\\rX/~-	a\n	0	\rX\n	
+sed	s/a/\\bX/~-	a\n	0	bX\n	
+sed	s/a/\\fX/~-	a\n	0	fX\n	
+sed	s/a/\\vX/~-	a\n	0	vX\n	
+sed	s/a/\\0X/~-	a\n	0	0X\n	
+sed	s/a/\\&X/~-	a\n	0	&X\n	
+sed	s/a/\\\\X/~-	a\n	0	\\X\n	
+sed	s/a/\\/X/~-	a\n	0	/X\n	
+sed	s/a/\\qX/~-	a\n	0	qX\n	
+sed	s/\\(a\\)\\(b\\)/\\2\\1/~-	ab\n	0	ba\n	
+sed	s/\\(a\\)\\(b\\)/\\1\\2\\1/~-	ab\n	0	aba\n	
+sed	s/\\(a\\)*b/\\1/g~-	aaab\nab\n	0	a\na\n	
+sed	s/\\(a\\)*b/\\2/~-	ab\n	1		sed: 1: "s/\\(a\\)*b/\\2/\n": \\2 not defined in the RE\n
+sed	s/a/b/p~-	a\nb\n	0	b\nb\nb\n	
+sed	s/a/b/p\ns/b/c/p~-	a\n	0	b\nc\nc\n	
+sed	-E~s/(a)+/X/g~-	aaa\n	0	X\n	
+sed	-E~s/(a|b)/X/g~-	ab\n	0	XX\n	
+sed	-E~s/(ab){2,3}/X/~-	ababab\nabab\n	0	X\nX\n	
+sed	-E~s/(a)+/\\1/~-	aaa\n	0	a\n	
+sed	-E~s/(ab){2,3}/\\1/~-	ababab\n	0	ab\n	
+sed	-E~s/(a(b))*/\\2/~-	ababb\n	0	bb\n	
+sed	-E~s/(a)*b/\\1/g~-	aaab\nab\n	0	a\na\n	
+sed	-E~s/(a|ab)c/\\1/~-	aac\nabc\n	0	aa\nab\n	
+sed	-E~s/(a)|(b)/X/~-	a\nb\n	0	X\nX\n	
+sed	-E~s/(b)\\1|ab/XX/~-	ab\n	0	XX\n	
+sed	-E~s/(a)*$/X/~-	xaax\nxa\n	0	xaaxX\nxX\n	
+sed	-E~s/^a/X/~-	a\nxa\n	0	X\nxa\n	
+sed	-E~s/(a){1,2}/X/g~-	aaa\n	0	XX\n	
+sed	-E~s/(a)*//~-	xaax\n	0	xaax\n	
+sed	-E~s/a{2,3}/X/g~-	aaaaa\n	0	XX\n	
+sed	-E~s/(a+)(a*)/[1=\\1][2=\\2]/~-	aa\n	0	[1=aa][2=]\n	
+sed	-E~s/(a*)(a+)/[1=\\1][2=\\2]/~-	aa\n	0	[1=a][2=a]\n	
+sed	-E~s/(a|aa)b/\\1/~-	aab\nab\n	0	aa\na\n	
+sed	-E~s/a.b/X/~-	axb\nab\n	0	X\nab\n	
+sed	-E~s/[[:alpha:]]/X/g~-	a1b\n	0	X1X\n	
+sed	-E~s/\\w/X/g~-	a1b\n	0	a1b\n	
+sed	-E~s/\\[a/X/~-	a\n[a\n	0	a\nX\n	
+sed	-E~s/\\]/X/~-	]a\n	0	Xa\n	
+sed	s/a/b/gp~-	a\n	0	b\nb\n	
+sed	s/a/b/g~-	ababa\n	0	bbbbb\n	
+sed	s/^/L/~-	a\nb\n	0	La\nLb\n	
+sed	s/$/L/~-	a\n	0	aL\n	
+sed	s/a/b/2~-	ab\n	0	ab\n	
+sed	s/a/b/0~-	a\n	1		sed: 1: "s/a/b/0\n": bad flag in substitute command: '0'\n
+sed	s/\\(a\\)\\(b\\)/\\2\\1/g~-	abab\n	0	baba\n	
+sed	s/a*/X/~-	baax\n	0	Xbaax\n	
+sed	s/(a)*/X/~-	baax\n	0	baax\n	
+sed	-n~s/a/b/p~-	a\nb\n	0	b\n	
+sed	d~-	a\nb\n	0		
+sed	s/a/b/\nd~-	a\nb\n	0		
+sed	a\\\nappended~-	a\n	0	a\nappended\n	
+sed	a appended~-	a\n	1		sed: 1: "a appended\n": command a expects \\ followed by text\n
+sed	= ~-	a\nb\n	0	1\na\n2\nb\n	
+sed	= 2~-	a\nb\nc\n	1		sed: 1: "= 2\n": extra characters at the end of = command\n
+sed	l~-	a\tb\n	0	a\\tb$\na\tb\n	
+sed	l\\n~-	a\tb\n	1		sed: 1: "l\\n\n": extra characters at the end of l command\n
+sed	y/ab/BA/~-	ab\n	0	BA\n	
+sed	y/ab/BA/g~-	abab\n	1		sed: 1: "y/ab/BA/g\n": extra text at the end of a transform command\n
+sed	N~-	a\nb\n	0	a\nb\n	
+sed	N\ns/a\\nb/X/~-	a\nb\n	0	X\n	
+sed	s/\\n/X/~-	a\nb\n	0	a\nb\n	
+sed	h\ns/a/b/\nx\np~-	a\n	0	a\na\n	
+sed	x~-	x\n	0	\n	
+sed	P~-	ab\n	0	ab\nab\n	
+sed	s/a/b/\nq~-	a\nb\nc\n	0	b\n	
+sed	s/a/X/\ns/b/Y/~-	ab\n	0	XY\n	
+sed	s/a/b/\ns/b/c/~-	a\n	0	c\n	
+sed	s/a/b/w~-	a\n	1		sed: 1: "s/a/b/w\n": no wfile specified\n
+sed	s/a/b/r~-	a\n	1		sed: 1: "s/a/b/r\n": bad flag in substitute command: 'r'\n
+sed	s/\\(ab\\)*/X/g~-	ababab\n	0	X\n	
+sed	s/a/b/~-		0		
+sed	s/a/b/~-	x	0	x	
+sed	s/\\(a\\)\\(b\\)\\(c\\)/\\3\\2\\1/~-	abc\n	0	cba\n	
+sed	s/\\(a\\)*\\(b\\)*/\\1\\2/g~-	aab\n	0	ab\n	
+sed	-E~s/(a)(b)/\\1\\2\\1/~-	ab\n	0	aba\n	
+sed	-E~s/(a){1,2}/X/~-	aaa\n	0	Xa\n	
+sed	-n~p~-	a\nb\n	0	a\nb\n	
+sed	s/a/b/1~-	a\n	0	b\n	
+sed	s/a/b/1g~-	aa\n	1		sed: 1: "s/a/b/1g\n": more than one number or 'g' in substitute flags\n
+sed	s/a/b/2g~-	aa\n	1		sed: 1: "s/a/b/2g\n": more than one number or 'g' in substitute flags\n
+sed	s/^/X/s/$/Y/~-	a\n	1		sed: 1: "s/^/X/s/$/Y/\n": bad flag in substitute command: 's'\n
+grep	-e~~-	x\ny\n\n	0	x\ny\n\n	
+grep	-c~-e~~-	x\ny\n\n	0	3\n	
+grep	-w~-e~~-	x\n	1		
+grep	-o~-e~~-	x\n\n	0		
+grep	-x~-e~~-	x\n\n	0	\n	
+grep	-wo~-e~~-	x\n	1		
+grep	-E~-e~a{256}~-	aaaa\n	2		grep: maximum repetition exceeds 255\n
+grep	-E~-e~a{1000}~-	a\n	2		grep: maximum repetition exceeds 255\n
+grep	-e~a\\1~-	a\n	2		grep: invalid backreference number\n
+grep	-E~-e~(a)\\1|(b)\\2~-	aa\n	0	aa\n	
+grep	-o~-e~\\(a\\)\\1~-	aaa\n	0	aa\n	
+grep	-E~-o~-e~(a|aa)~-	aaa\n	0	aa\na\n	
+grep	-E~-no~-e~(a|ab)~-	aab\n	0	1:a\n1:ab\n	
+sed	s/a*/X/g~-	bb\n	0	XbXbX\n	
+sed	s/a*/X/g~-	ba\n	0	XbX\n	
+sed	s/a*/X/g~-	\n	0	X\n	
+sed	s/[ab/X/~-	ab\n	1		sed: 1: "s/[ab/X/\n": unbalanced brackets ([])\n
+sed	s/a/\\1/~-	a\n	1		sed: 1: "s/a/\\1/\n": \\1 not defined in the RE\n
+sed	s/a/b/3~-	aaa\n	0	aab\n	
+sed	s//X/~-	a\n	1		sed: first RE may not be empty\n
+sed	-E~s//X/~-	a\n	1		sed: first RE may not be empty\n
+sed	q~-	a\nb\n	0	a\n	
+sed	s/a/b/2~-	a\nb\na\n	0	a\nb\na\n	
+sed	-e~s/a*/X/g	ba\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ba\n	0	XbXaX\n	
+sed	-e~s/x*/X/g	ba\n	0	XbXaX\n	
+sed	-e~s/^/X/g	ba\n	0	Xba\n	
+sed	-e~s/$/X/g	ba\n	0	baX\n	
+sed	-e~s/b*$/X/g	ba\n	0	baX\n	
+sed	-e~s/ */X/g	ba\n	0	XbXaX\n	
+sed	-e~s/a*/X/1	ba\n	0	Xba\n	
+sed	-e~s/a*/X/2	ba\n	0	bX\n	
+sed	-e~s/a*/X/3	ba\n	0	ba\n	
+sed	-e~s/x*/X/3	ba\n	0	baX\n	
+sed	-e~s/x*/X/4	ba\n	0	ba\n	
+sed	-e~s/a*/X/gp	ba\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	ba\n	0	XbX\n	
+sed	-e~s/a*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/\\(ab\\)*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/x*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/^/X/g	bb\n	0	Xbb\n	
+sed	-e~s/$/X/g	bb\n	0	bbX\n	
+sed	-e~s/b*$/X/g	bb\n	0	X\n	
+sed	-e~s/ */X/g	bb\n	0	XbXbX\n	
+sed	-e~s/a*/X/1	bb\n	0	Xbb\n	
+sed	-e~s/a*/X/2	bb\n	0	bXb\n	
+sed	-e~s/a*/X/3	bb\n	0	bbX\n	
+sed	-e~s/x*/X/3	bb\n	0	bbX\n	
+sed	-e~s/x*/X/4	bb\n	0	bb\n	
+sed	-e~s/a*/X/gp	bb\n	0	XbXbX\nXbXbX\n	
+sed	-n~-e~s/a*/X/gp	bb\n	0	XbXbX\n	
+sed	-e~s/a*/X/g	a\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	a\n	0	XaX\n	
+sed	-e~s/x*/X/g	a\n	0	XaX\n	
+sed	-e~s/^/X/g	a\n	0	Xa\n	
+sed	-e~s/$/X/g	a\n	0	aX\n	
+sed	-e~s/b*$/X/g	a\n	0	aX\n	
+sed	-e~s/ */X/g	a\n	0	XaX\n	
+sed	-e~s/a*/X/1	a\n	0	X\n	
+sed	-e~s/a*/X/2	a\n	0	a\n	
+sed	-e~s/a*/X/3	a\n	0	a\n	
+sed	-e~s/x*/X/3	a\n	0	a\n	
+sed	-e~s/x*/X/4	a\n	0	a\n	
+sed	-e~s/a*/X/gp	a\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	a\n	0	X\n	
+sed	-e~s/a*/X/g	aa\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	aa\n	0	XaXaX\n	
+sed	-e~s/x*/X/g	aa\n	0	XaXaX\n	
+sed	-e~s/^/X/g	aa\n	0	Xaa\n	
+sed	-e~s/$/X/g	aa\n	0	aaX\n	
+sed	-e~s/b*$/X/g	aa\n	0	aaX\n	
+sed	-e~s/ */X/g	aa\n	0	XaXaX\n	
+sed	-e~s/a*/X/1	aa\n	0	X\n	
+sed	-e~s/a*/X/2	aa\n	0	aa\n	
+sed	-e~s/a*/X/3	aa\n	0	aa\n	
+sed	-e~s/x*/X/3	aa\n	0	aaX\n	
+sed	-e~s/x*/X/4	aa\n	0	aa\n	
+sed	-e~s/a*/X/gp	aa\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	aa\n	0	X\n	
+sed	-e~s/a*/X/g	baa\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/x*/X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/^/X/g	baa\n	0	Xbaa\n	
+sed	-e~s/$/X/g	baa\n	0	baaX\n	
+sed	-e~s/b*$/X/g	baa\n	0	baaX\n	
+sed	-e~s/ */X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/a*/X/1	baa\n	0	Xbaa\n	
+sed	-e~s/a*/X/2	baa\n	0	bX\n	
+sed	-e~s/a*/X/3	baa\n	0	baa\n	
+sed	-e~s/x*/X/3	baa\n	0	baXa\n	
+sed	-e~s/x*/X/4	baa\n	0	baaX\n	
+sed	-e~s/a*/X/gp	baa\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	baa\n	0	XbX\n	
+sed	-e~s/a*/X/g	\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	\n	0	X\n	
+sed	-e~s/x*/X/g	\n	0	X\n	
+sed	-e~s/^/X/g	\n	0	X\n	
+sed	-e~s/$/X/g	\n	0	X\n	
+sed	-e~s/b*$/X/g	\n	0	X\n	
+sed	-e~s/ */X/g	\n	0	X\n	
+sed	-e~s/a*/X/1	\n	0	X\n	
+sed	-e~s/a*/X/2	\n	0	\n	
+sed	-e~s/a*/X/3	\n	0	\n	
+sed	-e~s/x*/X/3	\n	0	\n	
+sed	-e~s/x*/X/4	\n	0	\n	
+sed	-e~s/a*/X/gp	\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	\n	0	X\n	
+sed	-e~s/a*/X/g	b\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	b\n	0	XbX\n	
+sed	-e~s/x*/X/g	b\n	0	XbX\n	
+sed	-e~s/^/X/g	b\n	0	Xb\n	
+sed	-e~s/$/X/g	b\n	0	bX\n	
+sed	-e~s/b*$/X/g	b\n	0	X\n	
+sed	-e~s/ */X/g	b\n	0	XbX\n	
+sed	-e~s/a*/X/1	b\n	0	Xb\n	
+sed	-e~s/a*/X/2	b\n	0	bX\n	
+sed	-e~s/a*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/4	b\n	0	b\n	
+sed	-e~s/a*/X/gp	b\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	b\n	0	XbX\n	
+sed	-e~s/a*/X/g	abc\n	0	XbXcX\n	
+sed	-e~s/\\(ab\\)*/X/g	abc\n	0	XcX\n	
+sed	-e~s/x*/X/g	abc\n	0	XaXbXcX\n	
+sed	-e~s/^/X/g	abc\n	0	Xabc\n	
+sed	-e~s/$/X/g	abc\n	0	abcX\n	
+sed	-e~s/b*$/X/g	abc\n	0	abcX\n	
+sed	-e~s/ */X/g	abc\n	0	XaXbXcX\n	
+sed	-e~s/a*/X/1	abc\n	0	Xbc\n	
+sed	-e~s/a*/X/2	abc\n	0	abXc\n	
+sed	-e~s/a*/X/3	abc\n	0	abcX\n	
+sed	-e~s/x*/X/3	abc\n	0	abXc\n	
+sed	-e~s/x*/X/4	abc\n	0	abcX\n	
+sed	-e~s/a*/X/gp	abc\n	0	XbXcX\nXbXcX\n	
+sed	-n~-e~s/a*/X/gp	abc\n	0	XbXcX\n	
+sed	-e~s/a*/X/g	xax\n	0	XxXxX\n	
+sed	-e~s/\\(ab\\)*/X/g	xax\n	0	XxXaXxX\n	
+sed	-e~s/x*/X/g	xax\n	0	XaX\n	
+sed	-e~s/^/X/g	xax\n	0	Xxax\n	
+sed	-e~s/$/X/g	xax\n	0	xaxX\n	
+sed	-e~s/b*$/X/g	xax\n	0	xaxX\n	
+sed	-e~s/ */X/g	xax\n	0	XxXaXxX\n	
+sed	-e~s/a*/X/1	xax\n	0	Xxax\n	
+sed	-e~s/a*/X/2	xax\n	0	xXx\n	
+sed	-e~s/a*/X/3	xax\n	0	xaxX\n	
+sed	-e~s/x*/X/3	xax\n	0	xax\n	
+sed	-e~s/x*/X/4	xax\n	0	xax\n	
+sed	-e~s/a*/X/gp	xax\n	0	XxXxX\nXxXxX\n	
+sed	-n~-e~s/a*/X/gp	xax\n	0	XxXxX\n	
+sed	-e~s/a*/X/g	a b\n	0	X XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	a b\n	0	XaX XbX\n	
+sed	-e~s/x*/X/g	a b\n	0	XaX XbX\n	
+sed	-e~s/^/X/g	a b\n	0	Xa b\n	
+sed	-e~s/$/X/g	a b\n	0	a bX\n	
+sed	-e~s/b*$/X/g	a b\n	0	a X\n	
+sed	-e~s/ */X/g	a b\n	0	XaXbX\n	
+sed	-e~s/a*/X/1	a b\n	0	X b\n	
+sed	-e~s/a*/X/2	a b\n	0	a Xb\n	
+sed	-e~s/a*/X/3	a b\n	0	a bX\n	
+sed	-e~s/x*/X/3	a b\n	0	a Xb\n	
+sed	-e~s/x*/X/4	a b\n	0	a bX\n	
+sed	-e~s/a*/X/gp	a b\n	0	X XbX\nX XbX\n	
+sed	-n~-e~s/a*/X/gp	a b\n	0	X XbX\n	
+sed	-e~s/a*/X/g	ab\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ab\n	0	X\n	
+sed	-e~s/x*/X/g	ab\n	0	XaXbX\n	
+sed	-e~s/^/X/g	ab\n	0	Xab\n	
+sed	-e~s/$/X/g	ab\n	0	abX\n	
+sed	-e~s/b*$/X/g	ab\n	0	aX\n	
+sed	-e~s/ */X/g	ab\n	0	XaXbX\n	
+sed	-e~s/a*/X/1	ab\n	0	Xb\n	
+sed	-e~s/a*/X/2	ab\n	0	abX\n	
+sed	-e~s/a*/X/3	ab\n	0	ab\n	
+sed	-e~s/x*/X/3	ab\n	0	abX\n	
+sed	-e~s/x*/X/4	ab\n	0	ab\n	
+sed	-e~s/a*/X/gp	ab\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	ab\n	0	XbX\n	
+sed	-e~s/a*/X/g	b\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	b\n	0	XbX\n	
+sed	-e~s/x*/X/g	b\n	0	XbX\n	
+sed	-e~s/^/X/g	b\n	0	Xb\n	
+sed	-e~s/$/X/g	b\n	0	bX\n	
+sed	-e~s/b*$/X/g	b\n	0	X\n	
+sed	-e~s/ */X/g	b\n	0	XbX\n	
+sed	-e~s/a*/X/1	b\n	0	Xb\n	
+sed	-e~s/a*/X/2	b\n	0	bX\n	
+sed	-e~s/a*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/4	b\n	0	b\n	
+sed	-e~s/a*/X/gp	b\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	b\n	0	XbX\n	
+sed	-e~s/a*/X/g	ababab\n	0	XbXbXbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ababab\n	0	X\n	
+sed	-e~s/x*/X/g	ababab\n	0	XaXbXaXbXaXbX\n	
+sed	-e~s/^/X/g	ababab\n	0	Xababab\n	
+sed	-e~s/$/X/g	ababab\n	0	abababX\n	
+sed	-e~s/b*$/X/g	ababab\n	0	ababaX\n	
+sed	-e~s/ */X/g	ababab\n	0	XaXbXaXbXaXbX\n	
+sed	-e~s/a*/X/1	ababab\n	0	Xbabab\n	
+sed	-e~s/a*/X/2	ababab\n	0	abXbab\n	
+sed	-e~s/a*/X/3	ababab\n	0	ababXb\n	
+sed	-e~s/x*/X/3	ababab\n	0	abXabab\n	
+sed	-e~s/x*/X/4	ababab\n	0	abaXbab\n	
+sed	-e~s/a*/X/gp	ababab\n	0	XbXbXbX\nXbXbXbX\n	
+sed	-n~-e~s/a*/X/gp	ababab\n	0	XbXbXbX\n	
+sed	-e~s/a*/X/g	xaby\n	0	XxXbXyX\n	
+sed	-e~s/\\(ab\\)*/X/g	xaby\n	0	XxXyX\n	
+sed	-e~s/x*/X/g	xaby\n	0	XaXbXyX\n	
+sed	-e~s/^/X/g	xaby\n	0	Xxaby\n	
+sed	-e~s/$/X/g	xaby\n	0	xabyX\n	
+sed	-e~s/b*$/X/g	xaby\n	0	xabyX\n	
+sed	-e~s/ */X/g	xaby\n	0	XxXaXbXyX\n	
+sed	-e~s/a*/X/1	xaby\n	0	Xxaby\n	
+sed	-e~s/a*/X/2	xaby\n	0	xXby\n	
+sed	-e~s/a*/X/3	xaby\n	0	xabXy\n	
+sed	-e~s/x*/X/3	xaby\n	0	xabXy\n	
+sed	-e~s/x*/X/4	xaby\n	0	xabyX\n	
+sed	-e~s/a*/X/gp	xaby\n	0	XxXbXyX\nXxXbXyX\n	
+sed	-n~-e~s/a*/X/gp	xaby\n	0	XxXbXyX\n	
+sed	-E~-e~s/(ab)*/X/g	ababab\n	0	X\n	
+sed	-E~-e~s/a*/X/g	ba\n	0	XbX\n	
+sed	-e~s/a/&&/g	aa\n	0	aaaa\n	
+sed	-n~-e~s/a/a/gp	a\n	0	a\n	
+sed	-n~-e~s/^/X/gp	q\n	0	Xq\n	
+sed	-e~s/[ab/X/	ab\n	1		sed: 1: "s/[ab/X/\n": unbalanced brackets ([])\n
+sed	-e~s/[a\\(b/X/	ab\n	1		sed: 1: "s/[a\\(b/X/\n": unbalanced brackets ([])\n
+sed	-e~s/\\(a/X/	ab\n	1		sed: 1: "s/\\(a/X/\n": RE error: parentheses not balanced\n
+sed	-e~s/a\\{2,1\\}/X/	ab\n	1		sed: 1: "s/a\\{2,1\\}/X/\n": RE error: invalid repetition count(s)\n
+sed	-e~s/a\\{0\\}*/X/g	ab\n	1		sed: 1: "s/a\\{0\\}*/X/g\n": RE error: repetition-operator operand invalid\n
+sed	-e~s/\\/X/	ab\n	1		sed: 1: "s/\\/X/\n": unescaped newline inside substitute pattern\n
+sed	-e~s/a*/X/0	ab\n	1		sed: 1: "s/a*/X/0\n": bad flag in substitute command: '0'\n
+sed	-e~s/a*/X/2g	ab\n	1		sed: 1: "s/a*/X/2g\n": more than one number or 'g' in substitute flags\n
+sed	-e~s/a/b/1p	ab\n	0	bb\nbb\n	
+sed	-e~s/ab	ab\n	1		sed: 1: "s/ab\n": unterminated substitute pattern\n
+sed	-e~s/ab/	ab\n	1		sed: 1: "s/ab/\n": unescaped newline inside substitute pattern\n
+sed	-e~s/a/b	ab\n	1		sed: 1: "s/a/b\n": unescaped newline inside substitute pattern\n
+sed	-e~y/ab	ab\n	1		sed: 1: "y/ab\n": unterminated transform source string\n
+sed	-e~y/ab/	ab\n	1		sed: 1: "y/ab/\n": unterminated transform target string\n
+sed	-e~y/ab/c	ab\n	1		sed: 1: "y/ab/c\n": unterminated transform target string\n
+sed	-e~y/ab/c/	ab\n	1		sed: 1: "y/ab/c/\n": transform strings are not the same length\n
+sed	-e~y/ab/cd/	ab\n	0	cd\n	
+sed	-e~/[ab/d	ab\n	1		sed: 1: "/[ab/d\n": unbalanced brackets ([])\n
+sed	-e~/a/,/[b/d	ab\n	1		sed: 1: "/a/,/[b/d\n": unbalanced brackets ([])\n
+grep	-e~[ab~-	ab\n	2		grep: brackets ([ ]) not balanced\n
+grep	-E~-e~[ab~-	ab\n	2		grep: brackets ([ ]) not balanced\n
+grep	-e~\\(a~-	ab\n	2		grep: parentheses not balanced\n
+grep	-e~[[:foo:]]~-	ab\n	2		grep: invalid character class\n
+sed	-e~s/[/]b/X/	/b\na[b\n	0	X\na[b\n	
+sed	-e~s/[a^]b/X/	^b\nab\n	0	X\nX\n	
+sed	-e~s/ab/X/	\nfoo\n	0	\nfoo\n	
+grep	-e~foo~-	\nfoo\n	0	foo\n	
+grep	-e~abcde~-	ab\n\nabcde\n	0	abcde\n	
+grep	-e~hello~-	\n	1		
+sed	-n~$p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	five\n	
+sed	-n~$p~@~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n\x1fsix\n	0	six\n	
+sed	-n~$p~@	\x1fone\ntwo\nthree\n	0	three\n	
+sed	-n~=~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	1\n2\n3\n4\n5\n	
+sed	-n~1p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	one\n	
+sed	-n~4p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	four\n	
+sed	-n~2,4p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	two\nthree\nfour\n	
+sed	-n~/two/,/five/p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	two\nthree\nfour\nfive\n	
+sed	-n~p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	one\ntwo\nthree\nfour\nfive\n	
+sed	-n~$=~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	5\n	
+sed	-n~1p~2p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	1	one\n	sed: 2p: No such file or directory\n
+sed	-e~s/o/X/g~-n~$p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	1		sed: $p: No such file or directory\n
+sed	-e~s/a/b/~FILE	a\n	1		sed: FILE: No such file or directory\n
+sed	-e~s/a/b/	a\n	0	b\n	
+sed	-n~1p	one\ntwo\nthree\n	0	one\n	
+sed	-n~2p	one\ntwo\nthree\n	0	two\n	
+sed	-n~$p	one\ntwo\nthree\n	0	three\n	
+sed	-n~1,$p	one\ntwo\nthree\n	0	one\ntwo\nthree\n	
+sed	-n~2,$p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1!p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~/two/p	one\ntwo\nthree\n	0	two\n	
+sed	-n~/O/I p	one\ntwo\nthree\n	0	one\ntwo\n	
+sed	-n~2,+1p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1,1p	one\ntwo\nthree\n	0	one\n	
+sed	-n~3,1p	one\ntwo\nthree\n	0	three\n	
+sed	-n~/two/,/three/p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~/two/,/one/p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~0,2p	one\ntwo\nthree\n	0		
+sed	-n~\\xaxp	one\ntwo\nthree\n	0		
+sed	-n~/one/s//X/p	one\ntwo\nthree\n	0	X\n	
+sed	-n~/one/,/four/p	one\ntwo\nthree\n	0	one\ntwo\nthree\n	
+sed	-n~1,x	one\ntwo\nthree\n	1		sed: 1: "1,x\n": expected context address\n
+sed	-n~1,	one\ntwo\nthree\n	1		sed: 1: "1,\n": expected context address\n
+sed	-n~//p	one\ntwo\nthree\n	1		sed: first RE may not be empty\n
+sed	-n~/two/!p	one\ntwo\nthree\n	0	one\nthree\n	
+sed	-n~ 2 , 3 p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1p2	one\ntwo\nthree\n	1		sed: 1: "1p2\n": extra characters at the end of p command\n
+sed	-n~1e	one\ntwo\nthree\n	1		sed: 1: "1e\n": invalid command code e\n
+sed	1q	one\ntwo\nthree\n	0	one\n	
+sed	-n~2q	one\ntwo\nthree\n	0		
+sed	-E~-n~$/p	one\ntwo\nthree\n	1		sed: 1: "$/p\n": invalid command code /\n
+sed	-e~s/a*/X/g	ba\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ba\n	0	XbXaX\n	
+sed	-e~s/x*/X/g	ba\n	0	XbXaX\n	
+sed	-e~s/^/X/g	ba\n	0	Xba\n	
+sed	-e~s/$/X/g	ba\n	0	baX\n	
+sed	-e~s/b*$/X/g	ba\n	0	baX\n	
+sed	-e~s/ */X/g	ba\n	0	XbXaX\n	
+sed	-e~s/a*/X/1	ba\n	0	Xba\n	
+sed	-e~s/a*/X/2	ba\n	0	bX\n	
+sed	-e~s/a*/X/3	ba\n	0	ba\n	
+sed	-e~s/x*/X/3	ba\n	0	baX\n	
+sed	-e~s/x*/X/4	ba\n	0	ba\n	
+sed	-e~s/a*/X/gp	ba\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	ba\n	0	XbX\n	
+sed	-e~s/a*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/\\(ab\\)*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/x*/X/g	bb\n	0	XbXbX\n	
+sed	-e~s/^/X/g	bb\n	0	Xbb\n	
+sed	-e~s/$/X/g	bb\n	0	bbX\n	
+sed	-e~s/b*$/X/g	bb\n	0	X\n	
+sed	-e~s/ */X/g	bb\n	0	XbXbX\n	
+sed	-e~s/a*/X/1	bb\n	0	Xbb\n	
+sed	-e~s/a*/X/2	bb\n	0	bXb\n	
+sed	-e~s/a*/X/3	bb\n	0	bbX\n	
+sed	-e~s/x*/X/3	bb\n	0	bbX\n	
+sed	-e~s/x*/X/4	bb\n	0	bb\n	
+sed	-e~s/a*/X/gp	bb\n	0	XbXbX\nXbXbX\n	
+sed	-n~-e~s/a*/X/gp	bb\n	0	XbXbX\n	
+sed	-e~s/a*/X/g	a\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	a\n	0	XaX\n	
+sed	-e~s/x*/X/g	a\n	0	XaX\n	
+sed	-e~s/^/X/g	a\n	0	Xa\n	
+sed	-e~s/$/X/g	a\n	0	aX\n	
+sed	-e~s/b*$/X/g	a\n	0	aX\n	
+sed	-e~s/ */X/g	a\n	0	XaX\n	
+sed	-e~s/a*/X/1	a\n	0	X\n	
+sed	-e~s/a*/X/2	a\n	0	a\n	
+sed	-e~s/a*/X/3	a\n	0	a\n	
+sed	-e~s/x*/X/3	a\n	0	a\n	
+sed	-e~s/x*/X/4	a\n	0	a\n	
+sed	-e~s/a*/X/gp	a\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	a\n	0	X\n	
+sed	-e~s/a*/X/g	aa\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	aa\n	0	XaXaX\n	
+sed	-e~s/x*/X/g	aa\n	0	XaXaX\n	
+sed	-e~s/^/X/g	aa\n	0	Xaa\n	
+sed	-e~s/$/X/g	aa\n	0	aaX\n	
+sed	-e~s/b*$/X/g	aa\n	0	aaX\n	
+sed	-e~s/ */X/g	aa\n	0	XaXaX\n	
+sed	-e~s/a*/X/1	aa\n	0	X\n	
+sed	-e~s/a*/X/2	aa\n	0	aa\n	
+sed	-e~s/a*/X/3	aa\n	0	aa\n	
+sed	-e~s/x*/X/3	aa\n	0	aaX\n	
+sed	-e~s/x*/X/4	aa\n	0	aa\n	
+sed	-e~s/a*/X/gp	aa\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	aa\n	0	X\n	
+sed	-e~s/a*/X/g	baa\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/x*/X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/^/X/g	baa\n	0	Xbaa\n	
+sed	-e~s/$/X/g	baa\n	0	baaX\n	
+sed	-e~s/b*$/X/g	baa\n	0	baaX\n	
+sed	-e~s/ */X/g	baa\n	0	XbXaXaX\n	
+sed	-e~s/a*/X/1	baa\n	0	Xbaa\n	
+sed	-e~s/a*/X/2	baa\n	0	bX\n	
+sed	-e~s/a*/X/3	baa\n	0	baa\n	
+sed	-e~s/x*/X/3	baa\n	0	baXa\n	
+sed	-e~s/x*/X/4	baa\n	0	baaX\n	
+sed	-e~s/a*/X/gp	baa\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	baa\n	0	XbX\n	
+sed	-e~s/a*/X/g	\n	0	X\n	
+sed	-e~s/\\(ab\\)*/X/g	\n	0	X\n	
+sed	-e~s/x*/X/g	\n	0	X\n	
+sed	-e~s/^/X/g	\n	0	X\n	
+sed	-e~s/$/X/g	\n	0	X\n	
+sed	-e~s/b*$/X/g	\n	0	X\n	
+sed	-e~s/ */X/g	\n	0	X\n	
+sed	-e~s/a*/X/1	\n	0	X\n	
+sed	-e~s/a*/X/2	\n	0	\n	
+sed	-e~s/a*/X/3	\n	0	\n	
+sed	-e~s/x*/X/3	\n	0	\n	
+sed	-e~s/x*/X/4	\n	0	\n	
+sed	-e~s/a*/X/gp	\n	0	X\nX\n	
+sed	-n~-e~s/a*/X/gp	\n	0	X\n	
+sed	-e~s/a*/X/g	b\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	b\n	0	XbX\n	
+sed	-e~s/x*/X/g	b\n	0	XbX\n	
+sed	-e~s/^/X/g	b\n	0	Xb\n	
+sed	-e~s/$/X/g	b\n	0	bX\n	
+sed	-e~s/b*$/X/g	b\n	0	X\n	
+sed	-e~s/ */X/g	b\n	0	XbX\n	
+sed	-e~s/a*/X/1	b\n	0	Xb\n	
+sed	-e~s/a*/X/2	b\n	0	bX\n	
+sed	-e~s/a*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/4	b\n	0	b\n	
+sed	-e~s/a*/X/gp	b\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	b\n	0	XbX\n	
+sed	-e~s/a*/X/g	abc\n	0	XbXcX\n	
+sed	-e~s/\\(ab\\)*/X/g	abc\n	0	XcX\n	
+sed	-e~s/x*/X/g	abc\n	0	XaXbXcX\n	
+sed	-e~s/^/X/g	abc\n	0	Xabc\n	
+sed	-e~s/$/X/g	abc\n	0	abcX\n	
+sed	-e~s/b*$/X/g	abc\n	0	abcX\n	
+sed	-e~s/ */X/g	abc\n	0	XaXbXcX\n	
+sed	-e~s/a*/X/1	abc\n	0	Xbc\n	
+sed	-e~s/a*/X/2	abc\n	0	abXc\n	
+sed	-e~s/a*/X/3	abc\n	0	abcX\n	
+sed	-e~s/x*/X/3	abc\n	0	abXc\n	
+sed	-e~s/x*/X/4	abc\n	0	abcX\n	
+sed	-e~s/a*/X/gp	abc\n	0	XbXcX\nXbXcX\n	
+sed	-n~-e~s/a*/X/gp	abc\n	0	XbXcX\n	
+sed	-e~s/a*/X/g	xax\n	0	XxXxX\n	
+sed	-e~s/\\(ab\\)*/X/g	xax\n	0	XxXaXxX\n	
+sed	-e~s/x*/X/g	xax\n	0	XaX\n	
+sed	-e~s/^/X/g	xax\n	0	Xxax\n	
+sed	-e~s/$/X/g	xax\n	0	xaxX\n	
+sed	-e~s/b*$/X/g	xax\n	0	xaxX\n	
+sed	-e~s/ */X/g	xax\n	0	XxXaXxX\n	
+sed	-e~s/a*/X/1	xax\n	0	Xxax\n	
+sed	-e~s/a*/X/2	xax\n	0	xXx\n	
+sed	-e~s/a*/X/3	xax\n	0	xaxX\n	
+sed	-e~s/x*/X/3	xax\n	0	xax\n	
+sed	-e~s/x*/X/4	xax\n	0	xax\n	
+sed	-e~s/a*/X/gp	xax\n	0	XxXxX\nXxXxX\n	
+sed	-n~-e~s/a*/X/gp	xax\n	0	XxXxX\n	
+sed	-e~s/a*/X/g	a b\n	0	X XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	a b\n	0	XaX XbX\n	
+sed	-e~s/x*/X/g	a b\n	0	XaX XbX\n	
+sed	-e~s/^/X/g	a b\n	0	Xa b\n	
+sed	-e~s/$/X/g	a b\n	0	a bX\n	
+sed	-e~s/b*$/X/g	a b\n	0	a X\n	
+sed	-e~s/ */X/g	a b\n	0	XaXbX\n	
+sed	-e~s/a*/X/1	a b\n	0	X b\n	
+sed	-e~s/a*/X/2	a b\n	0	a Xb\n	
+sed	-e~s/a*/X/3	a b\n	0	a bX\n	
+sed	-e~s/x*/X/3	a b\n	0	a Xb\n	
+sed	-e~s/x*/X/4	a b\n	0	a bX\n	
+sed	-e~s/a*/X/gp	a b\n	0	X XbX\nX XbX\n	
+sed	-n~-e~s/a*/X/gp	a b\n	0	X XbX\n	
+sed	-e~s/a*/X/g	ab\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ab\n	0	X\n	
+sed	-e~s/x*/X/g	ab\n	0	XaXbX\n	
+sed	-e~s/^/X/g	ab\n	0	Xab\n	
+sed	-e~s/$/X/g	ab\n	0	abX\n	
+sed	-e~s/b*$/X/g	ab\n	0	aX\n	
+sed	-e~s/ */X/g	ab\n	0	XaXbX\n	
+sed	-e~s/a*/X/1	ab\n	0	Xb\n	
+sed	-e~s/a*/X/2	ab\n	0	abX\n	
+sed	-e~s/a*/X/3	ab\n	0	ab\n	
+sed	-e~s/x*/X/3	ab\n	0	abX\n	
+sed	-e~s/x*/X/4	ab\n	0	ab\n	
+sed	-e~s/a*/X/gp	ab\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	ab\n	0	XbX\n	
+sed	-e~s/a*/X/g	b\n	0	XbX\n	
+sed	-e~s/\\(ab\\)*/X/g	b\n	0	XbX\n	
+sed	-e~s/x*/X/g	b\n	0	XbX\n	
+sed	-e~s/^/X/g	b\n	0	Xb\n	
+sed	-e~s/$/X/g	b\n	0	bX\n	
+sed	-e~s/b*$/X/g	b\n	0	X\n	
+sed	-e~s/ */X/g	b\n	0	XbX\n	
+sed	-e~s/a*/X/1	b\n	0	Xb\n	
+sed	-e~s/a*/X/2	b\n	0	bX\n	
+sed	-e~s/a*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/3	b\n	0	b\n	
+sed	-e~s/x*/X/4	b\n	0	b\n	
+sed	-e~s/a*/X/gp	b\n	0	XbX\nXbX\n	
+sed	-n~-e~s/a*/X/gp	b\n	0	XbX\n	
+sed	-e~s/a*/X/g	ababab\n	0	XbXbXbX\n	
+sed	-e~s/\\(ab\\)*/X/g	ababab\n	0	X\n	
+sed	-e~s/x*/X/g	ababab\n	0	XaXbXaXbXaXbX\n	
+sed	-e~s/^/X/g	ababab\n	0	Xababab\n	
+sed	-e~s/$/X/g	ababab\n	0	abababX\n	
+sed	-e~s/b*$/X/g	ababab\n	0	ababaX\n	
+sed	-e~s/ */X/g	ababab\n	0	XaXbXaXbXaXbX\n	
+sed	-e~s/a*/X/1	ababab\n	0	Xbabab\n	
+sed	-e~s/a*/X/2	ababab\n	0	abXbab\n	
+sed	-e~s/a*/X/3	ababab\n	0	ababXb\n	
+sed	-e~s/x*/X/3	ababab\n	0	abXabab\n	
+sed	-e~s/x*/X/4	ababab\n	0	abaXbab\n	
+sed	-e~s/a*/X/gp	ababab\n	0	XbXbXbX\nXbXbXbX\n	
+sed	-n~-e~s/a*/X/gp	ababab\n	0	XbXbXbX\n	
+sed	-e~s/a*/X/g	xaby\n	0	XxXbXyX\n	
+sed	-e~s/\\(ab\\)*/X/g	xaby\n	0	XxXyX\n	
+sed	-e~s/x*/X/g	xaby\n	0	XaXbXyX\n	
+sed	-e~s/^/X/g	xaby\n	0	Xxaby\n	
+sed	-e~s/$/X/g	xaby\n	0	xabyX\n	
+sed	-e~s/b*$/X/g	xaby\n	0	xabyX\n	
+sed	-e~s/ */X/g	xaby\n	0	XxXaXbXyX\n	
+sed	-e~s/a*/X/1	xaby\n	0	Xxaby\n	
+sed	-e~s/a*/X/2	xaby\n	0	xXby\n	
+sed	-e~s/a*/X/3	xaby\n	0	xabXy\n	
+sed	-e~s/x*/X/3	xaby\n	0	xabXy\n	
+sed	-e~s/x*/X/4	xaby\n	0	xabyX\n	
+sed	-e~s/a*/X/gp	xaby\n	0	XxXbXyX\nXxXbXyX\n	
+sed	-n~-e~s/a*/X/gp	xaby\n	0	XxXbXyX\n	
+sed	-E~-e~s/(ab)*/X/g	ababab\n	0	X\n	
+sed	-E~-e~s/a*/X/g	ba\n	0	XbX\n	
+sed	-e~s/a/&&/g	aa\n	0	aaaa\n	
+sed	-n~-e~s/a/a/gp	a\n	0	a\n	
+sed	-n~-e~s/^/X/gp	q\n	0	Xq\n	
+sed	-e~s/[ab/X/	ab\n	1		sed: 1: "s/[ab/X/\n": unbalanced brackets ([])\n
+sed	-e~s/[a\\(b/X/	ab\n	1		sed: 1: "s/[a\\(b/X/\n": unbalanced brackets ([])\n
+sed	-e~s/\\(a/X/	ab\n	1		sed: 1: "s/\\(a/X/\n": RE error: parentheses not balanced\n
+sed	-e~s/a\\{2,1\\}/X/	ab\n	1		sed: 1: "s/a\\{2,1\\}/X/\n": RE error: invalid repetition count(s)\n
+sed	-e~s/a\\{0\\}*/X/g	ab\n	1		sed: 1: "s/a\\{0\\}*/X/g\n": RE error: repetition-operator operand invalid\n
+sed	-e~s/\\/X/	ab\n	1		sed: 1: "s/\\/X/\n": unescaped newline inside substitute pattern\n
+sed	-e~s/a*/X/0	ab\n	1		sed: 1: "s/a*/X/0\n": bad flag in substitute command: '0'\n
+sed	-e~s/a*/X/2g	ab\n	1		sed: 1: "s/a*/X/2g\n": more than one number or 'g' in substitute flags\n
+sed	-e~s/a/b/1p	ab\n	0	bb\nbb\n	
+sed	-e~s/ab	ab\n	1		sed: 1: "s/ab\n": unterminated substitute pattern\n
+sed	-e~s/ab/	ab\n	1		sed: 1: "s/ab/\n": unescaped newline inside substitute pattern\n
+sed	-e~s/a/b	ab\n	1		sed: 1: "s/a/b\n": unescaped newline inside substitute pattern\n
+sed	-e~y/ab	ab\n	1		sed: 1: "y/ab\n": unterminated transform source string\n
+sed	-e~y/ab/	ab\n	1		sed: 1: "y/ab/\n": unterminated transform target string\n
+sed	-e~y/ab/c	ab\n	1		sed: 1: "y/ab/c\n": unterminated transform target string\n
+sed	-e~y/ab/c/	ab\n	1		sed: 1: "y/ab/c/\n": transform strings are not the same length\n
+sed	-e~y/ab/cd/	ab\n	0	cd\n	
+sed	-e~/[ab/d	ab\n	1		sed: 1: "/[ab/d\n": unbalanced brackets ([])\n
+sed	-e~/a/,/[b/d	ab\n	1		sed: 1: "/a/,/[b/d\n": unbalanced brackets ([])\n
+grep	-e~[ab~-	ab\n	2		grep: brackets ([ ]) not balanced\n
+grep	-E~-e~[ab~-	ab\n	2		grep: brackets ([ ]) not balanced\n
+grep	-e~\\(a~-	ab\n	2		grep: parentheses not balanced\n
+grep	-e~[[:foo:]]~-	ab\n	2		grep: invalid character class\n
+sed	-e~s/[/]b/X/	/b\na[b\n	0	X\na[b\n	
+sed	-e~s/[a^]b/X/	^b\nab\n	0	X\nX\n	
+sed	-e~s/ab/X/	\nfoo\n	0	\nfoo\n	
+grep	-e~foo~-	\nfoo\n	0	foo\n	
+grep	-e~abcde~-	ab\n\nabcde\n	0	abcde\n	
+grep	-e~hello~-	\n	1		
+sed	-n~$p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	five\n	
+sed	-n~$p~@~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n\x1fsix\n	0	six\n	
+sed	-n~$p~@	\x1fone\ntwo\nthree\n	0	three\n	
+sed	-n~=~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	1\n2\n3\n4\n5\n	
+sed	-n~1p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	one\n	
+sed	-n~4p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	four\n	
+sed	-n~2,4p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	two\nthree\nfour\n	
+sed	-n~/two/,/five/p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	two\nthree\nfour\nfive\n	
+sed	-n~p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	one\ntwo\nthree\nfour\nfive\n	
+sed	-n~$=~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	0	5\n	
+sed	-n~1p~2p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	1	one\n	sed: 2p: No such file or directory\n
+sed	-e~s/o/X/g~-n~$p~@~@	\x1fone\ntwo\nthree\n\x1ffour\nfive\n	1		sed: $p: No such file or directory\n
+sed	-e~s/a/b/~FILE	a\n	1		sed: FILE: No such file or directory\n
+sed	-e~s/a/b/	a\n	0	b\n	
+sed	-n~1p	one\ntwo\nthree\n	0	one\n	
+sed	-n~2p	one\ntwo\nthree\n	0	two\n	
+sed	-n~$p	one\ntwo\nthree\n	0	three\n	
+sed	-n~1,$p	one\ntwo\nthree\n	0	one\ntwo\nthree\n	
+sed	-n~2,$p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1!p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~/two/p	one\ntwo\nthree\n	0	two\n	
+sed	-n~/O/I p	one\ntwo\nthree\n	0	one\ntwo\n	
+sed	-n~2,+1p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1,1p	one\ntwo\nthree\n	0	one\n	
+sed	-n~3,1p	one\ntwo\nthree\n	0	three\n	
+sed	-n~/two/,/three/p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~/two/,/one/p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~0,2p	one\ntwo\nthree\n	0		
+sed	-n~\\xaxp	one\ntwo\nthree\n	0		
+sed	-n~/one/s//X/p	one\ntwo\nthree\n	0	X\n	
+sed	-n~/one/,/four/p	one\ntwo\nthree\n	0	one\ntwo\nthree\n	
+sed	-n~1,x	one\ntwo\nthree\n	1		sed: 1: "1,x\n": expected context address\n
+sed	-n~1,	one\ntwo\nthree\n	1		sed: 1: "1,\n": expected context address\n
+sed	-n~//p	one\ntwo\nthree\n	1		sed: first RE may not be empty\n
+sed	-n~/two/!p	one\ntwo\nthree\n	0	one\nthree\n	
+sed	-n~ 2 , 3 p	one\ntwo\nthree\n	0	two\nthree\n	
+sed	-n~1p2	one\ntwo\nthree\n	1		sed: 1: "1p2\n": extra characters at the end of p command\n
+sed	-n~1e	one\ntwo\nthree\n	1		sed: 1: "1e\n": invalid command code e\n
+sed	1q	one\ntwo\nthree\n	0	one\n	
+sed	-n~2q	one\ntwo\nthree\n	0		
+sed	-E~-n~$/p	one\ntwo\nthree\n	1		sed: 1: "$/p\n": invalid command code /\n
+sed	-e~1p;$p	a\nb\nc\n	0	a\na\nb\nc\nc\n	
+sed	-e~s/a/X/;s/b/Y/	a\nb\nc\n	0	X\nY\nc\n	
+sed	-e~1s/a/X/;2p	a\nb\nc\n	0	X\nb\nb\nc\n	
+sed	-e~p;;$p	a\nb\nc\n	0	a\na\nb\nb\nc\nc\nc\n	
+sed	-e~s/a/X/ ; s/b/Y/	a\nb\nc\n	0	X\nY\nc\n	
+sed	-e~s/;/X/	a\nb\nc\n	0	a\nb\nc\n	
+sed	-e~/;/p	a\nb\nc\n	0	a\nb\nc\n	
+sed	-e~a hi;b	a\nb\nc\n	1		sed: 1: "a hi;b\n": command a expects \\ followed by text\n
+sed	-e~1p;$p;s/x/Q/	a\nb\nc\n	0	a\na\nb\nc\nc\n	
+sed	-e~1p;$p	x;y\nq\n	0	x;y\nx;y\nq\nq\n	
+sed	-e~s/a/X/;s/b/Y/	x;y\nq\n	0	x;y\nq\n	
+sed	-e~1s/a/X/;2p	x;y\nq\n	0	x;y\nq\nq\n	
+sed	-e~p;;$p	x;y\nq\n	0	x;y\nx;y\nq\nq\nq\n	
+sed	-e~s/a/X/ ; s/b/Y/	x;y\nq\n	0	x;y\nq\n	
+sed	-e~s/;/X/	x;y\nq\n	0	xXy\nq\n	
+sed	-e~/;/p	x;y\nq\n	0	x;y\nx;y\nq\n	
+sed	-e~a hi;b	x;y\nq\n	1		sed: 1: "a hi;b\n": command a expects \\ followed by text\n
+sed	-e~1p;$p;s/x/Q/	x;y\nq\n	0	x;y\nQ;y\nq\nq\n	
+sed	-e~1p;$p~@~@	\x1fa\nb\n\x1fc\nd\n	0	a\na\nb\nc\nd\nd\n	
+sed	-n~1p;$p~@	\x1fone\ntwo\nthree\n	0	one\nthree\n	
+grep	-c~^^b~-	a^b\n	1	0\n	
+grep	-E~-c~^^b~-	a^b\n	1	0\n	
+sed	-e~s/^^b/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/^^b/Q/	a^b\n	0	a^b\n	
+grep	-c~^^b~-	x\na^b\n	1	0\n	
+grep	-E~-c~^^b~-	x\na^b\n	1	0\n	
+sed	-e~s/^^b/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/^^b/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~^^b~-	ab\n	1	0\n	
+grep	-E~-c~^^b~-	ab\n	1	0\n	
+sed	-e~s/^^b/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/^^b/Q/	ab\n	0	ab\n	
+grep	-c~^^b~-	x\nab\n	1	0\n	
+grep	-E~-c~^^b~-	x\nab\n	1	0\n	
+sed	-e~s/^^b/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/^^b/Q/	x\nab\n	0	x\nab\n	
+grep	-c~^^b~-	b\n	1	0\n	
+grep	-E~-c~^^b~-	b\n	0	1\n	
+sed	-e~s/^^b/Q/	b\n	0	b\n	
+sed	-E~-e~s/^^b/Q/	b\n	0	Q\n	
+grep	-c~^^b~-	x\nb\n	1	0\n	
+grep	-E~-c~^^b~-	x\nb\n	0	1\n	
+sed	-e~s/^^b/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/^^b/Q/	x\nb\n	0	x\nQ\n	
+grep	-c~^^b~-	a$^b\n	1	0\n	
+grep	-E~-c~^^b~-	a$^b\n	1	0\n	
+sed	-e~s/^^b/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/^^b/Q/	a$^b\n	0	a$^b\n	
+grep	-c~^^b~-	x\na$^b\n	1	0\n	
+grep	-E~-c~^^b~-	x\na$^b\n	1	0\n	
+sed	-e~s/^^b/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/^^b/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~^^b~-	a$b\n	1	0\n	
+grep	-E~-c~^^b~-	a$b\n	1	0\n	
+sed	-e~s/^^b/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/^^b/Q/	a$b\n	0	a$b\n	
+grep	-c~^^b~-	x\na$b\n	1	0\n	
+grep	-E~-c~^^b~-	x\na$b\n	1	0\n	
+sed	-e~s/^^b/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/^^b/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~^^b~-	aa\n	1	0\n	
+grep	-E~-c~^^b~-	aa\n	1	0\n	
+sed	-e~s/^^b/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/^^b/Q/	aa\n	0	aa\n	
+grep	-c~^^b~-	x\naa\n	1	0\n	
+grep	-E~-c~^^b~-	x\naa\n	1	0\n	
+sed	-e~s/^^b/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/^^b/Q/	x\naa\n	0	x\naa\n	
+grep	-c~^^b~-	ba\n	1	0\n	
+grep	-E~-c~^^b~-	ba\n	0	1\n	
+sed	-e~s/^^b/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/^^b/Q/	ba\n	0	Qa\n	
+grep	-c~^^b~-	x\nba\n	1	0\n	
+grep	-E~-c~^^b~-	x\nba\n	0	1\n	
+sed	-e~s/^^b/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/^^b/Q/	x\nba\n	0	x\nQa\n	
+grep	-c~^^b~-	a2^\n	1	0\n	
+grep	-E~-c~^^b~-	a2^\n	1	0\n	
+sed	-e~s/^^b/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/^^b/Q/	a2^\n	0	a2^\n	
+grep	-c~^^b~-	x\na2^\n	1	0\n	
+grep	-E~-c~^^b~-	x\na2^\n	1	0\n	
+sed	-e~s/^^b/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/^^b/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~^a~-	a^b\n	0	1\n	
+grep	-E~-c~^a~-	a^b\n	0	1\n	
+sed	-e~s/^a/Q/	a^b\n	0	Q^b\n	
+sed	-E~-e~s/^a/Q/	a^b\n	0	Q^b\n	
+grep	-c~^a~-	x\na^b\n	0	1\n	
+grep	-E~-c~^a~-	x\na^b\n	0	1\n	
+sed	-e~s/^a/Q/	x\na^b\n	0	x\nQ^b\n	
+sed	-E~-e~s/^a/Q/	x\na^b\n	0	x\nQ^b\n	
+grep	-c~^a~-	ab\n	0	1\n	
+grep	-E~-c~^a~-	ab\n	0	1\n	
+sed	-e~s/^a/Q/	ab\n	0	Qb\n	
+sed	-E~-e~s/^a/Q/	ab\n	0	Qb\n	
+grep	-c~^a~-	x\nab\n	0	1\n	
+grep	-E~-c~^a~-	x\nab\n	0	1\n	
+sed	-e~s/^a/Q/	x\nab\n	0	x\nQb\n	
+sed	-E~-e~s/^a/Q/	x\nab\n	0	x\nQb\n	
+grep	-c~^a~-	b\n	1	0\n	
+grep	-E~-c~^a~-	b\n	1	0\n	
+sed	-e~s/^a/Q/	b\n	0	b\n	
+sed	-E~-e~s/^a/Q/	b\n	0	b\n	
+grep	-c~^a~-	x\nb\n	1	0\n	
+grep	-E~-c~^a~-	x\nb\n	1	0\n	
+sed	-e~s/^a/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/^a/Q/	x\nb\n	0	x\nb\n	
+grep	-c~^a~-	a$^b\n	0	1\n	
+grep	-E~-c~^a~-	a$^b\n	0	1\n	
+sed	-e~s/^a/Q/	a$^b\n	0	Q$^b\n	
+sed	-E~-e~s/^a/Q/	a$^b\n	0	Q$^b\n	
+grep	-c~^a~-	x\na$^b\n	0	1\n	
+grep	-E~-c~^a~-	x\na$^b\n	0	1\n	
+sed	-e~s/^a/Q/	x\na$^b\n	0	x\nQ$^b\n	
+sed	-E~-e~s/^a/Q/	x\na$^b\n	0	x\nQ$^b\n	
+grep	-c~^a~-	a$b\n	0	1\n	
+grep	-E~-c~^a~-	a$b\n	0	1\n	
+sed	-e~s/^a/Q/	a$b\n	0	Q$b\n	
+sed	-E~-e~s/^a/Q/	a$b\n	0	Q$b\n	
+grep	-c~^a~-	x\na$b\n	0	1\n	
+grep	-E~-c~^a~-	x\na$b\n	0	1\n	
+sed	-e~s/^a/Q/	x\na$b\n	0	x\nQ$b\n	
+sed	-E~-e~s/^a/Q/	x\na$b\n	0	x\nQ$b\n	
+grep	-c~^a~-	aa\n	0	1\n	
+grep	-E~-c~^a~-	aa\n	0	1\n	
+sed	-e~s/^a/Q/	aa\n	0	Qa\n	
+sed	-E~-e~s/^a/Q/	aa\n	0	Qa\n	
+grep	-c~^a~-	x\naa\n	0	1\n	
+grep	-E~-c~^a~-	x\naa\n	0	1\n	
+sed	-e~s/^a/Q/	x\naa\n	0	x\nQa\n	
+sed	-E~-e~s/^a/Q/	x\naa\n	0	x\nQa\n	
+grep	-c~^a~-	ba\n	1	0\n	
+grep	-E~-c~^a~-	ba\n	1	0\n	
+sed	-e~s/^a/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/^a/Q/	ba\n	0	ba\n	
+grep	-c~^a~-	x\nba\n	1	0\n	
+grep	-E~-c~^a~-	x\nba\n	1	0\n	
+sed	-e~s/^a/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/^a/Q/	x\nba\n	0	x\nba\n	
+grep	-c~^a~-	a2^\n	0	1\n	
+grep	-E~-c~^a~-	a2^\n	0	1\n	
+sed	-e~s/^a/Q/	a2^\n	0	Q2^\n	
+sed	-E~-e~s/^a/Q/	a2^\n	0	Q2^\n	
+grep	-c~^a~-	x\na2^\n	0	1\n	
+grep	-E~-c~^a~-	x\na2^\n	0	1\n	
+sed	-e~s/^a/Q/	x\na2^\n	0	x\nQ2^\n	
+sed	-E~-e~s/^a/Q/	x\na2^\n	0	x\nQ2^\n	
+grep	-c~a^b~-	a^b\n	0	1\n	
+grep	-E~-c~a^b~-	a^b\n	1	0\n	
+sed	-e~s/a^b/Q/	a^b\n	0	Q\n	
+sed	-E~-e~s/a^b/Q/	a^b\n	0	a^b\n	
+grep	-c~a^b~-	x\na^b\n	0	1\n	
+grep	-E~-c~a^b~-	x\na^b\n	1	0\n	
+sed	-e~s/a^b/Q/	x\na^b\n	0	x\nQ\n	
+sed	-E~-e~s/a^b/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~a^b~-	ab\n	1	0\n	
+grep	-E~-c~a^b~-	ab\n	1	0\n	
+sed	-e~s/a^b/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/a^b/Q/	ab\n	0	ab\n	
+grep	-c~a^b~-	x\nab\n	1	0\n	
+grep	-E~-c~a^b~-	x\nab\n	1	0\n	
+sed	-e~s/a^b/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/a^b/Q/	x\nab\n	0	x\nab\n	
+grep	-c~a^b~-	b\n	1	0\n	
+grep	-E~-c~a^b~-	b\n	1	0\n	
+sed	-e~s/a^b/Q/	b\n	0	b\n	
+sed	-E~-e~s/a^b/Q/	b\n	0	b\n	
+grep	-c~a^b~-	x\nb\n	1	0\n	
+grep	-E~-c~a^b~-	x\nb\n	1	0\n	
+sed	-e~s/a^b/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/a^b/Q/	x\nb\n	0	x\nb\n	
+grep	-c~a^b~-	a$^b\n	1	0\n	
+grep	-E~-c~a^b~-	a$^b\n	1	0\n	
+sed	-e~s/a^b/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/a^b/Q/	a$^b\n	0	a$^b\n	
+grep	-c~a^b~-	x\na$^b\n	1	0\n	
+grep	-E~-c~a^b~-	x\na$^b\n	1	0\n	
+sed	-e~s/a^b/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/a^b/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~a^b~-	a$b\n	1	0\n	
+grep	-E~-c~a^b~-	a$b\n	1	0\n	
+sed	-e~s/a^b/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/a^b/Q/	a$b\n	0	a$b\n	
+grep	-c~a^b~-	x\na$b\n	1	0\n	
+grep	-E~-c~a^b~-	x\na$b\n	1	0\n	
+sed	-e~s/a^b/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/a^b/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~a^b~-	aa\n	1	0\n	
+grep	-E~-c~a^b~-	aa\n	1	0\n	
+sed	-e~s/a^b/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/a^b/Q/	aa\n	0	aa\n	
+grep	-c~a^b~-	x\naa\n	1	0\n	
+grep	-E~-c~a^b~-	x\naa\n	1	0\n	
+sed	-e~s/a^b/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/a^b/Q/	x\naa\n	0	x\naa\n	
+grep	-c~a^b~-	ba\n	1	0\n	
+grep	-E~-c~a^b~-	ba\n	1	0\n	
+sed	-e~s/a^b/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/a^b/Q/	ba\n	0	ba\n	
+grep	-c~a^b~-	x\nba\n	1	0\n	
+grep	-E~-c~a^b~-	x\nba\n	1	0\n	
+sed	-e~s/a^b/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/a^b/Q/	x\nba\n	0	x\nba\n	
+grep	-c~a^b~-	a2^\n	1	0\n	
+grep	-E~-c~a^b~-	a2^\n	1	0\n	
+sed	-e~s/a^b/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/a^b/Q/	a2^\n	0	a2^\n	
+grep	-c~a^b~-	x\na2^\n	1	0\n	
+grep	-E~-c~a^b~-	x\na2^\n	1	0\n	
+sed	-e~s/a^b/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/a^b/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~2*^~-	a^b\n	0	1\n	
+grep	-E~-c~2*^~-	a^b\n	0	1\n	
+sed	-e~s/2*^/Q/	a^b\n	0	aQb\n	
+sed	-E~-e~s/2*^/Q/	a^b\n	0	Qa^b\n	
+grep	-c~2*^~-	x\na^b\n	0	1\n	
+grep	-E~-c~2*^~-	x\na^b\n	0	2\n	
+sed	-e~s/2*^/Q/	x\na^b\n	0	x\naQb\n	
+sed	-E~-e~s/2*^/Q/	x\na^b\n	0	Qx\nQa^b\n	
+grep	-c~2*^~-	ab\n	1	0\n	
+grep	-E~-c~2*^~-	ab\n	0	1\n	
+sed	-e~s/2*^/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/2*^/Q/	ab\n	0	Qab\n	
+grep	-c~2*^~-	x\nab\n	1	0\n	
+grep	-E~-c~2*^~-	x\nab\n	0	2\n	
+sed	-e~s/2*^/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/2*^/Q/	x\nab\n	0	Qx\nQab\n	
+grep	-c~2*^~-	b\n	1	0\n	
+grep	-E~-c~2*^~-	b\n	0	1\n	
+sed	-e~s/2*^/Q/	b\n	0	b\n	
+sed	-E~-e~s/2*^/Q/	b\n	0	Qb\n	
+grep	-c~2*^~-	x\nb\n	1	0\n	
+grep	-E~-c~2*^~-	x\nb\n	0	2\n	
+sed	-e~s/2*^/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/2*^/Q/	x\nb\n	0	Qx\nQb\n	
+grep	-c~2*^~-	a$^b\n	0	1\n	
+grep	-E~-c~2*^~-	a$^b\n	0	1\n	
+sed	-e~s/2*^/Q/	a$^b\n	0	a$Qb\n	
+sed	-E~-e~s/2*^/Q/	a$^b\n	0	Qa$^b\n	
+grep	-c~2*^~-	x\na$^b\n	0	1\n	
+grep	-E~-c~2*^~-	x\na$^b\n	0	2\n	
+sed	-e~s/2*^/Q/	x\na$^b\n	0	x\na$Qb\n	
+sed	-E~-e~s/2*^/Q/	x\na$^b\n	0	Qx\nQa$^b\n	
+grep	-c~2*^~-	a$b\n	1	0\n	
+grep	-E~-c~2*^~-	a$b\n	0	1\n	
+sed	-e~s/2*^/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/2*^/Q/	a$b\n	0	Qa$b\n	
+grep	-c~2*^~-	x\na$b\n	1	0\n	
+grep	-E~-c~2*^~-	x\na$b\n	0	2\n	
+sed	-e~s/2*^/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/2*^/Q/	x\na$b\n	0	Qx\nQa$b\n	
+grep	-c~2*^~-	aa\n	1	0\n	
+grep	-E~-c~2*^~-	aa\n	0	1\n	
+sed	-e~s/2*^/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/2*^/Q/	aa\n	0	Qaa\n	
+grep	-c~2*^~-	x\naa\n	1	0\n	
+grep	-E~-c~2*^~-	x\naa\n	0	2\n	
+sed	-e~s/2*^/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/2*^/Q/	x\naa\n	0	Qx\nQaa\n	
+grep	-c~2*^~-	ba\n	1	0\n	
+grep	-E~-c~2*^~-	ba\n	0	1\n	
+sed	-e~s/2*^/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/2*^/Q/	ba\n	0	Qba\n	
+grep	-c~2*^~-	x\nba\n	1	0\n	
+grep	-E~-c~2*^~-	x\nba\n	0	2\n	
+sed	-e~s/2*^/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/2*^/Q/	x\nba\n	0	Qx\nQba\n	
+grep	-c~2*^~-	a2^\n	0	1\n	
+grep	-E~-c~2*^~-	a2^\n	0	1\n	
+sed	-e~s/2*^/Q/	a2^\n	0	aQ\n	
+sed	-E~-e~s/2*^/Q/	a2^\n	0	Qa2^\n	
+grep	-c~2*^~-	x\na2^\n	0	1\n	
+grep	-E~-c~2*^~-	x\na2^\n	0	2\n	
+sed	-e~s/2*^/Q/	x\na2^\n	0	x\naQ\n	
+sed	-E~-e~s/2*^/Q/	x\na2^\n	0	Qx\nQa2^\n	
+grep	-c~$$~-	a^b\n	1	0\n	
+grep	-E~-c~$$~-	a^b\n	0	1\n	
+sed	-e~s/$$/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/$$/Q/	a^b\n	0	a^bQ\n	
+grep	-c~$$~-	x\na^b\n	1	0\n	
+grep	-E~-c~$$~-	x\na^b\n	0	2\n	
+sed	-e~s/$$/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/$$/Q/	x\na^b\n	0	xQ\na^bQ\n	
+grep	-c~$$~-	ab\n	1	0\n	
+grep	-E~-c~$$~-	ab\n	0	1\n	
+sed	-e~s/$$/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/$$/Q/	ab\n	0	abQ\n	
+grep	-c~$$~-	x\nab\n	1	0\n	
+grep	-E~-c~$$~-	x\nab\n	0	2\n	
+sed	-e~s/$$/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/$$/Q/	x\nab\n	0	xQ\nabQ\n	
+grep	-c~$$~-	b\n	1	0\n	
+grep	-E~-c~$$~-	b\n	0	1\n	
+sed	-e~s/$$/Q/	b\n	0	b\n	
+sed	-E~-e~s/$$/Q/	b\n	0	bQ\n	
+grep	-c~$$~-	x\nb\n	1	0\n	
+grep	-E~-c~$$~-	x\nb\n	0	2\n	
+sed	-e~s/$$/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/$$/Q/	x\nb\n	0	xQ\nbQ\n	
+grep	-c~$$~-	a$^b\n	1	0\n	
+grep	-E~-c~$$~-	a$^b\n	0	1\n	
+sed	-e~s/$$/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/$$/Q/	a$^b\n	0	a$^bQ\n	
+grep	-c~$$~-	x\na$^b\n	1	0\n	
+grep	-E~-c~$$~-	x\na$^b\n	0	2\n	
+sed	-e~s/$$/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/$$/Q/	x\na$^b\n	0	xQ\na$^bQ\n	
+grep	-c~$$~-	a$b\n	1	0\n	
+grep	-E~-c~$$~-	a$b\n	0	1\n	
+sed	-e~s/$$/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/$$/Q/	a$b\n	0	a$bQ\n	
+grep	-c~$$~-	x\na$b\n	1	0\n	
+grep	-E~-c~$$~-	x\na$b\n	0	2\n	
+sed	-e~s/$$/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/$$/Q/	x\na$b\n	0	xQ\na$bQ\n	
+grep	-c~$$~-	aa\n	1	0\n	
+grep	-E~-c~$$~-	aa\n	0	1\n	
+sed	-e~s/$$/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/$$/Q/	aa\n	0	aaQ\n	
+grep	-c~$$~-	x\naa\n	1	0\n	
+grep	-E~-c~$$~-	x\naa\n	0	2\n	
+sed	-e~s/$$/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/$$/Q/	x\naa\n	0	xQ\naaQ\n	
+grep	-c~$$~-	ba\n	1	0\n	
+grep	-E~-c~$$~-	ba\n	0	1\n	
+sed	-e~s/$$/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/$$/Q/	ba\n	0	baQ\n	
+grep	-c~$$~-	x\nba\n	1	0\n	
+grep	-E~-c~$$~-	x\nba\n	0	2\n	
+sed	-e~s/$$/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/$$/Q/	x\nba\n	0	xQ\nbaQ\n	
+grep	-c~$$~-	a2^\n	1	0\n	
+grep	-E~-c~$$~-	a2^\n	0	1\n	
+sed	-e~s/$$/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/$$/Q/	a2^\n	0	a2^Q\n	
+grep	-c~$$~-	x\na2^\n	1	0\n	
+grep	-E~-c~$$~-	x\na2^\n	0	2\n	
+sed	-e~s/$$/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/$$/Q/	x\na2^\n	0	xQ\na2^Q\n	
+grep	-c~^^~-	a^b\n	1	0\n	
+grep	-E~-c~^^~-	a^b\n	0	1\n	
+sed	-e~s/^^/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/^^/Q/	a^b\n	0	Qa^b\n	
+grep	-c~^^~-	x\na^b\n	1	0\n	
+grep	-E~-c~^^~-	x\na^b\n	0	2\n	
+sed	-e~s/^^/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/^^/Q/	x\na^b\n	0	Qx\nQa^b\n	
+grep	-c~^^~-	ab\n	1	0\n	
+grep	-E~-c~^^~-	ab\n	0	1\n	
+sed	-e~s/^^/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/^^/Q/	ab\n	0	Qab\n	
+grep	-c~^^~-	x\nab\n	1	0\n	
+grep	-E~-c~^^~-	x\nab\n	0	2\n	
+sed	-e~s/^^/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/^^/Q/	x\nab\n	0	Qx\nQab\n	
+grep	-c~^^~-	b\n	1	0\n	
+grep	-E~-c~^^~-	b\n	0	1\n	
+sed	-e~s/^^/Q/	b\n	0	b\n	
+sed	-E~-e~s/^^/Q/	b\n	0	Qb\n	
+grep	-c~^^~-	x\nb\n	1	0\n	
+grep	-E~-c~^^~-	x\nb\n	0	2\n	
+sed	-e~s/^^/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/^^/Q/	x\nb\n	0	Qx\nQb\n	
+grep	-c~^^~-	a$^b\n	1	0\n	
+grep	-E~-c~^^~-	a$^b\n	0	1\n	
+sed	-e~s/^^/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/^^/Q/	a$^b\n	0	Qa$^b\n	
+grep	-c~^^~-	x\na$^b\n	1	0\n	
+grep	-E~-c~^^~-	x\na$^b\n	0	2\n	
+sed	-e~s/^^/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/^^/Q/	x\na$^b\n	0	Qx\nQa$^b\n	
+grep	-c~^^~-	a$b\n	1	0\n	
+grep	-E~-c~^^~-	a$b\n	0	1\n	
+sed	-e~s/^^/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/^^/Q/	a$b\n	0	Qa$b\n	
+grep	-c~^^~-	x\na$b\n	1	0\n	
+grep	-E~-c~^^~-	x\na$b\n	0	2\n	
+sed	-e~s/^^/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/^^/Q/	x\na$b\n	0	Qx\nQa$b\n	
+grep	-c~^^~-	aa\n	1	0\n	
+grep	-E~-c~^^~-	aa\n	0	1\n	
+sed	-e~s/^^/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/^^/Q/	aa\n	0	Qaa\n	
+grep	-c~^^~-	x\naa\n	1	0\n	
+grep	-E~-c~^^~-	x\naa\n	0	2\n	
+sed	-e~s/^^/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/^^/Q/	x\naa\n	0	Qx\nQaa\n	
+grep	-c~^^~-	ba\n	1	0\n	
+grep	-E~-c~^^~-	ba\n	0	1\n	
+sed	-e~s/^^/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/^^/Q/	ba\n	0	Qba\n	
+grep	-c~^^~-	x\nba\n	1	0\n	
+grep	-E~-c~^^~-	x\nba\n	0	2\n	
+sed	-e~s/^^/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/^^/Q/	x\nba\n	0	Qx\nQba\n	
+grep	-c~^^~-	a2^\n	1	0\n	
+grep	-E~-c~^^~-	a2^\n	0	1\n	
+sed	-e~s/^^/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/^^/Q/	a2^\n	0	Qa2^\n	
+grep	-c~^^~-	x\na2^\n	1	0\n	
+grep	-E~-c~^^~-	x\na2^\n	0	2\n	
+sed	-e~s/^^/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/^^/Q/	x\na2^\n	0	Qx\nQa2^\n	
+grep	-c~x^y~-	a^b\n	1	0\n	
+grep	-E~-c~x^y~-	a^b\n	1	0\n	
+sed	-e~s/x^y/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/x^y/Q/	a^b\n	0	a^b\n	
+grep	-c~x^y~-	x\na^b\n	1	0\n	
+grep	-E~-c~x^y~-	x\na^b\n	1	0\n	
+sed	-e~s/x^y/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/x^y/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~x^y~-	ab\n	1	0\n	
+grep	-E~-c~x^y~-	ab\n	1	0\n	
+sed	-e~s/x^y/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/x^y/Q/	ab\n	0	ab\n	
+grep	-c~x^y~-	x\nab\n	1	0\n	
+grep	-E~-c~x^y~-	x\nab\n	1	0\n	
+sed	-e~s/x^y/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/x^y/Q/	x\nab\n	0	x\nab\n	
+grep	-c~x^y~-	b\n	1	0\n	
+grep	-E~-c~x^y~-	b\n	1	0\n	
+sed	-e~s/x^y/Q/	b\n	0	b\n	
+sed	-E~-e~s/x^y/Q/	b\n	0	b\n	
+grep	-c~x^y~-	x\nb\n	1	0\n	
+grep	-E~-c~x^y~-	x\nb\n	1	0\n	
+sed	-e~s/x^y/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/x^y/Q/	x\nb\n	0	x\nb\n	
+grep	-c~x^y~-	a$^b\n	1	0\n	
+grep	-E~-c~x^y~-	a$^b\n	1	0\n	
+sed	-e~s/x^y/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/x^y/Q/	a$^b\n	0	a$^b\n	
+grep	-c~x^y~-	x\na$^b\n	1	0\n	
+grep	-E~-c~x^y~-	x\na$^b\n	1	0\n	
+sed	-e~s/x^y/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/x^y/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~x^y~-	a$b\n	1	0\n	
+grep	-E~-c~x^y~-	a$b\n	1	0\n	
+sed	-e~s/x^y/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/x^y/Q/	a$b\n	0	a$b\n	
+grep	-c~x^y~-	x\na$b\n	1	0\n	
+grep	-E~-c~x^y~-	x\na$b\n	1	0\n	
+sed	-e~s/x^y/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/x^y/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~x^y~-	aa\n	1	0\n	
+grep	-E~-c~x^y~-	aa\n	1	0\n	
+sed	-e~s/x^y/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/x^y/Q/	aa\n	0	aa\n	
+grep	-c~x^y~-	x\naa\n	1	0\n	
+grep	-E~-c~x^y~-	x\naa\n	1	0\n	
+sed	-e~s/x^y/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/x^y/Q/	x\naa\n	0	x\naa\n	
+grep	-c~x^y~-	ba\n	1	0\n	
+grep	-E~-c~x^y~-	ba\n	1	0\n	
+sed	-e~s/x^y/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/x^y/Q/	ba\n	0	ba\n	
+grep	-c~x^y~-	x\nba\n	1	0\n	
+grep	-E~-c~x^y~-	x\nba\n	1	0\n	
+sed	-e~s/x^y/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/x^y/Q/	x\nba\n	0	x\nba\n	
+grep	-c~x^y~-	a2^\n	1	0\n	
+grep	-E~-c~x^y~-	a2^\n	1	0\n	
+sed	-e~s/x^y/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/x^y/Q/	a2^\n	0	a2^\n	
+grep	-c~x^y~-	x\na2^\n	1	0\n	
+grep	-E~-c~x^y~-	x\na2^\n	1	0\n	
+sed	-e~s/x^y/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/x^y/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~a^~-	a^b\n	0	1\n	
+grep	-E~-c~a^~-	a^b\n	1	0\n	
+sed	-e~s/a^/Q/	a^b\n	0	Qb\n	
+sed	-E~-e~s/a^/Q/	a^b\n	0	a^b\n	
+grep	-c~a^~-	x\na^b\n	0	1\n	
+grep	-E~-c~a^~-	x\na^b\n	1	0\n	
+sed	-e~s/a^/Q/	x\na^b\n	0	x\nQb\n	
+sed	-E~-e~s/a^/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~a^~-	ab\n	1	0\n	
+grep	-E~-c~a^~-	ab\n	1	0\n	
+sed	-e~s/a^/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/a^/Q/	ab\n	0	ab\n	
+grep	-c~a^~-	x\nab\n	1	0\n	
+grep	-E~-c~a^~-	x\nab\n	1	0\n	
+sed	-e~s/a^/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/a^/Q/	x\nab\n	0	x\nab\n	
+grep	-c~a^~-	b\n	1	0\n	
+grep	-E~-c~a^~-	b\n	1	0\n	
+sed	-e~s/a^/Q/	b\n	0	b\n	
+sed	-E~-e~s/a^/Q/	b\n	0	b\n	
+grep	-c~a^~-	x\nb\n	1	0\n	
+grep	-E~-c~a^~-	x\nb\n	1	0\n	
+sed	-e~s/a^/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/a^/Q/	x\nb\n	0	x\nb\n	
+grep	-c~a^~-	a$^b\n	1	0\n	
+grep	-E~-c~a^~-	a$^b\n	1	0\n	
+sed	-e~s/a^/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/a^/Q/	a$^b\n	0	a$^b\n	
+grep	-c~a^~-	x\na$^b\n	1	0\n	
+grep	-E~-c~a^~-	x\na$^b\n	1	0\n	
+sed	-e~s/a^/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/a^/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~a^~-	a$b\n	1	0\n	
+grep	-E~-c~a^~-	a$b\n	1	0\n	
+sed	-e~s/a^/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/a^/Q/	a$b\n	0	a$b\n	
+grep	-c~a^~-	x\na$b\n	1	0\n	
+grep	-E~-c~a^~-	x\na$b\n	1	0\n	
+sed	-e~s/a^/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/a^/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~a^~-	aa\n	1	0\n	
+grep	-E~-c~a^~-	aa\n	1	0\n	
+sed	-e~s/a^/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/a^/Q/	aa\n	0	aa\n	
+grep	-c~a^~-	x\naa\n	1	0\n	
+grep	-E~-c~a^~-	x\naa\n	1	0\n	
+sed	-e~s/a^/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/a^/Q/	x\naa\n	0	x\naa\n	
+grep	-c~a^~-	ba\n	1	0\n	
+grep	-E~-c~a^~-	ba\n	1	0\n	
+sed	-e~s/a^/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/a^/Q/	ba\n	0	ba\n	
+grep	-c~a^~-	x\nba\n	1	0\n	
+grep	-E~-c~a^~-	x\nba\n	1	0\n	
+sed	-e~s/a^/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/a^/Q/	x\nba\n	0	x\nba\n	
+grep	-c~a^~-	a2^\n	1	0\n	
+grep	-E~-c~a^~-	a2^\n	1	0\n	
+sed	-e~s/a^/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/a^/Q/	a2^\n	0	a2^\n	
+grep	-c~a^~-	x\na2^\n	1	0\n	
+grep	-E~-c~a^~-	x\na2^\n	1	0\n	
+sed	-e~s/a^/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/a^/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~(^a)~-	a^b\n	1	0\n	
+grep	-E~-c~(^a)~-	a^b\n	0	1\n	
+sed	-e~s/(^a)/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/(^a)/Q/	a^b\n	0	Q^b\n	
+grep	-c~(^a)~-	x\na^b\n	1	0\n	
+grep	-E~-c~(^a)~-	x\na^b\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/(^a)/Q/	x\na^b\n	0	x\nQ^b\n	
+grep	-c~(^a)~-	ab\n	1	0\n	
+grep	-E~-c~(^a)~-	ab\n	0	1\n	
+sed	-e~s/(^a)/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/(^a)/Q/	ab\n	0	Qb\n	
+grep	-c~(^a)~-	x\nab\n	1	0\n	
+grep	-E~-c~(^a)~-	x\nab\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/(^a)/Q/	x\nab\n	0	x\nQb\n	
+grep	-c~(^a)~-	b\n	1	0\n	
+grep	-E~-c~(^a)~-	b\n	1	0\n	
+sed	-e~s/(^a)/Q/	b\n	0	b\n	
+sed	-E~-e~s/(^a)/Q/	b\n	0	b\n	
+grep	-c~(^a)~-	x\nb\n	1	0\n	
+grep	-E~-c~(^a)~-	x\nb\n	1	0\n	
+sed	-e~s/(^a)/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/(^a)/Q/	x\nb\n	0	x\nb\n	
+grep	-c~(^a)~-	a$^b\n	1	0\n	
+grep	-E~-c~(^a)~-	a$^b\n	0	1\n	
+sed	-e~s/(^a)/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/(^a)/Q/	a$^b\n	0	Q$^b\n	
+grep	-c~(^a)~-	x\na$^b\n	1	0\n	
+grep	-E~-c~(^a)~-	x\na$^b\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/(^a)/Q/	x\na$^b\n	0	x\nQ$^b\n	
+grep	-c~(^a)~-	a$b\n	1	0\n	
+grep	-E~-c~(^a)~-	a$b\n	0	1\n	
+sed	-e~s/(^a)/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/(^a)/Q/	a$b\n	0	Q$b\n	
+grep	-c~(^a)~-	x\na$b\n	1	0\n	
+grep	-E~-c~(^a)~-	x\na$b\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/(^a)/Q/	x\na$b\n	0	x\nQ$b\n	
+grep	-c~(^a)~-	aa\n	1	0\n	
+grep	-E~-c~(^a)~-	aa\n	0	1\n	
+sed	-e~s/(^a)/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/(^a)/Q/	aa\n	0	Qa\n	
+grep	-c~(^a)~-	x\naa\n	1	0\n	
+grep	-E~-c~(^a)~-	x\naa\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/(^a)/Q/	x\naa\n	0	x\nQa\n	
+grep	-c~(^a)~-	ba\n	1	0\n	
+grep	-E~-c~(^a)~-	ba\n	1	0\n	
+sed	-e~s/(^a)/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/(^a)/Q/	ba\n	0	ba\n	
+grep	-c~(^a)~-	x\nba\n	1	0\n	
+grep	-E~-c~(^a)~-	x\nba\n	1	0\n	
+sed	-e~s/(^a)/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/(^a)/Q/	x\nba\n	0	x\nba\n	
+grep	-c~(^a)~-	a2^\n	1	0\n	
+grep	-E~-c~(^a)~-	a2^\n	0	1\n	
+sed	-e~s/(^a)/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/(^a)/Q/	a2^\n	0	Q2^\n	
+grep	-c~(^a)~-	x\na2^\n	1	0\n	
+grep	-E~-c~(^a)~-	x\na2^\n	0	1\n	
+sed	-e~s/(^a)/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/(^a)/Q/	x\na2^\n	0	x\nQ2^\n	
+grep	-c~$a~-	a^b\n	1	0\n	
+grep	-E~-c~$a~-	a^b\n	1	0\n	
+sed	-e~s/$a/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/$a/Q/	a^b\n	0	a^b\n	
+grep	-c~$a~-	x\na^b\n	1	0\n	
+grep	-E~-c~$a~-	x\na^b\n	1	0\n	
+sed	-e~s/$a/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/$a/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~$a~-	ab\n	1	0\n	
+grep	-E~-c~$a~-	ab\n	1	0\n	
+sed	-e~s/$a/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/$a/Q/	ab\n	0	ab\n	
+grep	-c~$a~-	x\nab\n	1	0\n	
+grep	-E~-c~$a~-	x\nab\n	1	0\n	
+sed	-e~s/$a/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/$a/Q/	x\nab\n	0	x\nab\n	
+grep	-c~$a~-	b\n	1	0\n	
+grep	-E~-c~$a~-	b\n	1	0\n	
+sed	-e~s/$a/Q/	b\n	0	b\n	
+sed	-E~-e~s/$a/Q/	b\n	0	b\n	
+grep	-c~$a~-	x\nb\n	1	0\n	
+grep	-E~-c~$a~-	x\nb\n	1	0\n	
+sed	-e~s/$a/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/$a/Q/	x\nb\n	0	x\nb\n	
+grep	-c~$a~-	a$^b\n	1	0\n	
+grep	-E~-c~$a~-	a$^b\n	1	0\n	
+sed	-e~s/$a/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/$a/Q/	a$^b\n	0	a$^b\n	
+grep	-c~$a~-	x\na$^b\n	1	0\n	
+grep	-E~-c~$a~-	x\na$^b\n	1	0\n	
+sed	-e~s/$a/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/$a/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~$a~-	a$b\n	1	0\n	
+grep	-E~-c~$a~-	a$b\n	1	0\n	
+sed	-e~s/$a/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/$a/Q/	a$b\n	0	a$b\n	
+grep	-c~$a~-	x\na$b\n	1	0\n	
+grep	-E~-c~$a~-	x\na$b\n	1	0\n	
+sed	-e~s/$a/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/$a/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~$a~-	aa\n	1	0\n	
+grep	-E~-c~$a~-	aa\n	1	0\n	
+sed	-e~s/$a/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/$a/Q/	aa\n	0	aa\n	
+grep	-c~$a~-	x\naa\n	1	0\n	
+grep	-E~-c~$a~-	x\naa\n	1	0\n	
+sed	-e~s/$a/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/$a/Q/	x\naa\n	0	x\naa\n	
+grep	-c~$a~-	ba\n	1	0\n	
+grep	-E~-c~$a~-	ba\n	1	0\n	
+sed	-e~s/$a/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/$a/Q/	ba\n	0	ba\n	
+grep	-c~$a~-	x\nba\n	1	0\n	
+grep	-E~-c~$a~-	x\nba\n	1	0\n	
+sed	-e~s/$a/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/$a/Q/	x\nba\n	0	x\nba\n	
+grep	-c~$a~-	a2^\n	1	0\n	
+grep	-E~-c~$a~-	a2^\n	1	0\n	
+sed	-e~s/$a/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/$a/Q/	a2^\n	0	a2^\n	
+grep	-c~$a~-	x\na2^\n	1	0\n	
+grep	-E~-c~$a~-	x\na2^\n	1	0\n	
+sed	-e~s/$a/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/$a/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~a|$b~-	a^b\n	1	0\n	
+grep	-E~-c~a|$b~-	a^b\n	0	1\n	
+sed	-e~s/a|$b/Q/	a^b\n	0	a^b\n	
+sed	-E~-e~s/a|$b/Q/	a^b\n	0	Q^b\n	
+grep	-c~a|$b~-	x\na^b\n	1	0\n	
+grep	-E~-c~a|$b~-	x\na^b\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\na^b\n	0	x\na^b\n	
+sed	-E~-e~s/a|$b/Q/	x\na^b\n	0	x\nQ^b\n	
+grep	-c~a|$b~-	ab\n	1	0\n	
+grep	-E~-c~a|$b~-	ab\n	0	1\n	
+sed	-e~s/a|$b/Q/	ab\n	0	ab\n	
+sed	-E~-e~s/a|$b/Q/	ab\n	0	Qb\n	
+grep	-c~a|$b~-	x\nab\n	1	0\n	
+grep	-E~-c~a|$b~-	x\nab\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\nab\n	0	x\nab\n	
+sed	-E~-e~s/a|$b/Q/	x\nab\n	0	x\nQb\n	
+grep	-c~a|$b~-	b\n	1	0\n	
+grep	-E~-c~a|$b~-	b\n	1	0\n	
+sed	-e~s/a|$b/Q/	b\n	0	b\n	
+sed	-E~-e~s/a|$b/Q/	b\n	0	b\n	
+grep	-c~a|$b~-	x\nb\n	1	0\n	
+grep	-E~-c~a|$b~-	x\nb\n	1	0\n	
+sed	-e~s/a|$b/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/a|$b/Q/	x\nb\n	0	x\nb\n	
+grep	-c~a|$b~-	a$^b\n	1	0\n	
+grep	-E~-c~a|$b~-	a$^b\n	0	1\n	
+sed	-e~s/a|$b/Q/	a$^b\n	0	a$^b\n	
+sed	-E~-e~s/a|$b/Q/	a$^b\n	0	Q$^b\n	
+grep	-c~a|$b~-	x\na$^b\n	1	0\n	
+grep	-E~-c~a|$b~-	x\na$^b\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\na$^b\n	0	x\na$^b\n	
+sed	-E~-e~s/a|$b/Q/	x\na$^b\n	0	x\nQ$^b\n	
+grep	-c~a|$b~-	a$b\n	1	0\n	
+grep	-E~-c~a|$b~-	a$b\n	0	1\n	
+sed	-e~s/a|$b/Q/	a$b\n	0	a$b\n	
+sed	-E~-e~s/a|$b/Q/	a$b\n	0	Q$b\n	
+grep	-c~a|$b~-	x\na$b\n	1	0\n	
+grep	-E~-c~a|$b~-	x\na$b\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\na$b\n	0	x\na$b\n	
+sed	-E~-e~s/a|$b/Q/	x\na$b\n	0	x\nQ$b\n	
+grep	-c~a|$b~-	aa\n	1	0\n	
+grep	-E~-c~a|$b~-	aa\n	0	1\n	
+sed	-e~s/a|$b/Q/	aa\n	0	aa\n	
+sed	-E~-e~s/a|$b/Q/	aa\n	0	Qa\n	
+grep	-c~a|$b~-	x\naa\n	1	0\n	
+grep	-E~-c~a|$b~-	x\naa\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\naa\n	0	x\naa\n	
+sed	-E~-e~s/a|$b/Q/	x\naa\n	0	x\nQa\n	
+grep	-c~a|$b~-	ba\n	1	0\n	
+grep	-E~-c~a|$b~-	ba\n	0	1\n	
+sed	-e~s/a|$b/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/a|$b/Q/	ba\n	0	bQ\n	
+grep	-c~a|$b~-	x\nba\n	1	0\n	
+grep	-E~-c~a|$b~-	x\nba\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/a|$b/Q/	x\nba\n	0	x\nbQ\n	
+grep	-c~a|$b~-	a2^\n	1	0\n	
+grep	-E~-c~a|$b~-	a2^\n	0	1\n	
+sed	-e~s/a|$b/Q/	a2^\n	0	a2^\n	
+sed	-E~-e~s/a|$b/Q/	a2^\n	0	Q2^\n	
+grep	-c~a|$b~-	x\na2^\n	1	0\n	
+grep	-E~-c~a|$b~-	x\na2^\n	0	1\n	
+sed	-e~s/a|$b/Q/	x\na2^\n	0	x\na2^\n	
+sed	-E~-e~s/a|$b/Q/	x\na2^\n	0	x\nQ2^\n	
+grep	-c~\\(a^)~-	a^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	a^b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	a^b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	a^b\n	0	a^b\n	
+grep	-c~\\(a^)~-	x\na^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\na^b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\na^b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~\\(a^)~-	ab\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	ab\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	ab\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	ab\n	0	ab\n	
+grep	-c~\\(a^)~-	x\nab\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\nab\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\nab\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\nab\n	0	x\nab\n	
+grep	-c~\\(a^)~-	b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	b\n	0	b\n	
+grep	-c~\\(a^)~-	x\nb\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\nb\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\nb\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\nb\n	0	x\nb\n	
+grep	-c~\\(a^)~-	a$^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	a$^b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	a$^b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	a$^b\n	0	a$^b\n	
+grep	-c~\\(a^)~-	x\na$^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\na$^b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\na$^b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~\\(a^)~-	a$b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	a$b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	a$b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	a$b\n	0	a$b\n	
+grep	-c~\\(a^)~-	x\na$b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\na$b\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\na$b\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~\\(a^)~-	aa\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	aa\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	aa\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	aa\n	0	aa\n	
+grep	-c~\\(a^)~-	x\naa\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\naa\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\naa\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\naa\n	0	x\naa\n	
+grep	-c~\\(a^)~-	ba\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	ba\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	ba\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	ba\n	0	ba\n	
+grep	-c~\\(a^)~-	x\nba\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\nba\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\nba\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\nba\n	0	x\nba\n	
+grep	-c~\\(a^)~-	a2^\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	a2^\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	a2^\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	a2^\n	0	a2^\n	
+grep	-c~\\(a^)~-	x\na2^\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a^)~-	x\na2^\n	1	0\n	
+sed	-e~s/\\(a^)/Q/	x\na2^\n	1		sed: 1: "s/\\(a^)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a^)/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~\\(a$)~-	a^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	a^b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	a^b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	a^b\n	0	a^b\n	
+grep	-c~\\(a$)~-	x\na^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\na^b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\na^b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~\\(a$)~-	ab\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	ab\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	ab\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	ab\n	0	ab\n	
+grep	-c~\\(a$)~-	x\nab\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\nab\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\nab\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\nab\n	0	x\nab\n	
+grep	-c~\\(a$)~-	b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	b\n	0	b\n	
+grep	-c~\\(a$)~-	x\nb\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\nb\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\nb\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\nb\n	0	x\nb\n	
+grep	-c~\\(a$)~-	a$^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	a$^b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	a$^b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	a$^b\n	0	a$^b\n	
+grep	-c~\\(a$)~-	x\na$^b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\na$^b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\na$^b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~\\(a$)~-	a$b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	a$b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	a$b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	a$b\n	0	a$b\n	
+grep	-c~\\(a$)~-	x\na$b\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\na$b\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\na$b\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~\\(a$)~-	aa\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	aa\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	aa\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	aa\n	0	aa\n	
+grep	-c~\\(a$)~-	x\naa\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\naa\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\naa\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\naa\n	0	x\naa\n	
+grep	-c~\\(a$)~-	ba\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	ba\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	ba\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	ba\n	0	ba\n	
+grep	-c~\\(a$)~-	x\nba\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\nba\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\nba\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\nba\n	0	x\nba\n	
+grep	-c~\\(a$)~-	a2^\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	a2^\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	a2^\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	a2^\n	0	a2^\n	
+grep	-c~\\(a$)~-	x\na2^\n	2		grep: parentheses not balanced\n
+grep	-E~-c~\\(a$)~-	x\na2^\n	1	0\n	
+sed	-e~s/\\(a$)/Q/	x\na2^\n	1		sed: 1: "s/\\(a$)/Q/\n": RE error: parentheses not balanced\n
+sed	-E~-e~s/\\(a$)/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~\\(\\(^a\\)\\)~-	a^b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	a^b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	a^b\n	0	Q^b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	a^b\n	0	a^b\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\na^b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\na^b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\na^b\n	0	x\nQ^b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\na^b\n	0	x\na^b\n	
+grep	-c~\\(\\(^a\\)\\)~-	ab\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	ab\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	ab\n	0	Qb\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	ab\n	0	ab\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\nab\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\nab\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\nab\n	0	x\nQb\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\nab\n	0	x\nab\n	
+grep	-c~\\(\\(^a\\)\\)~-	b\n	1	0\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	b\n	0	b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	b\n	0	b\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\nb\n	1	0\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\nb\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\nb\n	0	x\nb\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\nb\n	0	x\nb\n	
+grep	-c~\\(\\(^a\\)\\)~-	a$^b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	a$^b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	a$^b\n	0	Q$^b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	a$^b\n	0	a$^b\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\na$^b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\na$^b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\na$^b\n	0	x\nQ$^b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\na$^b\n	0	x\na$^b\n	
+grep	-c~\\(\\(^a\\)\\)~-	a$b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	a$b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	a$b\n	0	Q$b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	a$b\n	0	a$b\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\na$b\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\na$b\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\na$b\n	0	x\nQ$b\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\na$b\n	0	x\na$b\n	
+grep	-c~\\(\\(^a\\)\\)~-	aa\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	aa\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	aa\n	0	Qa\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	aa\n	0	aa\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\naa\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\naa\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\naa\n	0	x\nQa\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\naa\n	0	x\naa\n	
+grep	-c~\\(\\(^a\\)\\)~-	ba\n	1	0\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	ba\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	ba\n	0	ba\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	ba\n	0	ba\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\nba\n	1	0\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\nba\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\nba\n	0	x\nba\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\nba\n	0	x\nba\n	
+grep	-c~\\(\\(^a\\)\\)~-	a2^\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	a2^\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	a2^\n	0	Q2^\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	a2^\n	0	a2^\n	
+grep	-c~\\(\\(^a\\)\\)~-	x\na2^\n	0	1\n	
+grep	-E~-c~\\(\\(^a\\)\\)~-	x\na2^\n	1	0\n	
+sed	-e~s/\\(\\(^a\\)\\)/Q/	x\na2^\n	0	x\nQ2^\n	
+sed	-E~-e~s/\\(\\(^a\\)\\)/Q/	x\na2^\n	0	x\na2^\n	
+grep	-c~b{?~-	bab\n	1	0\n	
+grep	-E~-c~b{?~-	bab\n	0	1\n	
+sed	-e~s/b{?/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/b{?/[&]/g	bab\n	0	[b]a[b]\n	
+grep	-c~b{?~-	aaa\n	1	0\n	
+grep	-E~-c~b{?~-	aaa\n	1	0\n	
+sed	-e~s/b{?/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/b{?/[&]/g	aaa\n	0	aaa\n	
+grep	-c~b{?~-	ba\n	1	0\n	
+grep	-E~-c~b{?~-	ba\n	0	1\n	
+sed	-e~s/b{?/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/b{?/[&]/g	ba\n	0	[b]a\n	
+grep	-c~b{?~-	ab\n	1	0\n	
+grep	-E~-c~b{?~-	ab\n	0	1\n	
+sed	-e~s/b{?/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/b{?/[&]/g	ab\n	0	a[b]\n	
+grep	-c~b{?~-	2\n	1	0\n	
+grep	-E~-c~b{?~-	2\n	1	0\n	
+sed	-e~s/b{?/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/b{?/[&]/g	2\n	0	2\n	
+grep	-c~b{?~-	2|b\n	1	0\n	
+grep	-E~-c~b{?~-	2|b\n	0	1\n	
+sed	-e~s/b{?/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/b{?/[&]/g	2|b\n	0	2|[b]\n	
+grep	-c~b{?~-	a|b\n	1	0\n	
+grep	-E~-c~b{?~-	a|b\n	0	1\n	
+sed	-e~s/b{?/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/b{?/[&]/g	a|b\n	0	a|[b]\n	
+grep	-c~b{?~-	b{?\n	0	1\n	
+grep	-E~-c~b{?~-	b{?\n	0	1\n	
+sed	-e~s/b{?/[&]/g	b{?\n	0	[b{?]\n	
+sed	-E~-e~s/b{?/[&]/g	b{?\n	0	[b{]?\n	
+grep	-c~b{?~-	a{\n	1	0\n	
+grep	-E~-c~b{?~-	a{\n	1	0\n	
+sed	-e~s/b{?/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/b{?/[&]/g	a{\n	0	a{\n	
+grep	-c~a{*~-	bab\n	0	1\n	
+grep	-E~-c~a{*~-	bab\n	0	1\n	
+sed	-e~s/a{*/[&]/g	bab\n	0	b[a]b\n	
+sed	-E~-e~s/a{*/[&]/g	bab\n	0	b[a]b\n	
+grep	-c~a{*~-	aaa\n	0	1\n	
+grep	-E~-c~a{*~-	aaa\n	0	1\n	
+sed	-e~s/a{*/[&]/g	aaa\n	0	[a][a][a]\n	
+sed	-E~-e~s/a{*/[&]/g	aaa\n	0	[a][a][a]\n	
+grep	-c~a{*~-	ba\n	0	1\n	
+grep	-E~-c~a{*~-	ba\n	0	1\n	
+sed	-e~s/a{*/[&]/g	ba\n	0	b[a]\n	
+sed	-E~-e~s/a{*/[&]/g	ba\n	0	b[a]\n	
+grep	-c~a{*~-	ab\n	0	1\n	
+grep	-E~-c~a{*~-	ab\n	0	1\n	
+sed	-e~s/a{*/[&]/g	ab\n	0	[a]b\n	
+sed	-E~-e~s/a{*/[&]/g	ab\n	0	[a]b\n	
+grep	-c~a{*~-	2\n	1	0\n	
+grep	-E~-c~a{*~-	2\n	1	0\n	
+sed	-e~s/a{*/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{*/[&]/g	2\n	0	2\n	
+grep	-c~a{*~-	2|b\n	1	0\n	
+grep	-E~-c~a{*~-	2|b\n	1	0\n	
+sed	-e~s/a{*/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{*/[&]/g	2|b\n	0	2|b\n	
+grep	-c~a{*~-	a|b\n	0	1\n	
+grep	-E~-c~a{*~-	a|b\n	0	1\n	
+sed	-e~s/a{*/[&]/g	a|b\n	0	[a]|b\n	
+sed	-E~-e~s/a{*/[&]/g	a|b\n	0	[a]|b\n	
+grep	-c~a{*~-	b{?\n	1	0\n	
+grep	-E~-c~a{*~-	b{?\n	1	0\n	
+sed	-e~s/a{*/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{*/[&]/g	b{?\n	0	b{?\n	
+grep	-c~a{*~-	a{\n	0	1\n	
+grep	-E~-c~a{*~-	a{\n	0	1\n	
+sed	-e~s/a{*/[&]/g	a{\n	0	[a{]\n	
+sed	-E~-e~s/a{*/[&]/g	a{\n	0	[a{]\n	
+grep	-c~1*{*~-	bab\n	0	1\n	
+grep	-E~-c~1*{*~-	bab\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	bab\n	0	[]b[]a[]b[]\n	
+sed	-E~-e~s/1*{*/[&]/g	bab\n	0	[]b[]a[]b[]\n	
+grep	-c~1*{*~-	aaa\n	0	1\n	
+grep	-E~-c~1*{*~-	aaa\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	aaa\n	0	[]a[]a[]a[]\n	
+sed	-E~-e~s/1*{*/[&]/g	aaa\n	0	[]a[]a[]a[]\n	
+grep	-c~1*{*~-	ba\n	0	1\n	
+grep	-E~-c~1*{*~-	ba\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	ba\n	0	[]b[]a[]\n	
+sed	-E~-e~s/1*{*/[&]/g	ba\n	0	[]b[]a[]\n	
+grep	-c~1*{*~-	ab\n	0	1\n	
+grep	-E~-c~1*{*~-	ab\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	ab\n	0	[]a[]b[]\n	
+sed	-E~-e~s/1*{*/[&]/g	ab\n	0	[]a[]b[]\n	
+grep	-c~1*{*~-	2\n	0	1\n	
+grep	-E~-c~1*{*~-	2\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	2\n	0	[]2[]\n	
+sed	-E~-e~s/1*{*/[&]/g	2\n	0	[]2[]\n	
+grep	-c~1*{*~-	2|b\n	0	1\n	
+grep	-E~-c~1*{*~-	2|b\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	2|b\n	0	[]2[]|[]b[]\n	
+sed	-E~-e~s/1*{*/[&]/g	2|b\n	0	[]2[]|[]b[]\n	
+grep	-c~1*{*~-	a|b\n	0	1\n	
+grep	-E~-c~1*{*~-	a|b\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	a|b\n	0	[]a[]|[]b[]\n	
+sed	-E~-e~s/1*{*/[&]/g	a|b\n	0	[]a[]|[]b[]\n	
+grep	-c~1*{*~-	b{?\n	0	1\n	
+grep	-E~-c~1*{*~-	b{?\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	b{?\n	0	[]b[{]?[]\n	
+sed	-E~-e~s/1*{*/[&]/g	b{?\n	0	[]b[{]?[]\n	
+grep	-c~1*{*~-	a{\n	0	1\n	
+grep	-E~-c~1*{*~-	a{\n	0	1\n	
+sed	-e~s/1*{*/[&]/g	a{\n	0	[]a[{]\n	
+sed	-E~-e~s/1*{*/[&]/g	a{\n	0	[]a[{]\n	
+grep	-c~.{?()~-	bab\n	1	0\n	
+grep	-E~-c~.{?()~-	bab\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/.{?()/[&]/g	bab\n	0	[b][a][b]\n	
+grep	-c~.{?()~-	aaa\n	1	0\n	
+grep	-E~-c~.{?()~-	aaa\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/.{?()/[&]/g	aaa\n	0	[a][a][a]\n	
+grep	-c~.{?()~-	ba\n	1	0\n	
+grep	-E~-c~.{?()~-	ba\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/.{?()/[&]/g	ba\n	0	[b][a]\n	
+grep	-c~.{?()~-	ab\n	1	0\n	
+grep	-E~-c~.{?()~-	ab\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/.{?()/[&]/g	ab\n	0	[a][b]\n	
+grep	-c~.{?()~-	2\n	1	0\n	
+grep	-E~-c~.{?()~-	2\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/.{?()/[&]/g	2\n	0	[2]\n	
+grep	-c~.{?()~-	2|b\n	1	0\n	
+grep	-E~-c~.{?()~-	2|b\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/.{?()/[&]/g	2|b\n	0	[2][|][b]\n	
+grep	-c~.{?()~-	a|b\n	1	0\n	
+grep	-E~-c~.{?()~-	a|b\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/.{?()/[&]/g	a|b\n	0	[a][|][b]\n	
+grep	-c~.{?()~-	b{?\n	1	0\n	
+grep	-E~-c~.{?()~-	b{?\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/.{?()/[&]/g	b{?\n	0	[b{][?]\n	
+grep	-c~.{?()~-	a{\n	1	0\n	
+grep	-E~-c~.{?()~-	a{\n	0	1\n	
+sed	-e~s/.{?()/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/.{?()/[&]/g	a{\n	0	[a{]\n	
+grep	-c~a{,}b~-	bab\n	1	0\n	
+grep	-E~-c~a{,}b~-	bab\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a{,}b/[&]/g	bab\n	0	bab\n	
+grep	-c~a{,}b~-	aaa\n	1	0\n	
+grep	-E~-c~a{,}b~-	aaa\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a{,}b/[&]/g	aaa\n	0	aaa\n	
+grep	-c~a{,}b~-	ba\n	1	0\n	
+grep	-E~-c~a{,}b~-	ba\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a{,}b/[&]/g	ba\n	0	ba\n	
+grep	-c~a{,}b~-	ab\n	1	0\n	
+grep	-E~-c~a{,}b~-	ab\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a{,}b/[&]/g	ab\n	0	ab\n	
+grep	-c~a{,}b~-	2\n	1	0\n	
+grep	-E~-c~a{,}b~-	2\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{,}b/[&]/g	2\n	0	2\n	
+grep	-c~a{,}b~-	2|b\n	1	0\n	
+grep	-E~-c~a{,}b~-	2|b\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{,}b/[&]/g	2|b\n	0	2|b\n	
+grep	-c~a{,}b~-	a|b\n	1	0\n	
+grep	-E~-c~a{,}b~-	a|b\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/a{,}b/[&]/g	a|b\n	0	a|b\n	
+grep	-c~a{,}b~-	b{?\n	1	0\n	
+grep	-E~-c~a{,}b~-	b{?\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{,}b/[&]/g	b{?\n	0	b{?\n	
+grep	-c~a{,}b~-	a{\n	1	0\n	
+grep	-E~-c~a{,}b~-	a{\n	1	0\n	
+sed	-e~s/a{,}b/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/a{,}b/[&]/g	a{\n	0	a{\n	
+grep	-c~a{~-	bab\n	1	0\n	
+grep	-E~-c~a{~-	bab\n	1	0\n	
+sed	-e~s/a{/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a{/[&]/g	bab\n	0	bab\n	
+grep	-c~a{~-	aaa\n	1	0\n	
+grep	-E~-c~a{~-	aaa\n	1	0\n	
+sed	-e~s/a{/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a{/[&]/g	aaa\n	0	aaa\n	
+grep	-c~a{~-	ba\n	1	0\n	
+grep	-E~-c~a{~-	ba\n	1	0\n	
+sed	-e~s/a{/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a{/[&]/g	ba\n	0	ba\n	
+grep	-c~a{~-	ab\n	1	0\n	
+grep	-E~-c~a{~-	ab\n	1	0\n	
+sed	-e~s/a{/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a{/[&]/g	ab\n	0	ab\n	
+grep	-c~a{~-	2\n	1	0\n	
+grep	-E~-c~a{~-	2\n	1	0\n	
+sed	-e~s/a{/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{/[&]/g	2\n	0	2\n	
+grep	-c~a{~-	2|b\n	1	0\n	
+grep	-E~-c~a{~-	2|b\n	1	0\n	
+sed	-e~s/a{/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{/[&]/g	2|b\n	0	2|b\n	
+grep	-c~a{~-	a|b\n	1	0\n	
+grep	-E~-c~a{~-	a|b\n	1	0\n	
+sed	-e~s/a{/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/a{/[&]/g	a|b\n	0	a|b\n	
+grep	-c~a{~-	b{?\n	1	0\n	
+grep	-E~-c~a{~-	b{?\n	1	0\n	
+sed	-e~s/a{/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{/[&]/g	b{?\n	0	b{?\n	
+grep	-c~a{~-	a{\n	0	1\n	
+grep	-E~-c~a{~-	a{\n	0	1\n	
+sed	-e~s/a{/[&]/g	a{\n	0	[a{]\n	
+sed	-E~-e~s/a{/[&]/g	a{\n	0	[a{]\n	
+grep	-c~a{x~-	bab\n	1	0\n	
+grep	-E~-c~a{x~-	bab\n	1	0\n	
+sed	-e~s/a{x/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a{x/[&]/g	bab\n	0	bab\n	
+grep	-c~a{x~-	aaa\n	1	0\n	
+grep	-E~-c~a{x~-	aaa\n	1	0\n	
+sed	-e~s/a{x/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a{x/[&]/g	aaa\n	0	aaa\n	
+grep	-c~a{x~-	ba\n	1	0\n	
+grep	-E~-c~a{x~-	ba\n	1	0\n	
+sed	-e~s/a{x/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a{x/[&]/g	ba\n	0	ba\n	
+grep	-c~a{x~-	ab\n	1	0\n	
+grep	-E~-c~a{x~-	ab\n	1	0\n	
+sed	-e~s/a{x/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a{x/[&]/g	ab\n	0	ab\n	
+grep	-c~a{x~-	2\n	1	0\n	
+grep	-E~-c~a{x~-	2\n	1	0\n	
+sed	-e~s/a{x/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{x/[&]/g	2\n	0	2\n	
+grep	-c~a{x~-	2|b\n	1	0\n	
+grep	-E~-c~a{x~-	2|b\n	1	0\n	
+sed	-e~s/a{x/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{x/[&]/g	2|b\n	0	2|b\n	
+grep	-c~a{x~-	a|b\n	1	0\n	
+grep	-E~-c~a{x~-	a|b\n	1	0\n	
+sed	-e~s/a{x/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/a{x/[&]/g	a|b\n	0	a|b\n	
+grep	-c~a{x~-	b{?\n	1	0\n	
+grep	-E~-c~a{x~-	b{?\n	1	0\n	
+sed	-e~s/a{x/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{x/[&]/g	b{?\n	0	b{?\n	
+grep	-c~a{x~-	a{\n	1	0\n	
+grep	-E~-c~a{x~-	a{\n	1	0\n	
+sed	-e~s/a{x/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/a{x/[&]/g	a{\n	0	a{\n	
+grep	-c~a{0}~-	bab\n	1	0\n	
+grep	-E~-c~a{0}~-	bab\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a{0}/[&]/g	bab\n	0	[]b[]a[]b[]\n	
+grep	-c~a{0}~-	aaa\n	1	0\n	
+grep	-E~-c~a{0}~-	aaa\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a{0}/[&]/g	aaa\n	0	[]a[]a[]a[]\n	
+grep	-c~a{0}~-	ba\n	1	0\n	
+grep	-E~-c~a{0}~-	ba\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a{0}/[&]/g	ba\n	0	[]b[]a[]\n	
+grep	-c~a{0}~-	ab\n	1	0\n	
+grep	-E~-c~a{0}~-	ab\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a{0}/[&]/g	ab\n	0	[]a[]b[]\n	
+grep	-c~a{0}~-	2\n	1	0\n	
+grep	-E~-c~a{0}~-	2\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{0}/[&]/g	2\n	0	[]2[]\n	
+grep	-c~a{0}~-	2|b\n	1	0\n	
+grep	-E~-c~a{0}~-	2|b\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{0}/[&]/g	2|b\n	0	[]2[]|[]b[]\n	
+grep	-c~a{0}~-	a|b\n	1	0\n	
+grep	-E~-c~a{0}~-	a|b\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/a{0}/[&]/g	a|b\n	0	[]a[]|[]b[]\n	
+grep	-c~a{0}~-	b{?\n	1	0\n	
+grep	-E~-c~a{0}~-	b{?\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{0}/[&]/g	b{?\n	0	[]b[]{[]?[]\n	
+grep	-c~a{0}~-	a{\n	1	0\n	
+grep	-E~-c~a{0}~-	a{\n	0	1\n	
+sed	-e~s/a{0}/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/a{0}/[&]/g	a{\n	0	[]a[]{[]\n	
+grep	-c~a{2,~-	bab\n	1	0\n	
+grep	-E~-c~a{2,~-	bab\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a{2,/[&]/g	bab\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	aaa\n	1	0\n	
+grep	-E~-c~a{2,~-	aaa\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a{2,/[&]/g	aaa\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	ba\n	1	0\n	
+grep	-E~-c~a{2,~-	ba\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a{2,/[&]/g	ba\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	ab\n	1	0\n	
+grep	-E~-c~a{2,~-	ab\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a{2,/[&]/g	ab\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	2\n	1	0\n	
+grep	-E~-c~a{2,~-	2\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a{2,/[&]/g	2\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	2|b\n	1	0\n	
+grep	-E~-c~a{2,~-	2|b\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a{2,/[&]/g	2|b\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	a|b\n	1	0\n	
+grep	-E~-c~a{2,~-	a|b\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/a{2,/[&]/g	a|b\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	b{?\n	1	0\n	
+grep	-E~-c~a{2,~-	b{?\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a{2,/[&]/g	b{?\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~a{2,~-	a{\n	1	0\n	
+grep	-E~-c~a{2,~-	a{\n	2		grep: braces not balanced\n
+sed	-e~s/a{2,/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/a{2,/[&]/g	a{\n	1		sed: 1: "s/a{2,/[&]/g\n": RE error: braces not balanced\n
+grep	-c~2\\|b?~-	bab\n	1	0\n	
+grep	-E~-c~2\\|b?~-	bab\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/2\\|b?/[&]/g	bab\n	0	bab\n	
+grep	-c~2\\|b?~-	aaa\n	1	0\n	
+grep	-E~-c~2\\|b?~-	aaa\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/2\\|b?/[&]/g	aaa\n	0	aaa\n	
+grep	-c~2\\|b?~-	ba\n	1	0\n	
+grep	-E~-c~2\\|b?~-	ba\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/2\\|b?/[&]/g	ba\n	0	ba\n	
+grep	-c~2\\|b?~-	ab\n	1	0\n	
+grep	-E~-c~2\\|b?~-	ab\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/2\\|b?/[&]/g	ab\n	0	ab\n	
+grep	-c~2\\|b?~-	2\n	0	1\n	
+grep	-E~-c~2\\|b?~-	2\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/2\\|b?/[&]/g	2\n	0	2\n	
+grep	-c~2\\|b?~-	2|b\n	0	1\n	
+grep	-E~-c~2\\|b?~-	2|b\n	0	1\n	
+sed	-e~s/2\\|b?/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/2\\|b?/[&]/g	2|b\n	0	[2|b]\n	
+grep	-c~2\\|b?~-	a|b\n	1	0\n	
+grep	-E~-c~2\\|b?~-	a|b\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/2\\|b?/[&]/g	a|b\n	0	a|b\n	
+grep	-c~2\\|b?~-	b{?\n	1	0\n	
+grep	-E~-c~2\\|b?~-	b{?\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/2\\|b?/[&]/g	b{?\n	0	b{?\n	
+grep	-c~2\\|b?~-	a{\n	1	0\n	
+grep	-E~-c~2\\|b?~-	a{\n	1	0\n	
+sed	-e~s/2\\|b?/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/2\\|b?/[&]/g	a{\n	0	a{\n	
+grep	-c~a\\|b~-	bab\n	0	1\n	
+grep	-E~-c~a\\|b~-	bab\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/a\\|b/[&]/g	bab\n	0	bab\n	
+grep	-c~a\\|b~-	aaa\n	0	1\n	
+grep	-E~-c~a\\|b~-	aaa\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/a\\|b/[&]/g	aaa\n	0	aaa\n	
+grep	-c~a\\|b~-	ba\n	0	1\n	
+grep	-E~-c~a\\|b~-	ba\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/a\\|b/[&]/g	ba\n	0	ba\n	
+grep	-c~a\\|b~-	ab\n	0	1\n	
+grep	-E~-c~a\\|b~-	ab\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/a\\|b/[&]/g	ab\n	0	ab\n	
+grep	-c~a\\|b~-	2\n	1	0\n	
+grep	-E~-c~a\\|b~-	2\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/a\\|b/[&]/g	2\n	0	2\n	
+grep	-c~a\\|b~-	2|b\n	0	1\n	
+grep	-E~-c~a\\|b~-	2|b\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/a\\|b/[&]/g	2|b\n	0	2|b\n	
+grep	-c~a\\|b~-	a|b\n	0	1\n	
+grep	-E~-c~a\\|b~-	a|b\n	0	1\n	
+sed	-e~s/a\\|b/[&]/g	a|b\n	0	[a|b]\n	
+sed	-E~-e~s/a\\|b/[&]/g	a|b\n	0	[a|b]\n	
+grep	-c~a\\|b~-	b{?\n	0	1\n	
+grep	-E~-c~a\\|b~-	b{?\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/a\\|b/[&]/g	b{?\n	0	b{?\n	
+grep	-c~a\\|b~-	a{\n	0	1\n	
+grep	-E~-c~a\\|b~-	a{\n	1	0\n	
+sed	-e~s/a\\|b/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/a\\|b/[&]/g	a{\n	0	a{\n	
+grep	-c~\\(a\\|b\\)~-	bab\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	bab\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	bab\n	0	bab\n	
+grep	-c~\\(a\\|b\\)~-	aaa\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	aaa\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	aaa\n	0	aaa\n	
+grep	-c~\\(a\\|b\\)~-	ba\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	ba\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	ba\n	0	ba\n	
+grep	-c~\\(a\\|b\\)~-	ab\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	ab\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	ab\n	0	ab\n	
+grep	-c~\\(a\\|b\\)~-	2\n	1	0\n	
+grep	-E~-c~\\(a\\|b\\)~-	2\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	2\n	0	2\n	
+grep	-c~\\(a\\|b\\)~-	2|b\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	2|b\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	2|b\n	0	2|b\n	
+grep	-c~\\(a\\|b\\)~-	a|b\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	a|b\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	a|b\n	0	[a|b]\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	a|b\n	0	a|b\n	
+grep	-c~\\(a\\|b\\)~-	b{?\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	b{?\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	b{?\n	0	b{?\n	
+grep	-c~\\(a\\|b\\)~-	a{\n	0	1\n	
+grep	-E~-c~\\(a\\|b\\)~-	a{\n	1	0\n	
+sed	-e~s/\\(a\\|b\\)/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/\\(a\\|b\\)/[&]/g	a{\n	0	a{\n	
+grep	-c~^\\|b~-	bab\n	0	1\n	
+grep	-E~-c~^\\|b~-	bab\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/^\\|b/[&]/g	bab\n	0	bab\n	
+grep	-c~^\\|b~-	aaa\n	0	1\n	
+grep	-E~-c~^\\|b~-	aaa\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/^\\|b/[&]/g	aaa\n	0	aaa\n	
+grep	-c~^\\|b~-	ba\n	0	1\n	
+grep	-E~-c~^\\|b~-	ba\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/^\\|b/[&]/g	ba\n	0	ba\n	
+grep	-c~^\\|b~-	ab\n	0	1\n	
+grep	-E~-c~^\\|b~-	ab\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/^\\|b/[&]/g	ab\n	0	ab\n	
+grep	-c~^\\|b~-	2\n	0	1\n	
+grep	-E~-c~^\\|b~-	2\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/^\\|b/[&]/g	2\n	0	2\n	
+grep	-c~^\\|b~-	2|b\n	0	1\n	
+grep	-E~-c~^\\|b~-	2|b\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/^\\|b/[&]/g	2|b\n	0	2|b\n	
+grep	-c~^\\|b~-	a|b\n	0	1\n	
+grep	-E~-c~^\\|b~-	a|b\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/^\\|b/[&]/g	a|b\n	0	a|b\n	
+grep	-c~^\\|b~-	b{?\n	0	1\n	
+grep	-E~-c~^\\|b~-	b{?\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/^\\|b/[&]/g	b{?\n	0	b{?\n	
+grep	-c~^\\|b~-	a{\n	0	1\n	
+grep	-E~-c~^\\|b~-	a{\n	1	0\n	
+sed	-e~s/^\\|b/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/^\\|b/[&]/g	a{\n	0	a{\n	
+grep	-c~b{2,3}~-	bab\n	1	0\n	
+grep	-E~-c~b{2,3}~-	bab\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	bab\n	0	bab\n	
+sed	-E~-e~s/b{2,3}/[&]/g	bab\n	0	bab\n	
+grep	-c~b{2,3}~-	aaa\n	1	0\n	
+grep	-E~-c~b{2,3}~-	aaa\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	aaa\n	0	aaa\n	
+sed	-E~-e~s/b{2,3}/[&]/g	aaa\n	0	aaa\n	
+grep	-c~b{2,3}~-	ba\n	1	0\n	
+grep	-E~-c~b{2,3}~-	ba\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	ba\n	0	ba\n	
+sed	-E~-e~s/b{2,3}/[&]/g	ba\n	0	ba\n	
+grep	-c~b{2,3}~-	ab\n	1	0\n	
+grep	-E~-c~b{2,3}~-	ab\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	ab\n	0	ab\n	
+sed	-E~-e~s/b{2,3}/[&]/g	ab\n	0	ab\n	
+grep	-c~b{2,3}~-	2\n	1	0\n	
+grep	-E~-c~b{2,3}~-	2\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	2\n	0	2\n	
+sed	-E~-e~s/b{2,3}/[&]/g	2\n	0	2\n	
+grep	-c~b{2,3}~-	2|b\n	1	0\n	
+grep	-E~-c~b{2,3}~-	2|b\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	2|b\n	0	2|b\n	
+sed	-E~-e~s/b{2,3}/[&]/g	2|b\n	0	2|b\n	
+grep	-c~b{2,3}~-	a|b\n	1	0\n	
+grep	-E~-c~b{2,3}~-	a|b\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	a|b\n	0	a|b\n	
+sed	-E~-e~s/b{2,3}/[&]/g	a|b\n	0	a|b\n	
+grep	-c~b{2,3}~-	b{?\n	1	0\n	
+grep	-E~-c~b{2,3}~-	b{?\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	b{?\n	0	b{?\n	
+sed	-E~-e~s/b{2,3}/[&]/g	b{?\n	0	b{?\n	
+grep	-c~b{2,3}~-	a{\n	1	0\n	
+grep	-E~-c~b{2,3}~-	a{\n	1	0\n	
+sed	-e~s/b{2,3}/[&]/g	a{\n	0	a{\n	
+sed	-E~-e~s/b{2,3}/[&]/g	a{\n	0	a{\n	

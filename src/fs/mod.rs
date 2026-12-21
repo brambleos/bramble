@@ -125,6 +125,11 @@ pub trait FileSystem: Send {
     fn extents(&mut self, _ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
         Err(Error::Unsupported)
     }
+    /// Makes the file `size` long for a caller who writes everything from `from` on at once, so
+    /// that the file system does not have to clear it first.
+    fn make_room(&mut self, ino: Ino, _from: u64, size: u64) -> Result<(), Error> {
+        self.truncate(ino, size)
+    }
     fn extend(&mut self, _ino: Ino, _bytes: u64) -> Result<(), Error> {
         Err(Error::Unsupported)
     }

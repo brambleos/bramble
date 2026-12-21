@@ -334,6 +334,10 @@ fn as_root(info: Info, path: &str, name: &str, args: &[String], extra: u32) -> O
     };
     let loaded = super::app::load(&mut ctx, path, args).ok()?;
     let pid = crate::process::start(1, 0, name, crate::process::Kind::App);
+    let mut argv_refs: Vec<&str> = Vec::with_capacity(args.len() + 1);
+    argv_refs.push(path);
+    argv_refs.extend(args.iter().map(|s| s.as_str()));
+    crate::process::set_args(pid, &argv_refs);
     let bg = Background::new(&mut ctx, loaded.task, name, loaded.permissions | extra, pid);
     Some(Service { name: String::from(name), detail: String::from(path), user: root, cwd, oldpwd, env, history, info, bg, program: false })
 }
@@ -373,6 +377,8 @@ pub fn program(info: Info, user: Account, path: &str, args: &[String]) -> Result
     argv.extend_from_slice(args);
     let loaded = super::app::load(&mut ctx, path, &argv).map_err(|_| alloc::format!("{path} could not be started"))?;
     let pid = crate::process::start(1, user.uid, &name, crate::process::Kind::App);
+    let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    crate::process::set_args(pid, &argv_refs);
     let bg = Background::new(&mut ctx, loaded.task, &name, loaded.permissions, pid);
     let service = Service { name: alloc::format!("{name} {pid}"), detail: String::from(path), user, cwd, oldpwd, env, history, info, bg, program: true };
     if !add(service) {

@@ -3,17 +3,18 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::commands::{Ctx, Out, usage_error};
 use super::net;
 use crate::vfs::{self, Error, Vfs};
-use crate::{app, ed25519, println, sha512};
+use crate::{app, ed25519, fiber, println, sha512, timer};
 
-mod card;
+pub(super) mod card;
 mod large;
 
 pub const KEY: &str = "54aa8fca2973245afe44ed59889ae4e40384d9d8473c93d18268b0e0f049a209";
-const DEFAULT_URL: &str = "http://62.31.7.76:8471/";
+const DEFAULT_URL: &str = "http://pkg.brambleos.org/";
 const REPO: &str = ".repo";
 const INDEX: &str = ".index";
 const DB: &str = ".installed";
@@ -281,6 +282,58 @@ fn folder(fs: &Vfs) -> Result<vfs::Id, Error> {
     }
 }
 
+/// How many files are looked at before the desktop has its turn.
+const STRIDE: usize = 64;
+
+/// One command at a time changes what is installed, and one at a time saves a file. Both
+/// let the desktop run between their pieces, so without this a second `pkg` would clear
+/// away the first one's half-written file, or put the list it read before over a newer one.
+struct Gate(&'static AtomicBool);
+
+static TURN: AtomicBool = AtomicBool::new(false);
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+impl Gate {
+    fn open(flag: &'static AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::AcqRel)).then_some(Self(flag))
+    }
+
+    fn saving() -> Option<Self> {
+        loop {
+            if let Some(gate) = Self::open(&SAVING) {
+                return Some(gate);
+            }
+            if !fiber::wait(timer::deadline_us(1_000)) {
+                return None;
+            }
+        }
+    }
+
+    /// Wait for the `pkg` that is at work, or `None` after Ctrl+C.
+    fn turn(ctx: &mut Ctx) -> Option<Self> {
+        let mut told = false;
+        loop {
+            if let Some(gate) = Self::open(&TURN) {
+                return Some(gate);
+            }
+            if !told {
+                println!("pkg: waiting for another pkg to finish");
+                told = true;
+            }
+            ctx.sleep_until(timer::deadline_us(50_000));
+            if ctx.interrupted {
+                return None;
+            }
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn kept_on_card() -> bool {
     vfs::with(|fs| fs.resolve(vfs::ROOT, vfs::PACKAGES).ok().and_then(|id| fs.volume_of(id)).is_some()).unwrap_or(false)
 }
@@ -301,44 +354,63 @@ fn read(name: &str) -> Option<Vec<u8>> {
 }
 
 fn write(name: &str, data: &[u8], exec: bool) -> Result<(), Error> {
-    vfs::with(|fs| {
+    let _gate = Gate::saving().ok_or(Error::Busy)?;
+    let id = card::step(|fs| {
         let dir = folder(fs)?;
         let tmp = format!("{name}.new");
         if let Ok(old) = fs.lookup(dir, &tmp) {
             fs.remove(old, false)?;
         }
-        let id = fs.create(dir, &tmp, false, 0, 0)?;
-        fs.write(id, data, false)?;
-        fs.flush(id)?;
+        fs.create(dir, &tmp, false, 0, 0)
+    })?;
+    if let Err(e) = fill(id, data) {
+        // Half a file under that name would be taken for a whole one by `recover`.
+        let _ = card::step(|fs| fs.remove(id, false));
+        return Err(e);
+    }
+    card::step(|fs| {
+        let dir = folder(fs)?;
         if exec {
             let _ = fs.set_mode(id, 0o755);
-        }
-        if fs.read(id)?.as_slice() != data {
-            return Err(Error::Io);
         }
         if let Ok(old) = fs.lookup(dir, name) {
             fs.remove(old, false)?;
         }
-        fs.rename(id, dir, name)?;
-        fs.sync_all();
-        Ok(())
-    })
-    .unwrap_or(Err(Error::Busy))
+        fs.rename(id, dir, name)
+    })?;
+    vfs::sync()
+}
+
+/// Write `data` into the empty file `id`, and read back that it is there.
+fn fill(id: vfs::Id, data: &[u8]) -> Result<(), Error> {
+    for (i, part) in data.chunks(card::CHUNK).enumerate() {
+        card::save(id, (i * card::CHUNK) as u64, part)?;
+    }
+    card::on_disk(id)?;
+    let mut back = alloc::vec![0; data.len().min(card::CHUNK)];
+    for (i, part) in data.chunks(card::CHUNK).enumerate() {
+        let back = &mut back[..part.len()];
+        if card::step(|fs| fs.read_at(id, (i * card::CHUNK) as u64, back))? != part.len() || back != part {
+            return Err(Error::Io);
+        }
+        fiber::share();
+    }
+    Ok(())
 }
 
 fn remove(name: &str) -> Result<(), Error> {
     vfs::with(|fs| {
         let dir = fs.resolve(vfs::ROOT, vfs::PACKAGES)?;
         let id = fs.lookup(dir, name)?;
-        fs.remove(id, false)?;
-        fs.sync_all();
-        Ok(())
+        fs.remove(id, false)
     })
-    .unwrap_or(Err(Error::Busy))
+    .unwrap_or(Err(Error::Busy))?;
+    vfs::sync()
 }
 
 fn recover(boot: bool) {
     let images = card::on();
+    let Some(gate) = Gate::saving() else { return };
     vfs::with(|fs| {
         let Ok(dir) = fs.resolve(vfs::ROOT, vfs::PACKAGES) else { return };
         for c in fs.children(dir).unwrap_or_default() {
@@ -354,6 +426,7 @@ fn recover(boot: bool) {
             }
         }
     });
+    drop(gate);
     if images {
         card::recover(boot);
     }
@@ -510,6 +583,7 @@ fn clashes(tree: &app::Tree, mine: &BTreeSet<String>, db: &[Installed]) -> Resul
                 None => format!("{}: {full} is already there and pkg did not put it there; nothing was installed", tree.name),
             });
         }
+        fiber::share();
     }
     Ok(())
 }
@@ -538,20 +612,31 @@ fn parents(path: &str, into: &mut BTreeSet<String>) {
     }
 }
 
-fn take_away(fs: &Vfs, paths: &[&str]) -> Result<(), String> {
+fn take_away(paths: &[&str]) -> Result<(), String> {
     let mut dirs = BTreeSet::new();
-    for p in paths {
-        let full = format!("/{p}");
-        if let Ok(id) = fs.resolve_link(vfs::ROOT, &full)
-            && fs.node(id).is_some_and(|n| !n.is_dir())
-            && !fs.lower(id)
-        {
-            fs.remove(id, false).map_err(|e| format!("{full}: {}", e.text()))?;
-        }
-        parents(&full, &mut dirs);
+    for some in paths.chunks(STRIDE) {
+        vfs::with(|fs| {
+            for p in some {
+                let full = format!("/{p}");
+                if let Ok(id) = fs.resolve_link(vfs::ROOT, &full)
+                    && fs.node(id).is_some_and(|n| !n.is_dir())
+                    && !fs.lower(id)
+                {
+                    fs.remove(id, false).map_err(|e| format!("{full}: {}", e.text()))?;
+                }
+                parents(&full, &mut dirs);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|| Err(busy()))?;
+        fiber::share();
     }
-    prune(fs, dirs);
+    vfs::with(|fs| prune(fs, dirs));
     Ok(())
+}
+
+fn busy() -> String {
+    String::from("the file system is busy")
 }
 
 fn failed(path: &str, err: vfs::Error) -> String {
@@ -559,11 +644,11 @@ fn failed(path: &str, err: vfs::Error) -> String {
 }
 
 fn lay_out(tree: &app::Tree, data: &[u8], gone: &[&str]) -> Result<(), String> {
-    vfs::with(|fs| {
-        take_away(fs, gone)?;
-        for e in &tree.entries {
-            let full = format!("/{}", e.path);
-            let (dir, name) = full.rsplit_once('/').unwrap_or(("/", &full));
+    take_away(gone)?;
+    for e in &tree.entries {
+        let full = format!("/{}", e.path);
+        let (dir, name) = full.rsplit_once('/').unwrap_or(("/", &full));
+        vfs::with(|fs| {
             let parent = fs.mkdir_all(dir, 0, 0).map_err(|err| failed(dir, err))?;
             let id = match fs.lookup(parent, name) {
                 Ok(id) => fs.raise(id, false).map_err(|err| failed(&full, err))?,
@@ -571,21 +656,20 @@ fn lay_out(tree: &app::Tree, data: &[u8], gone: &[&str]) -> Result<(), String> {
             };
             fs.write(id, &data[e.data.clone()], false).map_err(|err| failed(&full, err))?;
             let _ = fs.set_mode(id, e.mode);
-        }
-        fs.sync_all();
-        Ok(())
-    })
-    .unwrap_or(Err(String::from("the file system is busy")))
+            Ok(())
+        })
+        .unwrap_or_else(|| Err(busy()))?;
+        fiber::share();
+    }
+    let _ = vfs::sync();
+    Ok(())
 }
 
 fn unlay(paths: &BTreeSet<String>) -> Result<(), String> {
-    vfs::with(|fs| {
-        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let done = take_away(fs, &paths);
-        fs.sync_all();
-        done
-    })
-    .unwrap_or(Err(String::from("the file system is busy")))
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let done = take_away(&paths);
+    let _ = vfs::sync();
+    done
 }
 
 fn bundle() -> (Option<vfs::Packed>, Vec<Bundled>) {
@@ -932,7 +1016,9 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
     let (url, _) = repo();
     say(ctx, out, &format!("Downloading {} {} ({})...", p.name, p.version, human(p.size)));
     *FETCHING.lock() = Some((p.name.clone(), 0, p.size));
-    let data = net::fetch_seen(ctx, &format!("{}{}", base(&url), p.path), p.size as usize, &mut |n| {
+    let mut sum = sha512::Sha512::new();
+    let data = net::fetch_package(ctx, &format!("{}{}", base(&url), p.path), p.size, &mut |d, n| {
+        sum.update(d);
         if let Some(f) = FETCHING.lock().as_mut() {
             f.1 = n as u64;
         }
@@ -943,7 +1029,7 @@ fn install_one(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &mu
         say(ctx, out, "\n");
         return Err(format!("{}: got {} bytes, expected {}", p.name, data.len(), p.size));
     }
-    if sha512::digest(&data) != p.digest {
+    if sum.finish() != p.digest {
         say(ctx, out, "\n");
         return Err(format!("{}: the download does not match the signed checksum; nothing was installed", p.name));
     }
@@ -971,7 +1057,7 @@ fn install_data(ctx: &mut Ctx, out: &mut Out, p: &Package, index: &Index, db: &m
         }
     }
     if !app::is_tree(&data) {
-        if let Err(why) = app::parse(&data) {
+        if let Err(why) = app::parse_shared(&data) {
             say(ctx, out, "\n");
             return Err(format!("{}: not a Bramble app ({why})", p.name));
         }
@@ -1076,7 +1162,15 @@ fn run(ctx: &mut Ctx, a: &[String], _input: Option<&[u8]>, out: &mut Out) -> i32
         return 2;
     };
     let rest = &a[1..];
-    recover(false);
+    let changes = matches!(cmd.as_str(), "install" | "upgrade" | "remove" | "verify") || (cmd == "repo" && !rest.is_empty());
+    let turn = if changes { Gate::turn(ctx) } else { Gate::open(&TURN) };
+    if turn.is_some() {
+        recover(false);
+    } else if changes {
+        return ctx.end(1);
+    }
+    // A list on its way through a pager must not hold up an install.
+    let _turn = turn.filter(|_| changes);
     let fail = |ctx: &Ctx, why: &str| {
         if !why.is_empty() && why != "interrupted" {
             println!("pkg: {why}");

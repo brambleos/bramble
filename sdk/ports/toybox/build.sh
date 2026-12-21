@@ -5,6 +5,8 @@ version=0.8.15
 sha256=44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e
 
 files=home,drives
+# The whole file system, under the owner's own rights: a tool that runs other programs, and the
+# two an administrator uses outside their home folder.
 shell=home,drives,shell
 tools="
 sed:$files
@@ -18,8 +20,8 @@ mktemp:$files
 install:$files
 cpio:$files
 dd:$files
-chown:$files
-chgrp:$files
+chown:$shell
+chgrp:$shell
 sha1sum:$files
 dos2unix:$files
 unix2dos:$files
@@ -33,10 +35,7 @@ unlink:$files
 iconv:$files
 getconf:
 uuidgen:
-pgrep:
-pkill:
 kill:
-killall:
 time:$shell
 timeout:$shell
 watch:$shell
@@ -70,7 +69,13 @@ app() {
     esac
 }
 
+# Commands of the kernel now; one left here by an earlier build would be found first.
+gone="pgrep pkill killall"
+
 pack_all() {
+    for t in $gone; do
+        rm -f "$out/$t.app" "$out/$t.version"
+    done
     for t in $tools; do
         "$pack" "$bins/$(toy "$t")" "$out/$(app "$t").app" --name "$(app "$t")" --version "$version" \
             --permissions "${t##*:}" --launchpad no --stack 1M

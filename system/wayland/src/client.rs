@@ -40,9 +40,11 @@ pub enum Iface {
     Viewport,
     FracManager,
     Fractional,
+    KdeDecoManager,
+    KdeDecoration,
 }
 
-pub const GLOBALS: [(Iface, &str, u32); 10] = [
+pub const GLOBALS: [(Iface, &str, u32); 11] = [
     (Iface::Compositor, "wl_compositor", 6),
     (Iface::Subcompositor, "wl_subcompositor", 1),
     (Iface::Shm, "wl_shm", 1),
@@ -53,6 +55,9 @@ pub const GLOBALS: [(Iface, &str, u32); 10] = [
     (Iface::DecoManager, "zxdg_decoration_manager_v1", 1),
     (Iface::Viewporter, "wp_viewporter", 1),
     (Iface::FracManager, "wp_fractional_scale_manager_v1", 1),
+    // The older server-decoration protocol: GTK 3 does not ask zxdg_decoration_manager_v1, it asks
+    // this one, and without it draws a title bar of its own under the desktop's.
+    (Iface::KdeDecoManager, "org_kde_kwin_server_decoration_manager", 1),
 ];
 
 pub struct Pool {
@@ -124,6 +129,9 @@ pub struct Obj {
 
 pub struct Client {
     pub fd: i32,
+    /// The pid that connected this socket, as the kernel saw it. A window this client maps
+    /// belongs to the program that pid runs in (`bridge.rs` `open_window`, `relay.rs` `open_for`).
+    pub pid: u32,
     pub inb: Vec<u8>,
     pub infds: VecDeque<i32>,
     pub outb: Vec<u8>,
@@ -140,9 +148,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(fd: i32) -> Client {
+    pub fn new(fd: i32, pid: u32) -> Client {
         Client {
             fd,
+            pid,
             inb: Vec::new(),
             infds: VecDeque::new(),
             outb: Vec::new(),
@@ -199,6 +208,28 @@ impl Client {
         self.objs.remove(&id);
         if id < 0xff00_0000 {
             Writer::begin(&mut self.outb, 1, 1).uint(id);
+        }
+    }
+
+    /// Asks for a window to be closed, with a ping to learn whether the client is alive. While that ping
+    /// is unanswered, asking again changes nothing.
+    pub fn ask_close(&mut self, sid: u32, serial: u32, until: u64) {
+        let shell = self.objs.iter().find(|(_, o)| o.iface == Iface::WmBase).map(|(id, _)| *id);
+        let Some(top) = self.tops.get_mut(&sid) else { return };
+        if top.close_at.is_some() {
+            return;
+        }
+        top.close_at = shell.map(|_| (serial, until));
+        let obj = top.obj;
+        self.ev(obj, 1);
+        if let Some(id) = shell {
+            self.ev(id, 0).uint(serial);
+        }
+    }
+
+    pub fn pong(&mut self, serial: u32) {
+        for t in self.tops.values_mut().filter(|t| t.close_at.is_some_and(|(s, _)| s == serial)) {
+            t.close_at = None;
         }
     }
 
@@ -261,5 +292,49 @@ impl Drop for Client {
             sys::close(fd);
         }
         sys::close(self.fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Client, Data, Iface};
+    use crate::surface::Top;
+
+    fn client() -> Client {
+        let mut c = Client::new(-1, 0);
+        c.add(5, Iface::WmBase, 5, Data::None);
+        c.tops.insert(9, Top::new(8));
+        c
+    }
+
+    #[test]
+    fn a_close_asks_and_pings() {
+        let mut c = client();
+        c.ask_close(9, 77, 1000);
+        assert_eq!(c.tops[&9].close_at, Some((77, 1000)));
+        let want: Vec<u8> = [8u32, 8 << 16 | 1, 5, 12 << 16, 77].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(c.outb, want);
+        c.ask_close(9, 78, 2000);
+        assert_eq!((c.outb.len(), c.tops[&9].close_at), (want.len(), Some((77, 1000))));
+    }
+
+    #[test]
+    fn a_client_that_answers_may_keep_its_window() {
+        let mut c = client();
+        c.ask_close(9, 77, 1000);
+        c.pong(76);
+        assert!(c.tops[&9].close_at.is_some());
+        c.pong(77);
+        assert!(c.tops[&9].close_at.is_none());
+        c.ask_close(9, 78, 2000);
+        assert_eq!(c.tops[&9].close_at, Some((78, 2000)));
+    }
+
+    #[test]
+    fn without_a_shell_object_nothing_is_watched() {
+        let mut c = client();
+        c.objs.remove(&5);
+        c.ask_close(9, 77, 1000);
+        assert_eq!((c.tops[&9].close_at, c.outb.len()), (None, 8));
     }
 }

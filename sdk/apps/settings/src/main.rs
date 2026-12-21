@@ -18,6 +18,7 @@ use bramble_tz::{Tz, ZONEINFO};
 
 mod kiosk;
 mod remote;
+mod screen;
 mod update;
 
 const DESK_CTL: u64 = 1039;
@@ -31,7 +32,7 @@ const PANE_KEYS: [&str; 15] = ["wifi", "network", "about", "storage", "time", "a
 pub(crate) const CARD: &str = if cfg!(target_arch = "x86_64") { "disk" } else { "SD card" };
 const KEYWORDS: [&str; 15] = [
     "wireless internet join password ssid hotspot",
-    "ethernet ip address dhcp dns router ipv6 firewall remote login ssh port",
+    "ethernet ip address dhcp dns router ipv6 firewall remote login ssh port screen sharing vnc",
     "version memory board name uptime kernel",
     "disks sd card usb drives eject space",
     "clock time zone 24-hour date ntp",
@@ -208,6 +209,11 @@ struct Prefs {
     wallpaper: Wallpaper,
     accent: usize,
     appearance: u8,
+    /// Which material the desktop draws with. 0 is Classic, 1 Liquid Glass.
+    style: u8,
+    /// The wallpaper's name, so the Style thumbnails can be drawn on the
+    /// desktop the person is actually looking at.
+    wall: String,
     dock_size: f32,
     magnify: bool,
     magnify_size: f32,
@@ -237,12 +243,22 @@ fn read_prefs() -> Prefs {
         None => Wallpaper::Theme(0),
     };
     theme::set_dark(b("dark"));
+    // The style, so this app's own chrome - its headings, its cards, the ring
+    // round the chosen tile - is drawn in the material it is showing a picture of.
+    theme::set_style(if value(&t, "style").trim() == "liquid glass" || value(&t, "style").trim() == "1" { bramble_draw::theme::Style::Glass } else { bramble_draw::theme::Style::Classic });
     theme::set_accent(u32::from_str_radix(value(&t, "accent_rgb"), 16).unwrap_or(0x000A_6AE4) | 0xFF00_0000);
     Prefs {
         stamp: value(&t, "gen").parse().unwrap_or(0),
         wallpaper,
         accent: value(&t, "accent").parse().unwrap_or(0),
         appearance: value(&t, "appearance").parse().unwrap_or(0),
+        style: match value(&t, "style").trim() {
+            "1" | "glass" | "liquid glass" => 1,
+            _ => 0,
+        },
+        // The wallpaper's own name, as the desktop writes it, because the Style
+        // thumbnails are pictures of this desktop and are drawn on this backdrop.
+        wall: w.to_string(),
         dock_size: f("dock_size"),
         magnify: b("magnify"),
         magnify_size: f("magnify_size"),
@@ -884,6 +900,7 @@ enum Hit {
     Slider(Pref, Rect),
     Accent(usize),
     Mode(u8),
+    Style(u8),
     Theme(usize),
     Color(usize),
     Picture(String),
@@ -919,6 +936,7 @@ enum Hit {
     Firewall(&'static str),
     FirewallAllow(String),
     Remote(remote::Act),
+    Screen(screen::Act),
     Kiosk(kiosk::Act),
 }
 
@@ -1005,6 +1023,10 @@ struct Settings {
     /// at the list edges instead of painting over the search field.
     side_buf: Option<Surface>,
     thumb: (i32, i32),
+    /// The two Style pictures, and what they were drawn for. See
+    /// [`App::style_thumb`].
+    style_thumb: Option<Vec<Surface>>,
+    style_key: (String, i32, i32),
     thumb_r: f32,
     pictures: Vec<Picture>,
     thumbing: Option<Thumbing>,
@@ -1057,6 +1079,7 @@ struct Settings {
     bt_scan_at: Instant,
     su: update::Pane,
     rl: remote::Pane,
+    sc: screen::Pane,
     kiosk: kiosk::Pane,
 }
 
@@ -1202,6 +1225,8 @@ impl Settings {
             themes: Vec::new(),
             side_buf: None,
             thumb: (0, 0),
+            style_thumb: None,
+            style_key: (String::new(), 0, 0),
             thumb_r: 4.0,
             pictures: Vec::new(),
             thumbing: None,
@@ -1254,6 +1279,7 @@ impl Settings {
             bt_scan_at: now,
             su: update::Pane::default(),
             rl: remote::Pane::default(),
+            sc: screen::Pane::default(),
             kiosk: kiosk::Pane::default(),
         }
     }
@@ -1326,6 +1352,7 @@ impl Settings {
                 self.net = parse_net(&self.net_raw);
                 self.read_firewall();
                 self.rl.refresh();
+                self.sc.refresh();
             }
             PANE_ABOUT | PANE_TIME => self.about = ctl("about"),
             PANE_DISPLAYS => {
@@ -1349,7 +1376,7 @@ impl Settings {
     }
 
     fn busy(&self) -> bool {
-        self.scanning || self.joining.is_some() || self.su.busy() || (self.pane == PANE_NETWORK && self.rl.busy()) || (self.pane == PANE_BLUETOOTH && matches!(&self.bt, Some(Ok(b)) if b.busy())) || (self.pane == PANE_WALLPAPER && self.thumb.0 > 0 && self.pictures.iter().any(|p| p.thumb.is_none() && !p.failed))
+        self.scanning || self.joining.is_some() || self.su.busy() || (self.pane == PANE_NETWORK && (self.rl.busy() || self.sc.busy())) || (self.pane == PANE_BLUETOOTH && matches!(&self.bt, Some(Ok(b)) if b.busy())) || (self.pane == PANE_WALLPAPER && self.thumb.0 > 0 && self.pictures.iter().any(|p| p.thumb.is_none() && !p.failed))
     }
 
     fn set(&mut self, key: &str, v: &str) {
@@ -1422,6 +1449,7 @@ impl Settings {
                 }
                 changed |= self.read_firewall();
                 changed |= self.rl.refresh();
+                changed |= self.sc.refresh();
             }
             PANE_USERS => changed |= self.kiosk.refresh(),
             _ => {}
@@ -1795,6 +1823,9 @@ impl Settings {
             if self.pane == PANE_NETWORK && self.rl.key(k) {
                 return true;
             }
+            if self.pane == PANE_NETWORK && self.sc.key(k) {
+                return true;
+            }
             if self.pane == PANE_GENERAL && self.su.key(k) {
                 return true;
             }
@@ -2013,6 +2044,7 @@ impl Settings {
             }
             Hit::Accent(i) => self.set("accent", &i.to_string()),
             Hit::Mode(i) => self.set("appearance", &i.to_string()),
+            Hit::Style(i) => self.set("style", &i.to_string()),
             Hit::Theme(i) => self.set("wallpaper", &format!("theme {i}")),
             Hit::Color(i) => self.set("wallpaper", &format!("color {i}")),
             Hit::Picture(path) => {
@@ -2074,6 +2106,12 @@ impl Settings {
                     self.net_form = None;
                 }
                 self.rl.act(a);
+            }
+            Hit::Screen(a) => {
+                if a == screen::Act::Port {
+                    self.net_form = None;
+                }
+                self.sc.act(a);
             }
             Hit::Output(key) => self.set("sound_output", if key.is_empty() { "auto" } else { &key }),
             Hit::Scale(v) => self.set("scale", &v.to_string()),
@@ -2338,6 +2376,7 @@ impl Settings {
                 self.fw_logged = spots;
             }
             self.log_remote(m, lift);
+            self.log_screen(m, lift);
         }
         if self.pane == PANE_USERS {
             self.log_kiosk(m, lift);
@@ -2556,6 +2595,7 @@ impl Settings {
             g.note("Only an administrator can change how this computer gets its address.");
         }
         self.draw_remote(g);
+        self.draw_screen(g);
         self.draw_firewall(g);
         if let Some((x, y)) = apply_at
             && let Some(f) = self.net_form.as_mut()
@@ -3052,6 +3092,51 @@ impl Settings {
         if p.appearance == 2 {
             g.note("Auto uses Dark from 7 pm to 7 am, in your time zone.");
         }
+        g.heading("Style");
+        let styles = [
+            ("Classic", "The desktop as it has always been drawn: frosted bands, flat panels, solid windows.", 0u8),
+            ("Liquid Glass", "Surfaces become sheets of glass that gather, bend and refract what is behind them.", 1),
+        ];
+        // The card has the height of the Light-or-dark card's layout: picture,
+        // caption, then the card ends, then the explanation. r is the card's
+        // rect and g.y has already moved past it when the captions are drawn;
+        // the card must reach the caption's descenders, which means the same
+        // tile_h + 48 as the Light-or-dark card above.
+        let rows = g.card_rows(&[tile_h + m.p(48.0)]);
+        let r = rows[0];
+        let mut marks = Vec::new();
+        // One pair of pictures, both of the wallpaper on the desktop, one in
+        // each material. They cost a redraw of both when the wallpaper or the
+        // size changes, which is what the wallpaper pane already does. The
+        // thumbnail is tile_h + 4 tall: a picture of the desktop, not of the
+        // Style card, its top and bottom corners alike.
+        let tw_thumb = tile_w + m.p(16.0);
+        let key = (format!("{}|{}", p.wall, p.appearance), tw_thumb, tile_h + m.p(4.0));
+        if self.style_thumb.is_none() || self.style_key != key {
+            self.style_key = key.clone();
+            self.style_thumb = Some(styles.iter().map(|(_, _, k)| style_thumb(*k, &p.wall, key.1, key.2)).collect::<Vec<_>>());
+        }
+        let gap = ((r.w - 2 * tw_thumb) / 3).max(m.p(10.0));
+        for (i, (name, note, kind)) in styles.iter().enumerate() {
+            let tr = Rect::new(r.x + gap + i as i32 * (tw_thumb + gap), r.y + m.p(14.0), tw_thumb, tile_h + m.p(4.0));
+            if let Some(t) = self.style_thumb.as_ref().and_then(|t| t.get(i)) {
+                g.s.blit(t, tr.x, tr.y, g.s.bounds());
+            }
+            g.s.rounded_border(tr, m.f(8.0), 1.0, theme::get().card_border);
+            if p.style == *kind {
+                ring(g.s, m, tr, m.f(8.0));
+            }
+            // Caption inside the card, as on the Light-or-dark card: the card
+            // is tile_h + 48 tall, the picture starts 14 down, and the caption
+            // sits below it with the same 20 px baseline as its neighbour.
+            draw_centered(g.s, tr.x + tr.w / 2, tr.bottom() + m.p(20.0), Face::Regular, m.small, name, theme::get().text, g.s.bounds());
+            marks.push((Rect::new(tr.x, tr.y, tr.w, tr.h + m.p(22.0)), *kind));
+            let _ = note;
+        }
+        for (r, kind) in marks {
+            self.hits.push((r, Hit::Style(kind)));
+        }
+        g.note(if p.style == 1 { "Sheets of glass: the bar, the Dock, menus, tiles, Spotlight and the Apps view all take their colour and their shape from what is behind them." } else { "Classic is the default. Everything keeps the flat fills and the frosted bands it has always had." });
         g.heading("Accent colour");
         let rows = g.card_rows(&[m.p(70.0)]);
         let r = rows[0];
@@ -3715,3 +3800,89 @@ fn main() {
     }
     win.close();
 }
+
+/// A thumbnail for the Style row: one little desktop, drawn twice, so the row
+/// can be read before anything is switched. Both pictures show the wallpaper the
+/// desktop is using, the bar along the top, the Spotlight capsule, and the Apps
+/// view with its panel and its grid - the four surfaces the style changes. The
+/// Classic picture is the desktop of today: a frosted band across the top, a flat
+/// field for the search, a grey panel for the apps. The Liquid Glass picture is
+/// drawn with the same sheet the windowserver lays, from [`bramble_draw::glass`],
+/// over the same wallpaper gathered small and grown back - which is the trick the
+/// desktop's own plates are blurred by, at a quarter of this size.
+fn style_thumb(kind: u8, wall: &str, w: i32, h: i32) -> Surface {
+    let m = M::scaled(1.0);
+    let full = ui::wallpaper_backdrop(w, h, wall);
+    let bar = (h / 9).max(m.p(12.0));
+    let cap = Rect::new((w - m.p(80.0)).max(8) / 2, bar + m.p(5.0), m.p(80.0).min(w - 8), m.p(15.0));
+    let top = cap.bottom() + m.p(6.0);
+    let panel = Rect::new(w / 14, top, w - w / 7, (h - top - m.p(8.0)).max(m.p(30.0)));
+    let mut s = Surface::new(w, h, 0xFF00_0000);
+    s.copy_from(&full, 0, 0, s.bounds());
+    // The desktop picture is itself a rounded card: the wallpaper is painted
+    // inside one rounded rectangle and nothing outside it, so all four corners
+    // are the same curve the border draws (no square bottom corners, and in
+    // glass no piece of the wallpaper left outside the sheets).
+    let rad = m.f(8.0);
+    let mut masked = Surface::new(w, h, 0);
+    if kind == 0 {
+        masked.copy_from(&full, 0, 0, masked.bounds());
+        masked.fill(Rect::new(0, 0, w, bar), rgba(255, 255, 255, 196));
+        masked.fill(Rect::new(0, bar - 1, w, 1), rgba(0, 0, 0, 46));
+        masked.rounded(cap, cap.h as f32 / 2.0, rgba(255, 255, 255, 54));
+        masked.rounded_border(cap, cap.h as f32 / 2.0, 1.0, rgba(255, 255, 255, 74));
+        masked.rounded(panel, m.f(12.0), rgba(30, 32, 38, 156));
+        masked.rounded_border(panel, m.f(12.0), 1.0, rgba(255, 255, 255, 56));
+    } else {
+        let small = art::scale(&full, (w / 4).max(1), (h / 4).max(1));
+        let gathered = art::scale(&small, w, h);
+        masked.copy_from(&gathered, 0, 0, masked.bounds());
+        let ink = ui::glass_ink();
+        ui::glass_sheet(&mut masked, Rect::new(0, 0, w, bar), 0.0, &ink, &m);
+        ui::glass_sheet(&mut masked, panel, ui::glass_radius(&m, 18.0), &ink, &m);
+        ui::glass_sheet(&mut masked, cap, ui::glass_radius(&m, cap.h as f32), &ink, &m);
+    }
+    // Cut the rounded card out of the painted picture, then put the apps on
+    // it: the icons and the hairline sit inside the same rounded shape.
+    for y in 0..h {
+        for x in 0..w {
+            let cov = crate::rounded_coverage(w, h, rad, x, y);
+            let i = (y * w + x) as usize;
+            s.px[i] = if cov >= 1.0 { masked.px[i] } else if cov <= 0.0 { 0 } else { with_alpha(masked.px[i], (cov * 255.0) as u32) };
+        }
+    }
+    // The apps grid on the cut-out picture: the straight part of the picture,
+    // inside the corners.
+    let (cols, rows) = (4i32, 2i32);
+    let cell = ((panel.w - m.p(12.0)) / cols).min((panel.h - m.p(12.0)) / rows);
+    if cell > m.p(8.0) {
+        let left = panel.x + (panel.w - cols * cell) / 2;
+        let top2 = panel.y + (panel.h - rows * cell) / 2 - cell / 10;
+        for n in 0..cols * rows {
+            let (cx, cy) = (left + (n % cols) * cell + cell / 2, top2 + (n / cols) * cell + cell / 2);
+            let size = cell * 2 / 5;
+            let r = Rect::new(cx - size / 2, cy - size / 2, size, size);
+            // Draw onto a copy so the rounded icon is clipped to the card too.
+            if r.grow(4).intersect(&Rect::new(rad as i32, rad as i32, w - 2 * rad as i32, h - 2 * rad as i32)) == r {
+                s.rounded(r, size as f32 * 0.22, GRID_ICON[(n % 8) as usize] | 0xFF00_0000);
+            }
+        }
+    }
+    s.rounded_border(s.bounds(), rad, 1.0, rgba(0, 0, 0, 50));
+    // Anything the border put outside the rounded shape is cleared: the icon
+    // pass draws inside, the border is a ring, and the corners stay transparent.
+    for y in 0..h {
+        for x in 0..w {
+            let cov = crate::rounded_coverage(w, h, rad, x, y);
+            if cov <= 0.0 {
+                s.px[(y * w + x) as usize] = 0;
+            }
+        }
+    }
+    s
+}
+
+/// The scaling of the M type is `M::scaled(1.0)`; the rounded coverage of a pixel
+/// is the crate-level function the toolkit draws with.
+use bramble_draw::rounded_coverage;
+const GRID_ICON: [u32; 8] = [0x3E8EF0, 0x8B63FF, 0xF0608F, 0xFFA36B, 0x4FB477, 0x2FC3E6, 0xF5E28A, 0x7D8597];

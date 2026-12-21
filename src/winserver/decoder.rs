@@ -73,7 +73,7 @@ static HELPER: Owned<Helper> = Owned::new(Helper { proc: None, info: None, start
 struct Refuse;
 
 impl procs::Windows for Refuse {
-    fn open(&mut self, _: u32, _: &str, _: &str, _: u32, _: u32, _: u32) -> Option<Opened> {
+    fn open(&mut self, _: u32, _: &str, _: &str, _: u32, _: u32, _: u32, _: u32) -> Option<Opened> {
         None
     }
     fn present(&mut self, _: u32, _: u32, _: (u32, u32), _: (u32, u32, u32, u32), _: &mut dyn FnMut(u32, u32, &mut [u32]) -> bool) -> bool {

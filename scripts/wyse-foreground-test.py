@@ -10,7 +10,7 @@ usage: wyse-foreground-test.py STICK [--shots DIR]
 import argparse, importlib.util, os, re, select, shutil, subprocess, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-for c in (HERE, os.path.expanduser("~/Kod/bramble/scripts")):
+for c in (HERE, os.path.expanduser("~/bramble/scripts")):
     if os.path.exists(os.path.join(c, "wyse-stage2-test.py")):
         break
 spec = importlib.util.spec_from_file_location("s2", os.path.join(c, "wyse-stage2-test.py"))

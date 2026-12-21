@@ -270,7 +270,7 @@ def main():
             g.pump(1.0)
             g.send("sendkey meta_l-q", 0.8)
             g.wait(r"desktop: calculator\.app \(process \d+\) ended", "Cmd-Q did not quit Calculator")
-            g.wait(r"dhcp: eth0 received an acknowledgement", "no DHCP lease on the simulated USB network", 120, since=0)
+            g.wait(r"net: eth0 leased", "no DHCP lease on the simulated USB network", 120, since=0)
             g.sh(f"pkg repo {url} {public}", r"Repository set\.", "pkg repo did not take the test repository")
             g.sh("pkg install lpdemo", r"Installed lpdemo 1\.0", "pkg install lpdemo failed", 300)
             if not MEASURE:

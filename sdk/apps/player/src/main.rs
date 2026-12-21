@@ -134,6 +134,7 @@ struct Movie {
     dirty: bool,
     painted: Option<(u64, i32, i32, u32)>,
     shown_logged: bool,
+    summarised: bool,
 }
 
 impl Movie {
@@ -176,6 +177,7 @@ impl Movie {
             dirty: true,
             painted: None,
             shown_logged: true,
+            summarised: false,
         })
     }
 
@@ -255,6 +257,7 @@ impl Movie {
             }
             self.engine.play();
             println!("player: playing from {:.2} s", self.engine.position());
+            self.summarised = false;
         }
         self.active = Instant::now();
     }
@@ -540,6 +543,10 @@ impl Movie {
             self.engine.stop_at_end();
             self.shown_pts = self.engine.position();
             println!("player: reached the end at {:.2} s after {} frames shown, {} sound frames written to /dev/dsp", self.shown_pts, self.engine.shown, self.engine.audio_written());
+            if !self.summarised {
+                self.summarised = true;
+                println!("{}", self.engine.summary());
+            }
             repaint = true;
         }
         if self.video().is_some() {
@@ -935,7 +942,14 @@ impl App {
                     m.resized_at = Some(Instant::now());
                 }
             }
-            Event::Close => self.movie = None,
+            Event::Close => {
+                if let Some(mv) = &self.movie {
+                    if !mv.summarised {
+                        println!("{}", mv.engine.summary());
+                    }
+                }
+                self.movie = None
+            }
             Event::Move { x, y, .. } => {
                 if (x, y) != m.mouse {
                     m.active = Instant::now();

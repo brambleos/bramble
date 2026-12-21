@@ -1,14 +1,15 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::art;
 use super::files::{self, EntryKind};
 use super::settings::PANES;
 use super::ui::Key;
-use super::{Kind, M, prefs, solid, theme};
+use super::{glass, Kind, M, prefs, solid, theme};
 use crate::gfx::font::{self, Face};
-use crate::gfx::{Mask, Rect, Surface, rgba};
+use crate::gfx::{Mask, Rect, Surface, rgb, rgba, with_alpha};
 
 const MAX_FILES: usize = 4000;
 const MAX_DEPTH: usize = 8;
@@ -48,6 +49,12 @@ pub struct Spotlight {
     rows: Vec<Rect>,
     heads: Vec<(i32, usize)>,
     icons: BTreeMap<usize, Surface>,
+    /// The blurred desktop under the capsule, gathered by the desktop proper.
+    /// `draw` uses it only while it is the right size for the box, so a keystroke
+    /// that grows the list still shows the opaque field until the desktop answers
+    /// with a plate for the new rectangle - one frame at worst, and the plate
+    /// then stays good until the query changes the size again.
+    backdrop: Option<Arc<Surface>>,
 }
 
 const APPS: [(&str, Kind); 1] = [
@@ -124,7 +131,7 @@ impl Spotlight {
                 };
             }
         }
-        let mut s = Self { rect: Rect::default(), surface: Surface::new(1, 1, 0), shadow: Mask::shadow(1, 1, 1.0, 1, 0), query: String::new(), index, shown: Vec::new(), sel: 0, rows: Vec::new(), heads: Vec::new(), icons: BTreeMap::new() };
+        let mut s = Self { rect: Rect::default(), surface: Surface::new(1, 1, 0), shadow: Mask::shadow(1, 1, 1.0, 1, 0), query: String::new(), index, shown: Vec::new(), sel: 0, rows: Vec::new(), heads: Vec::new(), icons: BTreeMap::new(), backdrop: None };
         s.layout(m, screen);
         s
     }
@@ -191,6 +198,17 @@ impl Spotlight {
         self.draw(m);
     }
 
+    /// The plate the desktop frosted for the current rectangle, and a redraw
+    /// with it. Called by the desktop before it publishes the layer, so the
+    /// capsule is never seen over the wrong backdrop.
+    pub fn set_backdrop(&mut self, plate: Arc<Surface>) {
+        self.backdrop = Some(plate);
+    }
+
+    pub fn redraw(&mut self, m: &M) {
+        self.draw(m);
+    }
+
     fn draw(&mut self, m: &M) {
         let t = theme::get();
         let accent = prefs::accent();
@@ -198,23 +216,59 @@ impl Spotlight {
         s.px.fill(0);
         let b = s.bounds();
         let clip = b;
-        s.rounded(b, m.f(12.0), solid(t.menu));
-        s.rounded_border(b, m.f(12.0), 1.0, t.menu_border);
-        if t.dark {
-            s.rounded_border(b.grow(-1), m.f(11.0), 1.0, rgba(255, 255, 255, 24));
+        // In Liquid Glass the box is a sheet over the plate: the empty field is
+        // the capsule the style asks for, and once results appear the same sheet
+        // grows into a panel - the corners of a panel, deep enough to keep the
+        // reading the list wants. Without a plate, or in the old style, it is
+        // the opaque menu card it has always been.
+        let plate = match (&self.backdrop, theme::glass()) {
+            (Some(p), true) if p.w == b.w && p.h == b.h => Some(p),
+            _ => None,
+        };
+        // The ink the text on the sheet is drawn in. On a plate the capsule
+        // darkens or brightens with what is behind it, and the palette's dim and
+        // faint greys (134 and 176 on a light sheet that can be as dark as the
+        // window under it, 150 and 96 on a dark sheet over a white one) do not
+        // hold 4.5:1 against it. So on a plate the glyphs are black at the
+        // light sheet's mix and white at the dark one's: 4.5:1 or more over a
+        // black window and over a white one (measured in out/glass.md).
+        // The second and third ranks cannot be as translucent as the palette's
+        // greys: a dark sheet over the Lagoon wallpaper comes out at about
+        // (42,119,142), a luminance of 0.156, and white at 226 of 255 on it
+        // reads at 4.2:1 - under the 4.5 floor. So in dark the three ranks are
+        // white at 255, 250 and 240, which hold 5.1, 4.9 and 4.7 there, and in
+        // light they are black at 255, 214 and 190 (measured in out/glass.md).
+        let on_sheet = plate.is_some();
+        let (sheet_ink, sheet_dim, sheet_faint) = if on_sheet {
+            if t.dark { (rgb(255, 255, 255), with_alpha(rgb(255, 255, 255), 250), with_alpha(rgb(255, 255, 255), 240)) } else { (rgb(0, 0, 0), with_alpha(rgb(0, 0, 0), 214), with_alpha(rgb(0, 0, 0), 190)) }
+        } else {
+            (t.text, t.dim, t.faint)
+        };
+        match plate {
+            Some(p) => {
+                let radius = if self.shown.is_empty() { b.h as f32 / 2.0 } else { glass::panel(m) };
+                glass::sheet(s, p, b, radius, m, &glass::ink());
+            }
+            None => {
+                s.rounded(b, m.f(12.0), solid(t.menu));
+                s.rounded_border(b, m.f(12.0), 1.0, t.menu_border);
+                if t.dark {
+                    s.rounded_border(b.grow(-1), m.f(11.0), 1.0, rgba(255, 255, 255, 24));
+                }
+            }
         }
         let field = m.p(52.0);
         let (cx, cy, r) = (m.f(26.0), field as f32 / 2.0 - m.f(1.5), m.f(8.0));
-        super::ui::search_glass(s, cx, cy, r, m.f(2.0), t.dim);
+        super::ui::search_glass(s, cx, cy, r, m.f(2.0), sheet_dim);
         let big = m.font * 1.55;
         let (asc, desc) = font::metrics(Face::Regular, big);
         let base = (field + asc - desc) / 2;
         let tx = m.f(48.0);
         let end = if self.query.is_empty() {
-            font::draw(s, tx, base, Face::Regular, big, "Spotlight Search", t.faint, clip);
+            font::draw(s, tx, base, Face::Regular, big, "Spotlight Search", sheet_faint, clip);
             tx
         } else {
-            font::draw(s, tx, base, Face::Regular, big, &self.query, t.text, clip)
+            font::draw(s, tx, base, Face::Regular, big, &self.query, sheet_ink, clip)
         };
         s.fill(Rect::new(end as i32 + m.p(1.0), base - asc, m.p(2.0).max(1), asc + desc.max(0) + m.p(2.0)), accent);
         if self.shown.is_empty() {
@@ -226,7 +280,7 @@ impl Spotlight {
         for &(y, i) in &self.heads {
             let label = group(&self.index[i].target);
             let base = y + (m.p(24.0) + hasc - hdesc) / 2 + m.p(1.0);
-            font::draw(s, m.f(18.0), base, Face::Bold, m.small, label, t.dim, clip);
+            font::draw(s, m.f(18.0), base, Face::Bold, m.small, label, sheet_dim, clip);
         }
         for (n, (&i, r)) in self.shown.iter().zip(&self.rows).enumerate() {
             let f = &self.index[i];
@@ -234,8 +288,8 @@ impl Spotlight {
             if on {
                 s.rounded(*r, m.f(6.0), accent);
             }
-            let ink = if on { WHITE } else { t.text };
-            let dim = if on { 0xD9D9_D9D9 } else { t.dim };
+            let ink = if on { WHITE } else { sheet_ink };
+            let dim = if on { 0xD9D9_D9D9 } else { sheet_dim };
             if let Some(icon) = self.icons.get(&i) {
                 s.blit(icon, r.x + m.p(6.0), r.y + (r.h - icon.h) / 2, clip);
             }

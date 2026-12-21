@@ -409,6 +409,36 @@ impl Files {
         }
     }
 
+    /// Rename a file or folder that is a direct child of this folder, used by the
+    /// desktop's in-place rename (Return on a selected icon). Returns the new
+    /// path on success. Mounted volumes are not renamable.
+    pub fn rename_entry(&mut self, old_path: &str, new_name: &str) -> Result<String, Error> {
+        let new_name = new_name.trim();
+        if new_name.is_empty()
+            || new_name.contains('/')
+            || new_name == "."
+            || new_name == ".."
+            || new_name == BIN
+        {
+            return Err(denied());
+        }
+        if parent_of(old_path) != self.path {
+            return Err(denied());
+        }
+        let (uid, gid) = (self.uid, self.gid);
+        // What has to be writable is the folder, not the file; the file keeps its owner.
+        if !allows(&parent_of(old_path), uid, gid) {
+            return Err(denied());
+        }
+        let to = join(&parent_of(old_path), new_name);
+        if exists(&to) {
+            return Err(Error::from_raw_os_error(17));
+        }
+        fs::rename(old_path, &to)?;
+        let _ = self.load(true);
+        Ok(to)
+    }
+
     pub fn trash(&mut self, paths: &[String]) {
         let rest = self.move_to_bin(paths);
         if !rest.is_empty() {
@@ -418,6 +448,12 @@ impl Files {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Re-scan the directory now (for example before a keyboard-driven icon
+    /// selection) so files created since the last scheduled refresh are seen.
+    pub fn reload(&mut self) -> bool {
+        self.load(true)
     }
 
     pub fn drop_into(&mut self, paths: &[String], dest: &str) {

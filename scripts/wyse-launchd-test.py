@@ -103,7 +103,11 @@ class Seen:
             self.spawned.setdefault(m.group(1), m.group(2))
         m = PS_ROW_RE.match(line)
         if m and m.group(2):
-            name = m.group(2).split()[0]
+            # `ps ax` shows the command line, as on Linux: the bundle's path first
+            # (/System/Library/CoreServices/launchd.app); the name is its last part.
+            name = os.path.basename(m.group(2).split()[0])
+            if name.endswith(".app"):
+                name = name[:-4]
             self.ps[name] = m.group(1)
             if name == "launchd":
                 self.launchd_pid = m.group(1)

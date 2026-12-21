@@ -66,8 +66,8 @@ pub struct Addr {
     pub auto: bool,
     pub preferred: u64,
     pub valid: u64,
-    probes: u8,
-    at: u64,
+    pub(crate) probes: u8,
+    pub(crate) at: u64,
 }
 
 struct Neigh {
@@ -121,6 +121,18 @@ pub fn mapped(ip: Ip) -> Ip6 {
 
 pub fn v4(a: &Ip6) -> Option<Ip> {
     (a[..10] == [0; 10] && a[10] == 0xFF && a[11] == 0xFF).then(|| [a[12], a[13], a[14], a[15]])
+}
+
+pub fn mask_addr(a: &Ip6, prefix: u8) -> Ip6 {
+    let mut out = *a;
+    let full = (prefix / 8).min(16) as usize;
+    for b in out.iter_mut().skip(full) {
+        *b = 0;
+    }
+    if full < 16 && prefix % 8 != 0 {
+        out[full] &= 0xFF << (8 - prefix % 8);
+    }
+    out
 }
 
 pub fn link_local(a: &Ip6) -> bool {
@@ -515,9 +527,17 @@ impl Stack {
 
     pub(super) fn route6(&self, src: Option<Ip6>, dst: &Ip6, scope: u32) -> Result<(usize, Ip6, Ip6), Error> {
         let order: Vec<usize> = self.ranked().filter(|&i| self.ifaces[i].up && (scope == 0 || scope as usize == i + 1)).collect();
-        let mut via = None;
+        // Every family takes the same look: the longest prefix wins, over the
+        // tunnel routes, the physical on-link nets and a router default, and
+        // at an equal length a tunnel goes before any physical answer. That
+        // is what keeps a full AllowedIPs ::/0 from leaking the second family
+        // out of the card while its owner waits.
+        let mut via: Option<(u8, usize, Ip6, Ip6)> = None;
+        let mut tun: Option<(u8, usize, Ip6, Ip6)> = None;
+        let mut eth: Option<(u8, usize, Ip6, Ip6)> = None;
         for &i in &order {
-            let v6 = &self.ifaces[i].v6;
+            let f = &self.ifaces[i];
+            let v6 = &f.v6;
             let from = match src {
                 Some(s) if v6.owns(&s) && (!link_local(&s) || link_scope(dst)) => s,
                 Some(_) => continue,
@@ -526,22 +546,77 @@ impl Stack {
                     None => continue,
                 },
             };
+            if f.l3 {
+                // A tunnel answers for its own addresses and for the prefixes its owner
+                // routed through it, and for nothing else: no group and no link-scope
+                // address leaves by a point-to-point interface.
+                if link_scope(dst) || multicast(dst) {
+                    continue;
+                }
+                let mut hit = None;
+                for (p, len) in &f.routes6 {
+                    if same_prefix(p, dst, *len) && hit.is_none_or(|l: u8| *len >= l) {
+                        hit = Some(*len);
+                    }
+                }
+                for a in v6.addrs.iter().filter(|a| a.state.usable()) {
+                    if a.prefix != 0 && same_prefix(&a.ip, dst, a.prefix) && hit.is_none_or(|l| a.prefix >= l) {
+                        hit = Some(a.prefix);
+                    }
+                }
+                if let Some(len) = hit
+                    && tun.is_none_or(|(bl, _, _, _)| len >= bl)
+                {
+                    tun = Some((len, i, *dst, from));
+                }
+                continue;
+            }
             // A group is reached on the link, whatever scope its address carries: a host with no
             // multicast route sends it out with the hop limit of one that stops it there
             // (RFC 3493 §5.2, RFC 3810 §5.1, RFC 4541 §2.1.2).
-            if link_scope(dst) || multicast(dst) || v6.on_link(dst) {
+            if link_scope(dst) || multicast(dst) {
                 return Ok((i, *dst, from));
+            }
+            let mut hit = None;
+            for (p, len) in &f.routes6 {
+                if same_prefix(p, dst, *len) && hit.is_none_or(|l: u8| *len >= l) {
+                    hit = Some(*len);
+                }
+            }
+            if v6.on_link(dst) {
+                let len = v6.addrs.iter().filter(|a| a.state.usable() && same_prefix(&a.ip, dst, a.prefix)).map(|a| a.prefix).max();
+                if let Some(len) = len
+                    && hit.is_none_or(|l| len >= l)
+                {
+                    hit = Some(len);
+                } else if hit.is_none() {
+                    hit = Some(128);
+                }
+            }
+            if let Some(len) = hit
+                    && eth.is_none_or(|(bl, _, _, _)| len > bl)
+            {
+                eth = Some((len, i, *dst, from));
             }
             if via.is_none()
                 && let Some(r) = v6.routers.first()
             {
-                via = Some((i, r.0, from));
+                via = Some((0, i, r.0, from));
             }
         }
-        match via {
-            Some(r) => Ok(r),
-            None if self.ifaces.iter().any(|f| f.up && f.v6.addrs.iter().any(|a| a.state.usable())) => Err(Error::Unreachable),
-            None => Err(Error::NoNetwork),
+        if let Some((len, i, hop, from)) = tun
+            && eth.is_none_or(|(el, _, _, _)| len >= el)
+            && via.is_none_or(|(vl, _, _, _)| len >= vl)
+        {
+            return Ok((i, hop, from));
+        }
+        if let Some((_, i, hop, from)) = eth.or(via) {
+            return Ok((i, hop, from));
+        }
+        if self.ifaces.iter().any(|f| f.up && f.v6.addrs.iter().any(|a| a.state.usable())) {
+            Err(Error::Unreachable)
+        } else {
+            Err(Error::NoNetwork)
         }
     }
 
@@ -590,6 +665,10 @@ impl Stack {
     #[allow(clippy::too_many_arguments)]
     fn emit6(&mut self, i: usize, hop: Ip6, (src, dst): (&Ip6, &Ip6), next: u8, hops: u8, payload: &[u8], now: u64) {
         let packet = wire::ipv6(src, dst, next, hops, payload);
+        if self.ifaces[i].l3 {
+            self.tun_send(i, &packet);
+            return;
+        }
         if multicast(&hop) {
             self.transmit(i, multicast_mac(&hop), 0x86DD, &packet);
             return;
@@ -702,7 +781,11 @@ impl Stack {
     }
 
     pub(super) fn ip6_input(&mut self, i: usize, smac: Mac, p: &[u8], now: u64) {
-        if p.len() < 40 || p[0] >> 4 != 6 || smac == self.ifaces[i].mac || !self.ifaces[i].up {
+        // The card's own source address is not ours to accept; a tunnel has
+        // no medium and no such rule, for its owner writes packets that
+        // carry this interface's own address as the frame source by right.
+        let loops = smac == self.ifaces[i].mac && !self.ifaces[i].l3;
+        if p.len() < 40 || p[0] >> 4 != 6 || loops || !self.ifaces[i].up {
             return;
         }
         let len = be16(p, 4) as usize;

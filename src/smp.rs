@@ -296,6 +296,9 @@ pub fn start() {
         core::hint::spin_loop();
     }
     println!("smp: {} of {} cores online, {} run apps", online(), asked, runners());
+    if online() < asked {
+        println!("smp: WARNING: {} processor core(s) did not start; the machine runs slower, on the cores that did", asked - online());
+    }
 }
 
 pub fn core_work(core: usize) -> u64 {
@@ -893,6 +896,8 @@ extern "C" fn secondary_main(core: u64) -> ! {
     if timer::irq_works() {
         RUNNERS.fetch_or(1 << core, Ordering::AcqRel);
     }
+    #[cfg(all(feature = "wyse", target_arch = "x86_64"))]
+    crate::irq::x86::set_up(core);
     ONLINE.fetch_add(1, Ordering::AcqRel);
     let slot = &SLOTS[core];
     let mut seen = GEN.load(Ordering::Acquire);

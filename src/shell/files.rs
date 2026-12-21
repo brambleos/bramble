@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::commands::{Ctx, Out};
 use super::dev;
-use crate::app::{PERM_ACCOUNTS, PERM_DRIVES, PERM_HOME, PERM_SEALED, PERM_SHELL, PERM_SYSTEM};
+use crate::app::{PERM_ACCOUNTS, PERM_DRIVES, PERM_HOME, PERM_NETWORK, PERM_SEALED, PERM_SHELL, PERM_SYSTEM};
 use crate::syscall::{self, EACCES, EBADF, EFAULT, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM};
 use crate::sync::SpinLock;
 use crate::task::{Pages, Task};
@@ -146,11 +146,12 @@ impl Drop for Claim<'_> {
 }
 
 pub const BLOCK: i64 = i64::MIN;
+pub const TUN_INO: u64 = 0x7fff_00c8;
 const ENXIO: i64 = -6;
 const EBUSY: i64 = -16;
 const ECONNREFUSED: i64 = -111;
 const EADDRINUSE: i64 = -98;
-const DEVICES: [&str; 11] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log", super::oss::DSP, super::oss::MIXER];
+const DEVICES: [&str; 12] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/ptmx", "/proc/self/fd", "/dev/log", super::oss::DSP, super::oss::MIXER, "/dev/net/tun"];
 pub const PIPE_SIZE: usize = 64 << 10;
 const PIPE_BUF: usize = 4096;
 
@@ -302,6 +303,7 @@ impl Stirs {
             Desc::Pidfd(h) => ([super::pidfd::key(h), 0], u64::MAX, Wakes::Keyed),
             Desc::File(_) | Desc::Device(_) | Desc::Proc(_) | Desc::Shm(_) => ([0, 0], u64::MAX, Wakes::Keyed),
             Desc::Pty(end) => ([end.key(), 0], u64::MAX, Wakes::Keyless),
+            Desc::Tun(t) => ([crate::net::tun::key(t.token), 0], u64::MAX, Wakes::Keyless),
             Desc::Terminal | Desc::Sound(_) => {
                 *this = None;
                 return;
@@ -614,6 +616,18 @@ pub enum Desc {
     /// A process, named by a descriptor instead of by its number: see
     /// `pidfd.rs`. Readable once the process has ended, writable never.
     Pidfd(super::pidfd::PidFd),
+    /// One open `/dev/net/tun`. The interface itself belongs to the network stack and
+    /// is named by `TUNSETIFF`; this row is only the handle on it, and the interface
+    /// dies with the last handle.
+    Tun(TunEnd),
+}
+
+/// One descriptor on a tunnel: the stack's token for the interface it attached (0
+/// before `TUNSETIFF`), the name the caller asked for, and the mode bits the fd owns.
+pub struct TunEnd {
+    pub token: u64,
+    pub name: Option<alloc::string::String>,
+    pub nonblock: bool,
 }
 
 impl Desc {
@@ -638,6 +652,13 @@ impl Drop for Desc {
         #[cfg(not(feature = "wyse"))]
         if let Desc::Device(dev::Device::Gpu(client)) = self {
             crate::v3d::close(*client);
+        }
+        // The tunnel goes with its last descriptor, which is the one promise of
+        // `/dev/net/tun` a program can be blamed for relying on.
+        if let Desc::Tun(t) = self
+            && t.token != 0
+        {
+            crate::net::tun::close(t.token);
         }
     }
 }
@@ -678,7 +699,7 @@ impl Desc {
     pub fn kind_of(&self) -> usize {
         match self {
             _ if quick_desc(self).is_some() => 2,
-            Desc::Pty(_) => 3,
+            Desc::Pty(_) | Desc::Tun(_) => 3,
             Desc::Terminal => 4,
             Desc::Socket(s) => s.poll_class(),
             Desc::Event(e) => e.poll_class(),
@@ -1537,6 +1558,25 @@ impl Table {
     }
 
     fn allowed(&self, path: &str, write: bool) -> bool {
+        // /var/run/wireguard is where a tunnel's status socket lives. Only a
+        // root program that was given the network may put one there; the rest
+        // of /var/run stays closed to apps whatever user they run as, because
+        // the desktop itself may be root and apps inherit nothing from it.
+        if write
+            && self.uid == 0
+            && self.permissions & PERM_NETWORK != 0
+            && under(&normalize(path), "/var/run/wireguard")
+        {
+            // And not one link inside that directory may smuggle the write
+            // somewhere else: the path is asked where it really goes, and a
+            // name that lands outside the socket directory is refused.
+            let probe = |p: &str| self.resolve_real(p).ok().map(|(_, real)| under(&normalize(&real), "/var/run/wireguard"));
+            let up_to = path.rfind('/').map(|i| if i == 0 { String::from("/") } else { path[..i].to_string() }).unwrap_or_default();
+            if probe(path).or_else(|| probe(&up_to)).unwrap_or(false) {
+                return true;
+            }
+            return false;
+        }
         allowed(self.permissions, &self.home, path, write)
     }
 
@@ -1821,6 +1861,13 @@ fn allowed(permissions: u32, home: &str, path: &str, write: bool) -> bool {
         return true;
     }
     let path = normalize(path);
+    // A packaged configuration in /usr/etc reaches /etc through a symbolic
+    // link, and the edited copy of it lives under /private/etc. That is the
+    // same file as the path it wears, so the check answers for the mask.
+    let path = match path.strip_prefix("/private/etc") {
+        Some(rest) => format!("/etc{rest}"),
+        None => path,
+    };
     if DEVICES.contains(&path.as_str()) || dev::pts_number(&path).is_some() || path == "/dev/pts" || under(&path, super::shm::DIR) {
         return true;
     }
@@ -1943,6 +1990,18 @@ fn special(table: &Table, path: &str, flags: u64) -> Option<Result<Desc, i64>> {
 
 fn open_device(table: &mut Table, path: &str, flags: u64) -> Option<i64> {
     let nonblock = flags & O_NONBLOCK != 0;
+    if path == "/dev/net/tun" {
+        // A tunnel can carry the whole machine's traffic, so it takes both
+        // rights: to be root, and to have been given the network.
+        if table.uid != 0 || table.permissions & PERM_NETWORK == 0 {
+            return Some(EACCES);
+        }
+        return Some(
+            table
+                .install(Desc::Tun(TunEnd { token: 0, name: None, nonblock }), flags & O_CLOEXEC != 0)
+                .map_or(syscall::EMFILE, |fd| fd as i64),
+        );
+    }
     let desc = if let Some(d) = dev::Device::by_path(path) {
         Desc::Device(d)
     } else if let Some(r) = special(table, path, flags) {
@@ -2282,6 +2341,14 @@ pub fn take_input(desc: &Rc<RefCell<Desc>>, max: usize) -> Got {
             }
         }
         Desc::Device(dv) => Got::Data(dv.read(max)),
+        Desc::Tun(t) => match crate::net::tun::read(t.token, max) {
+            Some(packet) => {
+                wake();
+                Got::Data(packet)
+            }
+            None if t.token != 0 && crate::net::tun::poll_state(t.token).2 => Got::End,
+            None => Got::Empty,
+        },
         Desc::Proc(o) => match super::procfs::read(o, max) {
             d if d.is_empty() => Got::End,
             d => Got::Data(d),
@@ -2343,6 +2410,7 @@ pub fn put_output(desc: &Rc<RefCell<Desc>>, data: &[u8]) -> Option<usize> {
             }
         }
         Desc::Device(_) => Some(data.len()),
+        Desc::Tun(t) => crate::net::tun::write(t.token, data).ok(),
         Desc::Terminal => {
             let _session = crate::console::session_output();
             crate::console::print_bytes(data);
@@ -2364,6 +2432,34 @@ pub(super) fn pty_read(task: &mut Task, p: &dev::PtyEnd, ptr: u64, len: u64) -> 
         Err(e) if e == syscall::EAGAIN && !p.nonblock => BLOCK,
         Err(e) => e,
     }
+}
+
+/// One packet off the tunnel's queue, or the wait for the next one. A tunnel that
+/// is not attached yet answers `ENODEV`, and one whose interface is gone reads as
+/// an I/O error rather than sleeping through its own funeral.
+pub(super) fn tun_read(task: &mut Task, t: &TunEnd, ptr: u64, len: u64) -> i64 {
+    if t.token == 0 {
+        return syscall::ENODEV;
+    }
+    if let Some(packet) = crate::net::tun::read(t.token, len as usize) {
+        return if task.write(ptr, &packet) { packet.len() as i64 } else { EFAULT };
+    }
+    let (readable, _, err) = crate::net::tun::poll_state(t.token);
+    if err {
+        return syscall::EIO;
+    }
+    if readable || t.nonblock {
+        return syscall::EAGAIN;
+    }
+    BLOCK
+}
+
+fn tun_write(task: &Task, t: &TunEnd, ptr: u64, len: u64) -> i64 {
+    if t.token == 0 {
+        return syscall::ENODEV;
+    }
+    let Some(data) = task.read(ptr, len) else { return EFAULT };
+    crate::net::tun::write(t.token, &data).map_or_else(|e| i64::from(e), |n| n as i64)
 }
 
 pub(super) fn pty_write(task: &Task, p: &dev::PtyEnd, ptr: u64, len: u64) -> i64 {
@@ -2404,6 +2500,7 @@ pub fn read(ctx: &mut Ctx, task: &mut Task, table: &mut Table, fd: u64, ptr: u64
             return if task.write(ptr, &data) { data.len() as i64 } else { EFAULT };
         }
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_read(task, p, ptr, len.min(READ_MAX)) },
+        Desc::Tun(t) => return if len == 0 { 0 } else { tun_read(task, t, ptr, len.min(READ_MAX)) },
         Desc::Sound(_) => return EINVAL,
         Desc::Pidfd(_) => return EINVAL,
         Desc::File(_) | Desc::Socket(_) | Desc::Proc(_) | Desc::Event(_) | Desc::Shm(_) => {}
@@ -2517,6 +2614,7 @@ fn write_any(ctx: &mut Ctx, task: &mut Task, out: &mut Out, table: &mut Table, f
         Desc::Proc(o) => return task.read(ptr, len.min(PIPE_BUF as u64)).map_or(EFAULT, |d| super::ownproc::write(o, &d).unwrap_or(EBADF)),
         Desc::Event(_) | Desc::Pidfd(_) => return EBADF,
         Desc::Pty(p) => return if len == 0 { 0 } else { pty_write(task, p, ptr, len.min(READ_MAX)) },
+        Desc::Tun(t) => return if len == 0 { 0 } else { tun_write(task, t, ptr, len.min(crate::net::tun::PACKET_MAX as u64)) },
         Desc::File(_) | Desc::Socket(_) | Desc::Shm(_) | Desc::Sound(_) => {}
     }
     let Some(file) = table.get(fd) else { return EBADF };
@@ -2675,6 +2773,9 @@ pub fn stat(table: &Table, task: &mut Task, fd: u64, ptr: u64) -> i64 {
     }
     if let Desc::Device(d) = &*desc.borrow() {
         return if task.write(ptr, &dev::stat_bytes(d.ino(), 0o020666, 0, 0, d.rdev())) { 0 } else { EFAULT };
+    }
+    if matches!(*desc.borrow(), Desc::Tun(_)) {
+        return if task.write(ptr, &dev::stat_bytes(TUN_INO, 0o020600, 0, 0, (10 << 8) | 200)) { 0 } else { EFAULT };
     }
     if let Desc::Proc(o) = &*desc.borrow() {
         return if task.write(ptr, &proc_stat(o.dir.is_some())) { 0 } else { EFAULT };
@@ -3113,6 +3214,7 @@ fn fd_name(table: &Table, fd: u64) -> Option<String> {
             dev::Device::Gpu(_) => "/dev/dri/card0",
         }),
         Desc::Pty(p) => p.path(),
+        Desc::Tun(_) => String::from("/dev/net/tun"),
         Desc::Proc(o) => o.path.clone(),
         Desc::Event(e) => e.name(),
         Desc::Shm(m) => m.name.clone(),
@@ -4012,7 +4114,23 @@ pub fn open_own(task: &Task, table: &mut Table, dirfd: i64, path: &str, flags: u
             if flags & (O_ACCMODE | O_CREAT | O_TRUNC) != 0 {
                 return Some(EACCES);
             }
-            let o = super::procfs::text(&own(full.clone()), task.maps().into_bytes());
+            // Each line carries the inode stat(2) would report for that path,
+            // not a zero. libffi's static trampoline reads this file to find
+            // the mapping that holds its code table, then refuses to use the
+            // path it found unless fstat agrees with the line's inode; with
+            // zero inodes every line is unusable and the table can only be
+            // carried by the slower fallbacks. A name that no longer resolves
+            // is a zero, as on a real kernel.
+            let data = task
+                .maps(|name| {
+                    table
+                        .resolve(AT_FDCWD, name)
+                        .ok()
+                        .map(|(id, _)| vfs::inode(id) as u64)
+                        .unwrap_or(0)
+                })
+                .into_bytes();
+            let o = super::procfs::text(&own(full.clone()), data);
             Some(table.install(Desc::Proc(o), flags & O_CLOEXEC != 0).map_or(syscall::EMFILE, |fd| fd as i64))
         }
         "exe" => Some(open(table, AT_FDCWD, &task.exe(), flags, 0)),

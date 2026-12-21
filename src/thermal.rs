@@ -557,6 +557,16 @@ pub fn present() -> bool {
     false
 }
 
+/// The processor's temperature in thousandths of a degree, for System
+/// Information: one register read. `None` without a sensor.
+#[cfg(all(feature = "wyse", target_arch = "x86_64", target_os = "none"))]
+pub fn milli_celsius() -> Option<u32> {
+    if !machine::present() {
+        return None;
+    }
+    machine::pkg_temp().and_then(|t| u32::try_from(t).ok()).map(|t| t * 1000)
+}
+
 /// Whether the handler left an event for the run loop: one relaxed load; false
 /// on the Pi builds and the host.
 #[cfg(all(feature = "wyse", target_arch = "x86_64", target_os = "none"))]

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-B=${BRAMBLE_REPO_HOME:-/media/drive3/bramble}
+# The repository home on this host: set BRAMBLE_REPO_HOME to it.
+B=${BRAMBLE_REPO_HOME:-/srv/bramble}
 export RUSTUP_HOME="$B/toolchain/rustup" CARGO_HOME="$B/toolchain/cargo"
 export PATH="$B/toolchain/cargo/bin:$PATH"
 cd "$B/src"

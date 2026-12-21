@@ -159,7 +159,7 @@ fn escape(ctx: &mut Ctx) -> Wait {
     Wait::Key(key)
 }
 
-fn names() -> Vec<(u32, &'static str)> {
+pub(super) fn names() -> Vec<(u32, &'static str)> {
     let mut v: Vec<(u32, &'static str)> = accounts::list().iter().map(|a| (a.uid, a.name)).collect();
     if !v.iter().any(|(u, _)| *u == accounts::NOBODY_UID) {
         v.push((accounts::NOBODY_UID, "nobody"));
@@ -167,7 +167,7 @@ fn names() -> Vec<(u32, &'static str)> {
     v
 }
 
-fn user_of(uid: u32, names: &[(u32, &'static str)]) -> String {
+pub(super) fn user_of(uid: u32, names: &[(u32, &'static str)]) -> String {
     names.iter().find(|(u, _)| *u == uid).map_or_else(|| uid.to_string(), |(_, n)| n.to_string())
 }
 
@@ -175,17 +175,17 @@ fn uid_named(name: &str) -> Option<u32> {
     names().iter().find(|(_, n)| *n == name).map(|(u, _)| *u).or_else(|| name.parse().ok())
 }
 
-fn time_plus(ticks: u64) -> String {
+pub(super) fn time_plus(ticks: u64) -> String {
     let cs = timer::ticks_to_us(ticks) / 10_000;
     format!("{}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
-fn hms(ticks: u64) -> String {
+pub(super) fn hms(ticks: u64) -> String {
     let s = timer::ticks_to_us(ticks) / SECOND;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn tenths(per_mille: u64) -> String {
+pub(super) fn tenths(per_mille: u64) -> String {
     format!("{}.{}", per_mille / 10, per_mille % 10)
 }
 
@@ -205,114 +205,6 @@ pub fn uptime_line(ctx: &Ctx) -> String {
     let secs = timer::ticks_to_us(timer::now().saturating_sub(ctx.info.boot)) / SECOND;
     let n = users();
     format!(" {} up {},  {n} user{},  load average: {}", strftime("%T", clock::now()), up_text(secs, false), if n == 1 { "" } else { "s" }, load_text())
-}
-
-fn tty_of(p: &Process) -> &'static str {
-    match p.kind {
-        Kind::Shell | Kind::App => "tty1",
-        _ => "?",
-    }
-}
-
-fn descends(p: &Process, from: u32, all: &[Process]) -> bool {
-    let mut at = p.pid;
-    for _ in 0..all.len() + 1 {
-        if at == from {
-            return true;
-        }
-        match all.iter().find(|q| q.pid == at) {
-            Some(q) if q.ppid != 0 => at = q.ppid,
-            _ => return false,
-        }
-    }
-    false
-}
-
-pub fn ps(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
-    let (mut all, mut full, mut bsd_user) = (false, false, false);
-    for w in a {
-        match w.strip_prefix('-') {
-            Some(flags) if !flags.is_empty() => {
-                for c in flags.chars() {
-                    match c {
-                        'e' | 'A' => all = true,
-                        'f' => full = true,
-                        _ => {
-                            usage_error("ps", &format!("unknown option -- '{c}'"));
-                            return 1;
-                        }
-                    }
-                }
-            }
-            _ => {
-                for c in w.chars() {
-                    match c {
-                        'a' | 'x' => all = true,
-                        'u' => bsd_user = true,
-                        _ => {
-                            usage_error("ps", &format!("unknown option '{c}'"));
-                            return 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let list = process::list();
-    let names = names();
-    let now = timer::now();
-    let (total, ..) = memory(ctx);
-    let mut text = String::new();
-    let shown: Vec<&Process> = list.iter().filter(|p| all || (ctx.pid != 0 && descends(p, ctx.pid, &list))).collect();
-    if bsd_user {
-        let _ = writeln!(text, "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND");
-        for p in shown {
-            let life = now.saturating_sub(p.started).max(1);
-            let kib = p.mem >> 10;
-            let _ = writeln!(
-                text,
-                "{:<10}{:>5} {:>4} {:>4} {:>6} {:>5} {:<8} {:<4} {:>5} {:>6} {}",
-                user_of(p.uid, &names),
-                p.pid,
-                tenths((p.cpu * 1000 / life).min(1000)),
-                tenths((p.mem * 1000).checked_div(total).unwrap_or(0)),
-                kib,
-                kib,
-                tty_of(p),
-                p.state(),
-                strftime("%H:%M", clock::now().saturating_sub(timer::ticks_to_us(now.saturating_sub(p.started)) / SECOND)),
-                {
-                    let s = timer::ticks_to_us(p.cpu) / SECOND;
-                    format!("{}:{:02}", s / 60, s % 60)
-                },
-                p.name
-            );
-        }
-    } else if full {
-        let _ = writeln!(text, "UID          PID    PPID  C STIME TTY          TIME CMD");
-        for p in shown {
-            let life = now.saturating_sub(p.started).max(1);
-            let _ = writeln!(
-                text,
-                "{:<8} {:>7} {:>7} {:>2} {:<5} {:<8} {:>8} {}",
-                user_of(p.uid, &names),
-                p.pid,
-                p.ppid,
-                (p.cpu * 100 / life).min(99),
-                strftime("%H:%M", clock::now().saturating_sub(timer::ticks_to_us(now.saturating_sub(p.started)) / SECOND)),
-                tty_of(p),
-                hms(p.cpu),
-                p.name
-            );
-        }
-    } else {
-        let _ = writeln!(text, "    PID TTY          TIME CMD");
-        for p in shown {
-            let _ = writeln!(text, "{:>7} {:<8} {:>8} {}", p.pid, tty_of(p), hms(p.cpu), p.name);
-        }
-    }
-    ctx.emit(out, text.as_bytes());
-    0
 }
 
 fn delay_us(text: &str) -> Option<u64> {

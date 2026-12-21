@@ -707,7 +707,7 @@ fn visit(o: &Rc<Object>, want: usize, mms: &[*mut Mm], victims: &mut Vec<Gone>, 
     let mut maps: Vec<(usize, u64, u64, u64, bool)> = Vec::new();
     for (m, &p) in mms.iter().enumerate() {
         let mm = unsafe { &*p };
-        for v in &mm.vmas {
+        for v in mm.vmas.iter() {
             if v.object.as_ref().is_some_and(|s| Rc::ptr_eq(&s.0, o)) {
                 maps.push((m, v.va, v.offset, v.len, v.locked));
             }

@@ -7,13 +7,13 @@ archive Extract ZIP, tar, gz, cpio, 7z and other archives into their own folder,
 nano GNU nano text editor for the Terminal, built with ncurses
 zip Pack files into a ZIP archive (Info-ZIP)
 unzip List, test and extract ZIP archives (Info-ZIP)
-tar GNU tar, for plain archives; tar -z does not work yet
+tar GNU tar, including tar -z and -J compression through gzip and xz
 gzip Compress and decompress files, and what tar -z forks
 bsdtar Archive tool that also reads xar, 7zip, ISO and RAR (libarchive)
 bsdcpio cpio archive tool from libarchive
 bsdunzip ZIP extractor from libarchive, for untrusted archives
 zlib Library for builds: zlib compression (headers, libz.a and zlib.pc in /usr)
-libffi Library for builds: libffi foreign function calls (closures do not work on Bramble yet)
+libffi Library for builds: libffi foreign function calls, closures included (static trampoline, no writable-executable page)
 expat Library for builds: Expat XML parser
 libpng Library for builds: libpng PNG reader and writer
 libjpeg-turbo Library for builds: libjpeg-turbo JPEG codec
@@ -48,6 +48,8 @@ traceroute Trace the route packets take to a host, hop by hop (toybox; it needs 
 netcat OpenBSD netcat (nc): connect to, listen on and scan TCP and UDP ports
 drill DNS lookup tool from ldns, with DNSSEC chasing and tracing
 iperf3 Measure network throughput between two machines (iperf3 -s on one, iperf3 -c on the other)
+wireguard WireGuard tunnels carried in userspace: the daemon that holds the keys, wg, wg-quick, the helper for the app, and a boot job per tunnel; the window comes with wireguard-app
+wireguard-app The WireGuard window: the tunnels in /etc/wireguard, whether they are up, and a peer pasted in or read from a .conf file
 curl Transfer data with URLs: http, https (OpenSSL, Mozilla CA certificates), ftp and more
 openssh OpenSSH client tools: ssh, scp, sftp, ssh-agent, ssh-add, ssh-keygen, ssh-keyscan, ssh-copy-id, and sftp-server for the built-in Dropbear server
 rsync Fast incremental file copy, locally or over ssh
@@ -65,3 +67,14 @@ nginx Web server with HTTPS, HTTP/2, gzip, reverse proxy and stream proxy, run b
 node Node.js 26 JavaScript runtime with npm and npx (V8 with its JIT)
 vlc-bin VLC media player 3.0.24 as one program, /usr/bin/vlc, with its plugins built in; the vlc app brings it
 vlc VLC media player app: plays video in a window with sound, opens the same files as Player
+cmake Tool for builds: CMake, with ctest and cpack (it does not download over https)
+ninja Tool for builds: Ninja, a small build system that starts fast
+gdb GNU debugger: breakpoints, stepping, variables and back traces for C, C++ and Rust programs
+strace Show the system calls a program makes, with their arguments and results
+tmux Keep several Terminal sessions in one window and come back to them later
+libuuid Library for builds: libuuid from util-linux, makes and reads UUIDs
+pcre2 Library for builds: PCRE2 regular expressions, 8-bit, without JIT
+sdl2 Library for builds: SDL 2 windows, input and sound, on Wayland and OSS
+wayland Library for builds: the Wayland client and server libraries
+wayland-protocols For builds: the additional Wayland protocol descriptions (XML)
+libxkbcommon Library for builds: libxkbcommon keyboard layouts, with the XKB layout data

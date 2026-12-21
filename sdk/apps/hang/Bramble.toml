@@ -1,0 +1,6 @@
+name = "hang"
+title = "Hung"
+version = "1.0.0"
+permissions = ["window"]
+instances = "one"
+removable = false

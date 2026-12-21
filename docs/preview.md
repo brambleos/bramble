@@ -38,6 +38,29 @@ The gains, largest first: drawing at the size shown instead of at twice the page
 
 Memory, as VmRSS: 15 to 17 MB with light pages open, against 12 to 14 MB before. While two workers draw heavy pages at once it rose to 72 MB, and fell back to about 30 MB once they were done. Kept pages are capped at 40 MiB, and one full page at about 4.2 megapixels (17 MB).
 
+## Animated GIFs
+
+A GIF with more than one frame in it is played instead of decoded once. `image::animate` (`sdk/crates/bramble-gui/src/gif.rs`) hands back a `Player`, which keeps the file's bytes and one canvas the size of the screen the file describes, and gives out one frame at a time as each is due. Frames are not kept: memory is the file plus one picture, however many frames or passes there are. `gif::decode` is unchanged, so thumbnails, the file list and a one-frame GIF still go the old way.
+
+What the player honours, and what Preview does with it:
+
+| GIF89a | What happens | Where |
+|---|---|---|
+| Graphic Control delay | the frame holds for it; under 2 hundredths is read as 10, as browsers do, so a 0 ms frame shows for a tenth of a second | `play` |
+| Disposal 0 and 1 | the frame is left up, and the next frame is drawn over it | `play` |
+| Disposal 2 | the frame's own rectangle is put back to the backdrop before the next frame | `play` |
+| Disposal 3 | the canvas is put back to the state saved before that frame | `save` and `play` |
+| Transparency | one index, which leaves what is already on the canvas; the canvas starts opaque at the backdrop, as a still does | `Player::play` |
+| Local colour tables | a frame may bring its own palette | `play` |
+| Interlaced frames | rows are taken in the seven-pass order and land in order | `play` |
+| NETSCAPE2.0 loop count | 0 plays for ever, a count plays that many passes, and no extension at all plays once; each pass starts from the backdrop | `count` and `rewind` |
+| Frames off the canvas or empty | skipped, not fought over | `play` |
+| A file cut short or wrong | the last good frame stays on the screen and the player stops; nothing panics | `play` |
+
+The player is refused before anything is allocated at any size the still reader would refuse, which is the same check (`image::check`: `MAX_SIDE` 16384 on a side, `MAX_PIXELS` 100 million in all), so Preview will not build a canvas it could not show. A file that stops making sense part-way through leaves the last frame it drew on the screen and stops; the window stays usable and nothing panics, which `tests/gifplay.rs` checks by cutting the file short, by truncating it at every length and by mutating one byte at a time.
+
+Preview asks for the next frame only when it is due: its event wait is the shorter of the desktop's messages and the time left on the current frame, so an idle animated window costs one wake-up a frame. Each frame reports the rectangle it damaged, and Preview presents only that, with the name strip and the zoom pill redrawn over it if the damage reached them. Turning the picture stops it, and so does anything that takes the window off the screen: minimising it, another tab of it, Hide. Being *behind* another window does not, because the window is still there — event 12 (`Event::Shown`) says which of the two happened, and event 9 (`Event::Focus`) is left to mean focus alone, so a GIF plays in a window that is not frontmost. When the answer is that the window cannot be seen the animation stops and the window waits on messages alone, so the process costs nothing measurable until it is back. `make test-gifplay` measures the moving picture on the Dell and `make test-shown` measures six states of the same window: in front, behind another window, minimised, restored, hidden by Cmd-H, and revealed again. The same rule is in Clock, Activity Monitor, System Information and Glance, which all draw on a timer and now drop that work when their window is out of sight — Clock keeps its clock ticking, since it has an alarm to ring and a countdown to run.
+
 ## Debug lines
 
 Preview prints these to its terminal (or the system log when started from the desktop):
@@ -54,6 +77,8 @@ preview: page 6 detail drawn in 2802 ms at 978x792, 32440 kB in use
 "(ready)" means the page was drawn ahead and showed at once. "ahead" means a page drawn before you turned to it. A page that fails prints `preview: page N could not be drawn: reason`.
 
 ## Tests
+
+`make test-decoders` runs the still decoders against reference decoders and the GIF player against GIFs built by hand in `sdk/crates/bramble-gui/tests/gifplay.rs`: one frame at a time, the canvas compared pixel by pixel, for each disposal method, transparency, local palettes, interlace, loop counts, a one-frame file, a file cut short, every prefix of a file mutated one byte at a time, sizes too large, and frames off the canvas. `make test-gifplay` builds the same firmware with four GIFs and a still in its documents folder, boots the Dell image in QEMU, opens them in Preview through the desktop's own Terminal, takes screenshots between stops of the emulated machine so each is one moment rather than a blend, counts the pixels that differ between looks and the white the test picture paints for itself, and reads the app's CPU from `/proc/<pid>/schedstat`. It reports what an empty window, a still of the same size, the moving picture, the same window minimised, and the picture back again each cost. No screenshot is judged by eye.
 
 `make test-preview` boots the desktop on QEMU raspi3b with the GPU simulation, opens a six-page PDF whose last page has 50,000 curves, and checks with screenshots that page 1 shows, that Next shows page 2 at once because it was drawn ahead, that a key turns to page 5 while page 6 is still being drawn and page 5 shows before page 6 is done, that page 6 then shows at once, that zooming in draws the visible part sharper (a large word on page 6 must show at 296%), that turning the zoomed page keeps the sharp part in place, and that page 4, whose page box is too large to draw, is tried once and shows its error. It prints the times from the debug lines.
 

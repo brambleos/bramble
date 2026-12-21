@@ -140,7 +140,7 @@ def main():
         g.expect("desktop: root logged in", "login failed")
         g.expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", "the Terminal did not open")
         end = time.time() + 180
-        while b"dhcp: eth0 received an acknowledgement" not in g.out or b"wayland: listening on /run/user/0/wayland-0" not in g.out:
+        while b"net: eth0 leased" not in g.out or b"wayland: listening on /run/user/0/wayland-0" not in g.out:
             assert time.time() < end, "no DHCP lease or no Wayland bridge"
             g.pump(None, 0.5)
         g.serial("root\n")

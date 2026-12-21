@@ -218,6 +218,12 @@ pub fn rest(until: u64) -> bool {
     pause(until, smp::finished())
 }
 
+/// Whether [`wait`] can hand the core on: not before the desktop is up, and not in the
+/// serial console's own commands.
+pub fn running() -> bool {
+    !CURRENT.load(Ordering::Acquire).is_null() && smp::core_id() == 0
+}
+
 pub fn due() -> bool {
     let inner = CURRENT.load(Ordering::Acquire);
     !inner.is_null() && smp::core_id() == 0 && timer::now().saturating_sub(unsafe { (*inner).from }) >= timer::us_to_ticks(SLICE_US)

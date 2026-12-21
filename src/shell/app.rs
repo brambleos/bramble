@@ -63,6 +63,15 @@ const FIONBIO: u64 = 0x5421;
 const FIONCLEX: u64 = 0x5450;
 const FIOCLEX: u64 = 0x5451;
 const POLLNVAL: u16 = 32;
+const TUNSETIFF: u64 = 0x4004_54ca;
+// `TUNSETCONF` sends a setting; `TUNGETCONF` (0x4008_54e1) sends a question and
+// takes the answer back in the same buffer, so a daemon can read what `show`
+// knows without scraping the console.
+const TUNGETCONF: u64 = 0x4008_54e1;
+const TUNGETIFF: u64 = 0x8004_54d2;
+/// Bramble's own, and the only way a tunnel is given an address, a route or an MTU:
+/// the argument is a pointer to one command line of text (see `net/tun.rs`).
+const TUNSETCONF: u64 = 0x4008_54e0;
 const TIOCGWINSZ: u64 = 0x5413;
 const TCGETS: u64 = 0x5401;
 const TCSETS: u64 = 0x5402;
@@ -341,6 +350,8 @@ pub(super) fn launch(ctx: &mut Ctx, specs: Vec<Spec>, capture: Option<Rc<RefCell
         match loaded {
             Ok(loaded) => {
                 let pid = crate::process::start(ctx.pid, ctx.user.uid, comm(&loaded.name), crate::process::Kind::App);
+                let argv_refs: Vec<&str> = spec.args.iter().map(|s| s.as_str()).collect();
+                crate::process::set_args(pid, &argv_refs);
                 stages.push(super::group::Stage { loaded, pid, stdio: spec.stdio, last });
             }
             Err(s) if last => status = s,
@@ -1151,6 +1162,7 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
             files::Desc::Pipe(end) => (if end.nonblock { files::O_NONBLOCK as i64 } else { 0 }) | if end.is_write() { 1 } else { 0 },
             files::Desc::Socket(s) => s.flags(),
             files::Desc::Pty(p) => 2 | if p.nonblock { files::O_NONBLOCK as i64 } else { 0 },
+            files::Desc::Tun(t) => 2 | if t.nonblock { files::O_NONBLOCK as i64 } else { 0 },
             files::Desc::Device(_) | files::Desc::Terminal => 2,
             files::Desc::Proc(_) => 0,
             files::Desc::Event(e) => e.access() | if e.nonblock { files::O_NONBLOCK as i64 } else { 0 },
@@ -1172,6 +1184,7 @@ pub(super) fn fcntl(task: &mut Task, table: &mut files::Table, pid: u32, fd: u64
                 files::Desc::Socket(s) => s.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Pty(p) => p.nonblock = arg & files::O_NONBLOCK != 0,
                 files::Desc::Sound(s) => s.set_nonblock(arg & files::O_NONBLOCK != 0),
+                files::Desc::Tun(end) => end.nonblock = arg & files::O_NONBLOCK != 0,
                 _ => {}
             }
             0
@@ -1302,6 +1315,10 @@ fn ppoll(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fds: u64, cou
                         // guarded on that, or the match would not cover it.
                         files::Desc::Pidfd(h) => if h.ready() { revents |= events & POLLIN },
                         files::Desc::Sound(s) => revents |= mask(s.poll(), events),
+                        files::Desc::Tun(t) => {
+                            let (r, w, e) = crate::net::tun::poll_state(t.token);
+                            revents |= mask((r, w, e), events);
+                        }
                         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => revents |= events & (POLLIN | POLLOUT),
                     },
                 }
@@ -1387,6 +1404,89 @@ fn run_command(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, line: u
     Ok(output.len() as i64)
 }
 
+/// `ioctl` on `/dev/net/tun`: the public `TUNSETIFF` and `TUNGETIFF` of the Linux
+/// interface (an `ifreq` of 40 bytes, `IFF_TUN` with `IFF_NO_PI` and nothing else),
+/// and one Bramble command line of text for the settings Linux asks netlink about.
+/// The reply of a refused `TUNSETCONF` goes to the kernel log, where the program
+/// that sent it can be found beside the reason.
+fn tun_ioctl(ctx: &mut Ctx, task: &mut Task, desc: &mut files::Desc, request: u64, arg: u64) -> Result<i64, i32> {
+    const IFF_TUN: u16 = 0x0001;
+    const IFF_NO_PI: u16 = 0x1000;
+    let files::Desc::Tun(t) = desc else { return Ok(syscall::ENOTTY) };
+    match request {
+        TUNSETIFF => {
+            let Some(iff) = task.read(arg, 40) else { return Ok(EFAULT) };
+            let mut end = 0;
+            while end < 16 && iff[end] != 0 {
+                end += 1;
+            }
+            let Ok(name) = core::str::from_utf8(&iff[..end]) else { return Ok(syscall::EINVAL) };
+            let flags = u16::from_le_bytes([iff[16], iff[17]]);
+            if flags & IFF_TUN == 0 || flags & IFF_NO_PI == 0 || flags & !(IFF_TUN | IFF_NO_PI | 0x4000) != 0 {
+                return Ok(syscall::EINVAL);
+            }
+            if let Some(held) = &t.name {
+                return if held == name { Ok(0) } else { Ok(syscall::EBUSY) };
+            }
+            match crate::net::tun::attach(name, ctx.pid as u64) {
+                Ok(token) => {
+                    t.token = token;
+                    t.name = Some(alloc::string::String::from(name));
+                    Ok(0)
+                }
+                Err(e) => Ok(i64::from(e)),
+            }
+        }
+        TUNGETIFF => {
+            let Some((name, flags)) = crate::net::tun::iface(t.token) else { return Ok(syscall::ENOTTY) };
+            let mut out = [0u8; 40];
+            out[..name.len()].copy_from_slice(name.as_bytes());
+            out[16..18].copy_from_slice(&flags.to_le_bytes());
+            Ok(if task.write(arg, &out) { 0 } else { EFAULT })
+        }
+        TUNSETCONF => {
+            if t.token == 0 {
+                return Ok(syscall::ENOTTY);
+            }
+            let Some(raw) = task.read(arg, 512) else { return Ok(EFAULT) };
+            let n = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let Ok(line) = core::str::from_utf8(&raw[..n]) else { return Ok(syscall::EINVAL) };
+            match crate::net::tun::configure(t.token, line) {
+                Ok(answer) => {
+                    crate::console::log_line(&alloc::format!("tun: {}: {}", t.name.clone().unwrap_or_default(), answer));
+                    Ok(0)
+                }
+                Err(why) => {
+                    crate::console::log_line(&alloc::format!("tun: {}: {}", t.name.clone().unwrap_or_default(), why));
+                    Ok(syscall::EINVAL)
+                }
+            }
+        }
+        TUNGETCONF => {
+            if t.token == 0 {
+                return Ok(syscall::ENOTTY);
+            }
+            let Some(raw) = task.read(arg, 512) else { return Ok(EFAULT) };
+            let n = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let Ok(line) = core::str::from_utf8(&raw[..n]) else { return Ok(syscall::EINVAL) };
+            match crate::net::tun::configure(t.token, line) {
+                Ok(answer) => {
+                    let mut out = [0u8; 512];
+                    let bytes = answer.as_bytes();
+                    let n = bytes.len().min(511);
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(if task.write(arg, &out) { 0 } else { EFAULT })
+                }
+                Err(why) => {
+                    crate::console::log_line(&alloc::format!("tun: {}: {}", t.name.clone().unwrap_or_default(), why));
+                    Ok(syscall::EINVAL)
+                }
+            }
+        }
+        _ => Ok(syscall::ENOTTY),
+    }
+}
+
 fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, request: u64, arg: u64) -> Result<i64, i32> {
     let Some(desc) = table.desc(fd) else { return Ok(EBADF) };
     // The 3D GPU is out of the wyse build, so no ioctl can reach it.
@@ -1413,6 +1513,7 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
                 files::Desc::Pipe(end) => end.nonblock = on,
                 files::Desc::Socket(s) => s.nonblock = on,
                 files::Desc::Pty(p) => p.nonblock = on,
+                files::Desc::Tun(t) => t.nonblock = on,
                 files::Desc::Sound(s) => s.set_nonblock(on),
                 _ => {}
             }
@@ -1429,6 +1530,7 @@ fn ioctl(ctx: &mut Ctx, task: &mut Task, table: &mut files::Table, fd: u64, requ
             } as u32;
             return write_out(task, arg, &n.to_le_bytes());
         }
+        _ if matches!(*desc.borrow(), files::Desc::Tun(_)) => return tun_ioctl(ctx, task, &mut desc.borrow_mut(), request, arg),
         _ if matches!(*desc.borrow(), files::Desc::Pty(_)) => {
             let mut opened = None;
             let r = match &*desc.borrow() {
@@ -1582,6 +1684,10 @@ fn select_ready(ctx: &mut Ctx, table: &files::Table, fd: u64, want_read: bool) -
             (r, w, false)
         }
         files::Desc::Sound(s) => s.poll(),
+        files::Desc::Tun(t) => {
+            let (r, w, e) = crate::net::tun::poll_state(t.token);
+            (r || e, w, e)
+        }
         files::Desc::File(_) | files::Desc::Device(_) | files::Desc::Proc(_) | files::Desc::Shm(_) => (true, true, false),
     })
 }

@@ -2,9 +2,12 @@
 set -eu
 
 version=2.56.1
+# The package counts its own changes in a fourth number: 2.56.1.1 is the first with the helpers for x86_64.
+pkgversion=2.56.1.1
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 
 work=$(bramble_abs "$1")
 tool=$2
@@ -37,6 +40,6 @@ cp "$src/COPYING" "$stage/usr/share/licenses/git/"
 cp "$dir/../zlib/LICENSE" "$stage/usr/share/licenses/git/LICENSE.zlib"
 find "$stage" -type d -exec chmod 755 {} +
 find "$stage/usr/share" -type f -exec chmod 644 {} +
-"$pack" --kind files "$stage" "$out/git.pkg" --name git --version "$version" >/dev/null
-echo "$version" > "$out/git.version"
-echo "built $out/git.pkg ($version)"
+"$pack" --kind files "$stage" "$out/git.pkg" --name git --version "$pkgversion" >/dev/null
+echo "$pkgversion" > "$out/git.version"
+echo "built $out/git.pkg ($pkgversion)"

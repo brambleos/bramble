@@ -16,11 +16,13 @@ use crate::cpu;
 use crate::exception::{self, KIND_IRQ_EL0, KIND_SYNC_EL0, Regs};
 use crate::{cache, mmu};
 
+mod areas;
 mod pagecache;
 pub mod pagein;
 mod pageout;
 mod pages;
 
+use areas::{Area, Areas};
 use pagecache::FILES;
 pub use pagecache::{cache_bytes, cache_fits, forget_files, relieve, trim_files};
 pub use pageout::{reclaim, release_frame, swap_cached, swap_off};
@@ -437,12 +439,22 @@ impl Object {
         }
     }
 
-    fn futex_key(&self, at: u64) -> u64 {
+    pub fn futex_key(&self, at: u64) -> u64 {
         if self.key.get() == 0 {
             self.key.set(KEYS.fetch_add(1, Ordering::Relaxed) % ((1 << (63 - KEY_SHIFT)) - 1) + 1);
         }
         SHARED_KEY | (self.key.get() << KEY_SHIFT) | (at & ((1 << KEY_SHIFT) - 1))
     }
+
+    /// The object's stamp, so a reader that caches a mapping can tell when the
+    /// id it holds was handed to a different object after a restart.
+    pub fn key(&self) -> u64 {
+        if self.key.get() == 0 {
+            self.key.set(KEYS.fetch_add(1, Ordering::Relaxed) % ((1 << (63 - KEY_SHIFT)) - 1) + 1);
+        }
+        self.key.get()
+    }
+
 
     pub fn new(size: u64) -> Rc<Object> {
         let o = Rc::new(Object::blank(size, None));
@@ -533,6 +545,7 @@ impl Object {
             let old = core::mem::replace(&mut st.size, size);
             st.window = 0;
             st.grown = false;
+            st.gap = false;
             if size >= old {
                 return;
             }
@@ -1407,10 +1420,6 @@ impl Vma {
         self.va + self.len
     }
 
-    fn charged(&self) -> bool {
-        (self.object.is_none() || self.private()) && self.prot & PROT_WRITE != 0 && !self.noreserve
-    }
-
     fn private(&self) -> bool {
         self.object.is_some() && self.file.is_some()
     }
@@ -1421,6 +1430,31 @@ impl Vma {
 
     fn stack(&self) -> bool {
         self.object.is_none() && self.file.as_deref() == Some("")
+    }
+}
+
+impl Area for Vma {
+    fn va(&self) -> u64 {
+        self.va
+    }
+
+    fn end(&self) -> u64 {
+        Vma::end(self)
+    }
+
+    fn charged(&self) -> bool {
+        (self.object.is_none() || self.private()) && self.prot & PROT_WRITE != 0 && !self.noreserve
+    }
+
+    fn grow(&mut self, by: u64) {
+        self.len += by;
+    }
+
+    fn cut(&mut self, at: u64) -> Vma {
+        let by = at - self.va;
+        let back = Vma { va: at, len: self.len - by, offset: self.offset + by, ..self.clone() };
+        self.len = by;
+        back
     }
 
     fn joins(&self, next: &Vma) -> bool {
@@ -1663,7 +1697,7 @@ pub struct Start<'a> {
 
 struct Mm {
     space: core::mem::ManuallyDrop<Space>,
-    vmas: Vec<Vma>,
+    vmas: Areas<Vma>,
     /// Staging slot bookkeeping for `adapter_scratch`: an open-addressed
     /// owner map, a 64-per-word slot bitmap, and the word the last
     /// allocate or free touched.
@@ -1713,6 +1747,29 @@ static ENTER_SPIN_TICKS: AtomicU64 = AtomicU64::new(0); // total spin time, tick
 static ENTER_SPIN_MAX: AtomicU64 = AtomicU64::new(0); // longest single wait, ticks
 static AWAY_SEE_MAIN: AtomicU64 = AtomicU64::new(0); // away() gave at once: core 0 held
 static AWAY_RAN_OUT: AtomicU64 = AtomicU64::new(0); // away() gave after GATE_SPINS
+
+/// What the other cores do inside the gate, while core 0 may be waiting for it: how often, the
+/// ticks altogether, and the longest. In the order of `AWAY_NAMES`.
+static AWAY_TIMES: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+pub const AWAY_NAMES: [&str; 5] = ["fault", "discard", "map", "unmap", "protect"];
+const FAULT: usize = 0;
+const DISCARD: usize = 1;
+const MAP: usize = 2;
+const UNMAP: usize = 3;
+const PROTECT: usize = 4;
+/// Not timed: every futex call goes through there, and two looks at the clock and three shared
+/// counters cost more than what it does inside.
+const STAGING: usize = 5;
+static AREAS_MOST: AtomicU64 = AtomicU64::new(0);
+
+pub fn away_times() -> [[u64; 3]; 5] {
+    AWAY_TIMES.each_ref().map(|t| t.each_ref().map(|c| c.load(Ordering::Relaxed)))
+}
+
+/// The most memory areas one program has had.
+pub fn areas_most() -> u64 {
+    AREAS_MOST.load(Ordering::Relaxed)
+}
 
 pub fn gate_counters() -> [u64; 6] {
     [
@@ -1775,11 +1832,22 @@ impl core::ops::DerefMut for MmMut<'_> {
     }
 }
 
-struct Away<'a>(&'a MmCell);
+struct Away<'a> {
+    cell: &'a MmCell,
+    what: usize,
+    since: u64,
+}
 
 impl Drop for Away<'_> {
     fn drop(&mut self) {
-        self.0.gate.store(GATE_FREE, Ordering::Release);
+        self.cell.gate.store(GATE_FREE, Ordering::Release);
+        let Some([count, ticks, most]) = AWAY_TIMES.get(self.what) else { return };
+        let held = crate::timer::now().saturating_sub(self.since);
+        count.fetch_add(1, Ordering::Relaxed);
+        ticks.fetch_add(held, Ordering::Relaxed);
+        if held > most.load(Ordering::Relaxed) {
+            most.fetch_max(held, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1872,10 +1940,12 @@ impl MmCell {
         self.cell.as_ptr()
     }
 
-    fn away(&self) -> Option<Away<'_>> {
+    fn away(&self, what: usize) -> Option<Away<'_>> {
         for _ in 0..GATE_SPINS {
             match self.gate.compare_exchange_weak(GATE_FREE, GATE_CORE, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return Some(Away(self)),
+                Ok(_) => return Some(Away { cell: self, what, since: if what == STAGING { 0 } else { crate::timer::now() } }),
+                // Not waited for: core 0 may be in there waiting for this very core, and a short
+                // wait here was measured to starve a program of many threads.
                 Err(GATE_MAIN) => {
                     AWAY_SEE_MAIN.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -1888,7 +1958,7 @@ impl MmCell {
     }
 
     fn fault_away(&self, va: u64, write: bool, exec: bool) -> bool {
-        let Some(_away) = self.away() else { return false };
+        let Some(_away) = self.away(FAULT) else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_fault(va, write, exec)
     }
@@ -1896,7 +1966,7 @@ impl MmCell {
     /// [`MmGate::fault_away`] for a kernel copy, which can come back later.
     #[cfg(target_arch = "x86_64")]
     fn touch_away(&self, va: u64, write: bool) -> Touch {
-        let Some(_away) = self.away() else { return Touch::Busy };
+        let Some(_away) = self.away(FAULT) else { return Touch::Busy };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         if mm.quick_fault(va, write, false) {
             Touch::Done
@@ -1908,25 +1978,25 @@ impl MmCell {
     }
 
     fn discard_away(&self, at: u64, len: u64) -> bool {
-        let Some(_away) = self.away() else { return false };
+        let Some(_away) = self.away(DISCARD) else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_discard(at, len).is_some()
     }
 
     fn map_away(&self, at: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
-        let _away = self.away()?;
+        let _away = self.away(MAP)?;
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_mmap(at, len, prot, flags)
     }
 
     fn unmap_away(&self, at: u64, len: u64) -> bool {
-        let Some(_away) = self.away() else { return false };
+        let Some(_away) = self.away(UNMAP) else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_munmap(at, len).is_some()
     }
 
     fn protect_away(&self, at: u64, len: u64, prot: u64) -> bool {
-        let Some(_away) = self.away() else { return false };
+        let Some(_away) = self.away(PROTECT) else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.quick_mprotect(at, len, prot).is_some()
     }
@@ -1942,7 +2012,7 @@ impl MmCell {
     /// releases get drained.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn adapter_scratch_gate(self: &Rc<Self>, owner: u64) -> Scratch {
-        let Some(_away) = self.away() else { return Scratch::Busy };
+        let Some(_away) = self.away(STAGING) else { return Scratch::Busy };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         drain_pending(mm, self);
         match mm.adapter_scratch(owner) {
@@ -1952,7 +2022,7 @@ impl MmCell {
     }
 
     fn adapter_scratch_release_gate(&self, owner: u64) -> bool {
-        let Some(_away) = self.away() else { return false };
+        let Some(_away) = self.away(STAGING) else { return false };
         let mm = unsafe { &mut *self.cell.as_ptr() };
         mm.adapter_scratch_release(owner);
         true
@@ -2160,7 +2230,7 @@ impl Task {
         }
         let mm = Mm {
             space: core::mem::ManuallyDrop::new(space),
-            vmas, scratch_map: Vec::new(), scratch_bits: [0; 16], scratch_hint: 0,
+            vmas: Areas::new(vmas), scratch_map: Vec::new(), scratch_bits: [0; 16], scratch_hint: 0,
             _image: image,
             stack_bottom,
             brk_start: brk,
@@ -2624,8 +2694,10 @@ impl Task {
         self.mm.borrow().exe.clone()
     }
 
-    pub fn maps(&self) -> String {
-        self.mm.borrow().maps()
+    /// The /proc/self/maps view, with `inode` turning each mapped name into
+    /// the inode stat(2) would report for it. See `Mm::maps`.
+    pub fn maps(&self, inode: impl Fn(&str) -> u64) -> String {
+        self.mm.borrow().maps(inode)
     }
 
     pub fn set_tls(&mut self, value: u64) {
@@ -2753,10 +2825,12 @@ impl Task {
             return;
         }
         let file: Rc<str> = Rc::from(path);
-        for v in mm.vmas.iter_mut().filter(|v| v.va >= at && v.end() <= end && v.object.is_none()) {
-            v.offset = offset + (v.va - at);
-            v.file = Some(file.clone());
-        }
+        mm.vmas.change(at, end, |v| {
+            if v.object.is_none() {
+                v.offset = offset + (v.va - at);
+                v.file = Some(file.clone());
+            }
+        });
     }
 
     pub fn msync(&self, at: u64, len: u64, flush: bool) -> bool {
@@ -2969,16 +3043,14 @@ impl Mm {
         space.mirror(&self.space, IMAGE_AT, &self._image, &image)?;
         space.used = image.len();
         let imaged = crate::timer::now();
-        let mut vmas = Vec::new();
-        vmas.try_reserve(self.vmas.len()).map_err(|_| String::from("not enough memory"))?;
+        let vmas = self.vmas.try_clone().map_err(|_| String::from("not enough memory"))?;
         let mut frames = Vec::new();
         frames.try_reserve(ENTRIES).map_err(|_| String::from("not enough memory"))?;
-        for v in &self.vmas {
+        for v in self.vmas.iter() {
             if let Err(why) = self.space.copy_into(&mut space, v.va, v.len, &mut frames) {
                 mmu::flush_tlb();
                 return Err(why);
             }
-            vmas.push(v.clone());
         }
         // The two clock pages are shared and not owned, so the walk above left
         // them out exactly as it leaves out the program's own text - which is
@@ -3032,18 +3104,7 @@ impl Mm {
         if self.split(at).is_err() || self.split(end).is_err() {
             return false;
         }
-        for v in self.vmas.iter_mut().filter(|v| v.va >= at && v.end() <= end) {
-            v.locked = on;
-        }
-        let mut i = self.vmas.partition_point(|v| v.end() <= at).saturating_sub(1);
-        while i + 1 < self.vmas.len() && self.vmas[i].va < end {
-            if self.vmas[i].joins(&self.vmas[i + 1]) {
-                let next = self.vmas.remove(i + 1);
-                self.vmas[i].len += next.len;
-            } else {
-                i += 1;
-            }
-        }
+        self.vmas.change(at, end, |v| v.locked = on);
         true
     }
 
@@ -3052,8 +3113,7 @@ impl Mm {
     }
 
     fn vma(&self, va: u64) -> Option<usize> {
-        let i = self.vmas.partition_point(|v| v.va <= va);
-        (i > 0 && va < self.vmas[i - 1].end()).then(|| i - 1)
+        self.vmas.find(va)
     }
 
     fn object_span(&self, va: u64) -> u64 {
@@ -3487,12 +3547,8 @@ impl Mm {
         self._image.len()
     }
 
-    fn committed(&self) -> u64 {
-        self.vmas.iter().filter(|v| v.charged()).map(|v| v.len).sum()
-    }
-
     fn afford(&self, more: u64) -> bool {
-        self.fixed().saturating_add(self.committed()).saturating_add(more) <= self.space.limit.saturating_mul(OVERCOMMIT)
+        self.fixed().saturating_add(self.vmas.charged()).saturating_add(more) <= self.space.limit.saturating_mul(OVERCOMMIT)
     }
 
     /// The data and the address space used between two addresses, as
@@ -3565,68 +3621,28 @@ impl Mm {
         Ok((at, len))
     }
 
-    fn gap(&self, from: u64, hi: u64, len: u64) -> Option<u64> {
-        let mut base = from;
-        let i = self.vmas.partition_point(|v| v.end() <= base);
-        for v in &self.vmas[i..] {
-            if base >= hi || base.checked_add(len)? <= v.va {
-                break;
-            }
-            base = base.max(v.end());
-        }
-        base.checked_add(len).filter(|&end| end <= hi).map(|_| base)
-    }
-
     fn place(&mut self, at: u64, len: u64) -> Option<u64> {
         let hint = at & !(PAGE - 1);
         let ceiling = self.stack_bottom - GUARD;
         if hint < ceiling {
             for start in [self.mmap_at.max(hint).max(self.brk_end), hint.max(self.brk_end)] {
-                if let Some(base) = self.gap(start, ceiling, len) {
+                if let Some(base) = self.vmas.fit(start, ceiling, len) {
                     self.mmap_at = base + len;
                     return Some(base);
                 }
             }
         }
-        self.gap(hint.max(STACK_TOP), USER_END, len).or_else(|| self.gap(STACK_TOP, USER_END, len))
+        self.vmas.fit(hint.max(STACK_TOP), USER_END, len).or_else(|| self.vmas.fit(STACK_TOP, USER_END, len))
     }
 
     fn insert(&mut self, vma: Vma) -> Result<(), MapError> {
-        self.vmas.try_reserve(1).map_err(|_| MapError::NoMemory)?;
-        let i = self.vmas.partition_point(|v| v.va < vma.va);
-        self.vmas.insert(i, vma);
-        if i + 1 < self.vmas.len() && self.vmas[i].joins(&self.vmas[i + 1]) {
-            let next = self.vmas.remove(i + 1);
-            self.vmas[i].len += next.len;
-        }
-        if i > 0 && self.vmas[i - 1].joins(&self.vmas[i]) {
-            let this = self.vmas.remove(i);
-            self.vmas[i - 1].len += this.len;
-        }
+        self.vmas.insert(vma).map_err(|_| MapError::NoMemory)?;
+        AREAS_MOST.fetch_max(self.vmas.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
     fn split(&mut self, at: u64) -> Result<(), MapError> {
-        let Some(i) = self.vma(at) else { return Ok(()) };
-        if self.vmas[i].va == at {
-            return Ok(());
-        }
-        self.vmas.try_reserve(1).map_err(|_| MapError::NoMemory)?;
-        let mut tail = self.vmas[i].clone();
-        let cut = at - tail.va;
-        tail.va = at;
-        tail.len -= cut;
-        tail.offset += cut;
-        self.vmas[i].len = cut;
-        self.vmas.insert(i + 1, tail);
-        Ok(())
-    }
-
-    fn carve(&mut self, base: u64, len: u64) {
-        let end = base + len;
-        let _ = self.split(base);
-        let _ = self.split(end);
-        self.vmas.retain(|v| v.end() <= base || v.va >= end);
+        self.vmas.split(at).map_err(|_| MapError::NoMemory)
     }
 
     fn remove(&mut self, base: u64, len: u64) {
@@ -3640,7 +3656,7 @@ impl Mm {
     fn forget(&mut self, base: u64, len: u64) {
         let _ = self.vmas.try_reserve(2);
         self.space.unmap(base, len);
-        self.carve(base, len);
+        self.vmas.carve(base, base + len);
     }
 
     fn file_spans(&self, base: u64, len: u64) -> Vec<(Rc<Object>, u64, u64)> {
@@ -3797,18 +3813,7 @@ impl Mm {
         }
         self.split(at)?;
         self.split(end)?;
-        for v in self.vmas.iter_mut().filter(|v| v.va >= at && v.end() <= end) {
-            v.prot = prot;
-        }
-        let mut i = self.vmas.partition_point(|v| v.end() <= at).saturating_sub(1);
-        while i + 1 < self.vmas.len() && self.vmas[i].va < end {
-            if self.vmas[i].joins(&self.vmas[i + 1]) {
-                let next = self.vmas.remove(i + 1);
-                self.vmas[i].len += next.len;
-            } else {
-                i += 1;
-            }
-        }
+        self.vmas.change(at, end, |v| v.prot = prot);
         let executable = prot & PROT_EXEC != 0;
         self.space.each(at, len, |_, e| {
             let Some(frame) = mmu::page_frame(*e) else { return };
@@ -3952,7 +3957,7 @@ impl Mm {
             let kept = if flags & WRITE != 0 { Kept::Private } else { Kept::Text(*offset == 0) };
             out.push(Region { start: *start, end: *end, prot, kept, name: name.clone(), offset: *offset });
         }
-        for v in &self.vmas {
+        for v in self.vmas.iter() {
             let (kept, name) = match &v.object {
                 Some(Share(o, _)) if v.private() => (if v.prot & PROT_WRITE == 0 { Kept::Text(v.offset == 0) } else { Kept::Private }, o.name()),
                 Some(Share(o, _)) if o.file().is_some() => (Kept::FileShared, o.name()),
@@ -3987,14 +3992,23 @@ impl Mm {
         o.read(v.offset + va - v.va, out) > 0 && out.iter().any(|&b| b != 0)
     }
 
-    fn maps(&self) -> String {
+    /// The /proc/self/maps view of this address space. `inode` turns a mapped
+    /// name into the inode stat(2) would report for it, the way a real maps
+    /// file does: a reader can match a line's inode against the file it opens
+    /// from that line's path. libffi's static trampoline relies on exactly
+    /// that match to re-map the code table read-only.
+    fn maps(&self, inode: impl Fn(&str) -> u64) -> String {
         let mut out = String::new();
-        let line = |out: &mut String, start: u64, end: u64, prot: u64, shared: bool, offset: u64, name: &str| {
+        let line = |out: &mut String, start: u64, end: u64, prot: u64, shared: bool, offset: u64, ino: u64, name: &str| {
             let r = if prot & PROT_READ != 0 { 'r' } else { '-' };
             let w = if prot & PROT_WRITE != 0 { 'w' } else { '-' };
             let x = if prot & PROT_EXEC != 0 { 'x' } else { '-' };
             let s = if shared { 's' } else { 'p' };
-            let _ = writeln!(out, "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} 00:00 0{}{name}", if name.is_empty() { "" } else { "          " });
+            let _ = if name.is_empty() {
+                writeln!(out, "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} 00:00 {ino}")
+            } else {
+                writeln!(out, "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} 00:00 {ino}  {name}")
+            };
         };
         let prot_of = |e: u64| {
             if !mmu::page_readable(e) {
@@ -4004,12 +4018,13 @@ impl Mm {
             }
         };
         let image_end = IMAGE_AT + self._image.len();
+        let exe_inode = inode(&self.exe);
         let mut run: Option<(u64, u64)> = None;
         for va in (IMAGE_AT..image_end).step_by(PAGE as usize) {
             let prot = self.space.entry(va).filter(|&e| e != 0).map_or(0, prot_of);
             match run {
                 Some((start, p)) if p != prot => {
-                    line(&mut out, start, va, p, false, start - IMAGE_AT, &self.exe);
+                    line(&mut out, start, va, p, false, start - IMAGE_AT, exe_inode, &self.exe);
                     run = Some((va, prot));
                 }
                 None => run = Some((va, prot)),
@@ -4017,17 +4032,22 @@ impl Mm {
             }
         }
         if let Some((start, p)) = run {
-            line(&mut out, start, image_end, p, false, start - IMAGE_AT, &self.exe);
+            line(&mut out, start, image_end, p, false, start - IMAGE_AT, exe_inode, &self.exe);
         }
-        for v in &self.vmas {
-            let name = match (&v.object, &v.file) {
-                (Some(s), _) => s.0.name(),
-                (None, Some(_)) if v.stack() => String::from("[stack]"),
-                (None, Some(f)) => String::from(&**f),
-                (None, None) if v.va >= self.brk_start && v.end() <= self.brk_end => String::from("[heap]"),
-                (None, None) => String::new(),
+        for v in self.vmas.iter() {
+            // An object-backed mapping already knows its file's id, and that
+            // id is the one stat(2) reports, so it needs no lookup. A copied
+            // mapping only has a name, and a name that no longer resolves is
+            // as readable here as a zero inode: the reader's fallback still
+            // works, it just maps a copy instead of the file.
+            let (name, ino) = match (&v.object, &v.file) {
+                (Some(s), _) => (s.0.name(), s.0.file().map_or(0, |id| crate::vfs::inode(id) as u64)),
+                (None, Some(_)) if v.stack() => (String::from("[stack]"), 0),
+                (None, Some(f)) => (String::from(&**f), inode(&**f)),
+                (None, None) if v.va >= self.brk_start && v.end() <= self.brk_end => (String::from("[heap]"), 0),
+                (None, None) => (String::new(), 0),
             };
-            line(&mut out, v.va, v.end(), v.prot, v.object.is_some() && !v.private(), v.offset, &name);
+            line(&mut out, v.va, v.end(), v.prot, v.object.is_some() && !v.private(), v.offset, ino, &name);
         }
         out
     }

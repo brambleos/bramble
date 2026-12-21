@@ -23,7 +23,7 @@ EOT = "\x04"
 APPS = [
     "awk", "sed", "xargs", "diff", "patch", "strings", "split", "truncate", "mktemp", "install", "cpio", "dd",
     "chown", "chgrp", "sha1sum", "dos2unix", "unix2dos", "fmt", "tsort", "uuencode", "uudecode", "base32", "link",
-    "unlink", "iconv", "getconf", "uuidgen", "pgrep", "pkill", "kill", "killall", "time", "timeout", "watch", "nohup",
+    "unlink", "iconv", "getconf", "uuidgen", "kill", "time", "timeout", "watch", "nohup",
     "setsid", "nc", "less", "bc", "dc", "bzip2", "bunzip2", "bzcat", "xz", "unxz", "xzcat", "mkfifo", "nice",
 ]
 
@@ -332,10 +332,10 @@ def redirects(g):
 
 def processes(g):
     g.check("pgrep -l sh", [re.compile(r"\d+ sh")])
-    g.check("awk 'BEGIN { system(\"pgrep -l awk\") }'", [re.compile(r"\d+ awk")])
-    g.check("awk 'BEGIN { system(\"pkill awk\"); print \"survived\" }'", [], status=143, absent=["survived"])
-    g.check("awk 'BEGIN { \"pgrep awk\" | getline pid; system(\"kill -9 \" pid); print \"survived\" }'", [], status=137, absent=["survived"])
-    g.check("awk 'BEGIN { system(\"killall -s HUP awk\"); print \"survived\" }'", [], status=129, absent=["survived"])
+    g.check("awk 'BEGIN { system(\"pgrep -a -l awk\") }'", [re.compile(r"\d+ awk")])
+    g.check("awk 'BEGIN { system(\"pkill -a awk\"); print \"survived\" }'", [], status=143, absent=["survived"])
+    g.check("awk 'BEGIN { \"pgrep -a awk\" | getline pid; system(\"kill -9 \" pid); print \"survived\" }'", [], status=137, absent=["survived"])
+    g.check("awk 'BEGIN { system(\"killall -HUP awk\"); print \"survived\" }'", [], status=129, absent=["survived"])
     g.check("awk 'BEGIN { \"pwd\" | getline d; print \"in\", d }'", ["in /root"])
     g.check("cd /tmp; awk 'BEGIN { system(\"pwd\") }'; cd", ["\n/tmp\r\n"])
     g.check("awk 'BEGIN { \"uuidgen\" | getline u; print \"len\", length(u) }'", ["len 36"])

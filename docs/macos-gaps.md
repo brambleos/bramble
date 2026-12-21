@@ -16,9 +16,9 @@ Ticked items were fixed in this pass.
 - [x] ⌘⇧3 saves the whole screen; ⌘⇧4 drags a selection with a crosshair and a size read-out, Space switches to picking a window (highlighted under the pointer, saved with its shadow on a transparent background, or without it when ⌥ is held on the click), Escape cancels; ⌘⇧5 shows a screenshot toolbar (close, whole screen, window, selection, Options with Save to Desktop, Documents or Clipboard, Capture). Files are named "Screenshot YYYY-MM-DD at HH.MM.SS.png", written as PNG on a separate thread from the window server's own composited frame, with a shutter sound unless sound is muted and a floating thumbnail at the bottom right for 5 s (click opens it in Preview, drag right dismisses it). Bramble had none of this (⌘⇧3 reached apps as ⌘3). M, window server and kernel input.
 - [ ] Adding ⌃ copies to the clipboard: Bramble's clipboard holds text only, so the image is kept in ~/.Clipboard/Screenshot.png and nothing can paste it yet. M, kernel relay (a typed clipboard), controls (bramble-gui clipboard calls) and apps (paste images in Preview, Notes and TextEdit).
 - [ ] Screenshots: the camera pointer in window mode, the timer and "Show Floating Thumbnail" and "Remember Last Selection" options, saving only after the thumbnail leaves, dragging the thumbnail into a window, and screen recording. S to L, window server.
-- [ ] ⌥⌘⎋ opens Force Quit Applications. Bramble has Force Quit only in Dock menus. M, window server.
+- [x] ⌥⌘⎋ opens Force Quit Applications. A centred panel lists the signed-in user's own apps (system services excluded); arrow/letter-key selection, Return confirms a "Force NAME to quit? You will lose unsaved changes." sheet, a second Return kills the process (a hung app that never reads its events is ended too), Escape cancels. The shortcut does nothing at the login screen, while locked, or in kiosk mode, and works on the desktop. M, window server.
 - [ ] Fn and media keys: Mute, Volume Up and Volume Down work. Brightness, play/pause and Mission Control keys do nothing. M, kernel input and window server.
-- [ ] ⌃F2 moves keyboard focus to the menu bar. Not supported. S, window server.
+- [x] ⌃F2 moves keyboard focus to the menu bar and opens the first menu; it does nothing at the login screen, while locked, or in kiosk mode, and works on the desktop. S, window server.
 - [x] Spotlight and Launchpad search fields: ⌥⌫ deletes a word, ⌘⌫ clears the field, Escape clears the text before it closes Spotlight. Bramble closed Spotlight on ⌘⌫ and Escape. S, window server.
 - [ ] Text fields in apps: ⌥←/→ by word, ⌘←/→ to line ends, ⌘↑/↓ to the ends, ⇧ to extend, ⌥⌫ and ⌘⌫. The window server delivers all of these with their modifiers, but there is no shared text field: each app handles its own keys and most handle only ← → and ⌫ (for example the Files Connect to Server fields ignore ← and →). M, controls (a shared editable text field in bramble-gui), then apps.
 - [x] Terminal: ⌥←/→ by word and ⌥⌫ already work.
@@ -28,8 +28,8 @@ Ticked items were fixed in this pass.
 
 - [x] App menu: About, Settings… ⌘, Hide ⌘H, Hide Others ⌥⌘H, Show All, Quit ⌘Q. Bramble had only About and Quit. S, window server.
 - [x] Bramble menu: Lock Screen ⌃⌘Q now sits above Log Out, as in macOS. S, window server.
-- [ ] Bramble menu: Activity Monitor and Disk Utility sit where macOS has App Store…; kept, as Bramble has no Force Quit window. S, window server.
-- [ ] Bramble menu: Sleep, Force Quit… ⌥⌘⎋ and Recent Items. M, window server (sleep needs a display-off state in the kernel).
+- [ ] Bramble menu: Activity Monitor and Disk Utility sit where macOS has App Store…; kept. S, window server.
+- [ ] Bramble menu: Sleep and Recent Items (Force Quit… is there). M, window server (sleep needs a display-off state in the kernel).
 - [x] Window menu: Minimise, Zoom, Fill, Centre, Move to the Left or Right Half, Return to Previous Size, then Bring All to Front and the window list. Bramble had Minimise, Zoom and tab items only. S, window server.
 - [ ] Edit menu: macOS apps always have Undo, Redo, Cut, Copy, Paste, Select All, Emoji & Symbols. Bramble shows an Edit menu only when the app sends one. M, controls (a standard Edit menu from bramble-gui) and apps.
 - [x] Menu keyboard navigation: ↑ ↓ Return and Escape worked; ← and → now move to the neighbouring menu. S, window server.
@@ -72,8 +72,8 @@ The window server only handles the desktop icons; the rest belongs to Files.
 
 - [x] ⌘⌫ moves to the Bin, ⌘⇧⌫ empties the Bin, space bar Quick Look, ⌘I Get Info. Already match (seen in the GUI test).
 - [x] Desktop icons: ⌘O and ⌘↓ open, ⌘⌫ moves to the Bin. Already match.
-- [ ] ⌘O, ⌘⇧N and Return to rename inside Files windows: not checked here. Files.
-- [ ] Return on a selected desktop icon to rename it. S, window server.
+- [x] ⌘O, ⌘⇧N and Return to rename inside Files windows: checked by `make test-wyse-fileskeys`. Return marks the name without its extension, ⌘A the whole name, End goes behind the extension; other shortcuts end the rename first and keep the name. Files.
+- [x] Return on a selected desktop icon renames it in place: Tab cycles the desktop icons, Return selects the name without its extension (the extension is kept), Return commits, Escape gives up; an empty name, a name with "/", and a name that already exists are refused. S, window server.
 
 ## Cursors and sounds
 

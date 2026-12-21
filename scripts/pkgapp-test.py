@@ -219,7 +219,7 @@ def run(g, url, public, newer, httpd):
     sh = int(g.expect_re(r"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)", "the Terminal did not lay out")[0])
     title_h = tfh - sh
     end = time.time() + 90
-    while b"dhcp: eth0 received an acknowledgement" not in g.out:
+    while b"net: eth0 leased" not in g.out:
         if time.time() > end:
             raise AssertionError("no DHCP lease on the simulated USB network")
         g.pump(None, 0.5)

@@ -84,6 +84,9 @@ struct App {
     press: Option<(i32, i32, u64)>,
     minute: i64,
     second: i64,
+    /// Whether the window can be seen: out of sight nothing is painted and the slow
+    /// timers are the only ones kept, whatever the answer.
+    shown: bool,
 }
 
 impl App {
@@ -94,7 +97,7 @@ impl App {
         let snap = feed.latest();
         let busy = feed.busy();
         let zone_name = config.place.as_ref().map(|p| p.timezone.clone());
-        App { feed, zone: Zone::named(zone_name.as_deref()), zone_name, config, snap, generation, busy, board: Board::new(), sheet: None, press: None, minute: -1, second: -1 }
+        App { feed, zone: Zone::named(zone_name.as_deref()), zone_name, config, snap, generation, busy, board: Board::new(), sheet: None, press: None, minute: -1, second: -1, shown: true }
     }
 
     fn set_zone(&mut self) {
@@ -157,12 +160,24 @@ impl App {
 
     fn wake_ms(&self) -> i64 {
         let ms = now_ms();
-        let mut wait = if self.config.seconds && self.sheet.is_none() { 1000 - ms.rem_euclid(1000) } else { 60_000 - ms.rem_euclid(60_000) } + 2;
-        if self.busy {
+        // Out of sight the board is not drawn, so the clock face needs no second to
+        // change in, the feed no moment to be asked again, and the sheet no frame of
+        // its animation. A minute is the most anything waiting can be harmed by. A
+        // finger still down is the one deadline kept, since it has an answer owed.
+        let mut wait = if !self.shown {
+            60_000
+        } else if self.config.seconds && self.sheet.is_none() {
+            1000 - ms.rem_euclid(1000)
+        } else {
+            60_000 - ms.rem_euclid(60_000)
+        } + 2;
+        if self.shown && self.busy {
             wait = wait.min(BUSY_MS);
         }
-        if let Some(w) = self.sheet.as_ref().and_then(Sheet::wake_ms) {
-            wait = wait.min(w);
+        if self.shown {
+            if let Some(w) = self.sheet.as_ref().and_then(Sheet::wake_ms) {
+                wait = wait.min(w);
+            }
         }
         if let Some((_, _, t)) = self.press {
             let left = LONG_PRESS_MS - ((monotonic_us() - t) / 1000) as i64;
@@ -333,6 +348,12 @@ fn main() {
                     full = true;
                 }
             }
+            Some(Event::Shown(on)) => {
+                app.shown = on;
+                if on {
+                    full = true;
+                }
+            }
             Some(Event::Down { x, y, button: 1, .. }) => full = app.click(x, y),
             Some(Event::Up { .. }) => app.press = None,
             Some(Event::Move { x, y, held: true }) => {
@@ -394,7 +415,9 @@ fn main() {
             continue;
         }
         let now = now_ms().div_euclid(1000);
-        let what = if dirty {
+        let what = if !app.shown {
+            Paint::Nothing
+        } else if dirty {
             Paint::Full
         } else if now.div_euclid(60) != app.minute {
             Paint::Minute
@@ -404,7 +427,7 @@ fn main() {
             Paint::Nothing
         };
         paint(&mut win, &mut app, what);
-        if menus_changed || dirty {
+        if (menus_changed || dirty) && app.shown {
             win.set_menus(&menus(&app));
         }
         dirty = false;

@@ -84,6 +84,8 @@ pub fn decode(data: &[u8], want_w: u32, want_h: u32) -> Result<Image, &'static s
     }
 }
 
+pub use gif::{Player, Step, animate};
+
 pub(crate) fn check(w: u32, h: u32) -> Result<(), &'static str> {
     if w == 0 || h == 0 {
         return Err("empty image");

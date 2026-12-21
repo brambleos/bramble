@@ -92,12 +92,11 @@ impl Surfaces {
         for row in 0..dst.h {
             let at = ((dst.y + row) * s.w + dst.x) as usize;
             let line = &mut s.px[at..at + dst.w as usize];
+            // One pass over the row: a video goes through here thirty times a second.
             match f.map.row(f.index, sx, sy + row as u32, dst.w as usize) {
+                Some(src) if opaque => line.iter_mut().zip(src).for_each(|(p, s)| *p = s | 0xFF00_0000),
                 Some(src) => line.copy_from_slice(src),
-                None => line.fill(0),
-            }
-            if opaque {
-                line.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+                None => line.fill(if opaque { 0xFF00_0000 } else { 0 }),
             }
         }
     }

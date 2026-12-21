@@ -1,0 +1,20 @@
+[package]
+name = "wireguardd"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+# The WireGuard protocol, BSD-3, pinned exactly: the daemon speaks what this
+# version speaks, and a supply-chain swap of the crate is a checksum failure.
+boringtun = "=0.7.1"
+base64 = "=0.22.1"
+libc = "=0.2.189"
+rand_core = { version = "=0.6.4", features = ["getrandom"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]

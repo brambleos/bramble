@@ -9,7 +9,7 @@
 
 usage: wyse-login-test.py STICK
 """
-import importlib.util, os, re, select, shutil, subprocess, sys, tempfile, time
+import calendar, importlib.util, os, re, select, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("s2", os.path.join(HERE, "wyse-stage2-test.py"))
@@ -18,13 +18,68 @@ spec.loader.exec_module(s2)
 PROMPT, NEW = r"root@bramble:[^\n]*# ", "Quarry-7-lantern"
 LOADED = r"mount: usb\S+ bramble-packages"
 LATE = r"The startup disk did not answer"
+MONTHS = {m: i + 1 for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
+
+
+def parse_date(s):
+    """`Sat Dec 19 14:22:35 UTC 2026` -> epoch seconds, or None."""
+    m = re.match(r"[A-Z][a-z]{2} ([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) \S+ (\d{4})$", s)
+    if not m:
+        return None
+    y, mo = int(m.group(6)), MONTHS.get(m.group(1))
+    if not mo:
+        return None
+    return calendar.timegm([y, mo, int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), 0, 0, 0])
+
+
+def clock_check(m, label):
+    """The wall clock must come from the battery clock, not the build time.
+
+    The kernel prints its read of the hardware clock as
+    `clock: YYYY-MM-DD HH:MM:SS UTC from rtc` before it is ready; the shell's
+    `date -u` must answer from that value a few seconds later, not from the
+    kernel's build time. A missing rtc line is a FAIL. If a network time set
+    (`time: set from`) landed before the answer, this start proves nothing
+    and fails as such; this test starts its machines without a network card, so
+    that line cannot appear.
+    """
+    rtc_m = re.search(r"clock: (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) UTC from rtc", m.text)
+    if not rtc_m:
+        print("FAIL  %s: no rtc clock line in the stream" % label, flush=True)
+        return 1
+    rtc = calendar.timegm([int(x) for x in rtc_m.groups()])
+    start = m.at
+    m.type("date -u")
+    m.wait(PROMPT, 20)
+    window = m.text[start:m.at]
+    if "time: set from" in m.text[rtc_m.end():m.at]:
+        print("FAIL  %s: a time set from the network came before the answer; this start proves nothing" % label, flush=True)
+        return 1
+    ans = re.search(r"^([A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \S+ \d{4})$", window, re.M)
+    got = parse_date(ans.group(1)) if ans else None
+    if got is None:
+        print("FAIL  %s: the date answer is not recognisable:\n%s" % (label, window[-400:]), flush=True)
+        return 1
+    delta = got - rtc
+    ok = 0 <= delta <= 120
+    print("%s  %s: date -u answered %s, the rtc line said %s (%+d s)"
+          % ("ok  " if ok else "FAIL", label,
+             time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(got)),
+             time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(rtc)), delta), flush=True)
+    return 0 if ok else 1
 
 
 class Machine:
-    def __init__(self, stick, work, boot):
+    def __init__(self, stick, work, boot, network=True):
         shutil.copyfile(s2.OVMF_VARS, os.path.join(work, "ovmf-vars-%d.fd" % boot))
         args, self.mon = s2.build_qemu_args(stick, False, work, 4, "2G", boot_index=boot)
         args = [a + ",id=stk" if a.startswith("usb-storage,") else a for a in args]
+        # Other tests start their machines through this class and need the card (ssh,
+        # wget, the card tools). This test asks for none, so that the time of day
+        # cannot have come from the network when clock_check looks at it.
+        if not network:
+            drop = {k for i, a in enumerate(args) if a == "-netdev" or (a == "-device" and args[i + 1].startswith("virtio-net")) for k in (i, i + 1)}
+            args = [a for i, a in enumerate(args) if i not in drop]
         if os.path.exists(self.mon):
             os.unlink(self.mon)
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -84,7 +139,7 @@ def main():
             with open(os.path.join(work, name), "wb") as f:
                 f.truncate(size)
 
-        m = Machine(stick, work, 0)
+        m = Machine(stick, work, 0, network=False)
         began = m.wait(r"ready in \d+ us", 120)
         os.write(m.proc.stdin.fileno(), b"root\rroot\r")      # before the prompt: must be dropped
         shown = m.wait(r"bramble login:", 90)
@@ -95,6 +150,7 @@ def main():
         bad += check("assword" not in m.text[m.at:], "keys typed before the prompt are dropped")
         m.type("root"); m.wait("Password:", 10)
         m.type("root"); m.wait(PROMPT, 20)
+        bad += clock_check(m, "first start")
         m.type("passwd"); m.wait("Current password:", 10)
         m.type("root"); m.wait("New password:", 10)
         m.type(NEW); m.wait(r"(?i)again|repeat|retype|once more", 10)
@@ -102,7 +158,7 @@ def main():
         m.wait(PROMPT, 10)
         m.off()
 
-        m = Machine(stick, work, 1)
+        m = Machine(stick, work, 1, network=False)
         began = m.wait(r"ready in \d+ us", 120)
         shown = m.wait(r"bramble login:", 90)
         bad += check(re.search(LOADED, m.text[:m.at]), "second start: the prompt comes after the startup volume (%.1f s after ready)" % (shown - began))
@@ -124,7 +180,7 @@ def main():
         m.wait(PROMPT, 10)
         m.off()
 
-        m = Machine(stick, work, 2)
+        m = Machine(stick, work, 2, network=False)
         m.wait(r"x86_64 entry", 120)
         mon = s2.monitor_connect(m.mon)
         s2.monitor_send(mon, "device_del stk")

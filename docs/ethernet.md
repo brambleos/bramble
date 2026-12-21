@@ -111,7 +111,7 @@ eth0: link up, 1000 Mb/s, full duplex
 dhcp: eth0 sent a discover (looking for a DHCP server)
 dhcp: eth0 received an offer
 dhcp: eth0 received an acknowledgement
-net: eth0 2c:cf:67:..:..:.. 192.168.1.x/24 via 192.168.1.1
+net: eth0 2c:cf:67:..:..:.. 192.0.2.x/24 via 192.0.2.1
 eth0: first 5 s: N frames in, 0 CRC, 0 symbol, 0 alignment errors, 0 dropped for want of buffers
 ```
 
@@ -130,7 +130,7 @@ usb: LAN95xx 10/100 chip id ec00 revision ....            (3B+: LAN78xx gigabit 
 usb: network adapter eth0 (LAN95xx 10/100), b8:27:eb:..:..:.. from the firmware
 eth0: link up, 100 Mb/s, full duplex                      (3B+: 1000 Mb/s)
 dhcp: eth0 ...
-net: eth0 b8:27:eb:..:..:.. 192.168.1.x/24 via 192.168.1.1
+net: eth0 b8:27:eb:..:..:.. 192.0.2.x/24 via 192.0.2.1
 ```
 
 If the adapter line is missing, run `lsusb` and report the lines for 0424.

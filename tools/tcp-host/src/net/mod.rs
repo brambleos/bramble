@@ -1,3 +1,10 @@
+pub mod tun {
+    //! No tunnel on the host: the cap the TCP MSS bows to is the plain Ethernet size.
+    pub fn min_mtu() -> u16 {
+        1500
+    }
+}
+
 #[path = "../../../../src/net/tcp.rs"]
 pub mod tcp;
 #[path = "../../../../src/net/udp.rs"]

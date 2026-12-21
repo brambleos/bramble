@@ -47,6 +47,7 @@ pub fn open(task: &Task, table: &Table, [path, path_len, args, args_len, uid]: [
     }
     let name = full.rsplit('/').next().unwrap_or(&full);
     let pid = crate::process::start(1, uid, name, Kind::Window);
+    crate::process::set_args(pid, &[name]);
     super::proc::request_as(pid, &full, &args, account);
     pid as i64
 }

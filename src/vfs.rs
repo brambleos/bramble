@@ -188,6 +188,9 @@ impl FileSystem for Sub {
     fn truncate(&mut self, ino: Ino, size: u64) -> Result<(), Error> {
         self.fs.take().ok_or(Error::Busy)?.truncate(ino, size)
     }
+    fn make_room(&mut self, ino: Ino, from: u64, size: u64) -> Result<(), Error> {
+        self.fs.take().ok_or(Error::Busy)?.make_room(ino, from, size)
+    }
     fn create(&mut self, dir: Ino, name: &str, is_dir: bool) -> Result<Ino, Error> {
         self.fs.take().ok_or(Error::Busy)?.create(dir, name, is_dir)
     }
@@ -1066,10 +1069,11 @@ impl Vfs {
             let room = self.on(id, |m| {
                 m.writable()?;
                 let ino = self.ino(m, id)?;
-                if let Some(size) = grown
-                    && m.fs.meta(ino)?.size < size
-                {
-                    m.fs.truncate(ino, size)?;
+                if let Some((size, whole)) = grown {
+                    let had = m.fs.meta(ino)?.size;
+                    if had < size {
+                        m.fs.make_room(ino, if whole { had } else { size }, size)?;
+                    }
                 }
                 if when != 0 {
                     m.fs.set_mtime(ino, when)?;
@@ -1776,7 +1780,7 @@ impl Vfs {
                 }
                 let ino = self.ino(m, id)?;
                 if end > len {
-                    m.fs.truncate(ino, end)?;
+                    m.fs.make_room(ino, offset, end)?;
                 } else if fresh {
                     m.fs.set_mtime(ino, clock::now())?;
                 }
@@ -1790,8 +1794,12 @@ impl Vfs {
         SHARE[2].fetch_add(block::device_ticks().saturating_sub(d), Ordering::Relaxed);
         let t = wpart(6, t);
         o.quick_writes(matches!(r, Some(Ok(()))) && room >= 2 * WRITE_ROOM, (room.saturating_sub(2 * WRITE_ROOM) / task::PAGE).min(QUICK_ROOM_PAGES));
-        if matches!(r, Some(Err(_))) && end > o.size() {
-            o.resize(end);
+        if matches!(r, Some(Err(_))) && end > len {
+            // The new part holds whatever the disk had there.
+            let _ = self.on(id, |m| {
+                let ino = self.ino(m, id)?;
+                m.fs.truncate(ino, len)
+            });
         }
         if matches!(r, Some(Ok(()))) && end > len {
             o.grant_window(QUICK_WINDOW_PAGES);
@@ -1888,6 +1896,17 @@ impl Vfs {
             Some(sr) if id == ROOT => self.on(sr, Mount::sync_now),
             _ if vol_of(id) == 0 => Ok(()),
             _ => self.on(id, Mount::sync_now),
+        }
+    }
+
+    /// Write `data` on a disk without a queue (a FAT stick) at once, not when megabytes
+    /// have gathered: those would go in one piece, with everybody else waiting.
+    pub fn write_through(&self, id: Id, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.write_at(id, offset, data)?;
+        if vol_of(id) == 0 || self.queue_pages(id).is_some() || task::flush_file(inode(id), &mut |f, at, d| self.store_at(f, at, d).is_ok()) {
+            Ok(())
+        } else {
+            Err(Error::Io)
         }
     }
 
@@ -2093,35 +2112,9 @@ impl Vfs {
         Ok(())
     }
 
-    pub fn copy_data(&self, src: Id, dst: Id) -> Result<(), Error> {
-        let r = self.told(self.copy_quiet(src, dst), dst, notify::IN_MODIFY);
-        self.told(r, dst, notify::IN_CLOSE_WRITE)
-    }
-
-    fn copy_quiet(&self, src: Id, dst: Id) -> Result<(), Error> {
-        if vol_of(src) == 0 && vol_of(dst) == 0 {
-            let data = self.read(src)?;
-            return self.write_quiet(dst, &data, false);
-        }
-        self.truncate_quiet(dst, 0)?;
-        let mut buf = Vec::new();
-        buf.try_reserve(COPY_CHUNK).map_err(|_| Error::NoSpace)?;
-        buf.resize(COPY_CHUNK, 0);
-        let mut off = 0u64;
-        loop {
-            let n = self.read_at(src, off, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if vol_of(dst) == 0 {
-                self.write_quiet(dst, &buf[..n], true)?;
-            } else {
-                self.write_at_quiet(dst, off, &buf[..n])?;
-            }
-            off += n as u64;
-            crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
-        }
-        self.flush(dst)
+    /// A file written piece by piece is done: what `write` says by itself after one piece.
+    pub fn written(&self, id: Id) {
+        self.tell(id, notify::IN_CLOSE_WRITE);
     }
 
     pub fn is_ancestor(&self, ancestor: Id, mut id: Id) -> bool {

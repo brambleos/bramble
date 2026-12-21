@@ -40,6 +40,7 @@ use crate::gfx::{Face, Rect, Surface, font, rgb, with_alpha};
 use crate::vfs::{self, Error, Vfs};
 use crate::{clock, input, timer};
 use bramble_gui::sys::syscall;
+use bramble_gui::window;
 
 pub const TOOLBAR: f32 = 52.0;
 const SIDEBAR: f32 = 172.0;
@@ -55,7 +56,7 @@ const FILM: f32 = 76.0;
 const BUDGET_US: u64 = 12_000;
 const REFRESH_US: u64 = 2_000_000;
 const WATCHED_US: u64 = 30_000_000;
-const TYPE_US: u64 = 1_000_000;
+const TYPE_US: u64 = 700_000;
 const BUSY_LOAD_US: u64 = 500_000;
 const BUSY_TICK_US: u64 = 100_000;
 const BAR: f32 = 34.0;
@@ -394,6 +395,20 @@ struct Big {
     dims: Option<(u32, u32)>,
 }
 
+/// An in-progress rename of a file: which entry (re-looked-up after every
+/// folder load, because a re-read can change what an index means), the file's
+/// path (kept so the entry is found again after such a load, and the rename
+/// given up if the file is gone), the editable stem, the kept extension
+/// (re-appended on commit), and whether the name is still marked so that the
+/// next typed key replaces it (as in macOS Finder).
+struct Rename {
+    i: usize,
+    path: String,
+    stem: String,
+    ext: String,
+    sel: bool,
+}
+
 pub struct Files {
     pub path: String,
     back: Vec<String>,
@@ -404,8 +419,7 @@ pub struct Files {
     anchor: Option<usize>,
     scroll: i32,
     places: Vec<(Rect, Place)>,
-    rename: Option<(usize, String)>,
-    rename_whole: bool,
+    rename: Option<Rename>,
     ops: Vec<u64>,
     busy_load_at: u64,
     requests: Vec<Request>,
@@ -459,7 +473,6 @@ impl Files {
             scroll: 0,
             places: Vec::new(),
             rename: None,
-            rename_whole: false,
             ops: Vec::new(),
             busy_load_at: 0,
             requests: Vec::new(),
@@ -922,10 +935,14 @@ impl Files {
             self.selected = list.iter().map(|e| keep.contains(&e.path)).collect();
             self.entries = list;
             self.free = free;
-            if let Some((i, _)) = &self.rename
-                && *i >= self.entries.len()
-            {
-                self.rename = None;
+            // The re-read can change what an index means (a copy or a delete that
+            // ends re-reads the folder): look the entry up again by path, and give
+            // the rename up if the file is gone.
+            if let Some(r) = &mut self.rename {
+                match self.entries.iter().position(|e| e.path == r.path) {
+                    Some(j) => r.i = j,
+                    None => self.rename = None,
+                }
             }
         }
         let mounts_changed = self.seen != vfs::generation();
@@ -1500,25 +1517,56 @@ impl Files {
         if let Some(i) = (0..self.entries.len()).find(|&i| self.selected[i])
             && self.entries[i].kind != EntryKind::Drive
         {
-            self.rename = Some((i, self.entries[i].name.clone()));
-            self.rename_whole = true;
+            let e = self.entries[i].clone();
+            // Only the stem of a file is editable: the extension (from the last dot,
+            // when the name has one that is not a leading dot) is kept and
+            // re-appended on commit, matching macOS where the name without its
+            // extension is selected; an .app is split as now. A plain folder has
+            // no extension at all, so its whole name is editable.
+            let (stem, ext) = if e.kind == EntryKind::Folder && !e.name.ends_with(".app") {
+                (e.name.clone(), String::new())
+            } else {
+                match e.name.rfind('.') {
+                    Some(j) if j > 0 => (e.name[..j].to_string(), e.name[j..].to_string()),
+                    _ => (e.name.clone(), String::new()),
+                }
+            };
+            self.rename = Some(Rename { i, path: e.path, stem, ext, sel: true });
             self.reveal(i);
+            println!("files: rename started");
         }
     }
 
     fn commit_rename(&mut self) {
-        let Some((i, text)) = self.rename.take() else { return };
-        let Some(e) = self.entries.get(i).cloned() else { return };
-        let name = text.trim().to_string();
-        if name == e.name || name.is_empty() {
+        let Some(r) = self.rename.take() else { return };
+        // The rename keeps the file's path, not just its index: the folder may
+        // have been re-read since it started, and the index can mean another file.
+        let Some(e) = self.entries.iter().find(|e| e.path == r.path).cloned() else {
+            return;
+        };
+        // Compared before the spaces are trimmed: "a .txt" left as it is stays "a .txt".
+        if format!("{}{}", r.stem, r.ext) == e.name {
+            println!("files: rename ended, the name is the same");
             return;
         }
-        if !valid(&name) {
-            self.alert(&format!("The name “{name}” can't be used."), "Use a name without a slash.");
+        let stem = r.stem.trim().to_string();
+        if stem.is_empty() {
+            self.alert("The name can't be empty.", "Type a name, then press Return.");
+            println!("files: rename refused: an empty name");
+            return;
+        }
+        if !valid(&stem) {
+            self.alert(&format!("The name “{stem}” can't be used."), "A name can't contain “/” and can't be “.” or “..”.");
+            println!("files: rename refused: the name can't be used");
+            return;
+        }
+        let name = format!("{stem}{}", r.ext);
+        if name == e.name {
+            println!("files: rename ended, the name is the same");
             return;
         }
         let parent = self.path.clone();
-        let r = vfs::with(|fs| {
+        let res = vfs::with(|fs| {
             let id = fs.resolve_link(vfs::ROOT, &e.path)?;
             let dir = fs.resolve(vfs::ROOT, &parent)?;
             if let Ok(other) = fs.lookup(dir, &name)
@@ -1528,13 +1576,79 @@ impl Files {
             }
             fs.rename(id, dir, &name)
         });
-        match r {
+        match res {
             Some(Ok(())) => {
                 self.load(true);
                 self.select_paths(&[join(&parent, &name)]);
+                println!("files: renamed");
             }
-            Some(Err(err)) => self.alert(&format!("“{}” couldn't be renamed.", e.name), &format!("It failed because {}.", why(err))),
+            Some(Err(err)) => {
+                self.alert(&format!("“{}” couldn't be renamed.", e.name), &format!("It failed because {}.", why(err)));
+                println!("files: rename refused: {}", why(err));
+            }
             None => {}
+        }
+    }
+
+    /// True while an in-progress rename is up; the window's Cmd-key handling uses
+    /// this so that, while a name is being typed, no file shortcut reaches the item.
+    pub fn renaming(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    /// Ends the in-progress rename keeping the name typed so far (as a click
+    /// elsewhere does), for the window's Cmd-key handling; true if an alert came
+    /// up over the ending, in which case the shortcut must not go on to its work.
+    pub fn end_rename(&mut self) -> bool {
+        let alerts = self.requests.iter().filter(|r| matches!(r, Request::Alert(_, _))).count();
+        self.commit_rename();
+        self.requests.iter().filter(|r| matches!(r, Request::Alert(_, _))).count() > alerts
+    }
+
+    /// Field commands for the in-progress rename, invoked from the window's Cmd-key
+    /// handling: ⌘⌫ clears the field, ⌘A marks the whole name with its extension,
+    /// ⌘C and ⌘V work on the text through the window's clipboard.
+    pub fn field_clear(&mut self) {
+        if let Some(r) = &mut self.rename {
+            r.stem.clear();
+            r.sel = false;
+        }
+    }
+
+    pub fn field_select_all(&mut self) {
+        if let Some(r) = &mut self.rename {
+            // The extension joins the marked part, so that the next key replaces
+            // the whole name, as on the Mac.
+            r.stem.push_str(&r.ext);
+            r.ext.clear();
+            r.sel = true;
+        }
+    }
+
+    pub fn field_copy(&mut self) {
+        if let Some(r) = &mut self.rename {
+            window::set_clipboard(&r.stem);
+            println!("files: copied the name to the clipboard");
+        }
+    }
+
+    pub fn field_paste(&mut self) {
+        if let Some(r) = &mut self.rename {
+            let t = window::clipboard();
+            // Only the first line of the clipboard, with no control characters, kept
+            // inside the 255-byte limit of a name.
+            // A marked stem is replaced; otherwise the text is added at the end.
+            if r.sel {
+                r.stem.clear();
+                r.sel = false;
+            }
+            for c in t.split('\n').next().unwrap_or("").chars().filter(|c| !c.is_control()) {
+                if r.stem.len() + r.ext.len() + c.len_utf8() > 255 {
+                    break;
+                }
+                r.stem.push(c);
+            }
+            println!("files: pasted from the clipboard");
         }
     }
 
@@ -1805,24 +1919,42 @@ impl Files {
     }
 
     pub fn key(&mut self, m: &M, k: Key) -> bool {
-        if let Some((_, text)) = &mut self.rename {
+        if let Some(r) = &mut self.rename {
             match k {
                 Key::Enter => self.commit_rename(),
-                Key::Esc => self.rename = None,
-                Key::Back | Key::Delete if self.rename_whole => text.clear(),
+                Key::Esc => {
+                    self.rename = None;
+                    println!("files: rename cancelled");
+                }
+                Key::Back | Key::Delete if r.sel => {
+                    r.stem.clear();
+                    r.sel = false;
+                }
                 Key::Back => {
-                    text.pop();
+                    r.stem.pop();
                 }
-                Key::Char(c) if !c.is_control() && (self.rename_whole || text.len() < 255) => {
-                    if self.rename_whole {
-                        text.clear();
+                Key::Char(c) if !c.is_control() => {
+                    if r.sel {
+                        r.stem.clear();
+                        r.sel = false;
                     }
-                    text.push(c);
+                    if r.stem.len() + r.ext.len() + c.len_utf8() <= 255 {
+                        r.stem.push(c);
+                    }
                 }
-                Key::Left | Key::Right | Key::Home | Key::End => {}
+                // End and the right arrow put the caret at the end of the whole name:
+                // the extension joins the editable part, not marked, so that
+                // Backspace then goes into the extension.
+                Key::Right | Key::End => {
+                    r.stem.push_str(&r.ext);
+                    r.ext.clear();
+                    r.sel = false;
+                }
+                // Left and Home keep the in-progress rename and its extension as it
+                // stands: they neither cancel it nor change the name being typed.
+                Key::Left | Key::Home => {}
                 _ => return false,
             }
-            self.rename_whole = false;
             return true;
         }
         let n = self.entries.len();
@@ -2186,26 +2318,30 @@ impl Files {
             if !drawn {
                 s.blit(&self.icon_for(e, false), ir.x, ir.y, c);
             }
-            let renaming = self.rename.as_ref().filter(|(k, _)| *k == i).map(|(_, t)| t.clone());
+            let renaming = self.rename.as_ref().filter(|r| r.i == i).map(|r| (r.stem.clone(), r.ext.clone(), r.sel));
+            let text = renaming.as_ref().map_or_else(|| e.name.clone(), |(stem, ext, _)| format!("{stem}{ext}"));
             let lines = match &renaming {
-                Some(t) => vec![t.clone()],
+                Some(..) => vec![text.clone()],
                 None => wrap2(&e.name, m.small, r.w - m.p(10.0)),
             };
             let mut y = ir.bottom() + m.p(6.0);
             let widest = lines.iter().map(|l| font::measure(Face::Regular, m.small, l)).max().unwrap_or(0);
             let pill = Rect::new(r.x + (r.w - widest) / 2 - m.p(5.0), y, widest + m.p(10.0), line * lines.len() as i32 + m.p(3.0));
-            if let Some(t) = &renaming {
-                let fw = (font::measure(Face::Regular, m.small, t) + m.p(14.0)).clamp(m.p(60.0), r.w + m.p(20.0));
+            if let Some((stem, ext, sel)) = &renaming {
+                let full = format!("{stem}{ext}");
+                let tw = font::measure(Face::Regular, m.small, &full);
+                let fw = (tw + m.p(14.0)).clamp(m.p(60.0), r.w + m.p(20.0));
                 let field = Rect::new(r.x + (r.w - fw) / 2, y - m.p(1.0), fw, line + m.p(5.0));
                 s.fill(field.intersect(&c), theme::get().field);
                 s.rounded_border(field.grow(m.p(2.0)).intersect(&c.grow(m.p(3.0))), m.f(4.0), m.f(2.5), with_alpha(accent, 130));
-                let tw = font::measure(Face::Regular, m.small, t);
                 let tx = field.x + (field.w - tw) / 2;
-                if self.rename_whole {
-                    s.blend_fill(Rect::new(tx - m.p(1.0), field.y + m.p(2.0), tw + m.p(2.0), field.h - m.p(4.0)).intersect(&c), with_alpha(accent, 80));
+                if *sel {
+                    // The part without the extension is marked; the extension stays normal.
+                    let stem_w = font::measure(Face::Regular, m.small, stem);
+                    s.blend_fill(Rect::new(tx - m.p(1.0), field.y + m.p(2.0), stem_w + m.p(2.0), field.h - m.p(4.0)).intersect(&c), with_alpha(accent, 80));
                 }
-                font::draw(s, tx as f32, field.y + (field.h + asc - desc) / 2, Face::Regular, m.small, t, theme::get().text, c);
-                if !self.rename_whole {
+                font::draw(s, tx as f32, field.y + (field.h + asc - desc) / 2, Face::Regular, m.small, &full, theme::get().text, c);
+                if !*sel {
                     s.fill(Rect::new(tx + tw + m.p(1.0), field.y + m.p(3.0), m.p(1.0).max(1), field.h - m.p(6.0)).intersect(&c), accent);
                 }
                 continue;
@@ -2358,17 +2494,20 @@ impl Files {
             let ic = self.icon_for(e, true);
             s.blit(&ic, cols[0] + m.p(14.0), r.y + (r.h - ic.h) / 2, body);
             let name_x = cols[0] + m.p(38.0);
-            let renaming = self.rename.as_ref().filter(|(k, _)| *k == i).map(|(_, t)| t.clone());
-            if let Some(t) = renaming {
+            let renaming = self.rename.as_ref().filter(|r| r.i == i).map(|r| (r.stem.clone(), r.ext.clone(), r.sel));
+            if let Some((stem, ext, sel)) = renaming {
+                let full = format!("{stem}{ext}");
+                let tw = font::measure(Face::Regular, m.font, &full);
                 let field = Rect::new(name_x - m.p(4.0), r.y + m.p(1.0), cols[1] - name_x - m.p(8.0), r.h - m.p(2.0));
                 s.fill(field.intersect(&body), theme::get().field);
                 s.rounded_border(field.grow(m.p(2.0)).intersect(&body), m.f(4.0), m.f(2.5), with_alpha(accent, 130));
-                let tw = font::measure(Face::Regular, m.font, &t);
-                if self.rename_whole {
-                    s.blend_fill(Rect::new(name_x - m.p(1.0), field.y + m.p(2.0), tw + m.p(2.0), field.h - m.p(4.0)).intersect(&body), with_alpha(accent, 80));
+                if sel {
+                    // The part without the extension is marked; the extension stays normal.
+                    let stem_w = font::measure(Face::Regular, m.font, &stem);
+                    s.blend_fill(Rect::new(name_x - m.p(1.0), field.y + m.p(2.0), stem_w + m.p(2.0), field.h - m.p(4.0)).intersect(&body), with_alpha(accent, 80));
                 }
-                font::draw(s, name_x as f32, base, Face::Regular, m.font, &t, theme::get().text, body);
-                if !self.rename_whole {
+                font::draw(s, name_x as f32, base, Face::Regular, m.font, &full, theme::get().text, body);
+                if !sel {
                     s.fill(Rect::new(name_x + tw + m.p(1.0), field.y + m.p(3.0), m.p(1.0).max(1), field.h - m.p(6.0)).intersect(&body), accent);
                 }
             } else {

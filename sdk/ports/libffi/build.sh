@@ -17,5 +17,9 @@ cd "$work"
 eval "$(bramble_tool)"
 bramble_lib_start libffi "$version"
 cd "$work/libffi-$version"
-bramble_lib_configure --with-pic --disable-docs --disable-multi-os-directory --disable-exec-static-tramp
+# The static trampoline maps the code table read-only from the library file
+# (or a sealed memfd when the maps lookup cannot work). It is the only
+# closure path this kernel allows: the JIT gate refuses a writable-executable
+# page to an app without the JIT note, and the dynamic trampoline needs one.
+bramble_lib_configure --with-pic --disable-docs --disable-multi-os-directory --enable-exec-static-tramp
 bramble_lib_finish LICENSE

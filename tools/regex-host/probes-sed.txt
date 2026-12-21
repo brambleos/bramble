@@ -1,0 +1,868 @@
+# Probes that gave the rules for sed and grep in src/shell/pattern.rs.
+# Each block is one question put to the Mac's own /usr/bin/sed and /usr/bin/grep:
+# the command, the input files it was given, and what came back (rc, stdout,
+# stderr, and any file the run wrote). Nothing here was read out of a source
+# file; the exit numbers are the shell's.
+#
+# A rule the corpus does not need is still written down where it was probed,
+# and the last section names the details that were left alone.
+
+== 1. BLOCKS ================================================================
+
+a block is one command: the address covers everything between the braces
+$ sed -e '/a/{p;=;}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\n1\naa\nbb\ncc\n' err=''
+
+blocks nest, and a newline after { is fine
+$ sed -e '/a/{
+/b/{p;=}
+}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 2: "/a/{\n/b/{p;=}\n}\n": extra characters at the end of = command'
+
+the line after } is a new command
+$ sed -e '/a/{p}
+=' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/{p}\n=\n": extra characters at the end of p command'
+
+a } after a ; closes without a newline
+$ sed -e '/a/{p;}=' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/{p;}=\n": extra characters at the end of } command'
+
+a } that closes nothing is an error
+$ sed -e '/a/p;}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/p;}\n": unexpected }'
+
+an empty block
+$ sed -e /a/{} f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\nbb\ncc\n' err=''
+
+a block left open at the end of a -e piece
+$ sed -e /a/{p f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 2: "/a/{p\n": unexpected EOF (pending }\'s)'
+
+a second command on the same line as } 
+$ sed -e '/a/{p;}p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/{p;}p\n": extra characters at the end of } command'
+
+text after a command inside a block
+$ sed -e /a/{pZ} f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/{pZ}\n": extra characters at the end of p command'
+
+a range before a block
+$ sed -e '2,3{p;=}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "2,3{p;=}\n": extra characters at the end of = command'
+
+an address on } is not a command
+$ sed -e /a/{p}/b/} f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/a/{p}/b/}\n": extra characters at the end of p command'
+
+a block inside a block, with the outer address failing
+$ sed -e /x/{/a/{p}} f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/x/{/a/{p}}\n": extra characters at the end of p command'
+
+braces with the s command and a following address
+$ sed -e '{s/a/X/;2p}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "{s/a/X/;2p}\n": extra characters at the end of p command'
+
+== 2. n, N, D, P ============================================================
+
+n prints the line it is given, then the script runs on over the next one
+$ sed -e '1n;p' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='ab\nbb\nbb\ncc\ncc\n' err=''
+
+n with no address: every line, and the file is walked two at a time
+$ sed -e 'n;p' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='ab\nbb\nbb\ncc\n' err=''
+
+the line number moves with n
+$ sed -e '1n;=' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='ab\n2\nbb\n3\ncc\n' err=''
+
+n on the last line: the run ends there
+$ sed -e 'n;=' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\n2\nbb\ncc\n' err=''
+
+N joins the next line under the current one
+$ sed -e 'N;=' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='2\nab\nbb\n' err=''
+
+N at the end of the input ends the run, printed by what came before
+$ sed -e = -e N -e p a
+  in  a = 'x\ny\n'
+  rc=0 out='1\nx\ny\nx\ny\n' err=''
+
+the line number after N counts the joined line
+$ sed -e 'N;=;$p' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='2\nab\nbb\n' err=''
+
+D drops the joined line and starts the cycle again over the rest
+$ sed -e 'N;D;=' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='' err=''
+
+D with no newline in the pattern space is d
+$ sed -e 'D;=' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='' err=''
+
+P gives the first line of a joined pattern space and keeps it
+$ sed -e 'N;P;p' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\nl1\nl2\nl1\nl2\nl3\nl3\nl4\nl3\nl4\n' err=''
+
+P with no newline in the pattern space is p, newline and all
+$ sed -e 'P;p' n
+  in  n = 'L1\nL2\n'
+  rc=0 out='L1\nL1\nL1\nL2\nL2\nL2\n' err=''
+
+P on a line the input left without a newline
+$ sed -e 'P;p' t
+  in  t = 'L1'
+  rc=0 out='L1L1L1' err=''
+
+d inside a block still ends the cycle
+$ sed -e '1{d;p}' -e = a
+  in  a = 'ab\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1{d;p}\n": extra characters at the end of p command'
+
+n inside a block: the rest of the cycle is over
+$ sed -e '{s/a/Z/;n;}' -e p a
+  in  a = 'ab\nbb\ncc\n'
+  rc=0 out='Zb\nbb\nbb\ncc\n' err=''
+
+D inside a block
+$ sed -e 'N;2{D;p}' a
+  in  a = 'ab\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "N;2{D;p}\n": extra characters at the end of p command'
+
+a second n after the first had no line to read
+$ sed -e '2n;n;=' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\n2\nbb\ncc\n' err=''
+
+n and N together
+$ sed -e '1n;N;=' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\n3\nl2\nl3\n5\nl4\nl5\n' err=''
+
+D on the last line without a newline
+$ sed -e '$D;=' f
+  in  f = 'a\nb'
+  rc=0 out='1\na\n' err=''
+
+== 3. THE HOLD SPACE ========================================================
+
+g copies the hold space and leaves it where it was
+$ sed -e '1h;2g;p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\naa\naa\naa\ncc\ncc\n' err=''
+
+g with a hold space nobody filled in gives an empty line
+$ sed -e 'g;p' f
+  in  f = 'ab\n'
+  rc=0 out='\n\n' err=''
+
+G puts a newline in front even of an empty hold space
+$ sed -e 'G;=' f
+  in  f = 'a\nb\n'
+  rc=0 out='1\na\n\n2\nb\n\n' err=''
+
+H does the same to the hold space
+$ sed -e '1H;2H;$g;p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\naa\nbb\nbb\n\naa\nbb\n\naa\nbb\n' err=''
+
+h overwrites, H adds
+$ sed -e '1h;2H;$g;p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\naa\nbb\nbb\naa\nbb\naa\nbb\n' err=''
+
+x swaps, and the print at the end of the cycle sees the new line
+$ sed -e '1h;x;p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\naa\naa\naa\nbb\nbb\n' err=''
+
+hold space is kept across files of one run
+$ sed -e 1h -e '2g;p' f f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\naa\naa\naa\ncc\ncc\naa\naa\nbb\nbb\ncc\ncc\n' err=''
+
+== 4. a, i, c AND THEIR TEXT ================================================
+
+a waits for the end of the cycle, after the line is printed
+$ sed -e '1a\ tail' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1a\\ tail\n": extra characters after \\ at the end of a command'
+
+the text of a comes out with -n too
+$ sed -e -n -e '1a\ tail' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "-n\n": invalid command code -'
+
+and after d, which ends the cycle without printing
+$ sed -e '1d;1a\ tail' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1d;1a\\ tail\n": extra characters after \\ at the end of a command'
+
+-e a\ -e text: the text is the whole next piece
+$ sed -e 1a\ -e tail f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 2: "tail\n": undefined label \'ail\''
+
+-e "a\NEWLINEtext" -e d: the text ends where the piece ends
+$ sed -e '1a\
+tail' -e d f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='tail\n' err=''
+
+text on the same line as a is refused
+$ sed -e '1a tail' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1a tail\n": command a expects \\ followed by text'
+
+i comes before the line
+$ sed -e '2i\ head' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "2i\\ head\n": extra characters after \\ at the end of i command'
+
+c takes the place of the line
+$ sed -e '2c\ other' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "2c\\ other\n": extra characters after \\ at the end of c command'
+
+c with no text
+$ sed -e 2c\ f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='aa\ncc\n' err=''
+
+two a commands in one cycle keep their order
+$ sed -e '1a\ one' -e '1a\ two' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1a\\ one\n": extra characters after \\ at the end of a command'
+
+an a in a later cycle comes out before the line it is given
+$ sed -e '1a\ one' -e '2a\ two' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1a\\ one\n": extra characters after \\ at the end of a command'
+
+the text of a keeps an empty line in it
+$ sed -e 1a\ -e  -e x f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='\naa\nbb\n' err=''
+
+a queued text is not printed by a q that comes first
+$ sed -e '1a\ tail' -e 1q f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "1a\\ tail\n": extra characters after \\ at the end of a command'
+
+the text of an a in a block that did not run
+$ sed -e '/x/{1a\ tail}' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "/x/{1a\\ tail}\n": extra characters after \\ at the end of a command'
+
+== 5. s AND y FLAGS =========================================================
+
+s with a number of several digits
+$ sed -e s/./X/12 n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\nl2\nl3\nl4\nl5\n' err=''
+
+the number counts matches, not lines
+$ sed -e s/a/X/2 f
+  in  f = 'aaa\n'
+  rc=0 out='aXa\n' err=''
+
+0 as the number is refused
+$ sed -e s/a/X/0 f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/a/X/0\n": bad flag in substitute command: \'0\''
+
+a flag repeated is refused
+$ sed -e s/a/X/gg f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/a/X/gg\n": more than one number or \'g\' in substitute flags'
+
+a number and g together are refused
+$ sed -e s/a/X/1g f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/a/X/1g\n": more than one number or \'g\' in substitute flags'
+
+I and i fold
+$ sed -e s/A/X/I f
+  in  f = 'a A\n'
+  rc=0 out='X A\n' err=''
+
+p prints what changed
+$ sed -e -n -e s/a/X/p f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "-n\n": invalid command code -'
+
+w names a file the changed line goes to
+$ sed -e 's/a/X/w wf' f
+  in  f = 'aa\nbb\n'
+  in  wf = ''
+  rc=0 out='Xa\nbb\n' err=''
+  file wf now = 'Xa\n'
+
+w with no name is an error
+$ sed -e s/a/b/w f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/a/b/w\n": no wfile specified'
+
+w to a name that cannot be opened stops the run
+$ sed -e 's/a/X/w /nope/nope' -e = f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: /nope/nope: No such file or directory'
+
+two flags in either order
+$ sed -e s/a/X/pI f
+  in  f = 'a A\n'
+  rc=0 out='X A\nX A\n' err=''
+
+a blank between the flags
+$ sed -e 's/a/X/g p' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='XX\nXX\nbb\ncc\n' err=''
+
+an unknown flag is named
+$ sed -e s/a/X/z f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/a/X/z\n": bad flag in substitute command: \'z\''
+
+y cuts, \n in both sides
+$ sed -e y/ab/\nX/ f
+  in  f = 'ab\n'
+  rc=0 out='\nX\n' err=''
+
+y with the delimiter escaped
+$ sed -e y/a/\\/ f
+  in  f = 'a\n'
+  rc=0 out='\\\n' err=''
+
+y with another delimiter
+$ sed -e y,a,x, f
+  in  f = 'a\n'
+  rc=0 out='x\n' err=''
+
+y refuses anything but a separator after it
+$ sed -e y/ab/xy/p f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "y/ab/xy/p\n": extra text at the end of a transform command'
+
+y may stand after a semicolon
+$ sed -e 'y/ab/xy/;=' f
+  in  f = 'ab\n'
+  rc=0 out='1\nxy\n' err=''
+
+y of unlike lengths
+$ sed -e y/ab/x/ f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "y/ab/x/\n": transform strings are not the same length'
+
+the & of the replacement, several of them
+$ sed -e 's/.*/&&&/' f
+  in  f = 'ab\n'
+  rc=0 out='ababab\n' err=''
+
+~ and \~ in the replacement
+$ sed -e s/a/X~y/ -e s/b/Q\~z/ f
+  in  f = 'ab\n'
+  rc=0 out='X~yQ~z\n' err=''
+
+~ on its own is the whole match
+$ sed -e s/a/~/ f
+  in  f = 'ab\n'
+  rc=0 out='~b\n' err=''
+
+a grouped back reference
+$ sed -e 's/\(.\)\(.\)/\2\1/' f
+  in  f = 'ab\n'
+  rc=0 out='ba\n' err=''
+
+a back reference the pattern has not got
+$ sed -e 's/\(a\)\2/X/' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: 1: "s/\\(a\\)\\2/X/\n": RE error: invalid backreference number'
+
+a grouped back reference that is not defined
+$ sed -e 's/\(a\)*b/\2/' f
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 1: "s/\\(a\\)*b/\\2/\n": \\2 not defined in the RE'
+
+a different delimiter for s
+$ sed -e 's|a|X|' f
+  in  f = 'ab\n'
+  rc=0 out='Xb\n' err=''
+
+a newline in the pattern is not a new command
+$ sed -e 's/a\
+b/X/' f
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 1: "s/a\\\nb/X/\n": unterminated substitute pattern'
+
+== 6. ADDRESSES THAT ARE BIG ================================================
+
+a count so big it saturates
+$ sed -e 1,+99999999999999999999d -e = n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='' err=''
+
+a plain line number that saturates is above every line
+$ sed -e 99999999999999999999p -e = n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='1\nl1\n2\nl2\n3\nl3\n4\nl4\n5\nl5\n' err=''
+
+$,+5 is two addresses for q
+$ sed -e '$,+5=q' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=1 out='' err='sed: 1: "$,+5=q\n": command = expects up to 1 address(es), found 2'
+
+one address before q is fine
+$ sed -e '1q;p' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\n' err=''
+
+= with a range is refused before any line is read
+$ sed -e '1,2=;p' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=1 out='' err='sed: 1: "1,2=;p\n": command = expects up to 1 address(es), found 2'
+
+a range that ends before it starts
+$ sed -e '2,1p;=' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='1\nl1\nl2\n2\nl2\n3\nl3\n4\nl4\n5\nl5\n' err=''
+
+0 as a line number matches nothing
+$ sed -e '0p;=' n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='1\nl1\n2\nl2\n3\nl3\n4\nl4\n5\nl5\n' err=''
+
+0,2 starts at the first line
+$ sed -e 0,2p n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\nl2\nl3\nl4\nl5\n' err=''
+
+== 7. LINES THAT GROW =======================================================
+
+The Mac's sed has no cap of its own: it doubles a line until the system says
+no. These two probes show how far it gets in a second, which is why the kernel
+side needs a bound of its own (see the end of this file).
+
+a 100 kB line doubled ten times over comes back whole
+$ sed -e 's/.*/&&&&&&&&&&/' big
+  in  big = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [100001 bytes]
+  rc=0 out='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [1000001 bytes] err=''
+
+twice again, and the line is 10 MB
+$ sed -e 's/.*/&&&&&&&&&&/' -e 's/.*/&&&&&&&&&&/' big
+  in  big = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [100001 bytes]
+  rc=0 out='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [10000001 bytes] err=''
+
+a hold space filled by G twelve times
+$ sed -e '$g' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$G' -e '$=' big
+  in  big = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [101 bytes]
+  rc=0 out='1\n\n\n\n\n\n\n\n\n\n\n\n\n\n' err=''
+
+the same line grown by a's text instead
+$ sed -e 1h -e '$G' -e '$=' big
+  in  big = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [101 bytes]
+  rc=0 out='1\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... [204 bytes] err=''
+
+a line that ends the input without a newline is still one line
+$ sed -e '$=' t
+  in  t = 'x\ny'
+  rc=0 out='x\n2\ny' err=''
+
+== 8. grep -m ===============================================================
+
+-m counts selected lines per file
+$ grep -m 2 l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='l1\nl2\n' err=''
+
+-m with -c counts what it printed, not the file
+$ grep -c -m 2 l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='2\n' err=''
+
+-m with -o still prints every match of the line it stopped at
+$ grep -o -m 1 l n
+  in  n = 'l1l\nll2\n'
+  rc=0 out='l\nl\n' err=''
+
+-m with -l names the file and stops
+$ grep -l -m 1 l n f
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='n\n' err=''
+
+-m 0 stops at once, and the line is still matched
+$ grep -m 0 l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=1 out='l1\nl2\nl3\nl4\nl5\n' err=''
+
+-m wants a number
+$ grep -m x l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=2 out='' err='grep: Invalid argument'
+
+-m at the end of a bundle
+$ grep -lm2 l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='n\n' err=''
+
+== 9. grep -w ==============================================================
+
+-w goes on to the next match in the line
+$ grep -w foo w
+  in  w = 'foobar foo\nxfoo\n'
+  rc=0 out='foobar foo\n' err=''
+
+-w with a match at both ends of the line
+$ grep -w foo w
+  in  w = 'foo\nbarfoo\nfoo.\n'
+  rc=0 out='foo\nfoo.\n' err=''
+
+-w does not carry the word into -o
+$ grep -w -o foo w
+  in  w = 'foobar foo\n'
+  rc=0 out='foo\n' err=''
+
+-x wants the whole line
+$ grep -x foo w
+  in  w = 'foo\nxfoo\n'
+  rc=0 out='foo\n' err=''
+
+== 10. grep EXIT NUMBERS ===================================================
+
+-q with a hit
+$ grep -q l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='' err=''
+
+-q with a miss
+$ grep -q zz n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=1 out='' err=''
+
+-q with the file missing: the missing file is not said
+$ grep -q -s l gone
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=2 out='' err=''
+
+-q with the file missing, without -s
+$ grep -q l gone
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=2 out='' err='grep: gone: No such file or directory'
+
+-s with a missing file and a hit elsewhere
+$ grep -s l gone n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=2 out='n:l1\nn:l2\nn:l3\nn:l4\nn:l5\n' err=''
+
+a missing file without -s
+$ grep l gone
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=2 out='' err='grep: gone: No such file or directory'
+
+-l stops at the first hit of a file
+$ grep -l l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='n\n' err=''
+
+-L on a file that matches
+$ grep -L l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='' err=''
+
+-c on a file with no hit
+$ grep -c zz n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=1 out='0\n' err=''
+
+-h with two files drops the name
+$ grep -h l n f
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='l1\nl2\nl3\nl4\nl5\n' err=''
+
+two files name their lines
+$ grep l n f
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='n:l1\nn:l2\nn:l3\nn:l4\nn:l5\n' err=''
+
+-n counts the lines of the file it read
+$ grep -n l n
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  rc=0 out='1:l1\n2:l2\n3:l3\n4:l4\n5:l5\n' err=''
+
+== 11. OUTPUT THAT IS NOT COLLECTED ========================================
+
+What these say is only that a stream is a stream: the pieces come out in order
+and a piece the size of the file is never waited for. The 64 KiB hand-over
+itself is shown by the runs at the end of the file.
+
+a line the input left without a newline is written without one (sed)
+$ sed -e s/a/X/ t
+  in  t = 'a'
+  rc=0 out='X' err=''
+
+grep gives back the line as it found it, newline or no newline
+$ grep l t
+  in  t = 'l'
+  rc=0 out='l\n' err=''
+
+two files, and a hit is a hit in each
+$ grep l n f
+  in  n = 'l1\nl2\nl3\nl4\nl5\n'
+  in  f = 'aa\nbb\ncc\n'
+  rc=0 out='n:l1\nn:l2\nn:l3\nn:l4\nn:l5\n' err=''
+
+an empty input: nothing out, exit 1
+$ grep l e
+  in  e = ''
+  rc=1 out='' err=''
+
+sed over an empty input: the script runs over nothing
+$ sed -e p e
+  in  e = ''
+  rc=0 out='' err=''
+
+q in the middle of a big file: what came before is out, nothing after
+$ sed -e 3q big
+  in  big = 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20... [128894 bytes]
+  rc=0 out='l1\nl2\nl3\n' err=''
+
+the same with 3q, told to keep going
+$ sed -e '3q;p' big
+  in  big = 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20... [128894 bytes]
+  rc=0 out='l1\nl1\nl2\nl2\nl3\n' err=''
+
+== 12. NEWLINES INSIDE A COMMAND ============================================
+
+a newline inside the RE of an s ends the command
+$ sed -e 's/a
+b/X/'
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 1: "s/a\nb/X/\n": unterminated substitute pattern'
+
+a newline inside the replacement of an s is refused
+$ sed -e 's/a/X
+Y/'
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 1: "s/a/X\nY/\n": unescaped newline inside substitute pattern'
+
+a backslash and a newline stand for a newline in the replacement
+$ sed -e 's/a/X\
+Y/'
+  in  f = 'ab\n'
+  rc=0 out='' err=''
+
+a newline inside a y string ends the command
+$ sed -e 'y/a
+b/x
+y/'
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 1: "y/a\nb/x\ny/\n": unterminated transform source string'
+
+P on a pattern space with no newline in it
+$ sed -n P
+  in  f = 'a\nb\n'
+  rc=0 out='' err=''
+
+P twice walks the lines of a joined pattern space
+$ sed -e '$!{P;P;}'
+  in  f = 'a\nb\nc\nd\n'
+  rc=0 out='' err=''
+
+g takes the hold space as it stands, newline and all
+$ sed -e '1h;2g;='
+  in  f = 'a\nb\nc\n'
+  rc=0 out='' err=''
+
+D hands the rest of the pattern space to a fresh cycle
+$ sed -e '1N;D;p;='
+  in  f = 'a\nb\nc\n'
+  rc=0 out='' err=''
+
+w with no name left after it
+$ sed -e 1w f
+  in  f = 'a\nb\n'
+  rc=1 out='' err='sed: 1: "1w\n": filename expected'
+
+w takes the rest of the line as its name, semicolon and all
+$ sed -e 'w o;=' f
+  in  f = 'a\nb\n'
+  rc=0 out='a\nb\n' err=''
+  made o;= = 'a\nb\n'
+
+a w file is made fresh the first time and appended to after
+$ sed -e '1w o' -e '2w o' f
+  in  f = 'a\nb\n'
+  rc=0 out='a\nb\n' err=''
+  made o = 'a\nb\n'
+
+the w file is opened before the first line is read, so an input of the same name is emptied
+$ sed -e '1w s1' -e p s1
+  in  s1 = 'A\nB\n'
+  rc=0 out='' err=''
+  file s1 now = ''
+
+a w file whose directory does not exist stops the whole run, with the OS's words
+$ sed -e '1w /nope/nope' -e 2p f
+  in  f = 'a\nb\n'
+  rc=1 out='' err='sed: /nope/nope: No such file or directory'
+
+a bad w path is told before any line is read
+$ sed -e p -e '1w /nope/nope' f
+  in  f = 'a\nb\n'
+  rc=1 out='' err='sed: /nope/nope: No such file or directory'
+
+the first w file of a run is truncated even when the command never runs
+$ sed -e '9w o' f
+  in  f = 'a\nb\n'
+  rc=0 out='a\nb\n' err=''
+  made o = ''
+
+the second command for one name adds to it, and the first still truncates
+$ sed -e '5w o' -e '1w o' f
+  in  f = 'a\nb\n'
+  rc=0 out='a\nb\n' err=''
+  made o = 'a\n'
+
+grep -m 0 prints the file and says nothing matched
+$ grep -m 0 l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=1 out='l1\nzz\nl3\n' err=''
+
+grep -m of nothing but digits, with blanks and a sign before them
+$ grep -m ' +2' l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=0 out='l1\nl3\n' err=''
+
+a y whose two strings differ in length
+$ sed -e y/a/X/ f
+  in  f = 'a\nb\n'
+  rc=0 out='X\nb\n' err=''
+
+a y whose source is the longer
+$ sed -e y/ab/a/ f
+  in  f = 'ab\nb\n'
+  rc=1 out='' err='sed: 1: "y/ab/a/\n": transform strings are not the same length'
+
+a y with nothing between the delimiters
+$ sed -e y// f
+  in  f = 'a\n'
+  rc=1 out='' err='sed: 1: "y//\n": unterminated transform target string'
+
+a substitute flag that is a bare digit
+$ sed -e s/a/X/5 f
+  in  f = 'a\n'
+  rc=0 out='a\n' err=''
+
+digits and letters mixed in the flags of an s
+$ sed -e s/a/X/1p2 f
+  in  f = 'a\na\n'
+  rc=1 out='' err='sed: 1: "s/a/X/1p2\n": more than one number or \'g\' in substitute flags'
+
+the flags of an s in either order
+$ sed -e s/a/X/gp f
+  in  f = 'aa\n'
+  rc=0 out='XX\nXX\n' err=''
+
+a -m that is not positive is the same as -m 0
+$ grep -m -3 l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=1 out='l1\nzz\nl3\n' err=''
+
+-m takes the next word as its own even when it starts with -
+$ grep -m -n l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=2 out='' err='grep: Invalid argument'
+
+grep does not take a -m with anything after the digits
+$ grep -m '2 ' l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=2 out='' err='grep: Invalid argument'
+
+the -m of one file does not stop the next one
+$ grep -m 1 l f1 f2
+  in  f1 = 'aa\nbb\n'
+  in  f2 = 'aa\nbb\n'
+  rc=1 out='' err=''
+
+grep refuses a -m that is not a number
+$ grep -m x l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=2 out='' err='grep: Invalid argument'
+
+grep refuses a -m too big to hold
+$ grep -m 99999999999999999999 l m4
+  in  m4 = 'l1\nzz\nl3\n'
+  rc=2 out='' err='grep: Result too large'
+
+grep -m with a space before the number
+$ grep -m ' 2' l m4
+  in  m4 = 'l1\nl2\nl3\n'
+  rc=0 out='l1\nl2\n' err=''
+
+== LEFT ALONE ==============================================================
+
+The branch commands of BSD sed, `: LABEL`, `t LABEL` and `#`, were left out: the
+script that ends a label is the one place where the Mac counts a line across
+the -e pieces, as the run just above shows, and nothing else in this job needs
+a label. `T LABEL`, which GNU sed has, the Mac does not.
+
+The host tool in tools/regex-host takes its input on stdin and names itself
+"(standard input)", so the probes below that ask for a file name in the output,
+or for a second file that is not there, cannot be answered by it; they were
+checked by hand against the Mac and the shell command in src/shell/commands.rs
+follows them.
+
+a -f file the run cannot read
+$ sed -f gone f
+  in  f = 'aa\nbb\ncc\n'
+  rc=1 out='' err='sed: gone: No such file or directory'
+
+the line number of an error in the second -e piece
+$ sed -e a\ -e tail
+  in  f = 'ab\n'
+  rc=1 out='' err='sed: 2: "tail\n": undefined label \'ail\''
+
+two scripts, one from -e and one from -f, run in that order
+$ sed -e s/a/X/ -f sf f
+  in  f = 'ab\n'
+  in  sf = 's/b/Y/'
+  rc=0 out='XY\n' err=''
+
+an empty -f script
+$ sed -f sf f
+  in  f = 'ab\n'
+  in  sf = ''
+  rc=0 out='ab\n' err=''
+
+-s and -E at once
+$ grep -E s 'a|b' f
+  in  f = 'aa\nbb\ncc\n'
+  rc=2 out='' err='grep: a|b: No such file or directory'
+

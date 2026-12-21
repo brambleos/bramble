@@ -641,6 +641,19 @@ pub(crate) fn walked() -> Option<(&'static codec::CodecInfo, u32, u32)> {
     ))
 }
 
+/// Verbs sent since the walk ended, and their answers read. The walk leaves none
+/// outstanding, so both start at zero together and the n-th answer is the n-th
+/// verb's.
+static SENT: AtomicU64 = AtomicU64::new(0);
+static READ: AtomicU64 = AtomicU64::new(0);
+
+/// The number the next verb sent will have, plus one: what a batch that wants its
+/// answers back notes before it is sent (see [`corb::answer_of`]). Only the run
+/// loop's core sends.
+pub(crate) fn next_mark() -> u64 {
+    SENT.load(Ordering::Relaxed) + 1
+}
+
 /// Send a batch of verbs and ring the doorbell once. Nothing waits for the
 /// responses here: the message that follows reads them on the core it names, and
 /// a Set verb asked for nothing back that the driver needs. `RINTCNT` moves
@@ -674,30 +687,26 @@ pub(crate) fn verbs_batch(cad: u8, cmds: &[u32]) -> bool {
     }
     W_CWB.store(corb.wp, Ordering::Relaxed);
     W_CAD.store(cad, Ordering::Relaxed);
+    SENT.fetch_add(cmds.len() as u64, Ordering::Release);
     corb.doorbell(&mut regs);
     true
 }
 
-/// Take every response the engine has written since the handler last looked, and
-/// throw the values away. The walk has finished, so the only verbs in flight are
-/// the output path's own, and the ring has to be emptied or it overruns and the
-/// response interrupt latches.
-/// Take every response the engine has written since the last look, and hand back
-/// the first four. After the walk the only verbs in flight are the output path's
-/// own, and the ring has to be emptied or it overruns and the response message
-/// latches.
+/// Take every response the engine has written since the last look and hand each one
+/// to the output path with its number. After the walk the only verbs in flight are
+/// that driver's own, and the ring has to be emptied or it overruns and the
+/// response message latches.
 ///
 /// One owner at a time: the message on the interrupt core and the run loop's output
 /// step machine both drain, and a lap that finds the ring being drained tries again
 /// on the next lap rather than waiting. Without the guard the two can read the same
 /// entry and advance the read pointer twice, which loses a response.
-pub(crate) fn rirb_take() -> (u64, [u32; 8]) {
+pub(crate) fn rirb_take() {
     if RIRB_BUSY.swap(true, Ordering::AcqRel) {
-        return (0, [0; 8]);
+        return;
     }
-    let out = rirb_drain();
+    rirb_drain();
     RIRB_BUSY.store(false, Ordering::Release);
-    out
 }
 
 static RIRB_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -732,10 +741,10 @@ pub(crate) fn unsol_lost() -> u64 {
     UNSOL_LOST.load(Ordering::Relaxed)
 }
 
-fn rirb_drain() -> (u64, [u32; 8]) {
+fn rirb_drain() {
     let bar = BAR.load(Ordering::Acquire);
     if bar == 0 {
-        return (0, [0; 8]);
+        return;
     }
     let mut regs = hpci::Window(bar as usize);
     let mut dma = pool();
@@ -745,11 +754,10 @@ fn rirb_drain() -> (u64, [u32; 8]) {
         W_RING[3].load(Ordering::Relaxed),
         RING_ENTRIES,
     ) else {
-        return (0, [0; 8]);
+        return;
     };
     rirb.rp = W_RIRP.load(Ordering::Relaxed);
     let mut got = 0;
-    let mut some = [0u32; 8];
     while let Some(r) = rirb.read(&mut dma, wp) {
         if r.unsolicited {
             // Stashed for the output's lap, which is where a route may change.
@@ -764,14 +772,11 @@ fn rirb_drain() -> (u64, [u32; 8]) {
             }
             continue;
         }
-        if (got as usize) < some.len() {
-            some[got as usize] = r.resp;
-        }
+        out::answer(READ.fetch_add(1, Ordering::Relaxed), r.resp);
         got += 1;
     }
     W_RIRP.store(rirb.rp, Ordering::Relaxed);
     W_RESP.fetch_add(got, Ordering::Relaxed);
-    (got, some)
 }
 
 fn journal_reset() {
@@ -889,11 +894,7 @@ fn pump() {
             // output path's own. Hand the answer to that driver and let it get on
             // with its own step machine; a response nobody reads is a ring that
             // overruns and a message that latches.
-            let (taken, resp) = rirb_take();
-            if taken != 0 {
-                W_RESP.fetch_add(taken, Ordering::Relaxed);
-                out::answered(taken, &resp);
-            }
+            rirb_take();
             return;
         }
     }

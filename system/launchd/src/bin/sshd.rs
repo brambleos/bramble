@@ -14,6 +14,7 @@ const PLIST: &str = "/System/Library/LaunchDaemons/com.bramble.sshd.plist";
 const DROPBEAR: &str = "/Applications/dropbear.app";
 const KEYS: &str = "/root/.dropbear";
 const PORT_FILE: &str = "/root/.dropbear/port";
+const ADDR_FILE: &str = "/root/.dropbear/addr";
 const PIDFILE: &str = "/root/.dropbear/dropbear.pid";
 const RANDOM_MARK: &str = "/root/.dropbear/random";
 const RANDOM_GENERATOR: &str = "2";
@@ -128,7 +129,10 @@ fn save_port(port: u16) -> Result<(), String> {
     if !keys_folder() {
         return Err(format!("cannot create {KEYS}"));
     }
-    fs::write(PORT_FILE, format!("{port}\n")).and_then(|_| fs::set_permissions(PORT_FILE, fs::Permissions::from_mode(0o600))).map_err(|_| format!("cannot write {PORT_FILE}"))
+    fs::write(PORT_FILE, format!("{port}\n")).and_then(|_| fs::set_permissions(PORT_FILE, fs::Permissions::from_mode(0o600))).map_err(|_| format!("cannot write {PORT_FILE}"))?;
+    // The word of where the listener stands, where the name-teller can read it: the shell
+    // stands on the wire, never on the box's own address alone.
+    fs::write(ADDR_FILE, "0.0.0.0\n").and_then(|()| fs::set_permissions(ADDR_FILE, fs::Permissions::from_mode(0o600))).map_err(|_| format!("cannot write {ADDR_FILE}"))
 }
 
 fn start(port: Option<&str>, enable: bool) -> i32 {

@@ -162,7 +162,7 @@ class Guest(net.Guest):
     def login(self):
         if not self.pump("bramble login: ", 180):
             self.fail("no login prompt")
-        if not self.pump("dhcp: eth0 received an acknowledgement", 90):
+        if not self.pump("net: eth0 leased", 90):
             self.fail("no DHCP lease")
         time.sleep(1)
         start = len(self.out)
@@ -333,7 +333,7 @@ def publish(work, www, key, recipes, serial):
 
 
 def ps_nginx(g):
-    text = g.z("ps -ef")
+    text = g.z("ps -efc")
     rows = []
     for line in text.splitlines():
         f = line.split()

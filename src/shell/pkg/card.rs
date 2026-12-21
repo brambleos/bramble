@@ -6,12 +6,82 @@ use core::ops::Range;
 
 use super::{DB, FILES, Installed, LIST, folder, installed, lay_out, read, take_away};
 use crate::fs::pkgimg::Span;
+use crate::task::pagein;
 use crate::vfs::{self, Error, Vfs};
-use crate::{app, println, sha512};
+use crate::{app, fiber, println, sha512, timer};
 
 const NEW: &str = "new";
 const OLD: &str = "old";
-const CHUNK: usize = 1 << 20;
+/// One piece of a copy. The volume is let go after each, so the desktop has its turn: a
+/// stick takes this in 2 to 5 ms, and a package is up to 256 MB.
+pub(in crate::shell) const CHUNK: usize = 64 << 10;
+/// How long a piece waits for room in the disk's queue before it is written directly.
+const ROOM_US: u64 = 2_000_000;
+/// How long a copy waits for its data to be on the disk before it stands still for it.
+const SETTLE_US: u64 = 20_000_000;
+
+/// The volume for one short step, and a little patience when somebody else has it.
+pub(super) fn step<T>(mut f: impl FnMut(&mut Vfs) -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 0..1000 {
+        if let Some(r) = vfs::with(&mut f) {
+            return r;
+        }
+        if !fiber::wait(timer::deadline_us(1_000)) {
+            break;
+        }
+    }
+    Err(Error::Busy)
+}
+
+/// Write one piece and let the desktop have its turn. A full queue is waited for here and
+/// not in the write, which would send megabytes to the disk before it came back. Before
+/// the desktop is up there is nobody to make way for, and the write does just that.
+pub(in crate::shell) fn save(id: vfs::Id, at: u64, data: &[u8]) -> Result<(), Error> {
+    let end = timer::deadline_us(ROOM_US);
+    while fiber::running() && timer::now() < end {
+        pagein::allow(true);
+        let done = vfs::with(|fs| fs.write_through(id, at, data));
+        let full = pagein::take_wait().is_some();
+        pagein::allow(false);
+        match done {
+            Some(r) if !full => {
+                fiber::share();
+                return r;
+            }
+            _ => _ = fiber::wait(timer::deadline_us(1_000)),
+        }
+    }
+    step(|fs| fs.write_at(id, at, data))
+}
+
+/// One more piece at the end of a file, and then the desktop's turn. `local`: the file is in memory.
+pub(in crate::shell) fn add(id: vfs::Id, data: &[u8], local: bool) -> Result<(), Error> {
+    if !local {
+        let at = step(|fs| fs.node(id).map(|n| n.len).ok_or(Error::NotFound))?;
+        return save(id, at, data);
+    }
+    step(|fs| fs.write(id, data, true))?;
+    fiber::share();
+    Ok(())
+}
+
+/// `id` is on the disk when this returns; the wait is the desktop's time, not ours.
+pub(in crate::shell) fn on_disk(id: vfs::Id) -> Result<(), Error> {
+    let (end, mut ticket) = (timer::deadline_us(SETTLE_US), 0);
+    loop {
+        let until = match step(|fs| Ok(fs.fsync(id, ticket)))? {
+            vfs::Synced::Done(r) => return r,
+            vfs::Synced::Wait(until) => until,
+            vfs::Synced::Ticket(until, k) => {
+                ticket = k;
+                until
+            }
+        };
+        if timer::now() >= end || !fiber::wait(until) {
+            return step(|fs| fs.flush(id));
+        }
+    }
+}
 
 pub(super) fn on() -> bool {
     vfs::with(|fs| fs.can_save() && fs.resolve(vfs::ROOT, vfs::PACKAGES).ok().and_then(|id| fs.volume_of(id)).is_some()).unwrap_or(false)
@@ -34,10 +104,6 @@ pub(super) fn tree_of(span: &Span) -> Result<app::Tree, String> {
     app::tree_at(span.len(), &mut |at, buf| span.read(at, buf, &mut scratch).is_ok())
 }
 
-fn busy() -> String {
-    String::from("the file system is busy")
-}
-
 fn write_image(name: &str, len: u64, digest: Option<&[u8; 64]>, fill: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Result<(), String> {
     let tmp = format!("{}.{NEW}", base(name));
     let mut buf = Vec::new();
@@ -46,23 +112,22 @@ fn write_image(name: &str, len: u64, digest: Option<&[u8; 64]>, fill: &mut dyn F
         b.try_reserve_exact(CHUNK).map_err(|_| String::from("there is not enough memory to copy it"))?;
         b.resize(CHUNK, 0);
     }
-    let done = vfs::with(|fs| {
-        let dir = folder(fs).map_err(|e| e.text().to_string())?;
+    let id = step(|fs| {
+        let dir = folder(fs)?;
         if let Ok(old) = fs.lookup(dir, &tmp) {
-            fs.remove(old, false).map_err(|e| e.text().to_string())?;
+            fs.remove(old, false)?;
         }
-        let id = fs.create(dir, &tmp, false, 0, 0).map_err(|e| e.text().to_string())?;
-        let copied = copy(fs, id, len, digest, fill, &mut buf, &mut back);
-        if copied.is_err() {
-            let _ = fs.remove(id, false);
-        }
-        fs.sync_all();
-        copied
-    });
-    done.unwrap_or_else(|| Err(busy()))
+        fs.create(dir, &tmp, false, 0, 0)
+    })
+    .map_err(|e| e.text().to_string())?;
+    let copied = copy(id, len, digest, fill, &mut buf, &mut back);
+    if copied.is_err() {
+        let _ = step(|fs| fs.remove(id, false));
+    }
+    copied
 }
 
-fn copy(fs: &Vfs, id: vfs::Id, len: u64, digest: Option<&[u8; 64]>, fill: &mut dyn FnMut(u64, &mut [u8]) -> bool, buf: &mut [u8], back: &mut [u8]) -> Result<(), String> {
+fn copy(id: vfs::Id, len: u64, digest: Option<&[u8; 64]>, fill: &mut dyn FnMut(u64, &mut [u8]) -> bool, buf: &mut [u8], back: &mut [u8]) -> Result<(), String> {
     let mut sum = sha512::Sha512::new();
     let mut at = 0u64;
     while at < len {
@@ -73,19 +138,19 @@ fn copy(fs: &Vfs, id: vfs::Id, len: u64, digest: Option<&[u8; 64]>, fill: &mut d
         if digest.is_some() {
             sum.update(&buf[..n]);
         }
-        fs.write_at(id, at, &buf[..n]).map_err(|e| format!("cannot save: {}", e.text()))?;
+        save(id, at, &buf[..n]).map_err(|e| format!("cannot save: {}", e.text()))?;
         at += n as u64;
         crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
     }
     if digest.is_some_and(|d| sum.finish() != *d) {
         return Err(String::from("the copy in the card image does not match its checksum; nothing was installed"));
     }
-    fs.flush(id).map_err(|e| format!("cannot save: {}", e.text()))?;
+    on_disk(id).map_err(|e| format!("cannot save: {}", e.text()))?;
     let mut sum = sha512::Sha512::new();
     at = 0;
     while at < len {
         let n = CHUNK.min((len - at) as usize);
-        let got = fs.read_at(id, at, &mut back[..n]).map_err(|e| format!("cannot read back what was saved: {}", e.text()))?;
+        let got = step(|fs| fs.read_at(id, at, &mut back[..n])).map_err(|e| format!("cannot read back what was saved: {}", e.text()))?;
         let same = got == n
             && match digest {
                 Some(_) => {
@@ -97,6 +162,7 @@ fn copy(fs: &Vfs, id: vfs::Id, len: u64, digest: Option<&[u8; 64]>, fill: &mut d
         if !same {
             return Err(String::from("what was saved on the card reads back differently"));
         }
+        fiber::share();
         at += n as u64;
         crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
     }
@@ -131,20 +197,18 @@ fn swap_in(name: &str) -> Result<Option<String>, String> {
         };
         let id = fs.lookup(dir, &format!("{file}.{NEW}"))?;
         fs.rename(id, dir, &file)?;
-        fs.sync_all();
         Ok(gone)
     })
     .unwrap_or(Err(Error::Busy))
+    .and_then(|gone| vfs::sync().map(|()| gone))
     .map_err(|e: Error| format!("cannot save: {}", e.text()))
 }
 
 fn remove_file(at: &str) {
-    vfs::with(|fs| {
-        if let Ok(id) = fs.resolve(vfs::ROOT, at) {
-            let _ = fs.remove(id, false);
-            fs.sync_all();
-        }
-    });
+    let gone = vfs::with(|fs| fs.resolve(vfs::ROOT, at).is_ok_and(|id| fs.remove(id, false).is_ok()));
+    if gone == Some(true) {
+        let _ = vfs::sync();
+    }
 }
 
 fn mount(tree: &app::Tree, span: Span, mtime: u64, gone: Option<String>) -> Result<usize, String> {
@@ -176,14 +240,11 @@ pub(super) fn mount_packed(tree: &app::Tree, span: Span) -> Result<usize, String
 }
 
 fn settle(tree: &app::Tree, gone: &[&str]) -> Result<(), String> {
-    vfs::with(|fs| {
-        let mut paths: Vec<&str> = tree.entries.iter().map(|e| e.path.as_str()).collect();
-        paths.extend_from_slice(gone);
-        let done = take_away(fs, &paths);
-        fs.sync_all();
-        done
-    })
-    .unwrap_or_else(|| Err(busy()))
+    let mut paths: Vec<&str> = tree.entries.iter().map(|e| e.path.as_str()).collect();
+    paths.extend_from_slice(gone);
+    let done = take_away(&paths);
+    let _ = vfs::sync();
+    done
 }
 
 pub(super) fn put(tree: &app::Tree, data: &[u8], gone: &[&str]) -> Result<(), String> {
@@ -213,10 +274,10 @@ fn set_aside(name: &str) -> Result<Option<String>, String> {
         let Ok(id) = fs.lookup(dir, &file) else { return Ok(None) };
         let to = aside(fs, dir, &file);
         fs.rename(id, dir, &to)?;
-        fs.sync_all();
         Ok(Some(path(&to)))
     })
     .unwrap_or(Err(Error::Busy))
+    .and_then(|to| vfs::sync().map(|()| to))
     .map_err(|e: Error| format!("cannot save: {}", e.text()))
 }
 
@@ -224,9 +285,9 @@ fn bring_back(name: &str, from: &str) {
     vfs::with(|fs| {
         if let (Ok(id), Ok(dir)) = (fs.resolve(vfs::ROOT, from), fs.resolve(vfs::ROOT, vfs::PACKAGES)) {
             let _ = fs.rename(id, dir, &base(name));
-            fs.sync_all();
         }
     });
+    let _ = vfs::sync();
 }
 
 pub(super) fn put_packed(tree: &app::Tree, file: &vfs::Packed, digest: &[u8; 64], gone: &[&str]) -> Result<(), String> {
@@ -258,15 +319,14 @@ pub(super) fn unmount(name: &str) -> Result<(), String> {
         let Ok(id) = fs.lookup(dir, &file) else { return Ok(None) };
         if !held {
             fs.remove(id, false)?;
-            fs.sync_all();
             return Ok(None);
         }
         let to = aside(fs, dir, &file);
         fs.rename(id, dir, &to)?;
-        fs.sync_all();
         Ok(Some(path(&to)))
     })
     .unwrap_or(Err(Error::Busy))
+    .and_then(|to| vfs::sync().map(|()| to))
     .map_err(|e: Error| format!("{}: {}", path(&file), e.text()))?;
     if held {
         vfs::with(|fs| fs.drop_layer(name, moved));
@@ -365,6 +425,7 @@ pub(super) fn check(name: &str, digest: &[u8; 64]) -> Option<Result<(), usize>> 
             return Some(Err(0));
         }
         sum.update(&buf[..n]);
+        fiber::share();
         at += n as u64;
         crate::power::watchdog_pet(crate::WATCHDOG_SECONDS);
     }

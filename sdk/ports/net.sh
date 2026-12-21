@@ -4,14 +4,18 @@ bramble_net_strip() {
     bramble_strip
 }
 
+# bramble_net_program <file> <stage-dir> <package name> <version> [permissions] [install as]
+# The program usually lands under the package name; a port that has to install it under a different
+# file name passes it last, because the package name may not hold a dot but the file may.
 bramble_net_program() {
     file -b "$1" | grep -q "$PORT_FILE_ARCH.*static" || { echo "!! $1 is not a static $PORT_ARCH program" >&2; exit 1; }
+    inst=${6:-$3}
     mkdir -p "$2/usr/bin"
     "$(bramble_net_strip)" --strip-all -o "$2/usr/bin/.strip.tmp" "$1"
-    "$pack" "$2/usr/bin/.strip.tmp" "$2/usr/bin/$3" --name "$3" --version "$4" \
+    "$pack" "$2/usr/bin/.strip.tmp" "$2/usr/bin/$inst" --name "$3" --version "$4" \
         --permissions "${5:-home,drives,network}" --launchpad no --stack 2M >/dev/null
     rm -f "$2/usr/bin/.strip.tmp"
-    chmod 755 "$2/usr/bin/$3"
+    chmod 755 "$2/usr/bin/$inst"
 }
 
 bramble_net_package() {

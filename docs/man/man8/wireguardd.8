@@ -1,0 +1,141 @@
+.Dd August 14, 2026
+.Dt WIREGUARDD 8
+.Os
+.Sh NAME
+.Nm wireguardd
+.Nd carry one WireGuard tunnel in userspace
+.Sh SYNOPSIS
+.Nm Ar name
+.Op Cm \-\-conf Ar file
+.Op Cm \-\-mtu Ar bytes
+.Op Cm \-\-address Ar prefix Ns Op , Ns Ar prefix ...
+.Op Cm \-\-dns Ar address Ns Op , Ns Ar address ...
+.Op Cm \-\-route Ar prefix Ns Op , Ns Ar prefix ...
+.Op Cm \-\-listen-port Ar port
+.Op Cm \-\-once
+.Op Cm \-\-seconds Ar n
+.Sh DESCRIPTION
+.Nm
+is the tunnel itself: one userspace program per tunnel, holding that tunnel's
+keys, answering on
+.Pa /var/run/wireguard/name.sock ,
+and moving encrypted packets between a peer and the network device it makes for
+the machine to talk through.
+Nothing of the protocol is in the kernel; the cryptography and the packet
+formats come from the
+.Ic boringtun
+crate, which follows the public WireGuard specification.
+.Pp
+.Nm
+is normally started by
+.Xr launchd 8
+through
+.Xr wg-quick 8
+and is not usually typed by hand.
+The interface and the socket take their name from
+.Ar name ,
+and the program stays running until it is asked to leave over that socket, or
+is sent
+.So
+.Dv TERM
+.Sc .
+.Bl -tag -width Ds
+.It Cm \-\-conf Ar file
+Read the tunnel's keys and addresses from a configuration file in the form
+.Xr wg-quick 8
+describes, before any resolver is asked anything.
+A file that anyone but root can read is refused.
+.It Cm \-\-mtu Ar bytes
+The size of the device, 1420 by default, which leaves room for what the tunnel
+adds inside an Ethernet frame.
+The accepted range is 1280 to 65535.
+TCP asks for a segment 80 bytes smaller than this over IPv4 and 100 smaller
+over IPv6, which is the tunnel's own overhead and the largest TCP header, so a
+segment that fits the physical link is never one the tunnel has to break.
+.It Cm \-\-address Ar prefix Ns Op , Ns Ar prefix ...
+The addresses given to the device, either family, each with its prefix length
+after a slash.
+Without this the addresses come from
+.Cm \-\-conf ,
+and without either the device comes up with no address of its own.
+.It Cm \-\-dns Ar address Ns Op , Ns Ar address ...
+Name servers to use through the tunnel.
+A server that is itself an address inside the tunnel is asked through it
+directly rather than by going round the tunnel's own default route.
+.It Cm \-\-route Ar prefix Ns Op , Ns Ar prefix ...
+Routes to add for the device, instead of the
+.Cm AllowedIPs
+of the peers.
+.It Cm \-\-listen-port Ar port
+The UDP port to receive on, instead of one the kernel picks.
+Zero asks the kernel for one.
+.It Cm \-\-once
+Come up, say what came up, and leave again, taking the device, the addresses
+and the routes with the process.
+For a script that wants one look at a tunnel.
+.It Cm \-\-seconds Ar n
+Leave after
+.Ar n
+seconds, as after
+.Cm \-\-once .
+.El
+.Pp
+Eight tunnels run at a time on one machine; a ninth device is refused by the
+network stack, which says so.
+A peer is reached over IPv4 only: an
+.Cm Endpoint
+written as an IPv6 address, or naming a host that has only an IPv6 address, is
+refused, and the peer keeps the endpoint it had.
+.Pp
+Every peer's timers are run once a second, which is what starts a handshake
+that is due and what notices a peer that has gone away; a peer back after three
+minutes gets a new session and keeps its counters.
+When the physical interface or its gateway changes underneath a tunnel that
+carries everything, the routes are laid down again and the endpoints asked about
+again, so a machine that moved is not left pointed at the address it came from.
+.Pp
+A packet that arrives for no peer in the table, or that fails its check, is
+dropped, and the interface counts what it had to drop: see
+.Xr ifconfig 8
+and the
+.Cm TX-drop
+column of
+.Ic "netstat -i" .
+The private key is read once, is never repeated in an argument, a log line or a
+process name, and leaves the process only over the socket, to which only root is
+speaking.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/run/wireguard/name.sock
+the socket keys and status go in and out of.
+.It Pa /var/log/wireguard.name.log
+what
+.Nm
+said, when
+.Xr launchd 8
+started it.
+.It Pa /etc/wireguard/name.conf
+the keys and addresses, read by
+.Xr wg-quick 8
+and by
+.Cm \-\-conf .
+.It Pa /usr/share/licenses/wireguard/
+the licence texts of the crates this build is made from.
+.El
+.Sh EXIT STATUS
+0 when the tunnel came up, and with
+.Cm \-\-once
+came down again; 1 when it could not come up, with the reason on standard error.
+.Sh EXAMPLES
+.Dl # wireguardd wg0 --conf /etc/wireguard/wg0.conf --once
+.Dl # wireguardd wg0 --listen-port 51820 --address 10.8.0.2/24
+.Dl $ wg show wg0
+.Sh SEE ALSO
+.Xr launchd 8 ,
+.Xr pkg 8 ,
+.Xr wg 8 ,
+.Xr wg-quick 8 ,
+.Xr wireguardctl 8
+.Pp
+WireGuard is a registered trademark of Jason A. Donenfeld.
+This implementation is not the one in the Linux kernel.

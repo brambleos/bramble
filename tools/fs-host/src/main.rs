@@ -121,6 +121,7 @@ fn main() {
         parts::part_suite(&work, &mut rep);
         parts::fat_fragmented(&work, &mut rep);
         parts::cross_links(&work, &mut rep);
+        parts::growing(&work, &mut rep);
         parts::saved_suite(&mut rep);
         if only.as_deref() != Some("quick") {
             parts::exfat_extra(&work, &mut rep);
@@ -178,6 +179,9 @@ fn main() {
     if all || what == "bench" {
         println!("bench: in-memory device");
         stress::bench(&work, &mut rep);
+    }
+    if block::queue_on() {
+        println!("{} writes went through the queue", block::QUEUED.load(std::sync::atomic::Ordering::Relaxed));
     }
     println!("{} passed, {} failed", rep.pass, rep.fail);
     if rep.fail > 0 {

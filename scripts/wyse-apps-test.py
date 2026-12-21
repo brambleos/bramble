@@ -746,12 +746,12 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stick", nargs="?", default=os.path.expanduser("~/Kod/bramble/build/wyse/stick.img"))
+    ap.add_argument("stick", nargs="?", default=os.environ.get("STICK", "build/wyse/stick.img"))
     ap.add_argument("--limit", type=int, default=4200)
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--mem", default="2048")
     ap.add_argument("--only", default="")
-    ap.add_argument("--shots", default=os.path.expanduser("~/Kod/wyse-tasks/out/app-shots"))
+    ap.add_argument("--shots", default=os.environ.get("SHOTS", "out/app-shots"))
     ap.add_argument("--keep-log", default="")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()

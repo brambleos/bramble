@@ -1,0 +1,31 @@
+#!/bin/sh
+# ring bundles a cc-rs too old to know zig's musl triples: it drops the `cc`
+# subcommand and hands zig the rust spelling. This wrapper is the zig of this
+# build: it puts `cc` back, translates every rust musl triple to zig's own,
+# defaults the target for probe calls, and sends archiving through zig, whose
+# archiver takes ELF objects (the host ar does not).
+REAL=/opt/homebrew/bin/zig
+[ -x "$REAL" ] || REAL=/usr/local/bin/zig
+case "$1" in
+    ar) exec "$REAL" ar "$@" ;;
+    ranlib) exec "$REAL" ranlib "$@" ;;
+    cc) : ;;
+    *) set -- cc "$@" ;;
+esac
+out=""
+seen=0
+for a in "$@"; do
+    case "$a" in
+        --target=aarch64-unknown-linux-musl) out="$out ${out:+ }-target aarch64-linux-musl"; seen=1 ;;
+        --target=x86_64-unknown-linux-musl) out="$out ${out:+ }-target x86_64-linux-musl"; seen=1 ;;
+        -target) out="$out ${out:+ }$a"; seen=2 ;;
+        aarch64-unknown-linux-musl) out="$out ${out:+ }aarch64-linux-musl" ;;
+        x86_64-unknown-linux-musl) out="$out ${out:+ }x86_64-linux-musl" ;;
+        *) out="$out ${out:+ }$a" ;;
+    esac
+done
+if [ "$seen" = 0 ] && [ -n "$SHIM_TARGET" ]; then
+    out="$out -target $SHIM_TARGET"
+fi
+unset CC CFLAGS CPPFLAGS
+exec "$REAL" $out

@@ -10,6 +10,7 @@ mod relay;
 pub mod stats;
 mod status;
 pub mod sysinfo;
+pub mod vnc;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -37,6 +38,7 @@ const WS_INPUT: u64 = 1053;
 const WS_LOGIN: u64 = 1054;
 const WS_RELAY: u64 = 1055;
 const WS_PICTURE: u64 = 1056;
+const WS_VNC: u64 = 1057;
 
 const H_HELLO: u64 = 0;
 const H_LOG: u64 = 1;
@@ -208,6 +210,9 @@ fn ring(st: &mut State) {
     shell::futex_post(b.key);
 }
 
+/// A turn of `poll` this long is named in the log, step by step.
+const SLOW_TURN_MS: u64 = 250;
+
 pub fn poll(now: u64) {
     crate::splash::poll(now);
     let at = timer::now();
@@ -232,20 +237,39 @@ pub fn poll(now: u64) {
         if holder != 0 && st.bell.is_some() && (input::has_input() || input::events_waiting()) {
             ring(st);
         }
+        // Each step is timed: the real Dell once spent 3.2 s in one of these turns while
+        // Firefox started, and the counters cannot say which step it was.
+        let t0 = timer::now();
         if st.relay.hosting() {
             st.relay.step(now);
         }
+        let t1 = timer::now();
+        let (mut t2, mut t3) = (t1, t1);
         if st.started {
             crate::prefs::autosave(now);
+            t2 = timer::now();
             apply_input(st);
             let watched = (crate::prefs::generation(), crate::accounts::generation());
             if holder != 0 && watched != st.watched {
                 st.watched = watched;
                 ring(st);
             }
+            t3 = timer::now();
             if holder != 0 && crate::winserver::decoder::tick() {
                 ring(st);
             }
+        }
+        let t4 = timer::now();
+        let ms = |a: u64, b: u64| timer::ticks_to_us(b.saturating_sub(a)) / 1000;
+        if ms(t0, t4) >= SLOW_TURN_MS {
+            println!(
+                "windowserver: one turn on the main core took {} ms (apps {} ms, settings {} ms, input {} ms, decoder {} ms)",
+                ms(t0, t4),
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                ms(t3, t4)
+            );
         }
         if core::mem::take(&mut st.relay.dirty) {
             ring(st);
@@ -343,6 +367,15 @@ fn call(task: &mut Task, permissions: u32, n: u64, a: [u64; 6]) -> i64 {
     if n == WS_HELLO && a[0] == H_HELLO {
         return hello(task, caller, permitted, a[1], a[2]);
     }
+    // The screen-sharing daemon: its own door, its own grant, never the
+    // window server's. The clipboard ops ride on the relay, so they take the
+    // state lock like everything else; the rest do not.
+    if n == WS_VNC {
+        if a[0] == vnc::I_CLIP_GET || a[0] == vnc::I_CLIP_SET {
+            return with(|st| vnc::clip(task, caller, permissions, a, &mut st.relay)).unwrap_or(EBUSY);
+        }
+        return vnc::op(task, caller, permissions, a);
+    }
     if !check::allowed(SERVER.load(Ordering::Acquire), caller, permitted) {
         return EPERM;
     }
@@ -415,6 +448,11 @@ fn hello(task: &mut Task, caller: u32, permitted: bool, info_at: u64, info_len: 
         st.bell.as_ref().map_or(EIO, |b| b.at as i64)
     })
     .unwrap_or(EBUSY)
+}
+
+/// One display buffer's object, for a screen-sharing daemon that maps it.
+pub fn display_buffer(id: u32) -> Option<(check::Buffer, Rc<crate::task::Object>)> {
+    with(|st| st.display.buffer_object(id)).unwrap_or(None)
 }
 
 /// The screen handover: the console gives the framebuffer and the keyboard to
@@ -712,7 +750,6 @@ fn take_input(task: &mut Task, at: u64, len: u64) -> i64 {
     if len < IN_ROOM {
         return ERANGE;
     }
-    let mods = input::modifiers();
     let mut out = Vec::with_capacity(4096);
     let mut keys = Vec::new();
     input::take_shortcuts_marked(&mut keys);
@@ -725,28 +762,28 @@ fn take_input(task: &mut Task, at: u64, len: u64) -> i64 {
             let mouse = mice.get(m).filter(|e| e.0 <= upto);
             match (key, mouse) {
                 (Some(s), Some(e)) if e.0 < s.0 => {
-                    record(out, IN_MOUSE, e.1.buttons, mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
+                    record(out, IN_MOUSE, e.1.buttons, e.1.mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
                     m += 1;
                 }
                 (Some(s), _) => {
-                    record(out, IN_SHORTCUT, s.1, mods, [0; 5]);
+                    record(out, IN_SHORTCUT, s.1, s.2, [0; 5]);
                     k += 1;
                 }
                 (None, Some(e)) => {
-                    record(out, IN_MOUSE, e.1.buttons, mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
+                    record(out, IN_MOUSE, e.1.buttons, e.1.mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
                     m += 1;
                 }
                 (None, None) => break,
             }
         }
     };
-    while let Some((seq, b)) = input::read_byte_marked() {
+    while let Some((seq, b, mods)) = input::read_byte_marked() {
         events_before(&mut out, seq);
         record(&mut out, IN_KEY, b, mods, [0; 5]);
     }
     events_before(&mut out, u64::MAX);
     if input::take_power_key() {
-        record(&mut out, IN_POWER, 0, mods, [0; 5]);
+        record(&mut out, IN_POWER, 0, input::modifiers(), [0; 5]);
     }
     if !out.is_empty() && !task.write(at, &out) {
         return EFAULT;

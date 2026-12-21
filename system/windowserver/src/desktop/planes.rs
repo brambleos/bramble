@@ -101,7 +101,23 @@ impl Desktop {
             self.plane_damage.push(r);
             self.planes_dirty = true;
         } else {
-            self.add_damage(r);
+            self.add_surface_damage(l, r);
+        }
+    }
+
+    /// Damage by who made it. The layers that are themselves glass - the bar, the
+    /// Dock, the menus, the Apps view, Spotlight, a banner - only alter their own
+    /// ink, and what is behind them has not moved, so they leave the scene number
+    /// alone and the plates under them stay fresh. Everything else is the desktop
+    /// changing and does move it, because that is what the glass has to gather
+    /// again. A glass surface that shows its own backdrop - an open menu, a tile
+    /// panel - damages the scene itself, before it asks for the plate.
+    fn add_surface_damage(&mut self, l: Layer, r: Rect) {
+        let ink_only = matches!(l, Layer::Menubar | Layer::Dock | Layer::Menu | Layer::Pad | Layer::PadBack | Layer::Spot | Layer::Banner);
+        if ink_only {
+            self.damage.add_ink(r, self.screen);
+        } else {
+            self.add_scene_damage(r);
         }
     }
 
@@ -140,7 +156,7 @@ impl Desktop {
                 Rect::new(r.x, r.y, s.w, s.h)
             }
             Layer::Menubar => {
-                if self.pad.is_some() {
+                if self.pad_covers() {
                     return None;
                 }
                 Rect::new(0, 0, self.menubar.w, self.menubar.h)
@@ -209,8 +225,16 @@ impl Desktop {
                 }
             }
             Layer::Menubar => {
-                if self.pad.is_none() {
-                    s.copy_from(&self.menubar, -ox, -oy, r);
+                if !self.pad_covers() {
+                    // In the old style the bar is a finished band of frost, so the
+                    // base plane takes its pixels as they are. In glass the bar
+                    // leaves the backdrop open at the wallpaper behind it, and the
+                    // bar's pixels have to be blended over the base instead.
+                    if self.glass() {
+                        s.blit(&self.menubar, -ox, -oy, r);
+                    } else {
+                        s.copy_from(&self.menubar, -ox, -oy, r);
+                    }
                 }
             }
             Layer::Menu => {
@@ -228,7 +252,13 @@ impl Desktop {
                 }
             }
             Layer::Alert => {
-                if let Some(a) = &self.alert {
+                // The Force Quit panel shares this plane with the alert; the
+                // two never coexist (Force Quit only opens with no alert).
+                if let Some(fq) = &self.force_quit {
+                    let blur = m.p(16.0);
+                    s.mask(&fq.shadow, fq.rect.x - 2 * blur - ox, fq.rect.y - 2 * blur + m.p(8.0) - oy, rgb(0, 0, 0), r);
+                    s.blit(&fq.surface, fq.rect.x - ox, fq.rect.y - oy, r);
+                } else if let Some(a) = &self.alert {
                     let blur = m.p(16.0);
                     s.mask(&a.shadow, a.rect.x - 2 * blur - ox, a.rect.y - 2 * blur + m.p(8.0) - oy, rgb(0, 0, 0), r);
                     s.blit(&a.surface, a.rect.x - ox, a.rect.y - oy, r);
@@ -247,9 +277,15 @@ impl Desktop {
             return None;
         }
         match (&self.pad, &self.pad_out) {
-            (Some(lp), None) | (None, Some(lp)) if lp.split().is_some() => Some(lp),
+            (Some(lp), None) | (None, Some(lp)) if !lp.floats() && lp.split().is_some() => Some(lp),
             _ => None,
         }
+    }
+
+    /// The Apps view of the old style takes the whole screen, the menu bar with
+    /// it. The one in glass leaves the desktop where it is.
+    pub(super) fn pad_covers(&self) -> bool {
+        self.pad.as_ref().is_some_and(|lp| !lp.floats())
     }
 
     fn pad_layer(l: Layer) -> bool {
@@ -273,7 +309,9 @@ impl Desktop {
 
     fn layer_flags(&self, l: Layer) -> u32 {
         match l {
-            Layer::Menubar => display::OPAQUE,
+            // Glass leaves the bar open at the wallpaper behind it, so this
+            // plane has to be blended rather than swapped in.
+            Layer::Menubar => if self.glass() { 0 } else { display::OPAQUE },
             Layer::Intro => match self.intro.as_ref().map_or(0, |i| i.alpha()) {
                 255 => display::OPAQUE,
                 a => display::OPAQUE | display::fade(a),

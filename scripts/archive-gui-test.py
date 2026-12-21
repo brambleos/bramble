@@ -226,7 +226,7 @@ def main():
         # open Packages with it selected. Packages installs it from a local signed repository,
         # and the waiting window notices and extracts the archive by itself.
         end = time.time() + 90
-        while b"dhcp: eth0 received an acknowledgement" not in out:
+        while b"net: eth0 leased" not in out:
             if time.time() > end:
                 fail("no DHCP lease on the simulated USB network")
             pump(None, 0.5)

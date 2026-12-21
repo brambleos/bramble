@@ -22,7 +22,7 @@
 set -eu
 set -o pipefail
 
-SRC=${SRC:-$HOME/Kod/bramble}
+SRC=${SRC:-$HOME/bramble}
 COPY=${COPY:-/tmp/s3g2}
 LOGS=${LOGS:-/tmp/s3g2-logs}
 BUDGET=${BUDGET:-3600}

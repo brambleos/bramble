@@ -1,0 +1,160 @@
+.Dd August 14, 2026
+.Dt WG-QUICK 8
+.Os
+.Sh NAME
+.Nm wg-quick
+.Nd bring a tunnel named by a file up and down
+.Sh SYNOPSIS
+.Nm
+.Ar verb
+.Op Cm \-\-conf Ar file
+.Ar name
+.Sh DESCRIPTION
+.Nm
+reads one configuration file and does what it says, in one command: it starts
+.Xr wireguardd 8
+for the tunnel, waits for the daemon's socket, hands the keys over, and says
+what came of it.
+Without
+.Cm \-\-conf
+the file is
+.Pa /etc/wireguard/name.conf .
+The words
+.Nm
+takes are
+.Cm up ,
+.Cm down
+and
+.Cm save ;
+.Cm version
+says which
+.Nm
+this is.
+.Bl -tag -width Ds
+.It Cm up Ar name
+Start the tunnel.
+A socket left behind by a daemon that died is cleared first, and a tunnel that
+is already up is refused rather than started twice.
+The daemon is started aside, so
+.Nm
+leaving does not take the tunnel with it.
+When the configuration holds an endpoint for which only an IPv6 address exists,
+that peer is named and the
+.Cm up
+of it is what fails: the tunnel's own packets go out over IPv4, and an IPv6 peer
+is not supported.
+.It Cm down Ar name
+Ask the running daemon to leave, which takes the device, the addresses, the
+routes and the name servers it installed with it, and waits for the socket to
+be gone.
+A tunnel that is not up is an error of its own, and
+.Nm
+does not go looking for one to stop.
+Whether the tunnel comes back at the next boot is the boot job's saying, not
+this command's: see
+.Xr wireguardctl 8 .
+.It Cm save Ar name
+Write the running tunnel to
+.Pa /etc/wireguard/name.conf ,
+which is the file
+.Cm up
+will read next time.
+The keys the daemon holds go into it, since a saved tunnel that cannot be
+started again is no saving; the file is written 0600, and a name that is not up
+has nothing to save and says so.
+.El
+.Ss The configuration file
+The grammar is the one every WireGuard implementation reads: an
+.Ic [Interface]
+section and one
+.Ic [Peer]
+section apiece.
+A line is
+.Ql Key = value ,
+with
+.Ql \#
+or
+.Ql \&;
+to begin a comment; case and the spaces about the
+.Ql =
+are not looked at.
+A file that anyone but root can read, or that the daemon would have to open to
+another account, is refused.
+.Pp
+.Ic [Interface]
+takes
+.Cm PrivateKey ,
+required,
+.Cm Address
+with the tunnel's own address and prefix,
+.Cm DNS
+with name servers, three at the most,
+.Cm ListenPort ,
+.Cm MTU
+from 1280 up, and
+.Cm FwMark .
+.Pp
+.Ic [Peer]
+takes
+.Cm PublicKey ,
+required,
+.Cm PresharedKey ,
+.Cm Endpoint
+as
+.Ql address Ns \&: Ns Ar port
+or
+.Ql name Ns \&: Ns Ar port ,
+.Cm AllowedIPs
+as prefixes, either family, and
+.Cm PersistentKeepalive
+in seconds.
+Anything else is left alone, so a file written for another system's tools is
+read for what it can be.
+.Pp
+A peer's
+.Cm AllowedIPs
+are the routes the tunnel installs, and one that is
+.Ic 0.0.0.0/0
+makes the tunnel carry everything.
+The name servers of
+.Cm DNS
+are then asked through the tunnel, except one that is itself an address the
+tunnel carries, which is asked the direct way ( otherwise the answer would
+have to be through a tunnel that is not up yet.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/wireguard/name.conf
+the configuration, 0600, root.
+The template the package installs is
+.Pa /usr/etc/wireguard/wg0.conf ,
+from which
+.Pa /etc/wireguard/wg0.conf
+comes.
+.It Pa /var/run/wireguard/name.sock
+the daemon's socket, which
+.Nm
+waits for and writes to.
+.It Pa /var/log/wireguard.name.log
+what the daemon said, when
+.Xr launchd 8
+started it.
+.El
+.Sh EXIT STATUS
+0 when the tunnel is as asked, 1 when it could not be made so, 2 for a word
+.Nm
+does not know.
+Every answer is prefixed
+.Ql "# wg-quick - wg-quick"
+the way the tools of other systems write them.
+.Sh EXAMPLES
+.Dl # wg-quick up wg0
+.Dl # wg-quick down wg0
+.Dl # wg-quick --conf /root/vpn.conf up wg1
+.Dl # wg-quick save wg0
+.Sh SEE ALSO
+.Xr launchd 8 ,
+.Xr wg 8 ,
+.Xr wireguardctl 8 ,
+.Xr wireguardd 8
+.Pp
+WireGuard is a registered trademark of Jason A. Donenfeld.

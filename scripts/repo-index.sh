@@ -12,9 +12,9 @@
 # arrive), otherwise use the newest copy already in the pool, otherwise say the name is skipped.
 # Nothing is built, nothing is downloaded, and the summaries come from packages.txt.
 #
-#   B=/media/drive3/bramble sh repo-index.sh
+#   B=/srv/bramble sh repo-index.sh
 set -eu
-B=${B:-/media/drive3/bramble}
+B=${B:-/srv/bramble}
 cd "$B/src"
 info=
 if [ -f sdk/package-info.txt ]; then

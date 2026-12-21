@@ -27,9 +27,14 @@ pub use bramble_draw::date::*;
 #[cfg(feature = "virt")]
 const PL031_DATA: usize = 0x0901_0000;
 
+/// The floor of the wall clock: no day before the one this kernel was built on.
+/// The Wyse has read its battery clock by now, and that value stays; setting the
+/// build time over it would also write it back into the CMOS clock.
 pub fn init() {
     let built: u64 = env!("BRAMBLE_BUILD_EPOCH").parse().unwrap_or(0);
-    set(built);
+    if now() < built {
+        set(built);
+    }
     #[cfg(feature = "virt")]
     {
         let rtc = unsafe { core::ptr::read_volatile(PL031_DATA as *const u32) } as u64;

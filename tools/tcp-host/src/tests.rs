@@ -347,3 +347,112 @@ fn loss_sweep() {
         println!("loss {}%: mean {:.2} MB/s", loss as f64 / 10.0, total / 20.0);
     }
 }
+
+/// A bare SYN from `sport` of a to port 80 of b, as a machine that starts over sends it.
+fn syn(sport: u16, seq: u32) -> Vec<u8> {
+    let mut s = vec![0u8; 20];
+    s[0..2].copy_from_slice(&sport.to_be_bytes());
+    s[2..4].copy_from_slice(&80u16.to_be_bytes());
+    s[4..8].copy_from_slice(&seq.to_be_bytes());
+    s[12] = 5 << 4;
+    s[13] = 2;
+    s[14..16].copy_from_slice(&8192u16.to_be_bytes());
+    let c = seg_checksum(&a_ip(), &b_ip(), 6, &s);
+    s[16..18].copy_from_slice(&c.to_be_bytes());
+    s
+}
+
+/// The SYN-ACKs among what b sent, as (port they go to, number they acknowledge).
+fn welcomes(b: &mut Table) -> Vec<(u16, u32)> {
+    core::mem::take(&mut b.out).iter().filter(|(_, _, s)| s[13] & 0x3F == 0x12).map(|(_, _, s)| (be16(s, 2), be32(s, 8))).collect()
+}
+
+#[test]
+fn a_forged_syn_does_not_cut_a_connection() {
+    for closing in [false, true] {
+        let (mut a, mut b) = (Table::new(), Table::new());
+        let (h, s) = handshake(&mut a, &mut b);
+        if closing {
+            a.close(h, 1500);
+            for (_, _, f) in core::mem::take(&mut a.out) {
+                b.input(a_ip(), b_ip(), &f, 1500, 1);
+            }
+        }
+        let port = a.ends(h).unwrap().0.1;
+        b.out.clear();
+        for k in 0..64u32 {
+            b.input(a_ip(), b_ip(), &syn(port, k.wrapping_mul(0x0400_0001)), 2000, 99);
+        }
+        assert!(welcomes(&mut b).is_empty(), "a SYN took the place of a live connection");
+        b.send(s, b"still here", 3000).unwrap();
+        for (_, _, f) in core::mem::take(&mut b.out) {
+            a.input(b_ip(), a_ip(), &f, 3000, 1);
+        }
+        match a.recv(h, 100).unwrap() {
+            Recv::Data(d) => assert_eq!(d, b"still here"),
+            _ => panic!("the connection was cut"),
+        }
+    }
+}
+
+#[test]
+fn a_later_syn_takes_the_place_of_a_finished_connection() {
+    let (mut a, mut b) = (Table::new(), Table::new());
+    let (h, s) = handshake(&mut a, &mut b);
+    let port = a.ends(h).unwrap().0.1;
+    b.close(s, 2000);
+    b.release(s, 2000);
+    let mut last = 0;
+    for round in 0..4 {
+        for (_, _, f) in core::mem::take(&mut b.out) {
+            a.input(b_ip(), a_ip(), &f, 2100, 1);
+        }
+        if round == 0 {
+            a.close(h, 2100);
+        }
+        for (_, _, f) in core::mem::take(&mut a.out) {
+            last = be32(&f, 4);
+            b.input(a_ip(), b_ip(), &f, 2200, 1);
+        }
+    }
+    b.out.clear();
+    b.input(a_ip(), b_ip(), &syn(port, last.wrapping_sub(5000)), 3000, 1);
+    assert!(welcomes(&mut b).is_empty(), "an old SYN opened a connection");
+    let seq = last.wrapping_add(70_000);
+    b.input(a_ip(), b_ip(), &syn(port, seq), 3000, 1);
+    assert_eq!(welcomes(&mut b), vec![(port, seq.wrapping_add(1))]);
+}
+
+#[test]
+fn a_different_syn_replaces_a_half_open_connection_and_the_same_one_is_answered_again() {
+    let mut b = Table::new();
+    b.listen((None, 80), 8, 5, (true, false), 0).unwrap();
+    for (seq, what) in [(1000, "first"), (1000, "repeated"), (900_000, "different")] {
+        b.input(a_ip(), b_ip(), &syn(40_000, seq), 1000, 3);
+        assert_eq!(welcomes(&mut b), vec![(40_000, seq + 1)], "{what}");
+    }
+    assert_eq!(b.slots_in_use(), 1);
+}
+
+#[test]
+fn a_full_queue_is_silent_and_makes_room_only_for_want_of_an_answer() {
+    let mut b = Table::new();
+    b.listen((None, 80), 4, 5, (true, false), 0).unwrap();
+    let mut now = 1000;
+    for k in 0..4 {
+        b.input(a_ip(), b_ip(), &syn(40_000 + k, 1), now, 3);
+    }
+    assert_eq!(welcomes(&mut b).len(), 4);
+    b.input(a_ip(), b_ip(), &syn(41_000, 1), now, 3);
+    assert!(b.out.is_empty(), "a full queue answered");
+    while now < 3_500_000 {
+        now += 10_000;
+        b.tick(now);
+    }
+    b.out.clear();
+    for k in 0..50 {
+        b.input(a_ip(), b_ip(), &syn(42_000 + k, 1), now, 3);
+        assert!(b.slots_in_use() <= 4, "half-open entries grew past the queue");
+    }
+    assert_eq!(welcomes(&mut b).len(), 4, "the stale entries did not make room");
+}

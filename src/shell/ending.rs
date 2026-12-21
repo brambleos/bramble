@@ -13,7 +13,7 @@ pub fn signal_all(sig: u32) -> Vec<Process> {
     let mut posted = false;
     for p in &all {
         if p.kind == Kind::Window {
-            super::procfs::signal("shutdown", 0, p.pid as i64, sig as i64);
+            super::procfs::signal("shutdown", 0, 0, p.pid as i64, sig as i64);
             continue;
         }
         posted |= process::post(p.pid, sig, 1, 0);

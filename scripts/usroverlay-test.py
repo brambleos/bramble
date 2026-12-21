@@ -138,7 +138,7 @@ def main():
                 g.fail("a package was refused because /usr was read-only")
             if not first and b"from the card image" in g.out:
                 g.fail("a later start installed the card image's packages again")
-            if not g.pump("received an acknowledgement", 60):
+            if not g.pump("eth0 leased", 60):
                 g.fail("no DHCP lease")
             time.sleep(0.5)
             g.write("root\r")

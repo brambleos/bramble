@@ -9,7 +9,7 @@ the job (last section).
 ## Reproducing this
 
 ```
-cd ~/Kod/bramble/tools/drawbench-host && ~/.cargo/bin/cargo test          # bit-exactness, aarch64 host
+cd tools/drawbench-host && cargo test                                  # bit-exactness, aarch64 host
 ~/.cargo/bin/cargo run --release                                          # Pi reference (this host)
 RUSTFLAGS="-C target-cpu=goldmont-plus" ~/.cargo/bin/cargo run --release --bin drawbench --target x86_64-apple-darwin
 RUSTFLAGS="-C target-cpu=goldmont-plus -C target-feature=-sse4.1" ~/.cargo/bin/cargo run --release --bin drawbench --target x86_64-apple-darwin

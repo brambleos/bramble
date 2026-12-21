@@ -58,10 +58,10 @@ QEMU = os.environ.get("QEMU", "qemu-system-x86_64")
 CODE_FD = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
 VARS_FD = os.environ.get("VARS_FD", "/opt/homebrew/share/qemu/edk2-i386-vars.fd")
 GUEST_MAC = "52:54:00:12:34:56"
-GUEST = "192.168.77.2"
-PEER = "192.168.77.1"
-PEER_MAC = bytes.fromhex("020000770001")
-NET = "192.168.77."
+GUEST = "192.0.2.2"
+PEER = "192.0.2.1"
+PEER_MAC = bytes.fromhex("020002000201")
+NET = "192.0.2."
 BOOT_TIMEOUT = 240
 PROMPT = "root@bramble:~# "
 
@@ -696,7 +696,7 @@ def main():
         # next row checks.
         mark4 = len(lan.seen())
         lan.igmp(ALL_SYSTEMS, 2, "0.0.0.0", 200, qi=30)
-        lan.report4("192.168.77.9", "239.12.34.56")
+        lan.report4("192.0.2.9", "239.12.34.56")
         time.sleep(26)
         quiet = lan.count_of(lambda f: igmp_of(f, {IGMP_V2_REPORT}) and f["src"] == GUEST
                              and f["dst"] == "239.12.34.56", mark4)

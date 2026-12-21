@@ -48,6 +48,8 @@ traceroute	Network	0BSD
 netcat	Network	BSD-3-Clause AND BSD-2-Clause
 drill	Network	BSD-3-Clause
 iperf3	Network	BSD-3-Clause AND MIT
+wireguard	Network	MIT AND BSD-3-Clause
+wireguard-app	Network	MIT
 curl	Network	curl AND MPL-2.0
 openssh	Network	SSH-OpenSSH AND BSD-2-Clause AND BSD-3-Clause AND ISC AND Apache-2.0 AND Zlib
 rsync	Network	GPL-3.0-or-later
@@ -66,3 +68,14 @@ node	Developer tools	MIT AND Artistic-2.0
 player	Apps	Part of Bramble; ffmpeg (LGPL-2.1-or-later), dav1d (BSD-2-Clause), zlib (Zlib)
 vlc-bin	Apps	GPL-2.0-or-later; links LGPL-2.1-or-later and permissive libraries
 vlc	Apps	Part of Bramble; starts VLC (GPL-2.0-or-later) from vlc-bin	vlc-bin
+cmake	Developer tools	BSD-3-Clause
+ninja	Developer tools	Apache-2.0
+gdb	Developer tools	GPL-3.0-or-later; gmp and mpfr (LGPL-3.0-or-later) built in
+strace	Developer tools	LGPL-2.1-or-later
+tmux	Tools	ISC
+libuuid	Libraries	BSD-3-Clause
+pcre2	Libraries	BSD-3-Clause WITH PCRE2-exception
+sdl2	Libraries	Zlib
+wayland	Libraries	MIT
+wayland-protocols	Libraries	MIT
+libxkbcommon	Libraries	MIT

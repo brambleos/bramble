@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bramble"
-version = "0.159.1"
+version = "0.173.0"
 dependencies = [
  "bramble-draw",
  "bramble-tz",

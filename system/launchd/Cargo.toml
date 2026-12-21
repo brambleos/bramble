@@ -5,6 +5,21 @@ edition = "2024"
 
 [dependencies]
 bramble-tz = { path = "../../sdk/crates/bramble-tz", features = ["std"] }
+# The keyboard character tables (PLAIN/SHIFTED and the layout overrides) are
+# shared with the input path so the VNC server's keysym->key mapping always
+# agrees with what the desktop actually produces.
+bramble-draw = { path = "../../sdk/crates/bramble-draw" }
+# VNC authentication is the classic VNC DES challenge: the client encrypts a
+# 16-byte random challenge with the password as the key (bit-reversed, the old
+# spec). The `des` crate is the free RustCrypto single-DES; `cipher` is its
+# trait surface (KeyInit, BlockEncrypt). Both are in the offline registry.
+des = "=0.9.0"
+cipher = "=0.5.2"
+# The ZRLE and Tight encodings compress the framebuffer with a persistent zlib
+# stream; miniz_oxide is the pure-Rust zlib behind it. Tight's JPEG mode
+# (photo content) is encoded with the pure-Rust jpeg-encoder.
+miniz_oxide = "=0.9.1"
+jpeg-encoder = "=0.7.1"
 
 [lib]
 path = "src/lib.rs"
@@ -28,6 +43,10 @@ path = "src/bin/logger.rs"
 [[bin]]
 name = "sshd"
 path = "src/bin/sshd.rs"
+
+[[bin]]
+name = "vncd"
+path = "src/bin/vncd.rs"
 
 [[bin]]
 name = "plutil"

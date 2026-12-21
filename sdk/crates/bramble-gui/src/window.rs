@@ -69,6 +69,11 @@ pub enum Event {
     Wheel { x: i32, y: i32, dy: i32 },
     Key { key: Key, mods: u32 },
     Focus(bool),
+    /// Whether the window can be seen at all: 0 when it is minimised, hidden, in a
+    /// closed tab or concealed, 1 when it is on the screen, even behind another window.
+    /// An app that draws on a timer should stop on 0 and draw again on 1. Focus says
+    /// only which window is in front, which is not this question.
+    Shown(bool),
     Open,
     Menu(u32),
     Drop { x: i32, y: i32, count: u32 },
@@ -253,6 +258,7 @@ fn decode(raw: &[u8; 32]) -> Option<Event> {
         9 => Event::Open,
         10 => Event::Menu(a),
         11 => Event::Drop { x, y, count: a },
+        12 => Event::Shown(a != 0),
         _ => return None,
     })
 }

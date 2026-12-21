@@ -340,7 +340,7 @@ def card_round(qemu, t):
         g = Guest(qemu, 1200)
         if not g.pump("bramble login: ", 600):
             fail("the card did not boot to the login prompt")
-        if not g.pump("received an acknowledgement", 60):
+        if not g.pump("eth0 leased", 60):
             fail("no DHCP lease on the simulated USB network")
         g.login(10)
         return g
@@ -394,7 +394,7 @@ def app_round(qemu, t):
         _, _, _, tfh = (int(v) for v in g.expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", "the Terminal app did not open"))
         title_h = tfh - int(g.expect_re(r"terminal: window \d+ grid \d+ \d+ \d+ \d+ \d+x\d+ in \d+x(\d+)", "the Terminal did not lay out")[0])
         end = time.time() + 90
-        while b"dhcp: eth0 received an acknowledgement" not in g.out:
+        while b"net: eth0 leased" not in g.out:
             if time.time() > end:
                 fail("no DHCP lease on the simulated USB network")
             g.pump(None, 0.5)

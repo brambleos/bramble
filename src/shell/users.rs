@@ -115,7 +115,7 @@ pub(super) fn wipe(s: String) {
     wipe_bytes(s.into_bytes());
 }
 
-fn wipe_bytes(mut bytes: Vec<u8>) {
+pub(super) fn wipe_bytes(mut bytes: Vec<u8>) {
     for b in bytes.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
@@ -194,6 +194,29 @@ pub fn passwd(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) ->
     let Some(h) = hash("passwd", new) else { return 1 };
     let name = account.name;
     saved("passwd", &format!("the password for {name} was changed"), accounts::change(|| accounts::set_hash(name, h)))
+}
+
+pub fn vncpasswd(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i32 {
+    if !a.is_empty() {
+        println!("usage: vncpasswd");
+        return 2;
+    }
+    if !admin(ctx, "vncpasswd") {
+        return 1;
+    }
+    let Some(mut input) = Input::answers(ctx, input) else { return ctx.end(1) };
+    println!("Setting the password for Screen Sharing: at least 8 characters, of which the first 8 count.");
+    let Some(new) = input.new_password(ctx, "vncpasswd", "New password: ") else { return ctx.end(1) };
+    let done = super::vnc::set_password(&new);
+    wipe(new);
+    match done {
+        Ok(()) => println!("vncpasswd: the password was changed; the next viewer needs the new one"),
+        Err(e) => {
+            println!("vncpasswd: {e}");
+            return 1;
+        }
+    }
+    0
 }
 
 pub fn chsh(ctx: &mut Ctx, a: &[String], input: Option<&[u8]>, _: &mut Out) -> i32 {

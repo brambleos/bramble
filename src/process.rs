@@ -1,4 +1,5 @@
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -19,6 +20,10 @@ pub struct Process {
     pub ppid: u32,
     pub uid: u32,
     pub name: String,
+    /// The argument vector, NUL-separated and at most 4096 bytes, as `/proc/PID/cmdline`
+    /// prints it. A fork inherits its parent's; an execve replaces it. The kernel keeps
+    /// none, which is why the command column of a kernel thread is empty there.
+    pub args: Arc<[u8]>,
     pub kind: Kind,
     pub started: u64,
     /// Which turn of the pid counter this entry is. `NEXT` wraps, so a pid can
@@ -101,6 +106,7 @@ pub fn init(boot: u64) {
         ppid: 0,
         uid: 0,
         name: String::from("kernel"),
+        args: Arc::from([]),
         kind: Kind::Kernel,
         started: boot,
         born: 0,
@@ -137,6 +143,7 @@ pub fn start(ppid: u32, uid: u32, name: &str, kind: Kind) -> u32 {
         ppid,
         uid,
         name: String::from(name),
+        args: Arc::from([]),
         kind,
         started: timer::now(),
         born: BORN.fetch_add(1, Ordering::Relaxed),
@@ -250,6 +257,75 @@ pub fn rename(pid: u32, name: &str) {
     if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.name = String::from(name);
     }
+}
+
+/// How many bytes an argument vector may occupy, NULs included: the page the kernel
+/// reads it from, as `/proc` keeps it.
+pub const ARGS_MAX: usize = 4096;
+
+/// Pack an argument vector the way `/proc/PID/cmdline` carries it: NUL between the
+/// arguments, no NUL after the last (the reader adds that one). Arguments that would
+/// push the vector past the page stop the packing, cut back on a NUL boundary.
+pub fn pack_args(argv: &[&str]) -> Arc<[u8]> {
+    let mut v: Vec<u8> = Vec::new();
+    for a in argv {
+        if !v.is_empty() {
+            v.push(0);
+        }
+        v.extend_from_slice(a.as_bytes());
+        if v.len() > ARGS_MAX {
+            match v.iter().rposition(|&b| b == 0) {
+                Some(pos) => v.truncate(pos),
+                None => v.truncate(ARGS_MAX),
+            }
+            break;
+        }
+    }
+    Arc::from(v)
+}
+
+/// The argument vector of a process, space-joined, as `ps` prints it: what the
+/// process would have typed to be started again. Empty for the kernel.
+pub fn cmdline_str(args: &[u8]) -> String {
+    let mut out = String::new();
+    for part in args.split(|&b| b == 0) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&String::from_utf8_lossy(part));
+    }
+    out
+}
+
+pub fn set_args(pid: u32, argv: &[&str]) {
+    if let Some(p) = TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.args = pack_args(argv);
+    }
+}
+
+/// A fork carries its parent's command line until an execve replaces it.
+pub fn copy_args(from: u32, to: u32) {
+    let mut t = TABLE.lock();
+    let src = t.iter().find(|p| p.pid == from).map(|p| p.args.clone());
+    if let (Some(a), Some(dst)) = (src, t.iter_mut().find(|p| p.pid == to)) {
+        dst.args = a;
+    }
+}
+
+/// The one rule for signalling rights, the one kill(2), pkill, killall and the
+/// window-signal queue all apply: the kernel is never signalled, and a user who
+/// is not root reaches only a process of their own uid (the real uid covers the
+/// setuid case). A zombie that passes this rule simply drops the signal, as the
+/// kernel does, which is why the rule does not look at `zombie`: `kill` of a
+/// zombie still succeeds. Returns the negated errno.
+pub fn may_signal(uid: u32, ruid: u32, target: &Process) -> Result<(), i32> {
+    if target.kind == Kind::Kernel || target.pid <= 1 {
+        return Err(crate::syscall::EPERM as i32);
+    }
+    if uid != 0 && target.uid != uid && target.uid != ruid {
+        return Err(crate::syscall::EPERM as i32);
+    }
+    Ok(())
 }
 
 /// What one entry of the table says about a process, without the sample and the

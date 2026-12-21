@@ -43,7 +43,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-TOOLS = os.path.expanduser("~/Kod/wyse-tasks/tools")
+TOOLS = os.environ.get("TOOLS", os.path.expanduser("~/wyse-tasks/tools"))
 FATLS = os.path.join(TOOLS, "fatls.py")
 DRIVER = os.path.join(HERE, "wyse-powercut.py")
 MKSTICK = os.path.join(HERE, "mkstick.py")

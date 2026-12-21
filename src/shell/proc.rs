@@ -16,6 +16,8 @@ use crate::{println, timer, vfs};
 
 mod seccomp;
 
+/// The one program that opens windows for others (`Proc::hosts`).
+const BRIDGE: &str = "/System/Library/CoreServices/wayland.app";
 pub const WIN_OPEN: u64 = 1025;
 pub const WIN_PRESENT: u64 = 1026;
 pub const WIN_EVENT: u64 = 1027;
@@ -54,6 +56,10 @@ pub const EV_MOVE: u32 = 3;
 const EV_WHEEL: u32 = 6;
 pub const EV_OPEN: u32 = 9;
 pub const EV_DROP: u32 = 11;
+/// What an app is told when its window becomes visible or stops being visible; see the
+/// window server's `desktop::shown`. An event whose kind is outside this list is
+/// refused where it is queued, so the range that checks it reaches this one.
+pub const EV_SHOWN: u32 = 12;
 const DRAG_MAX: u64 = 16 << 10;
 const DRAG_PATHS: usize = 256;
 
@@ -150,7 +156,7 @@ pub struct Opened {
 }
 
 pub trait Windows {
-    fn open(&mut self, proc: u32, app: &str, title: &str, w: u32, h: u32, flags: u32) -> Option<Opened>;
+    fn open(&mut self, proc: u32, app: &str, title: &str, w: u32, h: u32, flags: u32, owner: u32) -> Option<Opened>;
     fn present(&mut self, proc: u32, window: u32, size: (u32, u32), damage: (u32, u32, u32, u32), rows: &mut dyn FnMut(u32, u32, &mut [u32]) -> bool) -> bool;
     fn title(&mut self, proc: u32, window: u32, title: &str) -> bool;
     fn close(&mut self, proc: u32, window: u32) -> bool;
@@ -281,13 +287,30 @@ struct Thread {
     slice_end: u64,
     want: bool,
     gone: bool,
-    forked: bool,
-    table: Option<files::Table>,
-    parent: u32,
+    /// The process this slot belongs to: 0 for the app itself, else the number of the
+    /// child it belongs to, which is the `tid` of that child's first thread. What the
+    /// process owns is not here, but in `Proc::homes`.
+    of: u32,
     sigmask: [u8; 8],
     suspend: Option<[u8; 8]>,
-    actions: Option<Vec<(u64, [u8; 32])>>,
+    poll_until: Option<u64>,
+    retry: Option<u64>,
     seccomp: super::seccomp::Seccomp,
+}
+
+/// What a process of an app owns and a thread only borrows. One process is loaded at a
+/// time, in `Proc::table`, `Proc::state.sigactions` and `Proc::parent`, and `Proc::home`
+/// says which; every other process of the app waits here, so that a child's thread finds
+/// the child's own files and handlers rather than the app's.
+struct Home {
+    /// 0 for the app itself, else the child's number.
+    pid: u32,
+    parent: u32,
+    /// What the process is called, which its own `execve` changes: a crash line, a `ps`
+    /// line and a log prefix all have to say which program they mean.
+    name: String,
+    table: alloc::boxed::Box<files::Table>,
+    actions: Vec<(u64, [u8; 32])>,
 }
 
 pub enum Decoded {
@@ -313,9 +336,13 @@ pub struct Proc {
     local_ticks: u64,
     slice_end: u64,
     poll_until: Option<u64>,
+    // When the call this thread is waiting in gives up, handed back to it on the next try.
+    retry: Option<u64>,
     task: alloc::boxed::Box<Task>,
     state: State,
-    table: files::Table,
+    /// The file table of the loaded process. A box, so that loading another process is a
+    /// swap of pointers and never a move of a table full of descriptors.
+    table: alloc::boxed::Box<files::Table>,
     cwd: String,
     oldpwd: String,
     env: Vec<(String, String)>,
@@ -340,7 +367,11 @@ pub struct Proc {
     gone: bool,
     others: Vec<Thread>,
     made: u32,
-    forked: bool,
+    /// The process the loaded slot belongs to, in the same numbers as `Thread::of`.
+    of: u32,
+    /// Which process `table`, `state.sigactions` and `parent` belong to.
+    home: u32,
+    homes: Vec<Home>,
     zombies: Vec<(u32, i32, u32)>,
     parent: u32,
     suspend: Option<[u8; 8]>,
@@ -353,6 +384,19 @@ impl Drop for Proc {
         while !cores.is_empty() {
             cores.retain(|&c| crate::smp::poll(c).is_none());
             core::hint::spin_loop();
+        }
+        // Every child still in the process table goes with the app, whether it had ended
+        // and was not waited for or was still running when the app was closed.
+        let left: Vec<u32> = self
+            .homes
+            .iter()
+            .filter(|h| h.pid != 0)
+            .map(|h| h.pid)
+            .chain(self.others.iter().filter(|t| t.of != 0).map(|t| t.of))
+            .chain(self.zombies.iter().map(|(p, _, _)| *p))
+            .collect();
+        for pid in left {
+            crate::process::end(pid);
         }
         crate::process::end(self.pid);
     }
@@ -429,9 +473,15 @@ impl Proc {
         let limit = if decoder { host::memory_limit(&ctx).min(DECODER_LIMIT) } else { host::memory_limit(&ctx) };
         let task = Task::load(&parsed, &file, &start, random, limit).map_err(|why| format!("{name}: {why}"))?;
         let mut table = files::Table::new(&ctx, permissions);
+        // A call that has to wait gives the thread back (`files::BLOCK`). Without this mark
+        // epoll_wait and pselect6 wait inside the call, on the core that draws the desktop,
+        // and `idle_tick` runs nothing meanwhile: one idle program stopped the whole machine.
+        table.group = true;
         table.exe = full.clone();
         let display = file.display_name(&full);
         let pid = if given != 0 { given } else { crate::process::start(1, user.uid, &name, crate::process::Kind::Window) };
+        let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        crate::process::set_args(pid, &argv_refs);
         if full.starts_with("/System/") {
             crate::swap::protect(pid);
             task.page_out_last();
@@ -453,9 +503,10 @@ impl Proc {
             local_ticks: 0,
             slice_end: 0,
             poll_until: None,
+            retry: None,
             task: alloc::boxed::Box::new(task),
             state: State::default(),
-            table,
+            table: alloc::boxed::Box::new(table),
             cwd,
             oldpwd,
             env,
@@ -467,7 +518,6 @@ impl Proc {
             hold: None,
             unknown: Vec::new(),
             decoder,
-            forked: false,
             zombies: Vec::new(),
             parent: 0,
             suspend: None,
@@ -484,6 +534,9 @@ impl Proc {
             gone: false,
             others: Vec::new(),
             made: 0,
+            of: 0,
+            home: 0,
+            homes: Vec::new(),
             spec: (0, 0, 0),
         })
     }
@@ -546,7 +599,31 @@ impl Proc {
         if self.exited.is_some() {
             return None;
         }
-        let one = |wait: &Wait, gone: bool| match wait {
+        let due = |tid: u32, wait: &Wait, mask: [u8; 8]| self.due(tid, mask).is_some() && wait.interruptible();
+        let step = |tid: u32, of: u32, wait: &Wait, mask: [u8; 8], gone: bool| {
+            if !gone && due(tid, wait, mask) {
+                Some(0)
+            } else {
+                self.resting(of, wait, gone)
+            }
+        };
+        let mut at = step(self.tid, self.of, &self.wait, self.state.sigmask, self.gone);
+        for t in self.others.iter() {
+            let next = step(t.tid, t.of, &t.wait, t.sigmask, t.gone);
+            at = match (at, next) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+        }
+        at
+    }
+
+    /// When a slot stops resting: `None` for as long as it rests, `Some(0)` for now.
+    /// A slot that waits for a child is not ready while that process still has a child
+    /// alive and none of them a zombie, so the answer is `None` and core 0 is left to
+    /// rest until the child's own timer or its own work brings it back.
+    fn resting(&self, of: u32, wait: &Wait, gone: bool) -> Option<u64> {
+        match wait {
             _ if gone => None,
             Wait::None => Some(0),
             Wait::Until(t) | Wait::Sleep(t) => Some(*t),
@@ -557,16 +634,13 @@ impl Proc {
             Wait::Job(..) => self.job.as_ref().map(|_| 0),
             Wait::Futex(key, _, seen) if super::shm::futex_moved(*key, *seen) => Some(0),
             Wait::Futex(_, deadline, _) => *deadline,
-            Wait::Child(..) => Some(0),
+            Wait::Child(want) => {
+                let me = self.number(of);
+                (self.zombie_at(me, *want).is_some() || !self.children_at(me, *want)).then_some(0)
+            }
             Wait::Shown(seq, _) if super::surface::taken(*seq) => Some(0),
             Wait::Shown(_, deadline) => Some(*deadline),
-        };
-        let due = |tid: u32, wait: &Wait, mask: [u8; 8]| self.due(tid, mask).is_some() && wait.interruptible();
-        let first = if due(self.tid, &self.wait, self.state.sigmask) && !self.gone { Some(0) } else { one(&self.wait, self.gone) };
-        self.others.iter().map(|t| if !t.gone && due(t.tid, &t.wait, t.sigmask) { Some(0) } else { one(&t.wait, t.gone) }).fold(first, |a, b| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
-        })
+        }
     }
 
     fn due(&self, tid: u32, mask: [u8; 8]) -> Option<usize> {
@@ -574,16 +648,66 @@ impl Proc {
         self.signals.iter().position(|(t, sig, _)| *t == tid && blocked & bit(*sig) == 0)
     }
 
+    /// The number of the process the loaded slot belongs to: what `getpid` answers.
     fn me(&self) -> u32 {
-        if self.forked { self.tid } else { self.pid }
+        self.number(self.of)
+    }
+
+    /// The thread's line in the accounting: the app's first thread stands under the app's number.
+    fn row(&self) -> u32 {
+        if self.of == 0 && self.tid == 1 { self.pid } else { self.tid }
+    }
+
+    /// The number of the process a slot's `of` names.
+    fn number(&self, of: u32) -> u32 {
+        if of == 0 { self.pid } else { of }
+    }
+
+    /// Who the process a slot's `of` names reports to. One that is not loaded is asked
+    /// of its home, which is there as long as any slot names it (`reap` keeps them).
+    fn parent_of(&self, of: u32) -> u32 {
+        if self.home == of {
+            self.parent
+        } else {
+            self.homes.iter().find(|h| h.pid == of).map_or(1, |h| h.parent)
+        }
+    }
+
+    fn alive(&self, pid: u32) -> bool {
+        (!self.gone && self.number(self.of) == pid) || self.others.iter().any(|t| !t.gone && self.number(t.of) == pid)
+    }
+
+    /// The slot a signal for `pid` should go to: one that does not block it if the
+    /// process has such a thread, and any of its threads if every one of them blocks it.
+    fn signal_process(&mut self, pid: u32, sig: u32, info: [u8; super::group::SIGINFO]) {
+        let open = |mask: [u8; 8]| u64::from_le_bytes(mask) & bit(sig) == 0;
+        let (to, any) = {
+            let mut to: Option<u32> = None;
+            let mut any: Option<u32> = None;
+            let slots = core::iter::once((self.tid, self.of, self.state.sigmask, self.gone))
+                .chain(self.others.iter().map(|t| (t.tid, t.of, t.sigmask, t.gone)));
+            for (tid, of, mask, dead) in slots {
+                if dead || self.number(of) != pid {
+                    continue;
+                }
+                any = Some(tid);
+                if open(mask) {
+                    to = Some(tid);
+                    break;
+                }
+            }
+            (to, any)
+        };
+        if let Some(t) = to.or(any) {
+            self.raise(t, sig, info);
+        }
     }
 
     fn slot_of(&self, pid: u32) -> Option<u32> {
-        if self.me() == pid && !self.gone {
+        if self.number(self.of) == pid && !self.gone {
             return Some(self.tid);
         }
-        let owns = |t: &Thread| !t.gone && if t.forked { t.tid == pid } else { pid == self.pid };
-        self.others.iter().find(|t| owns(t)).map(|t| t.tid)
+        self.others.iter().find(|t| !t.gone && self.number(t.of) == pid).map(|t| t.tid)
     }
 
     fn raise(&mut self, tid: u32, sig: u32, info: [u8; super::group::SIGINFO]) {
@@ -625,12 +749,14 @@ impl Proc {
                 Wait::Until(_) if held.is_some() => {
                     self.task.drop_sync();
                     self.poll_until = None;
+                    self.retry = None;
                     self.task.regs().pc += super::group::SYS_INSN;
                     super::fast::put_result(&mut self.task, held.unwrap_or(0) as u64);
                 }
                 Wait::Child(..) | Wait::Until(_) if resume => {}
                 Wait::Child(..) | Wait::Until(_) => {
                     self.poll_until = None;
+                    self.retry = None;
                     self.task.regs().pc += super::group::SYS_INSN;
                     let value = self.task.drop_sync().unwrap_or(syscall::EINTR) as u64;
                     super::fast::put_result(&mut self.task, value);
@@ -649,17 +775,47 @@ impl Proc {
         true
     }
 
+    /// The end of the process the loaded slot belongs to. For the app itself that is the
+    /// end of everything; for a child it is the end of that child and of every thread of
+    /// it, with the exit status kept for the parent to take.
     fn end_slot(&mut self, status: i32, code: i32) {
-        if !self.forked {
+        if self.of == 0 {
             self.exited = Some(code);
             return;
         }
-        self.zombies.push((self.tid, status, self.parent));
-        self.gone = true;
-        let info = super::group::child_info(self.tid, self.table.uid(), status);
-        if let Some(to) = self.slot_of(self.parent) {
-            self.raise(to, SIGCHLD, info);
+        let (me, parent, uid) = (self.me(), self.parent, self.table.uid());
+        if parent != 0 && self.alive(parent) {
+            self.zombies.push((me, status, parent));
+            crate::process::zombie(me);
+            let info = super::group::child_info(me, uid, status);
+            self.signal_process(parent, SIGCHLD, info);
+        } else {
+            // Nobody left to tell. A child whose parent slot is already gone leaves no
+            // zombie, because there is no one to reap it, exactly as it does in Linux.
+            println!("{} ended and no one was left to wait for it", self.name);
+            crate::process::end(me);
         }
+        for t in self.others.iter_mut().filter(|t| t.of == self.of) {
+            t.gone = true;
+            t.want = false;
+        }
+        self.gone = true;
+        self.want = false;
+        // The children it leaves behind go to init, as they do in Linux, and the zombies
+        // of them that this one was to wait for have nobody left.
+        for h in self.homes.iter_mut().filter(|h| h.parent == me) {
+            h.parent = 1;
+        }
+        let orphan: Vec<u32> = self.zombies.iter().filter(|(_, _, p)| *p == me).map(|(p, _, _)| *p).collect();
+        self.zombies.retain(|(_, _, p)| *p != me);
+        for pid in orphan {
+            crate::process::end(pid);
+        }
+    }
+
+    /// Whether this is the Wayland bridge, whose windows belong to many programs.
+    pub fn hosts(&self) -> bool {
+        self.path == BRIDGE
     }
 
     pub fn away(&self) -> bool {
@@ -679,17 +835,38 @@ impl Proc {
         core::mem::swap(&mut self.tid, &mut t.tid);
         core::mem::swap(&mut self.want, &mut t.want);
         core::mem::swap(&mut self.gone, &mut t.gone);
-        core::mem::swap(&mut self.forked, &mut t.forked);
-        core::mem::swap(&mut self.parent, &mut t.parent);
+        core::mem::swap(&mut self.of, &mut t.of);
         core::mem::swap(&mut self.suspend, &mut t.suspend);
+        core::mem::swap(&mut self.poll_until, &mut t.poll_until);
+        core::mem::swap(&mut self.retry, &mut t.retry);
         core::mem::swap(&mut self.state.sigmask, &mut t.sigmask);
-        if let Some(ttable) = &mut t.table {
-            core::mem::swap(&mut self.table, ttable);
-        }
-        if let Some(actions) = &mut t.actions {
-            core::mem::swap(&mut self.state.sigactions, actions);
-        }
         core::mem::swap(&mut self.state.seccomp, &mut t.seccomp);
+        self.settle();
+    }
+
+    /// Loads what the process of the loaded slot owns, and puts what was loaded back in
+    /// `homes` under the number it belongs to. Swapping the same slot twice therefore
+    /// comes back where it started, which is what `each` relies on. Every process with a
+    /// slot has a home, because `reap` drops a home only when no slot names it any more.
+    fn settle(&mut self) {
+        if self.home == self.of {
+            return;
+        }
+        let Some(k) = self.homes.iter().position(|h| h.pid == self.of) else {
+            // Every process with a slot has a home, and `reap` drops one only when no slot
+            // names it, so getting here means a slot is about to run on someone else's
+            // files and signal handlers. Say so loudly rather than let it pass quietly.
+            println!("proc: slot {} of process {} has no home of its own", self.tid, self.of);
+            return;
+        };
+        let mut home = self.homes.remove(k);
+        core::mem::swap(&mut self.table, &mut home.table);
+        core::mem::swap(&mut self.state.sigactions, &mut home.actions);
+        core::mem::swap(&mut self.parent, &mut home.parent);
+        core::mem::swap(&mut self.name, &mut home.name);
+        home.pid = self.home;
+        self.home = self.of;
+        self.homes.push(home);
     }
 
     fn each(&mut self, f: &mut dyn FnMut(&mut Proc)) {
@@ -703,15 +880,27 @@ impl Proc {
         }
     }
 
+    /// Drops the slots that are gone and can be dropped, switches the loaded slot for a
+    /// living one when it is gone, and drops the homes of processes with no slot left.
+    /// A gone slot whose task is on another core stays: that core still has the pointer
+    /// to it, and `collect` is the only thing that may free it.
     fn reap(&mut self) {
-        if self.gone
-            && let Some(i) = self.others.iter().position(|t| !t.gone)
-        {
+        if self.gone && self.on_core.is_none() && let Some(i) = self.others.iter().position(|t| !t.gone && t.on_core.is_none()) {
             self.swap(i);
         }
-        self.others.retain(|t| !t.gone);
+        self.others.retain(|t| !t.gone || t.on_core.is_some());
         let live: Vec<u32> = core::iter::once(self.tid).filter(|_| !self.gone).chain(self.others.iter().map(|t| t.tid)).collect();
         self.signals.retain(|(t, ..)| live.contains(t));
+        let named: Vec<u32> = core::iter::once(self.of).chain(self.others.iter().map(|t| t.of)).collect();
+        let gone: Vec<u32> = self.homes.iter().filter(|h| !named.contains(&h.pid)).map(|h| h.pid).collect();
+        self.homes.retain(|h| named.contains(&h.pid));
+        for pid in gone {
+            // The last trace of a child is gone, unless a zombie of it is still kept for
+            // the parent to wait for. Nothing looks a child up in the table by hand.
+            if pid != 0 && !self.zombies.iter().any(|(p, _, _)| *p == pid) {
+                crate::process::end(pid);
+            }
+        }
     }
 
     fn clone_thread(&mut self, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
@@ -740,8 +929,8 @@ impl Proc {
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.set_tid_address(ctid);
         }
-        let (parent, sigmask, seccomp) = (self.parent, self.state.sigmask, self.state.seccomp.clone());
-        self.others.push(Thread { tid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: false, table: None, parent, sigmask, suspend: None, actions: None, seccomp });
+        let (sigmask, seccomp) = (self.state.sigmask, self.state.seccomp.clone());
+        self.others.push(Thread { tid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, of: self.of, sigmask, suspend: None, poll_until: None, retry: None, seccomp });
         self.made += 1;
         if self.made == 1 {
             println!("desktop: {} started a second thread", self.name);
@@ -750,9 +939,10 @@ impl Proc {
     }
 
     // A fork-style clone. Windowed apps used to answer every one of these with ENOSYS, so no
-    // app opened from the desktop could ever spawn a tool. The child runs as a swapped-in slot
-    // with its own copy of the file table, which is what fork promises; CLONE_VFORK needs no
-    // park here because the C library synchronises on a pipe it hands the child.
+    // app opened from the desktop could ever spawn a tool. The child is a process of its own:
+    // a `Home` with its own copy of the file table and of the signal handlers, which is what
+    // fork promises, and a slot in the process list so that `ps` and `/proc` know it. CLONE_VFORK
+    // needs no park here because the C library synchronises on a pipe it hands the child.
     fn clone_fork(&mut self, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
         if self.others.len() + 1 >= THREADS_MAX || !self.table.may_fork() {
             return syscall::EAGAIN;
@@ -761,7 +951,9 @@ impl Proc {
             Ok(t) => t,
             Err(_) => return syscall::ENOMEM,
         };
-        let pid = crate::process::next_id();
+        let name = self.name.clone();
+        let pid = crate::process::start(self.me(), self.table.uid(), &name, crate::process::Kind::App);
+        crate::process::copy_args(self.me(), pid);
         if flags & CLONE_SETTLS != 0 {
             child.set_tls(tls);
         }
@@ -775,9 +967,12 @@ impl Proc {
         if flags & CLONE_CHILD_CLEARTID != 0 {
             child.set_tid_address(ctid);
         }
-        let (parent, sigmask, actions, seccomp) = (self.me(), self.state.sigmask, Some(self.state.sigactions.clone()), self.state.seccomp.clone());
+        let (sigmask, seccomp) = (self.state.sigmask, self.state.seccomp.clone());
         super::seccomp::inherit(pid, &seccomp);
-        self.others.push(Thread { tid: pid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, forked: true, table: Some(self.table.fork()), parent, sigmask, suspend: None, actions, seccomp });
+        let mut table = self.table.fork();
+        table.group = true;
+        self.homes.push(Home { pid, parent: self.me(), name: name.clone(), table: alloc::boxed::Box::new(table), actions: self.state.sigactions.clone() });
+        self.others.push(Thread { tid: pid, task: alloc::boxed::Box::new(child), wait: Wait::None, on_core: None, slice_end: 0, want: false, gone: false, of: pid, sigmask, suspend: None, poll_until: None, retry: None, seccomp });
         self.made += 1;
         pid as i64
     }
@@ -821,22 +1016,8 @@ impl Proc {
             Ok(v) => v,
             Err(e) => return Some(e),
         };
-        let mut full = path.clone();
-        if path.starts_with("/bin/") || path.starts_with("/usr/bin/") {
-            let base = path.rsplit('/').next().unwrap_or("");
-            if base != "sh"
-                && let Some(found) = super::app::find(base)
-            {
-                full = found;
-            }
-        }
-        if !self.table.may(&full, false) {
-            return Some(EACCES);
-        }
-        if let Err(e) = self.table.may_exec(&full) {
-            return Some(files::code(e));
-        }
-        let (fresh, permissions, name, exe) = {
+        let (fresh, permissions, name, exe, argv) = {
+            let caller = self.name.clone();
             let Proc { table, cwd, oldpwd, env: table_env, history, info, user, pid, .. } = self;
             let mut tick = idle_tick;
             let ctx = Ctx {
@@ -855,18 +1036,39 @@ impl Proc {
                 overflow: false,
                 keep_interrupt: true,
             };
-            let file = match commands::read_program(&ctx, &full) {
-                Ok(f) => f,
-                Err(e) => return Some(files::code(e)),
+            // The built-in shell's special case has no place here: the child of a windowed
+            // program is not the shell. The rest of the resolution is the one the terminal
+            // engine and this engine share.
+            let shell = |_: &str, _: &[String]| None;
+            let res = match super::exe::resolve(&ctx, table, &path, &argv, &shell) {
+                super::exe::Outcome::Shell { .. } => unreachable!(),
+                // The terminal engine says these out loud; this engine used to be silent about
+                // every one of them, which is why a refusal here used to be invisible.
+                super::exe::Outcome::Rejected(super::exe::Rejection::NoAccess { path: p, from }) => {
+                    match from {
+                        Some(f) => println!("exec: {p} (resolved from {f}) is outside what {caller} may see"),
+                        None => println!("exec: {p} is outside what {caller} may see"),
+                    }
+                    return Some(EACCES);
+                }
+                super::exe::Outcome::Rejected(super::exe::Rejection::NoExec(e)) => return Some(e),
+                super::exe::Outcome::Rejected(super::exe::Rejection::Unreadable { errno, path: p, detail }) => {
+                    if let Some(why) = detail {
+                        println!("exec: {p}: cannot read the program ({why})");
+                    }
+                    return Some(errno);
+                }
+                super::exe::Outcome::Rejected(super::exe::Rejection::Pkg { real, why }) => {
+                    println!("exec: {real}: {why}");
+                    return Some(EACCES);
+                }
+                super::exe::Outcome::Rejected(super::exe::Rejection::NoInterpreter) => return Some(ENOEXEC),
+                super::exe::Outcome::Resolved(res) => res,
             };
-            let real = vfs::with(|fs| fs.resolve(vfs::ROOT, &full).ok().map(|id| fs.path(id))).flatten().unwrap_or_else(|| full.clone());
-            if !table.may(&real, false) {
-                return Some(EACCES);
-            }
-            if let Err(why) = super::pkg::check(&real, &file) {
-                println!("exec: {real}: {why}");
-                return Some(EACCES);
-            }
+            let file = res.file;
+            let real = res.real;
+            let argv = res.argv;
+            let path = res.path;
             let parsed = match app::open_program(&file, app::PERM_HOME, &real) {
                 Ok(a) => a,
                 Err(_) => return Some(ENOEXEC),
@@ -886,15 +1088,26 @@ impl Proc {
             if real.starts_with("/System/") {
                 fresh.page_out_last();
             }
-            (fresh, parsed.permissions, String::from(real.rsplit('/').next().unwrap_or(&real)), app::program_path(&real, &argv, &table.cwd))
+            (fresh, parsed.permissions, String::from(real.rsplit('/').next().unwrap_or(&real)), app::program_path(&real, &argv, &table.cwd), argv)
         };
         *self.task = fresh;
         self.table.exec(permissions);
         self.table.exe = exe;
         self.table.limit(&self.task);
         self.state.sigactions.retain(|(_, a)| u64::from_le_bytes(a[..8].try_into().unwrap()) == SIG_IGN);
-        if !self.forked {
-            self.name = name;
+        crate::process::rename(self.me(), &name);
+        let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        crate::process::set_args(self.me(), &argv_refs);
+        // The process that calls is the loaded one, so its name is here and not in its home.
+        self.name = name;
+        // Every other thread of the process goes, and the one that called execve takes the
+        // number the first thread had, which is the number the process is known by.
+        if self.others.iter().any(|t| !t.gone && t.of == self.of) {
+            for t in self.others.iter_mut().filter(|t| t.of == self.of) {
+                t.gone = true;
+                t.want = false;
+            }
+            self.tid = if self.of == 0 { 1 } else { self.of };
         }
         None
     }
@@ -919,19 +1132,33 @@ impl Proc {
     }
 
     fn zombie(&self, want: i64) -> Option<usize> {
-        let me = self.me();
+        self.zombie_at(self.me(), want)
+    }
+
+    fn zombie_at(&self, me: u32, want: i64) -> Option<usize> {
         self.zombies.iter().position(|(p, _, parent)| *parent == me && (want == -1 || want == 0 || *p as i64 == want))
     }
 
     fn children(&self, want: i64) -> bool {
-        let me = self.me();
-        self.others.iter().any(|t| t.forked && !t.gone && t.parent == me && (want <= 0 || t.tid as i64 == want))
+        self.children_at(self.me(), want)
+    }
+
+    /// Whether the process `me` has a child left that could still become a zombie of the
+    /// kind `wait` asks for. A child counts while it has a living thread, so one whose
+    /// last thread has not been reaped yet is not a child any more and its zombie is.
+    fn children_at(&self, me: u32, want: i64) -> bool {
+        let slots = core::iter::once((self.of, !self.gone)).chain(self.others.iter().map(|t| (t.of, !t.gone)));
+        slots.filter(|(of, _)| self.number(*of) != me).any(|(of, live)| {
+            let pid = self.number(of);
+            live && (want <= 0 || pid as i64 == want) && self.parent_of(of) == me
+        })
     }
 
     fn wait4(&mut self, pid: u64, status_at: u64, options: u64) -> Option<i64> {
         let want = pid as i32 as i64;
         if let Some(k) = self.zombie(want) {
             let (p, status, _) = self.zombies.remove(k);
+            crate::process::end(p);
             if status_at != 0 && !self.task.write(status_at, &(status as u32).to_le_bytes()) {
                 return Some(EFAULT);
             }
@@ -942,6 +1169,13 @@ impl Proc {
             return Some(if pending { 0 } else { syscall::ECHILD });
         }
         if !pending {
+            // The one way this answer can be wrong: the process list still carries the child
+            // the caller named, which means a slot of it is somewhere without a home to say
+            // who its parent is. Say so, or a parent that trusts ECHILD never looks again.
+            let parent = crate::process::one(want as u32).map(|p| p.ppid).unwrap_or(0);
+            if want > 0 && parent == self.me() {
+                println!("wait: {} is told it has no child {} while the process list still has it as a child of {}", self.me(), want, parent);
+            }
             return Some(syscall::ECHILD);
         }
         self.wait = Wait::Child(want);
@@ -956,7 +1190,7 @@ impl Proc {
         let want = match kind {
             P_ALL => -1,
             P_PID if id as i32 > 0 => id as i32 as i64,
-            P_PGID if id as i32 == 0 || id as u32 == self.pid => -1,
+            P_PGID if id as i32 == 0 || id as u32 == self.me() => -1,
             P_PGID if id as i32 > 0 => return Some(syscall::ECHILD),
             _ => return Some(EINVAL),
         };
@@ -981,6 +1215,7 @@ impl Proc {
         }
         if options & WNOWAIT == 0 {
             self.zombies.remove(found);
+            crate::process::end(child);
         }
         Some(0)
     }
@@ -1004,25 +1239,34 @@ impl Proc {
         if sig > NSIG {
             return EINVAL;
         }
-        let targets: Vec<u32> = match pid {
+        let mut pids: Vec<u32> = Vec::new();
+        match pid {
             0 => {
-                let own = self.forked.then_some(self.tid);
-                let forked = self.others.iter().filter(|t| t.forked && !t.gone).map(|t| t.tid);
-                core::iter::once(self.pid).chain(own).chain(forked).filter_map(|p| self.slot_of(p)).collect()
+                for of in core::iter::once(self.of).chain(self.others.iter().map(|t| t.of)) {
+                    let p = self.number(of);
+                    if !pids.contains(&p) {
+                        pids.push(p);
+                    }
+                }
             }
-            p if p > 0 && p <= u32::MAX as i64 => self.slot_of(p as u32).into_iter().collect(),
-            _ => Vec::new(),
-        };
-        if targets.is_empty() {
-            return super::procfs::signal(&self.display, self.table.uid(), pid, sig as i64);
+            p if p > 0 && p <= u32::MAX as i64 => pids.push(p as u32),
+            _ => {}
         }
-        if sig == SIGKILL as u64 && !self.decoder && self.slot_of(self.pid).is_some_and(|t| targets.contains(&t)) {
+        pids.retain(|p| self.slot_of(*p).is_some());
+        if pids.is_empty() {
+            // A child that has ended and was not waited for yet is still there for `kill`.
+            if pid > 0 && self.zombies.iter().any(|(p, _, parent)| *p as i64 == pid && *parent == self.me()) {
+                return 0;
+            }
+            return super::procfs::signal(&self.display, self.table.uid(), self.table.ruid, pid, sig as i64);
+        }
+        if sig == SIGKILL as u64 && !self.decoder && pids.contains(&self.pid) {
             println!("desktop: {} force quitting {}", self.display, self.name);
         }
         if sig != 0 {
             let info = super::group::sent_info(sig as u32, SI_USER, self.me(), self.table.uid());
-            for t in targets {
-                self.raise(t, sig as u32, info);
+            for p in &pids {
+                self.signal_process(*p, sig as u32, info);
             }
         }
         0
@@ -1032,11 +1276,10 @@ impl Proc {
         if sig > NSIG || tid as i32 <= 0 {
             return EINVAL;
         }
-        let owner = |forked: bool, t: u32| if forked { t } else { self.pid };
         let found = if self.tid as u64 == tid && !self.gone {
-            Some(owner(self.forked, self.tid))
+            Some(self.me())
         } else {
-            self.others.iter().find(|t| !t.gone && t.tid as u64 == tid).map(|t| owner(t.forked, t.tid))
+            self.others.iter().find(|t| !t.gone && t.tid as u64 == tid).map(|t| self.number(t.of))
         };
         let Some(process) = found else { return syscall::ESRCH };
         if tgid.is_some_and(|g| g as u32 != process) {
@@ -1049,28 +1292,30 @@ impl Proc {
         0
     }
 
+    /// One thread is leaving on its own, which is not the end of its process while
+    /// another thread of the same process is alive.
     fn end_thread(&mut self, status: i32) {
-        if self.forked {
-            self.end_slot((status & 0xff) << 8, status);
-            return;
-        }
         for lock in self.task.orphan_locks(self.tid as u32, &[]) {
             if let Some(key) = self.task.futex_key(lock) {
                 self.futex_wake(key, 1);
             }
         }
-        if self.others.iter().all(|t| t.gone) {
+        if self.others.iter().any(|t| !t.gone && t.of == self.of) {
+            let at = self.task.tid_address();
+            if at != 0
+                && self.task.write(at, &0u32.to_le_bytes())
+                && let Some(key) = self.task.futex_key(at)
+            {
+                self.futex_wake(key, u64::MAX);
+            }
+            self.gone = true;
+            return;
+        }
+        if self.of == 0 {
             self.exited = Some(status);
             return;
         }
-        let at = self.task.tid_address();
-        if at != 0
-            && self.task.write(at, &0u32.to_le_bytes())
-            && let Some(key) = self.task.futex_key(at)
-        {
-            self.futex_wake(key, u64::MAX);
-        }
-        self.gone = true;
+        self.end_slot((status & 0xff) << 8, status);
     }
 
     fn futex_wake(&mut self, key: u64, count: u64) -> i64 {
@@ -1260,6 +1505,12 @@ impl Proc {
     }
 
     fn after(&mut self, trap: Trap, host: &mut dyn Windows) -> bool {
+        if self.gone {
+            // The process this slot belongs to ended while its task was on another core.
+            // Nothing may run for it now, and `reap` keeps the slot until `collect` has
+            // handed the task back, because that core still holds a pointer to it.
+            return false;
+        }
         if self.exited.is_some() {
             self.flush_log();
             return false;
@@ -1271,7 +1522,7 @@ impl Proc {
                 let before = host.barrier();
                 let began = timer::now();
                 let result = if let Some(r) = self.seccomp_entry() { r } else { self.call(number, host) };
-                super::speed::call(if self.tid == 1 { self.pid } else { self.tid }, self.pid, true, number, {
+                super::speed::call(self.row(), self.me(), true, number, {
                     let x = self.task.regs().x;
                     [x[0], x[1], x[2]]
                 }, timer::now() - began, false, false);
@@ -1293,11 +1544,15 @@ impl Proc {
                 }
                 true
             }
-            Trap::Fault(kind) if { crate::swap::asking(if self.forked { self.tid } else { self.pid }); self.task.resolve(kind) } => self.task.deferred().is_none() && timer::now() < self.slice_end,
+            Trap::Fault(kind) if { crate::swap::asking(self.me()); self.task.resolve(kind) } => self.task.deferred().is_none() && timer::now() < self.slice_end,
             Trap::Fault(kind) => {
                 let (what, signal) = host::fault(&mut self.task, kind);
+                // Named and numbered for the *process* that faulted, which for a fork of an app
+                // is that fork and not the app: a line blaming the app for a child's crash sends
+                // a reader looking at the wrong program, and the two share a name.
+                let (crashed, name) = (self.me(), self.name.clone());
                 let r = self.task.regs();
-                println!("{} crashed: {what} at pc {:#x}", self.name, r.pc);
+                println!("{name} ({crashed}) crashed: {what} at pc {:#x}", r.pc);
                 self.end_slot(signal & 0x7f, 128 + signal);
                 false
             }
@@ -1345,11 +1600,11 @@ impl Proc {
         let end = timer::deadline_us(slice_us);
         let mut any = false;
         self.each(&mut |p| {
-            if !p.want && p.ready() {
+            if !p.gone && !p.want && p.ready() {
                 p.slice_end = end;
                 p.want = true;
             }
-            any |= p.want;
+            any |= p.want && !p.gone;
         });
         any
     }
@@ -1357,7 +1612,9 @@ impl Proc {
     pub fn post(&mut self) -> bool {
         let mut all = true;
         self.each(&mut |p| {
-            if p.want && p.on_core.is_none() {
+            if p.gone {
+                p.want = false;
+            } else if p.want && p.on_core.is_none() {
                 p.on_core = crate::smp::post(&mut p.task, p.slice_end, false);
                 if p.on_core.is_some() {
                     p.want = false;
@@ -1376,10 +1633,16 @@ impl Proc {
                 && let Some((trap, busy)) = crate::smp::poll(core)
             {
                 let (wait, lag) = crate::smp::waited(core);
-                super::speed::slice(if p.tid == 1 { p.pid } else { p.tid }, p.pid, true, busy, wait, lag);
+                super::speed::slice(p.row(), p.me(), true, busy, wait, lag);
                 finished = true;
                 p.on_core = None;
                 p.busy_ticks += busy;
+                // The process whose slot came back owns the state its trap is handled against -
+                // which file table a faulting mapping is in, whose handlers a fatal signal
+                // defaults, who is told the child died. Without the swap the child's trap would
+                // be written off against whichever process was loaded on the app's main slot,
+                // which with children running on other cores is not the child.
+                p.settle();
                 p.want = p.after(trap, host);
                 p.report();
             }
@@ -1415,9 +1678,9 @@ impl Proc {
 
     fn call(&mut self, number: u64, host: &mut dyn Windows) -> Option<i64> {
         let [a0, a1, a2, a3, a4, a5, ..] = self.task.regs().x;
-        crate::process::set_current(if self.forked { self.tid } else { self.pid });
+        crate::process::set_current(self.me());
         match number {
-            WIN_OPEN => return Some(self.open(host, a0, a1, a2, a3, a4)),
+            WIN_OPEN => return Some(self.open(host, a0, a1, a2, a3, a4, a5)),
             WIN_PRESENT => return Some(self.present(host, a0, a1, (a2, a3), a4, a5)),
             WIN_SURFACE | WIN_SWAP if !self.windows.contains(&(a0 as u32)) => return Some(EINVAL),
             WIN_SURFACE => return Some(super::surface::open(&mut self.task, host, self.id, a0 as u32, (a1, a2, a3))),
@@ -1527,8 +1790,16 @@ impl Proc {
             return Some(ENOSYS);
         };
         match call {
+            // `exit` ends the calling thread and leaves its siblings running; `exit_group`
+            // ends the process, which for a child means every thread of it and a status for
+            // the parent. The C library's `exit()` and `_exit()` both come here as
+            // `exit_group`, so an app thread that only means to leave says so with `exit`.
             Call::Exit => {
                 self.end_thread(a0 as u8 as i32);
+                return Some(0);
+            }
+            Call::ExitGroup => {
+                self.end_slot(((a0 & 0xff) << 8) as i32, (a0 & 0xff) as i32);
                 return Some(0);
             }
             Call::Clone => return Some(self.clone_thread(a0, a1, a2, a3, a4)),
@@ -1573,18 +1844,22 @@ impl Proc {
             Call::Wait4 => return self.wait4(a0, a1, a2),
             Call::Execve => return self.execve(a0, a1, a2),
             Call::Pipe2 => return self.pipe2(a0, a1),
-            Call::GetPid => return Some(if self.forked { self.tid as i64 } else { self.pid as i64 }),
-            Call::GetPpid if self.forked => return Some(self.parent as i64),
+            Call::GetPid => return Some(self.me() as i64),
+            Call::GetPpid if self.of != 0 => return Some(self.parent as i64),
             Call::BrambleRun => return Some(ENOSYS),
             Call::Read | Call::Readv if self.table.is_terminal(a0) => return Some(0),
             _ => {}
         }
-        super::admin::set_caller(self.pid, self.tid);
+        super::admin::set_caller(self.me(), self.tid);
         let gate = crate::netfs::enter(((self.pid as u64) << 32) | self.tid as u64, crate::netfs::signature(number, &[a0, a1, a2, a3, a4, a5], self.task.regs().pc));
-        let Proc { task, state, table, cwd, oldpwd, env, history, info, user, out, pid, .. } = self;
+        // What a call is told about who makes it. A child's call has to be told the child's
+        // number, or a lock, a pidfd or a child started from inside the child is the app's.
+        let me = self.me();
+        let Proc { task, state, table, cwd, oldpwd, env, history, info, user, out, retry, .. } = self;
+        table.retry_until = retry.take();
         let mut tick = idle_tick;
         let mut ctx = Ctx {
-            pid: *pid,
+            pid: me,
             user: *user,
             cwd,
             oldpwd,
@@ -1602,6 +1877,8 @@ impl Proc {
         let mut buffer = Out::Buffer(core::mem::take(out));
         let result = host::run_call(&mut ctx, task, &mut buffer, state, table, call);
         let result = if crate::netfs::leave(gate, matches!(result, Ok(v) if v != files::BLOCK)) { Ok(files::BLOCK) } else { result };
+        *retry = table.retry_until.take().filter(|_| matches!(result, Ok(v) if v == files::BLOCK));
+        table.stirs = None;
         if let Some(action) = ctx.action.take() {
             super::request_action(&action);
         }
@@ -1611,7 +1888,8 @@ impl Proc {
         match result {
             Ok(v) if v == files::BLOCK => {
                 self.task.regs().pc -= super::group::SYS_INSN;
-                self.wait = Wait::Until(self.task.deferred().map_or_else(|| timer::deadline_us(RETRY_US), |(t, _)| t));
+                let next = timer::deadline_us(RETRY_US).min(self.retry.unwrap_or(u64::MAX));
+                self.wait = Wait::Until(self.task.deferred().map_or(next, |(t, _)| t));
                 None
             }
             Ok(v) => Some(v),
@@ -1726,7 +2004,11 @@ impl Proc {
         None
     }
 
-    fn open(&mut self, host: &mut dyn Windows, title: u64, len: u64, w: u64, h: u64, flags: u64) -> i64 {
+    /// Open a window. The sixth argument names a *process*, and counts only when the Wayland
+    /// bridge says it: the pid it saw on the socket it accepted. The window server then names the
+    /// window after the program that pid runs in. Zero, or a pid that is not inside one of the
+    /// desktop's own programs, leaves the window named as it was.
+    fn open(&mut self, host: &mut dyn Windows, title: u64, len: u64, w: u64, h: u64, flags: u64, owner: u64) -> i64 {
         if self.table.permissions & PERM_WINDOW == 0 {
             return EACCES;
         }
@@ -1735,7 +2017,8 @@ impl Proc {
         }
         let Some(raw) = self.task.read(title, len) else { return EFAULT };
         let title = String::from_utf8_lossy(&raw).into_owned();
-        let Some(o) = host.open(self.id, &self.display, &title, w as u32, h as u32, flags as u32) else { return EINVAL };
+        let owner = if self.path == BRIDGE { owner as u32 } else { 0 };
+        let Some(o) = host.open(self.id, &self.display, &title, w as u32, h as u32, flags as u32, owner) else { return EINVAL };
         self.windows.push(o.window);
         self.push(Event { kind: EV_RESIZE, window: o.window, a: o.w, b: o.h, c: o.scale, ..Event::default() });
         o.window as i64

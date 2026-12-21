@@ -198,6 +198,9 @@ def explained(name, stick, work, line, most, keys=None, until=None):
     try:
         if keys:
             b.wait(until, 90, "the start did not get there")
+            # A press before the port's reset is gone with the model's queue, so the
+            # key waits for the keyboard, as a hand on a real one would.
+            b.wait("0627:0001 keyboard", 60, "the USB keyboard did not come up")
             b.send(f"sendkey {keys}")
         else:
             b.wait(until, 90, "the start did not get there")

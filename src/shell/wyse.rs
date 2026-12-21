@@ -107,10 +107,11 @@ static SELFTEST_PASSED: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 /// How long the test kernel waits for the serial session to log in and end
 /// with a power-off before it stops the emulator itself. The Pi's `input_test`
-/// allows 90 s; the emulated x86 boots and runs three to ten times slower than
-/// the Pi's emulator, so the same session gets the same budget times three.
+/// allows 600 s, enough for a WireGuard rekey to happen on the wall clock; the
+/// emulated x86 boots and runs three to ten times slower than the Pi's
+/// emulator, so the same session gets that budget times three.
 #[cfg(feature = "qemu-exit")]
-const TEST_SESSION_SECONDS: u64 = 270;
+const TEST_SESSION_SECONDS: u64 = 1800;
 
 /// Like the Pi's `main.rs::keyboard`: while the desktop owns the input
 /// queue the console gets nothing, so the window server's WS_INPUT sees

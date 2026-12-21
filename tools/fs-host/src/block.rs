@@ -31,6 +31,75 @@ pub struct Info {
     pub read_only: bool,
 }
 
+/// The queue of a disk, with FS_QUEUE=1 in the environment: a write is done at some later
+/// `poll`, in no order, which is what a SATA disk may do. What a file system must not rely on,
+/// such as a direct access while something is queued, is a panic here.
+pub struct Buffer(Vec<u8>);
+
+impl Buffer {
+    pub fn new(len: usize) -> Option<Self> {
+        Some(Buffer(vec![0xA5; len.max(1).next_multiple_of(4096)]))
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+pub enum Finished {
+    Wrote(Buffer),
+    Failed,
+}
+
+struct Request {
+    id: u64,
+    dev: Arc<Mutex<Box<dyn Device>>>,
+    lba: u64,
+    blocks: u64,
+    bytes: usize,
+    buf: Buffer,
+    done: Option<bool>,
+}
+
+const DEPTH: usize = 4;
+static REQUESTS: Mutex<(u64, u64, Vec<Request>)> = Mutex::new((1, 0x9E37_79B9, Vec::new()));
+pub static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn queue_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FS_QUEUE").is_some())
+}
+
+fn one_more(all: &mut (u64, u64, Vec<Request>)) {
+    let waiting: Vec<usize> = (0..all.2.len()).filter(|&i| all.2[i].done.is_none()).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    all.1 = all.1.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+    let r = &mut all.2[waiting[(all.1 >> 33) as usize % waiting.len()]];
+    r.done = Some(r.dev.lock().unwrap().write(r.lba, &r.buf.0[..r.bytes]).is_ok());
+}
+
+pub fn poll() {
+    one_more(&mut REQUESTS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+pub fn finished(id: u64) -> Option<Finished> {
+    let mut all = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = all.2.iter().position(|r| r.id == id) else { return Some(Finished::Failed) };
+    let ok = all.2[i].done?;
+    let r = all.2.swap_remove(i);
+    Some(if ok { Finished::Wrote(r.buf) } else { Finished::Failed })
+}
+
+pub fn abandon(id: u64) {
+    REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).2.retain(|r| r.id != id);
+}
+
+pub fn eta(_id: u64) -> u64 {
+    crate::timer::now()
+}
+
 #[derive(Clone)]
 pub struct Handle {
     pub info: Info,
@@ -63,8 +132,43 @@ impl Handle {
         Ok(n)
     }
 
+    fn idle(&self, what: &str) {
+        if queue_on() && REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).2.iter().any(|r| r.done.is_none() && Arc::ptr_eq(&r.dev, &self.dev)) {
+            panic!("a direct {what} while a write is queued");
+        }
+    }
+
+    pub fn queues(&self) -> bool {
+        queue_on()
+    }
+
+    pub fn room(&self) -> usize {
+        DEPTH.saturating_sub(REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).2.iter().filter(|r| Arc::ptr_eq(&r.dev, &self.dev)).count())
+    }
+
+    pub fn write_async(&self, runs: &[(u64, u64)], buf: Buffer) -> Result<u64, Buffer> {
+        let [(lba, blocks)] = *runs else { panic!("one run at a time") };
+        let bytes = blocks as usize * self.info.block_size;
+        if self.info.read_only || self.room() == 0 || bytes > buf.0.len() || self.check(lba, bytes).is_err() {
+            return Err(buf);
+        }
+        let mut all = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if all.2.iter().any(|r| r.done.is_none() && Arc::ptr_eq(&r.dev, &self.dev) && r.lba < lba + blocks && lba < r.lba + r.blocks) {
+            panic!("two writes of the same blocks in the queue");
+        }
+        let id = all.0;
+        all.0 += 1;
+        all.2.push(Request { id, dev: self.dev.clone(), lba, blocks, bytes, buf, done: None });
+        QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id.is_multiple_of(3) {
+            one_more(&mut all);
+        }
+        Ok(id)
+    }
+
     pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.check(lba, buf.len())?;
+        self.idle("read");
         self.dev.lock().unwrap().read(lba, buf)
     }
 
@@ -73,10 +177,12 @@ impl Handle {
         if self.info.read_only {
             return Err(Error::ReadOnly);
         }
+        self.idle("write");
         self.dev.lock().unwrap().write(lba, buf)
     }
 
     pub fn flush(&self) -> Result<(), Error> {
+        self.idle("flush");
         self.dev.lock().unwrap().flush()
     }
 

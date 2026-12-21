@@ -1,0 +1,98 @@
+.Dd December 10, 2026
+.Dt MDNSD 8
+.Os
+.Sh NAME
+.Nm mdnsd
+.Nd the responder side of the multicast name service, answering the questions the kernel asks
+.Sh SYNOPSIS
+.Nm
+.Op Fl D
+.Nm
+.Cm status
+.Nm
+.Cm refresh
+.Sh DESCRIPTION
+The kernel of Bramble already carries the
+.Em browser
+of the multicast name service: it joins the group, it asks who is around, and it keeps the
+answers it hears in a cache (see the
+.Pa src/netfs
+of the source tree).
+.Nm
+is the other half of the conversation, the
+.Em responder .
+It stands on the same port the browser listens on,
+.Em 5353 ,
+the two sharing it the way the standard says they must (RFC 6762, section 5), it joins the
+group
+.Em 224.0.0.251
+on every interface that has an address, and it answers the questions the browser asks: what
+is
+.Cm bramble.local ,
+what kinds of service it offers, and where each one sits.
+.Pp
+What
+.Nm
+answers is what is actually listening on the machine.
+The screen it shares, from the port its daemon saved when it started, is offered as the
+.Em _rfb._tcp
+service.
+The shell and the files it reaches over the network, each on the port their daemon saved, are
+offered as the
+.Em _ssh._tcp
+and
+.Em _sftp-ssh._tcp
+services.
+When one of those daemons stops, its service is withdrawn again, with the goodbye the standard
+requires for a record (RFC 6762, section 10.1): the time to live of zero, the last word for the
+name.
+.Pp
+It learns that the machine has changed by the watcher it sets over the folders its daemons
+write into, by a message from a daemon when one of them starts or stops, or by the signal of a
+hang-up; the look it makes of its own is not more often than once a minute.
+If the name it proposes is already held by another node on the link, it asks for a new one from
+the top, the way the standard settles a name that two claim (RFC 6762, section 9), and the node
+it was becomes
+.Cm bramble-2.local .
+.Bl -tag -width Ds
+.It .Nm Op Fl D
+Run the responder, in the foreground, on the address the interface holds.
+This is what
+.Xr launchd 8
+runs; it is the default.
+.It Cm status
+Say whether the name service is running, with which process id, and what it claims.
+.It Cm refresh
+Ask the running daemon to look at the machine again and to say what it finds, by the signal of
+a hang-up.
+.El
+.Pp
+The one socket the responder owns is a raw one, opened the way the kernel answers for a program
+of this shape, because the flag that lets two sockets share the port must be set before the
+bind; everything the socket does, the sockets of the kernel do the same way.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /tmp/com.bramble.mdnsd.status
+what the responder claims, by name and by service.
+.It Pa /root/.vnc/port
+the port the screen's daemon saved, read for the
+.Em _rfb._tcp
+service.
+.It Pa /root/.dropbear/port
+the port the shell's daemon saved, read for the
+.Em _ssh._tcp
+and
+.Em _sftp-ssh._tcp
+services.
+.It Pa /System/Library/LaunchDaemons/com.bramble.mdnsd.plist
+the launch daemon.
+.El
+.Sh EXIT STATUS
+0 on success, 1 on failure, 2 for a command it does not know.
+.Cm status
+exits 3 when the name service is not running.
+.Sh SEE ALSO
+.Xr launchctl 1 ,
+.Xr log 1 ,
+.Xr launchd 8 ,
+.Xr sshd 8

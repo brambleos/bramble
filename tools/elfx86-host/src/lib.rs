@@ -24,6 +24,12 @@ mod cpu {
 }
 
 #[allow(dead_code)]
+mod fiber {
+    //! A long check lets other work on the core run in between; the host has none.
+    pub fn share() {}
+}
+
+#[allow(dead_code)]
 mod vfs {
     //! The pieces src/app.rs names. `with` finds no tree, so every path lookup
     //! fails, which is what the tests expect of a kernel with no card in it.

@@ -30,7 +30,8 @@
 //! 3.6.2 and 3.6.3, the format word is 3.7.1, and the interrupt bits are 3.3.14,
 //! 3.3.15 and 3.3.36.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
 use crate::hda::codec;
 use crate::hda::codec::MAX_PATHS;
@@ -58,6 +59,10 @@ const FMT: u16 = 0x0011;
 /// The link stream the DAC is bound to. Zero means unbound (spec 3.3.35 STRM), so
 /// the driver takes the first one that is not.
 const TAG: u8 = 1;
+/// The stream's channel the DAC takes as its first (spec 7.3.3.11, bits 3:0). The
+/// stream has two, left and right, so a stereo converter starts at 0; any other
+/// number points it at channels that are not there, which is silence.
+const CHAN: u8 = 0;
 /// Tags the driver numbers its jack reports from. Low enough to leave the whole
 /// upper half of the six-bit field to anything the BIOS armed and this driver did
 /// not, and the tags it uses are the first `n` above this (spec 7.3.3.14).
@@ -117,17 +122,24 @@ static ALL_TICKS: AtomicU64 = AtomicU64::new(0);
 static LINE: AtomicU8 = AtomicU8::new(0);
 static LINE_TICKS: AtomicU64 = AtomicU64::new(0);
 static LINE_FILL: AtomicU64 = AtomicU64::new(0);
-/// The codec's PCM_SIZES_SUPP answer (bit 63 set once it has arrived), the codec
-/// address and the two widget numbers the report line prints, and the conversion
-/// index the rate list gave for 48 kHz.
+/// The codec's supported-rates answer (bit 63 set once it has arrived), the codec
+/// address and the two widget numbers the report line prints.
 static SIZES: AtomicU64 = AtomicU64::new(0);
 static CAD: AtomicU64 = AtomicU64::new(0);
 static PIN: AtomicU64 = AtomicU64::new(0);
 static DAC: AtomicU64 = AtomicU64::new(0);
-static CONV: AtomicU64 = AtomicU64::new(0);
-/// Answers the arm batch still owes, and how many have been taken.
-static ARM_TOTAL: AtomicU8 = AtomicU8::new(0);
-static ARM_DONE: AtomicU8 = AtomicU8::new(0);
+/// The batches whose answers are wanted, each as the mark its first verb has
+/// ([`crate::hda::corb::answer_of`]), zero for none: the rate query, the arm batch
+/// and how many verbs it had, the one sense read after a jack event, and a display
+/// sink's ELD header. Every other answer is an acknowledgement nobody needs.
+static RATE_AT: AtomicU64 = AtomicU64::new(0);
+static ARM_AT: AtomicU64 = AtomicU64::new(0);
+static ARM_N: AtomicU64 = AtomicU64::new(0);
+static ASK_AT: AtomicU64 = AtomicU64::new(0);
+static ELD_AT: AtomicU64 = AtomicU64::new(0);
+/// Set when the pins have said something the route has not been decided on yet.
+/// The laps of a machine nobody is plugging things into read this and go on.
+static SAID: AtomicBool = AtomicBool::new(false);
 /// The widget the rate query was aimed at, for the line that says what answered.
 static QNID: AtomicU64 = AtomicU64::new(0);
 // --- What is plugged in, and which pin the stream is driven out of -------------
@@ -154,8 +166,6 @@ static LIVE_ROLE: AtomicU64 = AtomicU64::new(0);
 static ARMED: AtomicU8 = AtomicU8::new(0);
 static ARM_PIN: [AtomicU64; MAX_PATHS] = [const { AtomicU64::new(0) }; MAX_PATHS];
 static ARM_SENSE: [AtomicU64; MAX_PATHS] = [const { AtomicU64::new(0) }; MAX_PATHS];
-/// Answers still expected from the arm batch, and the pin the next one is for.
-static ARM_ASK: AtomicU8 = AtomicU8::new(0);
 /// A sense read outstanding after a jack event, as the slot it is for, plus one;
 /// zero for none. One at a time, because a route only has to be re-decided once
 /// however many plugs moved.
@@ -166,8 +176,6 @@ static ASK_SLOT: AtomicU8 = AtomicU8::new(0);
 /// because it is only then that anything depends on it.
 static ELD_PIN: AtomicU64 = AtomicU64::new(0);
 static ELD_ANS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Answers still expected from the ELD query.
-static ELD_LEFT: AtomicU8 = AtomicU8::new(0);
 /// Jack events seen, and route changes made from them: the numbers a listener who
 /// moved a plug wants next to the sound they heard.
 static JACKS: AtomicU64 = AtomicU64::new(0);
@@ -248,16 +256,11 @@ pub fn attach() {
     CAD.store(u64::from(info.cad), Relaxed);
     PIN.store(u64::from(path.pin), Relaxed);
     DAC.store(u64::from(path.dac), Relaxed);
-    // The one thing this driver cannot know is which entry of this codec's rate list
-    // 48 kHz is, and Set Conversion takes the entry rather than the rate (see
-    // `conv_index`). So it asks, once, and the answer arrives in a message. The
-    // widget asked is the DAC when it carries its own format information and the
-    // Audio Function Group when it does not, which is what widget caps bit 6 means
-    // (spec 7.3.4.6: a converter without SFCG inherits the function group's).
-    // Both widgets, in that order, in one batch: the converter first because its own
-    // list is the one that binds, and the Audio Function Group behind it because a
-    // converter that carries its own format information need not fill the parameter
-    // in (spec 7.3.4.6, widget caps bit 6) and some codecs answer zero there.
+    // What rates this converter takes (spec 7.3.4.7), asked once so that a codec
+    // which cannot play the mixer's rate is named instead of being silent. Both
+    // widgets in one batch: the converter's own list binds when it carries its own
+    // format information (widget caps bit 4), and the Audio Function Group's is the
+    // default behind it.
     let nid = if info.node(path.dac).is_some_and(|n| n.caps.fmt_override) {
         path.dac
     } else {
@@ -268,9 +271,15 @@ pub fn attach() {
     // read by the message before this call returns, and a handler that finds the
     // output not yet asking would throw them away.
     UNTIL.store(timer::deadline_us(T_QUERY), Relaxed);
+    RATE_AT.store(kern::next_mark(), Release);
     PHASE.store(S_QUERY, Relaxed);
-    let ask: [u32; 8] = core::array::from_fn(|i| {
-        crate::hda::corb::cmd(info.cad, path.dac, crate::hda::corb::GET_PARAMETER, i as u8)
+    let ask = [path.dac, info.afg].map(|nid| {
+        crate::hda::corb::cmd(
+            info.cad,
+            nid,
+            crate::hda::corb::GET_PARAMETER,
+            codec::PARAM_PCM_SIZES_SUPP,
+        )
     });
     if !kern::verbs_batch(info.cad, &ask) {
         println!("hda: output: the codec would not take the rate query");
@@ -278,88 +287,46 @@ pub fn attach() {
     }
 }
 
-/// The response to the rate query, from the message that read the RIRB. Only the
-/// low half of PCM_SIZES_SUPP matters: it is the mask of sample rates.
-#[cfg(feature = "wyse")]
-pub fn answered(taken: u64, resp: &[u32; 8]) {
-    if taken == 0 {
-        return;
-    }
-    // The arm batch's answers come whatever phase the stream is in, because
-    // arming is not on the path to running: the stream does not wait for the pins
-    // to say what is in them, and a jack event later re-reads one pin anyway.
-    let taken = taken.min(8) as usize;
-    arm_answers(resp, taken);
-    ask_answer(resp, taken);
-    eld_answer(resp, taken);
-    if PHASE.load(Relaxed) != S_QUERY {
-        return;
-    }
-    // The first answer that named any rates. A widget that answers this query with
-    // zero has no list to index into, which is recorded here as a zero mask and
-    // handled by `step_query`; a message that found nothing in the ring is not an
-    // answer at all and is left for the next look.
-    let mask = resp[..taken.min(8) as usize]
-        .iter()
-        .find(|r| **r & 0xFFFF != 0)
-        .copied()
-        .unwrap_or(0);
-    SIZES.store((1u64 << 63) | u64::from(mask), Relaxed);
-}
-
-/// Hand an answer of the arm batch to the slot it belongs to. The batch is
-/// `Set Unsolicited` then `Get Pin Sense` per pin, so every even answer is a Set
-/// acknowledge and every odd one the sense word of the pin before it; the ring
-/// keeps the order the verbs were sent in (spec 4.4.1.3).
-fn arm_answers(resp: &[u32; 8], taken: usize) {
-    let total = ARM_TOTAL.load(Relaxed);
-    let mut at = ARM_DONE.load(Relaxed);
-    if total == 0 || at >= total {
-        return;
-    }
-    let mut i = 0;
-    while i < taken && at < total {
-        if at & 1 == 1 {
-            // Bit 32 says this slot has an answer; a sense word of zero is an
-            // answer, not a silence, and the chooser has to be able to tell a pin
-            // read empty from a pin never read.
-            ARM_SENSE[(at / 2) as usize].store(0x1_0000_0000 | u64::from(resp[i]), Relaxed);
+/// One answer and its number, from whoever read the ring: the message on the
+/// interrupt core, or a lap waiting for the rates. Acknowledgements of the power-up
+/// and re-route batches come through here too and belong to nothing that waits.
+pub fn answer(seq: u64, resp: u32) {
+    let of = |mark: &AtomicU64, n: u64| crate::hda::corb::answer_of(mark.load(Acquire), n, seq);
+    if let Some(i) = of(&RATE_AT, 2) {
+        // The converter's own list first and the function group's behind it; the
+        // first that names any rates is the one that binds.
+        let first = SIZES.load(Relaxed) as u32;
+        let mask = if i == 1 && first & 0xFFF != 0 { first } else { resp };
+        SIZES.store(u64::from(mask) | (i as u64) << 63, Release);
+    } else if let Some(i) = of(&ARM_AT, ARM_N.load(Relaxed)) {
+        // `Set Unsolicited` then `Get Pin Sense` per pin: the odd answers are the
+        // sense words. Bit 32 says the slot has an answer, because a sense word of
+        // zero is one: a pin read empty is not a pin never read.
+        if i & 1 == 1 {
+            ARM_SENSE[i / 2].store(0x1_0000_0000 | u64::from(resp), Relaxed);
         }
-        at += 1;
-        i += 1;
+        if i as u64 + 1 == ARM_N.load(Relaxed) {
+            SAID.store(true, Release);
+        }
+    } else if of(&ASK_AT, 1).is_some() {
+        let slot = ASK_SLOT.load(Relaxed);
+        if slot != 0 {
+            ARM_SENSE[(slot - 1) as usize].store(0x1_0000_0000 | u64::from(resp), Relaxed);
+            SAID.store(true, Release);
+            ASK_SLOT.store(0, Release);
+        }
+    } else if let Some(i) = of(&ELD_AT, 4) {
+        // The same convention: an ELD byte of zero is a real byte.
+        ELD_ANS[i].store(0x1_0000_0000 | u64::from(resp), Relaxed);
+        if i == 3 {
+            ELD_AT.store(0, Relaxed);
+            eld_report();
+        }
     }
-    ARM_DONE.store(at, Relaxed);
 }
 
-/// The answer to the one sense read a jack event asked for. One outstanding at a
-/// time, and it is the last response of the batch that carried it, which is the
-/// only reason the answer can be picked out at all.
-fn ask_answer(resp: &[u32; 8], taken: usize) {
-    let slot = ASK_SLOT.load(Relaxed);
-    if slot == 0 {
-        return;
-    }
-    ASK_SLOT.store(0, Relaxed);
-    ARM_SENSE[(slot - 1) as usize].store(0x1_0000_0000 | u64::from(resp[taken - 1]), Relaxed);
-}
-
-/// The four answers to a display sink's ELD header, taken from the tail of the
-/// batch that carried them. Kept whole or not at all: four bytes are the minimum
-/// that says whether the rest of the structure is there to read.
-fn eld_answer(resp: &[u32; 8], taken: usize) {
-    let left = ELD_LEFT.load(Relaxed);
-    if left == 0 || (left as usize) < taken.min(4) {
-        return;
-    }
-    if taken < 4 {
-        return;
-    }
-    // Bit 32 again says "an answer arrived", the same convention as the armed
-    // pins' sense words: an ELD byte of zero is a real byte.
-    for (i, a) in resp[taken - 4..taken].iter().enumerate() {
-        ELD_ANS[i].store(0x1_0000_0000 | u64::from(*a), Relaxed);
-    }
-    ELD_LEFT.store(0, Relaxed);
+/// Say what a display sink's ELD header holds, once all four bytes are in.
+fn eld_report() {
     let eld = codec::Eld::decode(&[
         ELD_ANS[0].load(Relaxed) as u32,
         ELD_ANS[1].load(Relaxed) as u32,
@@ -421,12 +388,12 @@ fn arm(info: &codec::CodecInfo, set: &codec::PathSet) {
         ARM_SENSE[s].store(0, Relaxed);
     }
     ARMED.store(senses as u8, Relaxed);
-    ARM_TOTAL.store((senses * 2) as u8, Relaxed);
-    ARM_DONE.store(0, Relaxed);
+    ARM_N.store(rep.n as u64, Relaxed);
+    ARM_AT.store(kern::next_mark(), Release);
     if !kern::verbs_batch(info.cad, &rep.cmds[..rep.n]) {
         println!("hda: output: the codec would not take the jack-report batch");
         ARMED.store(0, Relaxed);
-        ARM_TOTAL.store(0, Relaxed);
+        ARM_AT.store(0, Relaxed);
     }
 }
 
@@ -463,6 +430,7 @@ fn jacks() {
         // the event's own word carries the presence bit too (spec 7.3.3.14 says
         // the codec may, and this driver does not trust a bit it has not read).
         ASK_SLOT.store(slot as u8 + 1, Relaxed);
+        ASK_AT.store(kern::next_mark(), Release);
         let ask = [crate::hda::corb::cmd(info.cad, pin, crate::hda::corb::PIN_SENSE, 0)];
         if !kern::verbs_batch(info.cad, &ask) {
             ASK_SLOT.store(0, Relaxed);
@@ -481,7 +449,7 @@ fn ask_eld() {
     let Some(path) = set.paths[..set.n].iter().find(|p| p.pin == PIN.load(Relaxed) as u8) else {
         return;
     };
-    if path.role != codec::Port::DigitalDisplay || ELD_LEFT.load(Relaxed) != 0 {
+    if path.role != codec::Port::DigitalDisplay || ELD_AT.load(Relaxed) != 0 {
         return;
     }
     if ELD_PIN.load(Relaxed) as u8 == path.pin && ELD_ANS[0].load(Relaxed) >> 32 != 0 {
@@ -490,9 +458,9 @@ fn ask_eld() {
     let Some(info) = kern::codec_info() else { return };
     let verbs = codec::eld_verbs(info.cad, path.pin);
     ELD_PIN.store(u64::from(path.pin), Relaxed);
-    ELD_LEFT.store(4, Relaxed);
+    ELD_AT.store(kern::next_mark(), Release);
     if !kern::verbs_batch(info.cad, &verbs) {
-        ELD_LEFT.store(0, Relaxed);
+        ELD_AT.store(0, Relaxed);
     }
 }
 
@@ -512,30 +480,36 @@ fn redecide() {
     if want.pin == PIN.load(Relaxed) as u8 {
         return;
     }
-    let conv = CONV.load(Relaxed) as u8;
-    let Ok(up) = codec::power_upverbs(info, &want, FMT, TAG, conv) else {
+    let Ok(up) = codec::power_upverbs(info, &want, FMT, TAG, CHAN) else {
         return;
     };
-    let mut cmds = [0u32; MAX_POWER_VERBS];
-    let n = up.n.min(MAX_POWER_VERBS);
-    for (c, pv) in cmds[..n].iter_mut().zip(&up.verbs[..n]) {
-        *c = pv.cmd;
+    // The pin left behind stops driving out first, or loudspeakers go on playing
+    // beside the headphones just plugged in; its converter lets the stream go when
+    // the new pin has one of its own.
+    let old = PIN.load(Relaxed) as u8;
+    let old_dac = DAC.load(Relaxed) as u8;
+    let mut cmds = [0u32; MAX_POWER_VERBS + 2];
+    cmds[0] = crate::hda::corb::cmd(info.cad, old, crate::hda::corb::PIN_CTRL_SET, 0);
+    let mut n = 1;
+    if old_dac != want.dac {
+        cmds[n] = crate::hda::corb::cmd(info.cad, old_dac, crate::hda::corb::CONV_CTRL_SET, 0);
+        n += 1;
+    }
+    for pv in &up.verbs[..up.n.min(MAX_POWER_VERBS)] {
+        cmds[n] = pv.cmd;
+        n += 1;
     }
     if !kern::verbs_batch(info.cad, &cmds[..n]) {
-        println!("hda: output: the codec would not take the re-route batch");
+        // The ring is full for now: decide again on the next lap.
+        SAID.store(true, Relaxed);
         return;
     }
-    let old = PIN.load(Relaxed) as u8;
     PIN.store(u64::from(want.pin), Relaxed);
     DAC.store(u64::from(want.dac), Relaxed);
     LIVE_ROLE.store(u64::from(want.role.rank()), Relaxed);
     SWITCHES.fetch_add(1, Relaxed);
-    // The conversion index is the one the attach-time query named, and it is
-    // re-used here: every converter of one function group indexes the function
-    // group's list the same way (spec 7.3.4.6), which is what makes the number
-    // portable from one DAC to the next. A codec whose converters each carry
-    // their own list - caps bit 6, a different rate mask per DAC - would need
-    // the query rung again, and the line says which converter was taken.
+    // The rate was checked against the first converter; one that carries its own
+    // format information (caps bit 4) may differ, and the line says so.
     let own = info
         .node(want.dac)
         .is_some_and(|nd| nd.caps.fmt_override);
@@ -548,58 +522,31 @@ fn redecide() {
     );
 }
 
-/// The rate query's answer, the conversion index it names for 48 kHz, the verbs
-/// that say so, and the stream out of reset. All on the run loop's core, because
-/// that is the core the command ring's write pointer belongs to.
+/// The rate query's answer, the verbs that open the path, and the stream out of
+/// reset. All on the run loop's core, because that is the core the command ring's
+/// write pointer belongs to.
 fn step_query() {
     // The message reads the ring too, and the two do not wait for each other: a
     // response that landed between one lap and the next is taken here rather than
     // left to a message that has already been and gone.
     if SIZES.load(Relaxed) >> 63 == 0 {
-        let (taken, resp) = kern::rirb_take();
-        answered(taken, &resp);
+        kern::rirb_take();
     }
-    let sizes = SIZES.load(Relaxed);
-    if sizes >> 63 == 0 {
-        if timer::now() >= UNTIL.load(Relaxed) {
-            println!("hda: output: the codec never answered the rate query");
-            PHASE.store(S_DEAD, Relaxed);
-        }
+    let sizes = SIZES.load(Acquire);
+    if sizes >> 63 == 0 && timer::now() < UNTIL.load(Relaxed) {
         return;
     }
-    let rates = (sizes & 0xFFFF) as u32;
-    // A widget that answers this query with nothing has no rate list to index into,
-    // so index 0 is the only conversion it can be given and the stream's own format
-    // word is what sets the rate. A widget that answers with a list which does not
-    // contain the mixer's rate cannot play that rate at all, and says so.
-    let conv = if rates == 0 {
-        // The widget claims its own format information and still answers the rate
-        // query with nothing, so there is no list to count along and no way to know
-        // what entry 0 is. Entry 0 is where a widget's own reset leaves it (spec
-        // 7.3.3.11), and writing any other number is a guess this driver can make
-        // worse: QEMU's own output codec stops producing sound altogether when
-        // pointed at an entry its list has not got. The conversion is therefore left
-        // alone and the stream is played at whatever the codec's first entry is,
-        // which the line below says out loud rather than hiding.
+    // No answer in time is no reason to stay silent: 48 kHz is the rate every
+    // converter has to take, so only a list that leaves it out stops the output.
+    let rates = (sizes & 0xFFF) as u32;
+    if !codec::rate_ok(rates, RATE) {
         println!(
-            "hda: output: widget {nid:#x} named no rate list at all; the conversion stays at entry 0, where its reset leaves it, and {RATE} Hz rests on the stream's format word",
+            "hda: output: widget {nid:#x} cannot do {RATE} Hz (rate mask {rates:#06x}); sound stays mixed and dropped",
             nid = QNID.load(Relaxed) as u8,
         );
-        0
-    } else {
-        match codec::conv_index(rates, RATE) {
-            Some(c) => c,
-            None => {
-                println!(
-                    "hda: output: widget {nid:#x} cannot do {RATE} Hz (rate mask {rates:#06x}); sound stays mixed and dropped",
-                    nid = QNID.load(Relaxed) as u8,
-                );
-                PHASE.store(S_DEAD, Relaxed);
-                return;
-            }
-        }
-    };
-    CONV.store(u64::from(conv), Relaxed);
+        PHASE.store(S_DEAD, Relaxed);
+        return;
+    }
     let Some(info) = kern::codec_info() else {
         PHASE.store(S_DEAD, Relaxed);
         return;
@@ -607,11 +554,11 @@ fn step_query() {
     let paths = codec::select_paths(info);
     let path = &paths.paths[0];
     // The function group and the widgets on the path to D0, the DAC's format and
-    // its binding to this link stream with the conversion index beside it, the
-    // amplifiers open, the pin driving out. The answers land in the RIRB, where the
+    // its binding to this link stream, the amplifiers open, every choice on the way
+    // made, the pin driving out. The answers land in the RIRB, where the
     // message that got here already knows to throw them away.
     let mut cmds = [0u32; MAX_POWER_VERBS];
-    let n = match codec::power_upverbs(info, path, FMT, TAG, conv) {
+    let n = match codec::power_upverbs(info, path, FMT, TAG, CHAN) {
         Ok(up) => {
             let n = up.n.min(MAX_POWER_VERBS);
             for (c, pv) in cmds[..n].iter_mut().zip(&up.verbs[..n]) {
@@ -651,7 +598,7 @@ fn step_query() {
     PATHS.set(paths);
     LIVE_ROLE.store(u64::from(path.role.rank()), Relaxed);
     println!(
-        "hda: output: codec {cad:#04x} pin {pin:#04x} ({role}) dac {dac:#04x} on {n} verb(s), stream {desc} at {RATE} Hz on entry {conv} {clause}, {RING} x {BYTES} B periods, refilled on core {core}",
+        "hda: output: codec {cad:#04x} pin {pin:#04x} ({role}) dac {dac:#04x} on {n} verb(s), stream {desc} at {RATE} Hz {clause}, {RING} x {BYTES} B periods, refilled on core {core}",
         cad = info.cad,
         pin = path.pin,
         role = path.role,
@@ -660,14 +607,12 @@ fn step_query() {
         clause = rate_clause(),
     );
 }
-/// Whether the conversion written came from a list the codec named or only from the
-/// stream's own format word, said the way the attach line wants it.
+/// What the codec said about the mixer's rate, the way the attach line wants it.
 fn rate_clause() -> &'static str {
-    let sizes = SIZES.load(Relaxed);
-    if sizes >> 63 != 0 && (sizes & 0xFFFF) != 0 {
-        "of the codec's rate list"
+    if SIZES.load(Relaxed) & 0xFFF != 0 {
+        "(on the codec's rate list)"
     } else {
-        "with no rate list from the codec"
+        "(the codec gave no rate list)"
     }
 }
 
@@ -680,7 +625,9 @@ pub fn lap() {
     // One counter, and the common answer is that it is empty.
     if ARMED.load(Relaxed) != 0 {
         jacks();
-        if ASK_SLOT.load(Relaxed) == 0 {
+        // Only when a pin has said something new: choosing walks the whole path
+        // table, and an idle machine has nothing to choose.
+        if ASK_SLOT.load(Acquire) == 0 && SAID.load(Relaxed) && SAID.swap(false, AcqRel) {
             redecide();
             ask_eld();
         }

@@ -321,8 +321,8 @@ mod routing {
     const GW: Ip = [192, 168, 1, 1];
     const OUT: Ip = [93, 184, 216, 34];
 
-    fn link(wired: bool, up: bool, ip: Option<Ip>) -> Link {
-        Link { wired, up, addr: ip.map(|a| (a, 24)), gateway: ip.map(|_| GW) }
+    fn link(wired: bool, up: bool, ip: Option<Ip>) -> Link<'static> {
+        Link { wired, up, addr: ip.map(|a| (a, 24)), gateway: ip.map(|_| GW), routes: &[], static_routes: &[], l3: false }
     }
 
     fn pick(links: &[Link], src: Option<Ip>, dst: Ip) -> Option<(usize, Ip, Ip)> {
@@ -334,6 +334,21 @@ mod routing {
         let links = [link(false, true, Some(WLAN)), link(true, true, Some(ETH))];
         assert_eq!(pick(&links, None, OUT), Some((1, GW, ETH)));
         assert_eq!(pick(&links, None, GW), Some((1, GW, ETH)));
+    }
+
+    /// A tunnel that takes every address, and the road to its own far end beside it.
+    #[test]
+    fn a_tunnel_takes_what_its_routes_name() {
+        const PEER: Ip = [203, 0, 113, 7];
+        let all = [([0, 0, 0, 0], 0)];
+        let road = [(PEER, 32, GW)];
+        let eth = Link { static_routes: &road, ..link(true, true, Some(ETH)) };
+        let wg = Link { wired: false, up: true, addr: Some(([10, 9, 9, 2], 32)), gateway: None, routes: &all, static_routes: &[], l3: true };
+        assert_eq!(pick(&[eth, wg], None, OUT), Some((1, OUT, [10, 9, 9, 2])));
+        assert_eq!(pick(&[eth, wg], None, PEER), Some((0, GW, ETH)));
+        assert_eq!(pick(&[eth, wg], None, GW), Some((0, GW, ETH)));
+        let down = Link { up: false, ..wg };
+        assert_eq!(pick(&[eth, down], None, OUT), Some((0, GW, ETH)));
     }
 
     #[test]

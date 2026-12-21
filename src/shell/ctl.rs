@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::commands::Info;
 use super::files::Table;
 use crate::accounts::{self, Account};
-use crate::prefs::{self, Layout, Wallpaper};
+use crate::prefs::{self, Layout, Style, Wallpaper};
 use crate::syscall::{EFAULT, EINVAL};
 use crate::task::Task;
 #[cfg(not(feature = "wyse"))]
@@ -159,6 +159,13 @@ fn run_with(text: &str, me: Account, info: &Info, may_read: &dyn Fn(&str) -> boo
         "sshd" if rest.is_empty() => super::remote_login::state(&me),
         "sshd" if admin => super::remote_login::set(rest, info),
         "sshd" => "error\tOnly an administrator can change Remote Login.".to_string(),
+        "vnc" if rest.is_empty() => super::vnc::state(&me),
+        "vnc" if admin => super::vnc::set(rest, info),
+        "vncpasswd" if admin => match super::vnc::set_password(lines.next().unwrap_or("")) {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("retry\tChoose another password: {e}."),
+        },
+        "vnc" | "vncpasswd" => "error\tOnly an administrator can change Screen Sharing.".to_string(),
         "users" => users_text(),
         #[cfg(not(feature = "wyse"))]
         "display" => crate::display::text(),
@@ -230,7 +237,7 @@ fn run_with(text: &str, me: Account, info: &Info, may_read: &dyn Fn(&str) -> boo
 /// rule for reading a file.
 #[cfg(feature = "wyse")]
 pub fn command(args: &[String], me: Account, info: &Info, may_read: &dyn Fn(&str) -> bool) -> (String, i32) {
-    const USAGE: &str = "usage: ctl whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | dhcp DEVICE | manual DEVICE ... | kiosk [apps|set|restart] | packages | pkgprogress | eject ID | clock SECONDS | install ...\n";
+    const USAGE: &str = "usage: ctl whoami | prefs | set KEY VALUE | about | net | disks | sound | users | firewall | fwset KEY VALUE | sshd [on|off] | vnc [on|off [PORT]] | dhcp DEVICE | manual DEVICE ... | kiosk [apps|set|restart] | packages | pkgprogress | eject ID | clock SECONDS | install ...\n";
     if args.is_empty() {
         return (String::from(USAGE), 1);
     }
@@ -260,8 +267,9 @@ fn prefs_text() -> String {
         Wallpaper::Color(i) => format!("color {i}"),
         Wallpaper::Image(path) => format!("picture {}", clean(path)),
     };
+    let style = p.style.id();
     format!(
-        "gen\t{}\ndark\t{}\naccent_rgb\t{:06x}\nwallpaper\t{wallpaper}\naccent\t{}\nappearance\t{}\ndock_size\t{:.3}\nmagnify\t{}\nmagnify_size\t{:.3}\nindicators\t{}\nshow_drives\t{}\ntracking\t{:.3}\nnatural\t{}\ndouble_click\t{:.3}\nrepeat_rate\t{:.3}\nrepeat_delay\t{:.3}\nclock_24h\t{}\nshow_date\t{}\ntz_minutes\t{}\nzone\t{}\nlayout\t{}\nscale\t{}\ndeep_idle\t{}\n",
+        "gen\t{}\ndark\t{}\naccent_rgb\t{:06x}\nwallpaper\t{wallpaper}\nstyle\t{style}\naccent\t{}\nappearance\t{}\ndock_size\t{:.3}\nmagnify\t{}\nmagnify_size\t{:.3}\nindicators\t{}\nshow_drives\t{}\ntracking\t{:.3}\nnatural\t{}\ndouble_click\t{:.3}\nrepeat_rate\t{:.3}\nrepeat_delay\t{:.3}\nclock_24h\t{}\nshow_date\t{}\ntz_minutes\t{}\nzone\t{}\nlayout\t{}\nscale\t{}\ndeep_idle\t{}\n",
         prefs::generation(),
         on(prefs::wants_dark(&p, crate::clock::now())),
         prefs::accent() & 0xFF_FFFF,
@@ -344,6 +352,22 @@ fn set(rest: &str, may_read: &dyn Fn(&str) -> bool) -> String {
             .is_some(),
         "zone" => crate::tz::set(value).is_ok(),
         "layout" => Layout::from_id(value).map(|l| prefs::update(|p| p.layout = l)).is_some(),
+        // The pane sends the number, a person types the name the setting reads
+        // by in the file, so `set style 1`, `set style liquid glass` and the
+        // short `set style glass` all land (the name has a space in it, so the
+        // last word alone must be taken too).
+        "style" => [Style::Classic, Style::Glass]
+            .iter()
+            .find(|s| {
+                s.name().eq_ignore_ascii_case(value)
+                    || s.id().to_string() == value
+                    || s.name().rsplit(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(value))
+            })
+            .map(|s| {
+                let s = *s;
+                prefs::update(|p| p.style = s)
+            })
+            .is_some(),
         "scale" => value.parse::<u16>().ok().filter(|v| *v == 0 || bramble_draw::metrics::offered(*v)).map(|v| prefs::update(|p| p.scale = v)).is_some(),
         #[cfg(feature = "wyse")]
         "deepidle" => matches!(value, "on" | "off")
@@ -585,7 +609,7 @@ fn net_manual<'a>(name: &str, lines: &mut impl Iterator<Item = &'a str>) -> Stri
     let f: Vec<&str> = lines.take(4).map(str::trim).collect();
     let field = |i: usize| f.get(i).copied().unwrap_or("");
     let parsed = (|| {
-        let ip = net::parse_ip(field(0)).ok_or("Type an IP address such as 192.168.1.50.")?;
+        let ip = net::parse_ip(field(0)).ok_or("Type an IP address such as 192.0.2.50.")?;
         let mask = field(1);
         let prefix = if mask.is_empty() {
             24

@@ -365,7 +365,7 @@ def notice(url, chosen, cache, arch="aarch64"):
         "",
         "These packages were installed with pkg from the Bramble package repository when the card image",
         "was built. Their licence texts, where a package carries them, are in /usr/share/licenses/NAME;",
-        f"the source tarballs and build scripts are served by the repository at {url}{sub}pool/src/.",
+        f"the source tarballs and build scripts are served by the repository at {url}pool/src/.",
         "Every build script in the Bramble source tree, sdk/ports/NAME/build.sh, names its upstream",
         "tarball and pins its SHA-256.",
         "",
@@ -376,13 +376,13 @@ def notice(url, chosen, cache, arch="aarch64"):
             continue
         key = f"{p['name']}-{p['version']}"
         if key not in probed:
-            found = [f"{key}.{ext}" for ext in SOURCES if head(f"{url}{sub}pool/src/{key}.{ext}")]
-            found += [t for t in parts(p["name"]) if head(f"{url}{sub}pool/src/{t}")]
-            found += [f"{p['name']}-build.sh"] if head(f"{url}{sub}pool/src/{p['name']}-build.sh") else []
+            found = [f"{key}.{ext}" for ext in SOURCES if head(f"{url}pool/src/{key}.{ext}")]
+            found += [t for t in parts(p["name"]) if head(f"{url}pool/src/{t}")]
+            found += [f"{p['name']}-build.sh"] if head(f"{url}pool/src/{p['name']}-build.sh") else []
             probed[key] = found
         lines.append(f"{p['name']} {p['version']} ({GPL[p['name']]})")
         for f in probed[key]:
-            lines.append(f"    {url}{sub}pool/src/{f}")
+            lines.append(f"    {url}pool/src/{f}")
         absent = [t for t in parts(p["name"]) if t not in probed[key]]
         if absent:
             missing.append(f"{p['name']} {p['version']} ({', '.join(absent)})")
@@ -435,8 +435,10 @@ def main():
     for where, k in locals_:
         _, found = local_repo(where, k, arch)
         for name, p in found.items():
-            if name in local or name in index:
-                fail(f"{name} is in {where} and in another repository; give it one home")
+            if name in local:
+                fail(f"{name} is in two local repositories; give it one home")
+            if name in index and p["digest"] != index[name]["digest"]:
+                print(f"preinstall: {name} {p['version']} from {where} takes the place of the server's {index[name]['version']}")
             local[name] = p
     if want == ["all"]:
         names = [n for n in index if n not in HELD]

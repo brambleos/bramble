@@ -274,6 +274,7 @@ fn four_threads_never_share_a_vector() {
 #[test]
 fn pick_core_spreads_devices_and_starts_somewhere_other_than_core_zero() {
     let table = Table::new();
+    (1..MAX_CORES).for_each(|core| table.set_up(core));
     let mut counts = [0usize; MAX_CORES];
     for _ in 0..8 {
         let core = table.pick_core();
@@ -292,6 +293,22 @@ fn pick_core_spreads_devices_and_starts_somewhere_other_than_core_zero() {
         }
     }
     assert_eq!(table.pick_core(), 0, "with every other core busier, core 0 is next");
+}
+
+/// A core that never reached its run loop takes no interrupt, so no device may
+/// be given to it: on the first 0.159.0 card the keyboard was, and was dead.
+#[test]
+fn a_core_that_did_not_start_gets_no_device() {
+    let table = Table::new();
+    for _ in 0..4 {
+        let core = table.pick_core();
+        assert_eq!(core, 0, "only the boot core is up");
+        table.alloc(core, Handler::Entry(note, 0)).unwrap();
+    }
+    table.set_up(2);
+    assert_eq!(table.pick_core(), 2, "the one other core that started");
+    table.set_up(MAX_CORES);
+    assert_eq!(table.pick_core(), 2, "a core that does not exist changes nothing");
 }
 
 /// The message a driver writes must name the core whose table holds the
@@ -319,7 +336,8 @@ fn an_msi_names_the_core_its_vector_belongs_to() {
     // No core, no message, and nothing reserved.
     assert!(table.msi(&rec, MAX_CORES, Handler::Entry(note, 0)).is_none());
     assert_eq!(table.allocated(0), 0);
-    // The spread version picks the quietest core, which is not core 0.
+    // The spread version picks the quietest core that is up, which is not core 0.
+    table.set_up(1);
     let (core, message) = table.msi_any(&rec, Handler::Entry(note, 0)).unwrap();
     assert_eq!(core, 1);
     assert_eq!(message.core(), Some(IDS[1]));

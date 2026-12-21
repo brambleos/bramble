@@ -21,6 +21,7 @@ pub struct Buffer {
     pub w: u32,
     pub h: u32,
     pub stride: usize,
+    pub stamp: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -76,11 +77,11 @@ impl Entry {
     }
 }
 
-pub fn buffer(id: u32, base: usize, w: u32, h: u32) -> Option<Buffer> {
+pub fn buffer(id: u32, base: usize, w: u32, h: u32, stamp: u64) -> Option<Buffer> {
     if w == 0 || h == 0 || w > SIDE_MAX || h > SIDE_MAX {
         return None;
     }
-    Some(Buffer { id, base, w, h, stride: w as usize * 4 })
+    Some(Buffer { id, base, w, h, stride: w as usize * 4, stamp })
 }
 
 impl Buffer {

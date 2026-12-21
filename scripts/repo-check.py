@@ -2,7 +2,7 @@
 # Install from the built-in repository and use what came back, so a publication that only worked on
 # the machine that made it is caught here rather than on someone's desktop. The package tests use a
 # throwaway repository they sign themselves; this one trusts the key built into the kernel, which is
-# the only way to check that what midi-serv serves is what a Bramble will actually accept.
+# the only way to check that what the repository host serves is what a Bramble will actually accept.
 #
 #   python3 -I scripts/repo-check.py <qemu and its arguments, as the Makefile passes them>
 import importlib.util

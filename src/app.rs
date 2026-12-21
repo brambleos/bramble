@@ -255,6 +255,7 @@ pub const PERM_SHELL: u32 = 32;
 pub const PERM_JIT: u32 = 64;
 pub const PERM_PROGRAM: u32 = PERM_HOME | PERM_DRIVES | PERM_SHELL;
 pub const PERM_SERVER: u32 = 1 << 29;
+pub const PERM_VNC: u32 = 1 << 27;
 pub const PERM_SYSTEM: u32 = 1 << 30;
 pub const PERM_SEALED: u32 = 1 << 31;
 
@@ -762,7 +763,7 @@ fn tree_regions(head: &[u8], body: usize) -> Result<[Range<usize>; 3], String> {
 }
 
 pub fn tree(file: &[u8]) -> Result<Tree, String> {
-    let body = check_header(file, FILES)?;
+    let body = check_header(file, FILES, crate::fiber::share)?;
     let [manifest, list, data] = tree_regions(file, body)?;
     tree_from(&file[manifest], &file[list], data)
 }
@@ -857,8 +858,18 @@ fn tree_from(manifest: &[u8], list: &[u8], data: Range<usize>) -> Result<Tree, S
     Ok(Tree { name, version, depends, entries })
 }
 
+/// In one go: a program that is being started may hold what another one waits for.
 pub fn parse(file: &[u8]) -> Result<App<'_>, String> {
-    let body = check_header(file, VERSION)?;
+    parse_with(file, || {})
+}
+
+/// For `pkg`, which holds nothing: the desktop runs while a large app is hashed.
+pub fn parse_shared(file: &[u8]) -> Result<App<'_>, String> {
+    parse_with(file, crate::fiber::share)
+}
+
+fn parse_with(file: &[u8], pause: fn()) -> Result<App<'_>, String> {
+    let body = check_header(file, VERSION, pause)?;
     build(Source::Flat(file), body)
 }
 
@@ -1028,7 +1039,11 @@ fn named(title: Option<String>, path: &str) -> String {
     }
 }
 
-fn check_header(file: &[u8], want: u16) -> Result<usize, String> {
+/// What is hashed before `pause` is asked: a package is up to 256 MB, and the whole of it
+/// is a second and more.
+const HASH_STEP: usize = 1 << 20;
+
+fn check_header(file: &[u8], want: u16, pause: fn()) -> Result<usize, String> {
     if file.len() < MAGIC.len() || &file[..MAGIC.len()] != MAGIC {
         return Err("not a Bramble app".into());
     }
@@ -1036,7 +1051,12 @@ fn check_header(file: &[u8], want: u16) -> Result<usize, String> {
         return Err(damaged(&format!("truncated: only {} bytes", file.len())));
     }
     let body = check_head(file, file.len() as u64, want)?;
-    if sha512::digest(&file[..body]) != file[body..] {
+    let mut sum = sha512::Sha512::new();
+    for part in file[..body].chunks(HASH_STEP) {
+        sum.update(part);
+        pause();
+    }
+    if sum.finish() != file[body..] {
         return Err(damaged("hash does not match"));
     }
     Ok(body)

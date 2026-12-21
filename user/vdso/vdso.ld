@@ -40,7 +40,9 @@
  * easier to state in the step that also checks the result.
  */
 
-ENTRY(__vdso_entry)
+/* There is no entry point: the image is a shared object whose entry points are
+   found through the symbol table, so e_entry is left at zero. Naming one here
+   would only make the linker warn about a symbol that does not exist. */
 
 SECTIONS
 {

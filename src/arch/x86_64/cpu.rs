@@ -426,12 +426,9 @@ pub fn under_hypervisor() -> bool {
 
 /// Family 6, model 0x7A is Gemini Lake; the name is what the boot line shows.
 pub fn model() -> &'static str {
-    let (_a, _b, _c, d) = cpuid(1, 0);
-    let family = (d >> 8 & 0xf) + (d >> 20 & 0xff);
-    let model = (d >> 4 & 0xf0) | (d >> 12 & 0xf0000);
-    match (family, model) {
-        (6, 0x7a) => "Intel Gemini Lake",
-        (6, _) => "Intel family 6",
+    match identity(cpuid(1, 0).0) {
+        (6, 0x7a, _) => "Intel Gemini Lake",
+        (6, ..) => "Intel family 6",
         _ => "x86_64 CPU",
     }
 }
@@ -443,8 +440,37 @@ pub fn part() -> Option<u32> {
 
 /// (model, stepping) so a silicon revision can still be reported.
 pub fn stepping() -> Option<(u32, u32)> {
-    let (_, _, _, d) = cpuid(1, 0);
-    (((d >> 8 & 0xf) + (d >> 20 & 0xff)) == 6).then_some(((d >> 4 & 0xf0) | (d >> 12 & 0xf0000), d & 0xf))
+    let (family, model, stepping) = identity(cpuid(1, 0).0);
+    (family == 6).then_some((model, stepping))
+}
+
+/// (family, model, stepping) out of leaf 1's EAX, as the SDM adds them up: the
+/// extended model counts for family 6 and 15 and is their high digit.
+const fn identity(eax: u32) -> (u32, u32, u32) {
+    (((eax >> 8) & 0xf) + ((eax >> 20) & 0xff), ((eax >> 4) & 0xf) | ((eax >> 12) & 0xf0), eax & 0xf)
+}
+
+// The Pentium J5005 of the Wyse 5070 answers 0x706A1 or 0x706A8.
+const _: () = assert!(matches!(identity(0x706A8), (6, 0x7a, 8)));
+
+/// The instruction set extensions a person looks for, in words. Two CPUIDs,
+/// run only when System Information asks.
+pub fn features() -> alloc::string::String {
+    let (_, _, c, d) = cpuid(1, 0);
+    let b7 = if cpuid_max() >= 7 { cpuid(7, 0).1 } else { 0 };
+    let held: alloc::vec::Vec<&str> = [
+        (d & 1 << 26 != 0, "SSE2"),
+        (c & 1 << 20 != 0, "SSE4.2"),
+        (c & 1 << 28 != 0, "AVX"),
+        (b7 & 1 << 5 != 0, "AVX2"),
+        (c & 1 << 25 != 0, "AES"),
+        (b7 & 1 << 29 != 0, "SHA"),
+        (c & 1 << 30 != 0, "RDRAND"),
+    ]
+    .iter()
+    .filter_map(|&(has, name)| has.then_some(name))
+    .collect();
+    held.join(", ")
 }
 
 /// AT_HWCAP and AT_HWCAP2 for x86_64 programs: Linux puts CPUID.1:EDX in

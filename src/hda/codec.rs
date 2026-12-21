@@ -112,9 +112,9 @@ pub const PARAM_IN_AMP_CAPS: u8 = 0x0D;
 pub const PARAM_OUT_AMP_CAPS: u8 = 0x12;
 /// Connection list length (spec 7.3.4.11).
 pub const PARAM_CONN_LEN: u8 = 0x0E;
-/// PCM size and rate capabilities (spec 7.3.4.6, Figure 88): which sample rates
-/// this converter can be told to run at, and what widths it takes.
-pub const PARAM_PCM_SIZES_SUPP: u8 = 0x03;
+/// Supported PCM size and rates (spec 7.3.4.7): bits 11:0 the sample rates, bits
+/// 20:16 the sample widths.
+pub const PARAM_PCM_SIZES_SUPP: u8 = 0x0A;
 
 /// Decoded Audio Widget Capabilities (spec 7.3.4.6, Figure 86).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,31 +125,36 @@ pub struct WidgetCaps {
     pub delay: u8,
     /// Maximum channels: (ChanCountExt << 1 | ChanCountLSB) + 1.
     pub max_chans: u8,
-    /// Connection list present (bit 12).
+    /// Connection list present (bit 8).
     pub conn_list: bool,
-    /// Unsolicited response capable (bit 11).
+    /// Unsolicited response capable (bit 7).
     pub unsol: bool,
     /// Power state control supported (bit 10).
     pub power_cntrl: bool,
     /// Digital widget (bit 9).
     pub digital: bool,
-    /// Processing widget (bit 8).
+    /// Processing widget (bit 6).
     pub proc: bool,
-    /// Stripe capable (bit 7).
+    /// Stripe capable (bit 5).
     pub stripe: bool,
-    /// Contains its own format information (bit 6).
+    /// Contains its own format information (bit 4).
     pub fmt_override: bool,
-    /// Contains its own amplifier parameters (bit 5).
+    /// Contains its own amplifier parameters (bit 3).
     pub amp_override: bool,
-    /// Output amplifier present (bit 4).
+    /// Output amplifier present (bit 2).
     pub out_amp: bool,
-    /// Input amplifier present (bit 3).
+    /// Input amplifier present (bit 1).
     pub in_amp: bool,
-    /// Stereo widget (bit 2).
+    /// Stereo widget (bit 0, the low bit of the channel count).
     pub stereo: bool,
 }
 
-/// Decode the Audio Widget Capabilities parameter value (spec 7.3.4.6).
+/// Decode the Audio Widget Capabilities parameter value (spec 7.3.4.6): type in
+/// bits 23:20, delay in 19:16, channel count in 15:13 and 0, then one bit each
+/// for content protection 12, swap 11, power 10, digital 9, connection list 8,
+/// unsolicited 7, processing 6, stripe 5, format 4, amplifier override 3, output
+/// amplifier 2 and input amplifier 1. Two real words to check a change against:
+/// a Realtek DAC answers 0x41d, its headphone pin 0x40058d.
 pub const fn widget_caps_decode(v: u32) -> WidgetCaps {
     let wtype = match (v >> 20) & 0xF {
         0 => WidgetType::Output,
@@ -167,17 +172,17 @@ pub const fn widget_caps_decode(v: u32) -> WidgetCaps {
         wtype,
         delay: ((v >> 16) & 0xF) as u8,
         max_chans: ((((v >> 13) & 0x7) << 1) | (v & 1)) as u8 + 1,
-        conn_list: v & (1 << 12) != 0,
-        unsol: v & (1 << 11) != 0,
+        conn_list: v & (1 << 8) != 0,
+        unsol: v & (1 << 7) != 0,
         power_cntrl: v & (1 << 10) != 0,
         digital: v & (1 << 9) != 0,
-        proc: v & (1 << 8) != 0,
-        stripe: v & (1 << 7) != 0,
-        fmt_override: v & (1 << 6) != 0,
-        amp_override: v & (1 << 5) != 0,
-        out_amp: v & (1 << 4) != 0,
-        in_amp: v & (1 << 3) != 0,
-        stereo: v & (1 << 2) != 0,
+        proc: v & (1 << 6) != 0,
+        stripe: v & (1 << 5) != 0,
+        fmt_override: v & (1 << 4) != 0,
+        amp_override: v & (1 << 3) != 0,
+        out_amp: v & (1 << 2) != 0,
+        in_amp: v & (1 << 1) != 0,
+        stereo: v & 1 != 0,
     }
 }
 
@@ -188,11 +193,11 @@ pub struct PinCaps {
     pub hbr: bool,
     /// Display Port capable (bit 24).
     pub dp: bool,
-    /// HDMI capable (bit 16).
+    /// HDMI capable (bit 7).
     pub hdmi: bool,
     /// VRef levels supported (bits 15:8).
     pub vref: u8,
-    /// EAPD pin controlled by this widget (bit 7).
+    /// EAPD pin controlled by this widget (bit 16).
     pub eapd: bool,
     /// Balanced pins (bit 6).
     pub balanced: bool,
@@ -215,9 +220,9 @@ pub const fn pin_caps_decode(v: u32) -> PinCaps {
     PinCaps {
         hbr: v & (1 << 27) != 0,
         dp: v & (1 << 24) != 0,
-        hdmi: v & (1 << 16) != 0,
+        hdmi: v & (1 << 7) != 0,
         vref: ((v >> 8) & 0xFF) as u8,
-        eapd: v & (1 << 7) != 0,
+        eapd: v & (1 << 16) != 0,
         balanced: v & (1 << 6) != 0,
         in_cap: v & (1 << 5) != 0,
         out_cap: v & (1 << 4) != 0,
@@ -392,6 +397,9 @@ pub struct Node {
     /// Own output amplifier capabilities; `None` when the widget has no
     /// output amp or uses the function group defaults.
     pub out_amp: Option<AmpCaps>,
+    /// The same for the input amplifiers a mixer or a selector has, one per
+    /// connection, which share one set of capabilities.
+    pub in_amp: Option<AmpCaps>,
 }
 
 /// Everything the walk learned about one codec.
@@ -399,9 +407,9 @@ pub struct Node {
 pub struct CodecInfo {
     /// Codec address (SDI line id, spec 5.5.3.2).
     pub cad: u8,
-    /// Vendor id (root node, parameter 00h, bits 15:0).
+    /// Vendor id (root node, parameter 00h, bits 31:16).
     pub vendor: u16,
-    /// Device id (root node, parameter 00h, bits 31:16).
+    /// Device id (root node, parameter 00h, bits 15:0).
     pub device: u16,
     /// Revision id (root node, parameter 02h).
     pub revision: u32,
@@ -418,6 +426,8 @@ pub struct CodecInfo {
     /// function group defaults to widgets without their own). Held once: it
     /// is one answer that applies to every widget without its own.
     pub def_out_amp: Option<AmpCaps>,
+    /// AFG default input amplifier capabilities, held the same way.
+    pub def_in_amp: Option<AmpCaps>,
     /// Node table, indexed by NID; `present` says which rows describe a
     /// widget. Stale rows are never read, which is what lets `reset` clear
     /// two words instead of the table.
@@ -456,6 +466,7 @@ impl CodecInfo {
             afg: 0,
             audio_fgs: [0; MAX_NODES / 64],
             def_out_amp: None,
+            def_in_amp: None,
             nodes: [node_blank(); MAX_NODES],
             present: [0; MAX_NODES / 64],
             n: 0,
@@ -488,6 +499,7 @@ impl CodecInfo {
         self.afg = 0;
         self.audio_fgs = [0; MAX_NODES / 64];
         self.def_out_amp = None;
+        self.def_in_amp = None;
         self.present = [0; MAX_NODES / 64];
         self.n = 0;
         self.conn_used = 0;
@@ -751,6 +763,7 @@ const fn node_blank() -> Node {
         conn_seen: 0,
         conn_long: false,
         out_amp: None,
+        in_amp: None,
     }
 }
 
@@ -788,8 +801,8 @@ pub fn walk_into<T: Transport>(
     // Root node: identification and the function group list (spec 7.2.1,
     // 7.3.4.1..7.3.4.3).
     let vid = param(t, cad, 0, PARAM_VENDOR_ID)?;
-    info.vendor = (vid & 0xFFFF) as u16;
-    info.device = (vid >> 16) as u16;
+    info.vendor = (vid >> 16) as u16;
+    info.device = (vid & 0xFFFF) as u16;
     info.revision = param(t, cad, 0, PARAM_REVISION_ID)?;
     info.impl_id = t.verb(cad, 0, cmd(cad, 0, IMPL_ID, 0))?;
     let subs = param(t, cad, 0, PARAM_SUB_NODES)?;
@@ -834,6 +847,10 @@ fn walk_fg<T: Transport>(
     let def = if def != 0 { Some(amp_caps_decode(def)) } else { None };
     if info.def_out_amp.is_none() {
         info.def_out_amp = def;
+    }
+    let def = param(t, cad, afg, PARAM_IN_AMP_CAPS)?;
+    if info.def_in_amp.is_none() && def != 0 {
+        info.def_in_amp = Some(amp_caps_decode(def));
     }
     info.insert(Node {
         nid: afg,
@@ -881,6 +898,15 @@ fn walk_fg<T: Transport>(
             let ac = param(t, cad, nid, PARAM_OUT_AMP_CAPS)?;
             node.out_amp = Some(amp_caps_decode(ac));
         }
+        // Only the widgets an output path can run through: an input converter's
+        // or a microphone pin's gain is nothing this driver sets.
+        if caps.amp_override
+            && caps.in_amp
+            && matches!(caps.wtype, WidgetType::Mixer | WidgetType::Selector)
+        {
+            let ac = param(t, cad, nid, PARAM_IN_AMP_CAPS)?;
+            node.in_amp = Some(amp_caps_decode(ac));
+        }
         info.insert(node);
     }
     Ok(())
@@ -905,7 +931,7 @@ pub enum Port {
     /// Default Device 4h, or 5h, or an optical or other digital connector.
     SpdifOut,
     /// A Digital Display Pin Complex: Pin Capabilities bit 24 (DisplayPort)
-    /// or bit 16 (HDMI). Needs Presence Detect and valid ELD to be sound.
+    /// or bit 7 (HDMI). Needs Presence Detect and valid ELD to be sound.
     DigitalDisplay,
     /// Output capable, and none of the above.
     OtherOut,
@@ -999,10 +1025,10 @@ pub struct Path {
     /// The pin can say whether something is in it (spec 7.3.4.9, bit 2).
     pub presence: bool,
     /// The pin can raise the unsolicited response that says its state
-    /// changed (spec 7.3.4.6, bit 11), which is how a hot-plug is told rather
+    /// changed (spec 7.3.4.6, bit 7), which is how a hot-plug is told rather
     /// than polled.
     pub unsol: bool,
-    /// The pin controls an external amplifier (spec 7.3.4.9, bit 7).
+    /// The pin controls an external amplifier (spec 7.3.4.9, bit 16).
     pub eapd: bool,
 }
 
@@ -1431,7 +1457,10 @@ pub fn sense_of(list: &[Sense; MAX_PATHS], nid: u8) -> Option<Sense> {
 
 /// The path to drive now.
 ///
-/// In role order, skipping a pin that can report its own state and has been
+/// A jack that says something is in it comes first, the headphone socket before
+/// the line output: a plug is the user's answer, and a fixed speaker, which can
+/// never be read empty, would otherwise win over loudspeakers on the line jack.
+/// After that in role order, skipping a pin that can report its own state and has been
 /// read saying it is empty, and a digital display pin that has no presence or
 /// no valid ELD - a display pin with nothing on the cable is not an output,
 /// and one with a monitor whose ELD names no audio formats never will be. If
@@ -1439,6 +1468,14 @@ pub fn sense_of(list: &[Sense; MAX_PATHS], nid: u8) -> Option<Sense> {
 /// the alternative is silence on a machine that has an amplifier and a cable,
 /// and a codec whose presence pin is not wired is exactly that machine.
 pub fn choose_path<'a>(set: &'a PathSet, sense: &[Sense; MAX_PATHS]) -> Option<&'a Path> {
+    let plugged = set.paths[..set.n].iter().find(|p| {
+        p.jack
+            && matches!(p.role, Port::Headphone | Port::LineOut | Port::Speaker)
+            && sense_of(sense, p.pin).is_some_and(|s| s.present())
+    });
+    if plugged.is_some() {
+        return plugged;
+    }
     let mut fallback: Option<&Path> = None;
     for p in &set.paths[..set.n] {
         let s = sense_of(sense, p.pin);
@@ -1666,17 +1703,21 @@ pub struct PowerUp {
 /// Amplifier payload bits for Set Amplifier Gain/Mute (spec 7.3.3.7,
 /// Figure 64): set output amp, left and right, no index, unmuted.
 const AMP_SET_OUT_LR: u16 = (1 << 15) | (1 << 13) | (1 << 12);
+/// The same for an input amplifier; the connection it belongs to goes in bits 11:8.
+const AMP_SET_IN_LR: u16 = (1 << 14) | (1 << 13) | (1 << 12);
 
 /// Generate the verb list that powers up `path`: function group and widget
 /// power states to D0, the DAC's format and stream assignment, amplifier
-/// unmute at 0 dB (the Offset step, spec 7.3.3.7), selector connection
-/// choice, pin output enable (plus H-Phn enable for headphone drives) and
-/// EAPD where the pin controls one.
+/// unmute at 0 dB (the Offset step, spec 7.3.3.7), connection choices, pin
+/// output enable (plus H-Phn enable for headphone drives) and EAPD where the
+/// pin controls one.
 ///
-/// Order is fixed and part of the contract: AFG D0, then widget D0s along
-/// the chain towards the pin, then DAC format and stream/channel, then
-/// amplifier gains from the DAC towards the pin, then the selector
-/// connection, then pin control, then EAPD.
+/// Order is fixed and part of the contract: AFG D0, then widget D0s from the
+/// DAC to the pin, then DAC format and stream/channel, then output amplifiers
+/// from the DAC to the pin, then the input amplifiers of the mixers and
+/// selectors between them, then the connection choices, then pin control, then
+/// EAPD. Every widget on the way counts: one mixer input left muted, or a pin
+/// left listening to another converter, is silence with a stream running.
 ///
 /// `fmt` is the stream format word (spec 3.7.1) and `stream`/`chan` the
 /// link stream and first channel (spec 7.3.3.11).
@@ -1711,10 +1752,20 @@ pub fn power_upverbs(
     // 1. Audio function group to D0 (spec 7.3.3.10, PS-Set 000b).
     push(cad, info.afg, cmd(cad, info.afg, PWR_SET, 0))?;
 
-    // 2. Widgets along the chain that control their own power state, to
-    //    D0, from the DAC towards the pin.
-    for i in (0..path.chain_len as usize).rev() {
-        let nid = path.chain[i];
+    // The path from the pin to the DAC: `hop(0)` is the pin, `hop(len)` the DAC.
+    let len = path.chain_len as usize;
+    let hop = |i: usize| if i == 0 { path.pin } else { path.chain[i - 1] };
+    // Which connection of `hop(i)` leads to the next one, where it has a list.
+    let input = |i: usize| -> Option<u8> {
+        let node = info.node(hop(i))?;
+        let at = info.conn(node).iter().position(|c| *c == hop(i + 1))?;
+        u8::try_from(at).ok()
+    };
+
+    // 2. Widgets on the path that control their own power state, to D0, from
+    //    the DAC to the pin.
+    for i in (0..=len).rev() {
+        let nid = hop(i);
         if let Some(node) = info.node(nid) && node.caps.power_cntrl {
             push(cad, nid, cmd(cad, nid, PWR_SET, 0))?;
         }
@@ -1751,12 +1802,42 @@ pub fn power_upverbs(
         )?;
     }
 
-    // 5. Selector connection choice (spec 7.3.3.2).
-    if let Some((sel_nid, idx)) = path.sel {
-        push(cad, sel_nid, cmd(cad, sel_nid, CONN_SEL_SET, idx))?;
+    // 5. The input amplifier of the one connection used, on every mixer and
+    //    selector that has them (spec 7.3.3.7: the index is the connection's).
+    //    They come out of reset muted.
+    for i in (1..len).rev() {
+        let nid = hop(i);
+        let Some(node) = info.node(nid) else { continue };
+        let Some(idx) = input(i).filter(|x| *x < 16) else { continue };
+        if !node.caps.in_amp {
+            continue;
+        }
+        let gain = node.in_amp.or(info.def_in_amp).map_or(0, |c| c.offset & 0x7F);
+        push(
+            cad,
+            nid,
+            cmd_wide(cad, nid, SET_AMP, AMP_SET_IN_LR | u16::from(idx) << 8 | u16::from(gain)),
+        )?;
     }
 
-    // 6. Pin output enable, plus H-Phn enable for headphone drives (spec
+    // 6. Connection choices (spec 7.3.3.2), from the DAC to the pin: every
+    //    selector, and a pin that can listen to more than one widget. A mixer
+    //    hears all of its inputs and has nothing to choose.
+    for i in (0..len).rev() {
+        let nid = hop(i);
+        let Some(node) = info.node(nid) else { continue };
+        let Some(idx) = input(i) else { continue };
+        let choose = match node.caps.wtype {
+            WidgetType::Selector => true,
+            WidgetType::Pin => node.conn_len > 1,
+            _ => false,
+        };
+        if choose {
+            push(cad, nid, cmd(cad, nid, CONN_SEL_SET, idx))?;
+        }
+    }
+
+    // 7. Pin output enable, plus H-Phn enable for headphone drives (spec
     //    7.3.3.13, Figure 67: bit 6 Out Enable, bit 7 H-Phn Enable).
     let mut pctnl: u8 = 1 << 6;
     let mut eapd = false;
@@ -1768,7 +1849,7 @@ pub fn power_upverbs(
     }
     push(cad, path.pin, cmd(cad, path.pin, PIN_CTRL_SET, pctnl))?;
 
-    // 7. EAPD where the pin controls an external amplifier (spec 7.3.3.16:
+    // 8. EAPD where the pin controls an external amplifier (spec 7.3.3.16:
     //    bit 1 EAPD).
     if eapd {
         push(cad, path.pin, cmd(cad, path.pin, EAPD_SET, 1 << 1))?;
@@ -1776,8 +1857,8 @@ pub fn power_upverbs(
     Ok(up)
 }
 
-/// The sample rate a PCM_SIZES_SUPP bit names (spec 7.3.4.6, Figure 88). Zero for
-/// the positions the specification leaves unassigned.
+/// The sample rate a supported-rates bit names (spec 7.3.4.7). Zero for the
+/// positions the specification leaves unassigned.
 pub const fn pcm_size_hz(bit: u32) -> u32 {
     match bit {
         0 => 8_000,
@@ -1791,29 +1872,14 @@ pub const fn pcm_size_hz(bit: u32) -> u32 {
         8 => 96_000,
         9 => 176_400,
         10 => 192_000,
-        11 => 352_800,
-        12 => 384_000,
-        13 => 705_600,
+        11 => 384_000,
         _ => 0,
     }
 }
 
-/// The conversion index a sample rate has in a widget's supported-rate mask: the
-/// number of rates the widget supports below that one. Set Conversion's CONVERSION
-/// field is an index into the ordered list of supported rates, not a bit number, so
-/// a driver that programs the bit number plays the stream at whatever the first
-/// entry of the list happens to be (spec 7.3.3.11, 7.3.4.6).
-pub fn conv_index(mask: u32, hz: u32) -> Option<u8> {
-    let mut index = 0u8;
-    let mut bit = 0u32;
-    while bit < 16 {
-        if mask & (1 << bit) != 0 {
-            if pcm_size_hz(bit) == hz {
-                return Some(index);
-            }
-            index += 1;
-        }
-        bit += 1;
-    }
-    None
+/// Whether a supported-rates answer names `hz` (spec 7.3.4.7). An answer of zero
+/// names nothing and is not a refusal: 48 kHz is the rate every converter has to
+/// take, and some codecs leave the parameter empty.
+pub fn rate_ok(mask: u32, hz: u32) -> bool {
+    mask & 0xFFF == 0 || (0..12).any(|b| mask & (1 << b) != 0 && pcm_size_hz(b) == hz)
 }

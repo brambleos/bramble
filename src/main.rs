@@ -316,7 +316,9 @@ pub extern "C" fn kernel_main(boot_el: u64, dtb: u64) -> ! {
 fn input_test(session: &mut shell::Session) -> bool {
     println!("input test: log in, type, move the mouse, then run poweroff");
     session.start();
-    let outcome = run(session, Some(timer::deadline_us(90_000_000)));
+    // The session window covers the long network checks (a WireGuard rekey alone
+    // waits two minutes), so it matches and exceeds the Wyse console's 270 s.
+    let outcome = run(session, Some(timer::deadline_us(600_000_000)));
     if let Some((x, y, buttons)) = console::pointer() {
         println!("input test: pointer at {x},{y} buttons {buttons}");
     }

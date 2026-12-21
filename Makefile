@@ -148,6 +148,11 @@ PORTS_CPIO := build/ports-test.cpio
 DEVTOOLS := build/bramble-devtools.cpio
 LDSO := build/gcc/out/lib/ld-musl-aarch64.so.1
 BASE_LIB = $(if $(wildcard $(LDSO)),lib/ld-musl-aarch64.so.1=$(LDSO))
+# The x86_64 counterpart: musl 1.2.5 (the version zig 0.17 links against) built from the
+# official source by zig cc; the Wyse stick's /lib/ld-musl-x86_64.so.1 and the dynamic
+# linker for every dynamic program on that machine.
+LDSO_X86 := build/muslx86/lib/ld-musl-x86_64.so.1
+LDSO_X86_LICENSE := build/muslx86/usr/share/licenses/musl/COPYRIGHT
 CARD_APPS := calculator textedit preview sketch mines notes console characters grapher clock diskmap player
 # The large ones of these: on the Wyse they come as packages, not in the archive read at every start.
 CARD_LARGE := preview player
@@ -159,21 +164,27 @@ CARD_APPS_DIR := build/$(PORT_ARCH)/card-apps
 endif
 SYSTEM_DIR := build/system
 DAEMONS_DIR := build/daemons
-LAUNCHD_TOOLS := launchd launchctl log logger sshd plutil
+LAUNCHD_TOOLS := launchd launchctl log logger sshd vncd mdnsd plutil
 LAUNCHD_BIN := system/launchd/target/$(USER_TRIPLE_$(BOARD))/release
 PERMS_launchd := home,drives,network,accounts,shell
 PERMS_sshd := home,network,accounts,shell
+PERMS_vncd := home,network,shell
+# The daemon writes its status in the scratch, reads the hostname and the service files in
+# the home, and talks to the group on the network: it needs none of the shell for those.
+PERMS_mdnsd := home,network
 PERMS_plutil := home,drives
 SYSAPPS_DIR := build/sysapps
 # The installer is only for the machine whose disk it erases: the Wyse build packs it, the Pi
 # build does not, and nothing about the Pi tree changes because of it.
+# The hang test app is not on the everyday stick: it is built only for the test
+# (`hang-apps`) and brought in over the emulated link, like the procwait app.
 SYSAPPS_BOARD = $(if $(filter wyse,$(BOARD)),installer,)
 INITRD_pi3 := 0x20000000
 INITRD_virt := 0x58000000
 PACK = target/pack/$(HOST)/release/pack
 PACK_APP = target/pack/$(HOST)/release/bramble-app
 
-.PHONY: test-idle-policy test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop usbstick test-boot test-wyse-boot test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-likedell test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
+.PHONY: test-idle-policy test-shown test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-dynlink-wyse musl-x86 test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-gifplay test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-wg test-tun test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop test-wyse-firefox-app test-wyse-utf8 debian-caches usbstick test-boot test-wyse-boot test-wyse-procchild procchild test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-likedell test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
 
 all: $(if $(filter wyse,$(BOARD)),$(WYSE_IMG),$(IMG))
 
@@ -202,20 +213,32 @@ $(USBSTICK): FORCE
 	@$(MAKE) --no-print-directory BOARD=wyse $(WYSE_IMG)
 	@$(MAKE) --no-print-directory BOARD=wyse apps
 	@$(MAKE) --no-print-directory BOARD=wyse card-apps
+	@$(MAKE) --no-print-directory musl-x86
 	@cd uefi && $(CARGO) build --release --target x86_64-unknown-uefi --target-dir target/uefi
 	@mkdir -p $(dir $(USBSTICK))
 	@rm -rf $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle && mkdir -p $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle/preinstall
 	@cp -R $(PORTS_USR) $(dir $(USBSTICK))usr-root/usr
+	@mkdir -p $(dir $(USBSTICK))usr-root/usr/share/licenses && cp docs/third-party-crates.txt $(dir $(USBSTICK))usr-root/usr/share/licenses/crates.txt
 	@rm -rf $(dir $(USBSTICK))usr-root/usr/libexec/git-core $(dir $(USBSTICK))usr-root/usr/share/git-core $(dir $(USBSTICK))usr-root/usr/share/man/man[157]/git*.[157].gz $(dir $(USBSTICK))usr-root/usr/share/man/man1/scalar.1.gz
 	@for l in $$(find $(dir $(USBSTICK))usr-root -type l); do t=$$(readlink $$l); case $$t in /*) echo "usbstick: $$l -> $$t escapes the usr tree"; exit 1;; esac; done
 	python3 -I scripts/wyse-card.py $(CARD_APPS_DIR) $(dir $(USBSTICK)) --apps "$(filter-out $(CARD_LARGE),$(CARD_APPS)) dropbear dropbearkey dbclient" --packages "$(CARD_LARGE)"
 	@for a in $(CARD_EXTRA); do cp $$a $(dir $(USBSTICK))apps/ && echo "usbstick: with $$a"; done
-	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-firmware.cpio apps=$(APPS_DIR) apps=$(dir $(USBSTICK))apps system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
+	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-firmware.cpio apps=$(APPS_DIR) apps=$(dir $(USBSTICK))apps system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR) lib/ld-musl-x86_64.so.1=$(LDSO_X86) usr=@build/muslx86/usr
 	$(PACK) --kind files $(dir $(USBSTICK))usr-root $(dir $(USBSTICK))usr-bundle/preinstall/wyse-usr-1.0.0.app --name wyse-usr --version 1.0.0 > /dev/null
 	@printf 'wyse-usr\t1.0.0\t%s\n' $$(shasum -a 512 $(dir $(USBSTICK))usr-bundle/preinstall/wyse-usr-1.0.0.app | cut -d' ' -f1) >> $(dir $(USBSTICK))usr-bundle/preinstall/installed
 	python3 -I scripts/mkcpio.py $(dir $(USBSTICK))bramble-packages.cpio preinstall=$(dir $(USBSTICK))usr-bundle/preinstall
 	python3 -I scripts/mkstick.py $(USBSTICK) EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))bramble-firmware.cpio bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
 
+# The same stick laid out for a 32 GB or larger card: one 29000 MiB partition, so
+# packages have the whole card. stick-card.img is its first 512 MiB (all the data),
+# stick-card.tail its last MiB (the backup GPT), to be written at MiB 28999.
+CARD_MIB := 29000
+cardstick: usbstick
+	python3 -I scripts/mkstick.py $(dir $(USBSTICK))stick-full.img --size-mib $(CARD_MIB) EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))bramble-firmware.cpio bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
+	python3 -I scripts/cardparts.py $(dir $(USBSTICK))stick-full.img $(dir $(USBSTICK))stick-card
+	@rm -f $(dir $(USBSTICK))stick-full.img
+
+.PHONY: cardstick
 $(IMG): FORCE $(VDSO)
 	$(call build,$(TARGET_DIR),)
 
@@ -307,11 +330,160 @@ test-wyse-loginitems: FORCE
 	@$(call text_stick,build/wyse/stage3-stick.img)
 	python3 -I scripts/wyse-loginitem-test.py build/wyse/stage3-stick-text.img --work $(CURDIR)/build/wyse/loginitem
 
+# A program opened *from the desktop* has to give its core back while it waits. `procwait.app` asks
+# for `window`, so the window server runs it as a Proc rather than the shell running it as a child,
+# and its cases sit in epoll_wait, ppoll and pselect with nothing ready. The driver asks the console
+# for `echo` and compares the menu-bar clock in two pictures while one of those waits is open:
+# a Proc that waits inside the call stops the desktop, and that is what this shows.
+procwait: FORCE
+	@mkdir -p build/linux build/procwait-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 user/linux/cprocwait/main.c -o build/linux/cprocwait
+	@$(PACK) build/linux/cprocwait build/procwait-apps/procwait.app --name procwait --version 1.0 --title Procwait --permissions home,network,window,shell --launchpad no --arch x86_64
+
+test-wyse-procwait: procwait FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-procwait-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --packages $(dir $(WYSE_IMG))bramble-packages.cpio \
+	  --appdir build/procwait-apps --out $(CURDIR)/build/wyse/procwait
+
+# A child of a program opened *from the desktop* has to be a process of its own: a file table of
+# its own for its own threads, a number of its own, and an end that takes all of its threads.
+# `procchild.app` asks for `window`, so the window server runs it as a Proc, and its cases fork a
+# child that starts threads, crashes, exits, execs and is spawned. See the header of
+# user/linux/cprocchild/main.c for what each case asks.
+procchild: FORCE
+	@mkdir -p build/linux build/procchild-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/cprocchild/main.c -o build/linux/cprocchild
+	@$(PACK) build/linux/cprocchild build/procchild-apps/procchild.app --name procchild --version 1.0 --title Procchild --permissions home,network,window,shell --launchpad no --arch x86_64
+
+# The tool the `exec` and `spawn` cases run when the image's own `ls` cannot be execd. Packed
+# without `window`, so the kernel lets a process exec it, and static, so that what the case
+# measures is the execve and the child around it and nothing else.
+procchild-tool: FORCE
+	@mkdir -p build/linux build/procchild-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/cprocchild/tool.c -o build/linux/cprocchild-tool
+	@$(PACK) build/linux/cprocchild-tool build/procchild-apps/procchild-tool.app --name procchild-tool --version 1.0 --title ProcchildTool --permissions home --launchpad no --arch x86_64
+
+test-wyse-procchild: procchild procchild-tool FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-procchild-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --packages $(dir $(WYSE_IMG))bramble-packages.cpio \
+	  --appdir build/procchild-apps --out $(CURDIR)/build/wyse/procchild
+
+# Do the forked children of a program opened from the desktop get the execve the kernel gives the
+# shell's own children? `appexec.app` asks for `window`, so the window server runs it as a `Proc`,
+# and its cases fork children that exec scripts, shebangs, env, and each other; `appexec-tool.app`
+# is packed without `window`, so a process may exec it, and the same source run as a child of the
+# built-in shell is the column the windowed one's answers are compared against. See the header of
+# user/linux/appexec/main.c for what each case asks.
+appexec: FORCE
+	@mkdir -p build/linux build/appexec-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/appexec/main.c -o build/linux/appexec
+	@$(PACK) build/linux/appexec build/appexec-apps/appexec.app --name appexec --version 1.0 --title Appexec --permissions home,network,window --launchpad no --arch x86_64
+
+# The same source, packed the way the two columns of the test run it: as a windowed program (the
+# desktop runs it) and as an ordinary child of the console shell (packed without the window bit,
+# so the shell runs it in place). The tool is the little helper the cases run.
+appexec-child: FORCE
+	@mkdir -p build/linux build/appexec-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/appexec/main.c -o build/linux/appexec-child
+	@$(PACK) build/linux/appexec-child build/appexec-apps/appexec-child.app --name appexec-child --version 1.0 --title AppexecChild --permissions home,network --launchpad no --arch x86_64
+
+# The windowed no-op the windowed-target case points at: packed with the window bit, so a
+# windowed child's ask for it must be refused, and so it stays out of the child's own way when
+# the console hands it over.
+appexec-empty: FORCE
+	@mkdir -p build/linux build/appexec-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/appexec/tool.c -o build/linux/appexec-empty
+	@$(PACK) build/linux/appexec-empty build/appexec-apps/appexec-empty.app --name appexec-empty --version 1.0 --title AppexecEmpty --permissions home,window --launchpad no --arch x86_64
+
+appexec-tool: FORCE
+	@mkdir -p build/linux build/appexec-apps
+	zig cc -target $(ZIG_TRIPLE_wyse) -fPIE -pie -O2 -Wall -Wextra user/linux/appexec/tool.c -o build/linux/appexec-tool
+	@$(PACK) build/linux/appexec-tool build/appexec-apps/appexec-tool.app --name appexec-tool --version 1.0 --title AppexecTool --permissions home --launchpad no --arch x86_64
+
+test-wyse-appexec: appexec appexec-child appexec-tool appexec-empty FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-appexec-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --packages $(dir $(WYSE_IMG))bramble-packages.cpio \
+	  --appdir build/appexec-apps --out $(CURDIR)/build/wyse/appexec
+
+# The hang test app, built for the wyse user-space triple only (never on the everyday stick):
+# the same pack step the stick uses, into a folder of its own for the test to serve.
+HANG_APPS := build/hang-apps
+hang-apps: FORCE
+	@mkdir -p $(HANG_APPS)
+	@(cd sdk/apps/hang && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null) || exit 1
+	cp sdk/apps/hang/hang.app $(HANG_APPS)/
+
+# n-keys3: the keyboard mends, proven on the serial console: the desktop-icon rename (Return
+# keeps, Escape gives up, empty and "/" and an existing name are refused, a foreign owner keeps
+# its owner), a click into a Terminal while renaming, lock/unlock, and Force Quit on the hang
+# app (brought in over the emulated link like procwait). Needs the everyday stick.
+test-wyse-keys3: hang-apps FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-keys3-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --packages $(dir $(WYSE_IMG))bramble-packages.cpio \
+	  --appdir $(HANG_APPS) --out $(CURDIR)/build/wyse/keys3
+
+# A large download and a large copy on the start-up stick: right before and after a restart, and
+# core 0 not held up while the stick writes. Needs the everyday stick.
+test-wyse-bigwrite: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-bigwrite-test.py $(USBSTICK)
+
+# ps, pgrep, pkill, killall and stat as root and as an ordinary user. Needs the everyday stick.
+test-wyse-proccmds: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-proccmds-test.py $(USBSTICK)
+
+# The keyboard in a Files window: renaming in both views, Cmd-A, Cmd-C and Cmd-V in the name, the
+# shortcuts that end a rename, typing to jump. Needs the everyday stick.
+test-wyse-fileskeys: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-fileskeys-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --packages $(dir $(WYSE_IMG))bramble-packages.cpio \
+	  --out $(CURDIR)/build/wyse/fileskeys
+
 # What wget and curl leave behind when a download works, breaks off, is stopped or may not
 # write. Needs the everyday stick: make BOARD=wyse usbstick.
 test-wyse-wget: FORCE
 	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
 	python3 -I scripts/wyse-wget-test.py $(USBSTICK)
+
+# Letters outside ASCII through the serial console, read as the bytes the line carried.
+test-wyse-utf8: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-utf8-console-test.py $(USBSTICK)
+
+# The browser as a desktop app, told the way the machine tells it: opened from the Launchpad tile
+# rather than typed at a console, and then asked to browse. The driver serves a page with text, a
+# picture, a form field and a link on one port of the host, walks an emulated USB mouse onto the
+# link and clicks it, types into the field, scrolls, opens and closes a tab, closes the window with
+# the desktop's own red button and starts the app a second time. Every claim is a picture in the
+# output folder or a line of the console.
+#
+# The card has `usbstick`'s layout at `cardstick`'s size: Firefox and GTK do not fit the factory
+# card's 510 MiB packages partition, and a half-installed browser opens no window. The browser's
+# packages arrive over the emulated link from this tree's repository (its x86_64 folder).
+#
+# Needs the amd64 Debian tree: make BOARD=wyse DEBIAN_ARCH=amd64 test-wyse-firefox-app
+FIREFOX_CARD_MIB := 3072
+FIREFOX_APP_DIR := build/wyse/ffapp
+test-wyse-firefox-app: debian-firefox-pkgs debian-repo system-apps usbstick FORCE
+	@test "$(BOARD)" = wyse || { echo "the browser desktop test runs on BOARD=wyse"; exit 1; }
+	@test "$(DEBIAN_ARCH)" = amd64 || { echo "and with DEBIAN_ARCH=amd64, the browser of this board"; exit 1; }
+	@rm -rf $(FIREFOX_APP_DIR)
+	@mkdir -p $(FIREFOX_APP_DIR)
+	python3 -I scripts/mkstick.py $(FIREFOX_APP_DIR)/stick.img --size-mib $(FIREFOX_CARD_MIB) \
+	  EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi \
+	  bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))bramble-firmware.cpio \
+	  bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
+	python3 -I scripts/wyse-firefox-app-test.py --stick $(FIREFOX_APP_DIR)/stick.img \
+	  --kernel $(WYSE_IMG) --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio \
+	  --app $(DEBIAN_DIR)/pkg/firefox.app \
+	  --deb "$(DEBIAN_DIR)/pkg/debian-*.pkg" --repo $(DEBIAN_REPO_LOCAL)/index \
+	  --out $(FIREFOX_APP_DIR)/shots
 
 # Multicast on the wire (mcast2): one boot of the Wyse with this script's Python program as the
 # only other machine on the link, `cmulticast.app` running in the guest, and every frame the guest
@@ -371,6 +543,12 @@ test-net: $(TEST_IMG)
 	@test "$(BOARD)" = virt || { echo "the network test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/net-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
 
+test-mdns: FORCE
+	@test "$(BOARD)" = wyse || { echo "the name service test runs on BOARD=wyse"; exit 1; }
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	@$(call text_stick,$(USBSTICK))
+	python3 -I scripts/mdns-test.py --stick $(USBSTICK:.img=-text.img) --smp $(SMP) --keep-log $(CURDIR)/build/wyse/mdns-test.log
+
 test-netfs: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 ifeq ($(BOARD),wyse)
 	python3 -I scripts/wyse-run.py --label netfs --size-mib 64 --lazy -- \
@@ -391,6 +569,107 @@ ifeq ($(BOARD),wyse)
 else
 	@test "$(BOARD)" = virt || { echo "the IPv6 test runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/ipv6-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/ipv6.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
+
+# A /dev/net/tun interface answered by a program inside the tunnel: addresses,
+# routes, MTU, ping, HTTP, pf on the tunnel by name, root-only open, and the
+# interface dying with the descriptor that owned it.
+test-tun: pack launchd $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+	@mkdir -p build/linux build/tun-apps
+	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 -Wall user/linux/ctun/main.c -o build/linux/ctun
+	@$(PACK) build/linux/ctun build/tun-apps/ctun.app --name ctun --version 1.0 --permissions network,accounts
+	@$(PACK) build/linux/ctun build/tun-apps/ctun0.app --name ctun0 --version 1.0
+	python3 -I scripts/mkcpio.py build/tun.cpio apps=build/tun-apps system=$(SYSTEM_DIR)
+ifeq ($(BOARD),wyse)
+	python3 -I scripts/wyse-run.py --label tun --cpio $(CURDIR)/build/tun.cpio --size-mib 64 -- \
+	  python3 -I scripts/tun-test.py @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the tunnel test runs on BOARD=virt"; exit 1; }
+	python3 -I scripts/tun-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/tun.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
+
+WG_CRATE := user/linux/wireguardd
+WG_BIN := $(WG_CRATE)/target/$(USER_TRIPLE_$(BOARD))/release
+# ring's bundled cc-rs is older than zig's musl target names and older than the host
+# ar's ELF patience: the shim in front of zig fixes the triples and zig's archiver
+# takes the objects. SHIM_TARGET is the default the shim adds for probe calls.
+test-wg: pack launchd $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+	@mkdir -p build/linux build/wg-apps
+	@cd $(WG_CRATE) && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
+	@cd scripts/wgpeer && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) CC_$(subst -,_,$(USER_TRIPLE_$(BOARD)))="zig cc" PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
+	@for t in wireguardd wg wg-quick wireguardctl wgpeer; do case $$t in wg-quick|wireguardctl) p="network,shell";; *) p="network";; esac; b=$(WG_BIN)/$$t; [ $$t = wgpeer ] && b=scripts/wgpeer/target/$(USER_TRIPLE_$(BOARD))/release/wgpeer; $(PACK) $$b build/wg-apps/$$t.app --name $$t --version 1.0 --launchpad no --stack 1M --permissions $$p > /dev/null || exit 1; done
+	@cd scripts/wgpush && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
+	@$(PACK) scripts/wgpush/target/$(USER_TRIPLE_$(BOARD))/release/wgpush build/wg-apps/wgpush.app --name wgpush --version 1.0 --launchpad no --stack 1M --permissions network > /dev/null || exit 1
+	@cd sdk/apps/wireguard && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null || exit 1
+	@cp sdk/apps/wireguard/wireguard.app build/wg-apps/wireguard.app
+	@$(MAKE) wireguard-pkg BOARD=$(BOARD) > /dev/null
+	@$(PACK) $(LAUNCHD_BIN)/launchd $(SYSTEM_DIR)/launchd.app --name launchd --version 1.0.0 --launchpad no --stack 1M --permissions $(PERMS_launchd) > /dev/null
+	python3 -I scripts/mkcpio.py build/wg.cpio apps=build/wg-apps system=$(SYSTEM_DIR) usr=@build/wg-img/usr daemons=build/wg-img-daemons
+
+ifeq ($(BOARD),wyse)
+	@python3 -I scripts/wyse-run.py --label wg --cpio $(CURDIR)/build/wg.cpio --size-mib 64 -- \
+	  python3 -I scripts/wg-test.py @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the wireguard test runs on BOARD=virt or wyse"; exit 1; }
+	@env python3 -I scripts/wg-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/wg.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+endif
+
+# The package: the app, the four programs, the manual pages, the licence texts of
+# the crates inside it, the boot job (off), and a configuration kept from anyone
+# but root. Install it, drop a real peer into /etc/wireguard/wg0.conf, and the
+# tunnel is up with the next boot. The window is a package of its own, `wireguard-app`,
+# because the repository can only put an application where the Launchpad looks by
+# installing a `.app`, and the tools package names it as a dependency, so one
+# `pkg install wireguard` brings both. The same folder is what the catalogue is
+# packed from, so `wireguard-pkg` lays both down where the repository build looks
+# for them, with the version beside each.
+.PHONY: wireguard-pkg
+WG_VERSION := 1.0
+WG_MAN := wg.8 wg-quick.8 wireguardd.8 wireguardctl.8
+wireguard-pkg: pack
+	@rm -rf build/wg-pkg build/wireguard-app-$(BOARD).app && mkdir -p build/linux build/wg-pkg/usr/bin build/wg-pkg/usr/etc/wireguard build/wg-pkg/usr/Library/LaunchDaemons build/wg-pkg/usr/share/man/man8
+	@cd $(WG_CRATE) && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
+	@for t in wireguardd wg wg-quick wireguardctl; do case $$t in wg-quick|wireguardctl) p="network,shell";; *) p="network";; esac; $(PACK) $(WG_BIN)/$$t build/wg-pkg/usr/bin/$$t --name $$t --version $(WG_VERSION) --stack 1M --permissions $$p > /dev/null || exit 1; chmod 755 build/wg-pkg/usr/bin/$$t; done
+	@cd sdk/apps/wireguard && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null || exit 1
+	@$(PACK) sdk/apps/wireguard/target/$(USER_TRIPLE_$(BOARD))/release/wireguard build/wireguard-app-$(BOARD).app --name wireguard-app --version $(WG_VERSION) --title WireGuard --group Utilities --icon sdk/apps/wireguard/icon.png --stack 1M --permissions window,shell,home,drives > /dev/null || exit 1
+	@install -m 644 system/wireguard/wg0.conf build/wg-pkg/usr/etc/wireguard/wg0.conf
+	@install -m 644 system/wireguard/com.wireguard.wg0.plist build/wg-pkg/usr/Library/LaunchDaemons/com.wireguard.wg0.plist
+	@for p in $(WG_MAN); do install -m 644 docs/man/man8/$$p build/wg-pkg/usr/share/man/man8/$$p || exit 1; done
+	@rm -rf build/wg-pkg/usr/share/licenses/wireguard
+	@python3 -I scripts/crate-notices.py --pkg-out build/wg-pkg/usr/share/licenses/wireguard --program wireguard > /dev/null || exit 1
+	@install -m 644 LICENSE build/wg-pkg/usr/share/licenses/wireguard/bramble-mit.txt
+	@$(PACK) --kind files build/wg-pkg build/wireguard-$(BOARD).pkg --name wireguard --version $(WG_VERSION) --depends wireguard-app --arch $(if $(filter wyse,$(BOARD)),x86_64,aarch64)
+	@mkdir -p $(REPO_PORTS_DIR) && rm -f $(REPO_PORTS_DIR)/wireguard.pkg $(REPO_PORTS_DIR)/wireguard-app.app
+	@cp build/wireguard-$(BOARD).pkg $(REPO_PORTS_DIR)/wireguard.pkg && echo $(WG_VERSION) > $(REPO_PORTS_DIR)/wireguard.version
+	@cp build/wireguard-app-$(BOARD).app $(REPO_PORTS_DIR)/wireguard-app.app && echo $(WG_VERSION) > $(REPO_PORTS_DIR)/wireguard-app.version
+	@rm -rf build/wg-img build/wg-img-daemons && mkdir -p build/wg-img/usr/share/wireguard build/wg-img-daemons
+	@cp build/wireguard-$(BOARD).pkg build/wg-img/usr/share/wireguard/wireguard.pkg
+	@cp build/wireguard-app-$(BOARD).app build/wg-img/usr/share/wireguard/wireguard-app.app
+	@for t in wireguardd wg wg-quick; do case $$t in wg-quick) p="network,shell";; *) p="network";; esac; $(PACK) $(WG_BIN)/$$t $(SYSTEM_DIR)/$$t.app --name $$t --version $(WG_VERSION) --launchpad no --stack 1M --permissions $$p > /dev/null || exit 1; done
+	@sed 's#/usr/bin/wg-quick#/System/Library/CoreServices/wg-quick.app#' system/wireguard/com.wireguard.wg0.plist > build/wg-img-daemons/com.wireguard.wg0.plist
+
+# The install test: the package out of a repository on this Mac, signed with a key
+# made for the run. The machine is given `launchd` and its tools, the manual page
+# readers, and the test peer, and nothing else of WireGuard, so every program the
+# test finds afterwards is one `pkg install` put there. The peer lives in the initrd
+# because the tunnel needs a second end, not because the package does.
+.PHONY: test-wg-pkg
+test-wg-pkg: wireguard-pkg launchd mandoc less $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
+	@rm -rf build/wg-test-apps build/wg-test-system && mkdir -p build/linux build/wg-test-apps build/wg-test-system
+	@cd scripts/wgpeer && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) CC_$(subst -,_,$(USER_TRIPLE_$(BOARD)))="zig cc" PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
+	@$(PACK) scripts/wgpeer/target/$(USER_TRIPLE_$(BOARD))/release/wgpeer build/wg-test-apps/wgpeer.app --name wgpeer --version 1.0 --launchpad no --stack 1M --permissions network > /dev/null || exit 1
+	@for a in man makewhatis mandoc less; do cp $(APPS_DIR)/$$a.app build/wg-test-apps/ || exit 1; done
+	@# The system half of a machine: the supervisor and the commands it comes with,
+	@# minus the WireGuard programs, which are what the install is supposed to bring.
+	@cp -R $(SYSTEM_DIR)/* build/wg-test-system/
+	@rm -f build/wg-test-system/wireguardd.app build/wg-test-system/wg.app build/wg-test-system/wg-quick.app
+	@python3 -I scripts/mkcpio.py build/wg-pkg-test.cpio apps=build/wg-test-apps system=build/wg-test-system
+ifeq ($(BOARD),wyse)
+	@python3 -I scripts/wyse-run.py --label wgpkg --cpio $(CURDIR)/build/wg-pkg-test.cpio --size-mib 64 --lazy -- \
+	  python3 -I scripts/wg-pkg-install-test.py build/wireguard-wyse.pkg --arch x86_64 --app build/wireguard-app-wyse.app --peer build/wg-test-apps/wgpeer.app --pre-sleep 60 @QEMU@
+else
+	@test "$(BOARD)" = virt || { echo "the package install test runs on BOARD=virt or wyse"; exit 1; }
+	@python3 -I scripts/wg-pkg-install-test.py build/wireguard-$(BOARD).pkg --arch aarch64 --app build/wireguard-app-$(BOARD).app --peer build/wg-test-apps/wgpeer.app $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/wg-pkg-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
 endif
 
 test-kgaps: pack $(TEST_IMG)
@@ -622,23 +901,48 @@ $(DEBIAN_DIR)/firefox.ffmpeg.built: $(DEBIAN_DIR)/firefox.built sdk/debian/ffmpe
 	touch $@
 debian-firefox: $(DEBIAN_DIR)/firefox.ffmpeg.built
 
-debian-pkgs: pack debian-base debian-gtk
+# Without Docker nobody ran the postinst scripts, so an amd64 tree has no ld.so.cache, no
+# compiled glib schemas, no pixbuf loader list, no MIME database and no icon or font caches, and
+# GTK does not draw a window while loaders.cache is missing. debroot-caches.py boots the tree in
+# the guest and runs its own tools once, then puts the result in every tree that ships it, so the
+# packs below see it. It does nothing when the caches are already there.
+DEBIAN_CACHES := $(if $(filter amd64,$(DEBIAN_ARCH)),debian-caches)
+debian-caches: scripts/debroot-caches.py scripts/debroot.py scripts/debroot-configure.sh
+	@test "$(DEBIAN_ARCH)" = amd64 || { echo "debroot-caches.py is the amd64 stand-in for debroot configure"; exit 1; }
+	@test -f $(WYSE_IMG) || { echo "run make BOARD=wyse usbstick first, the caches are made in that kernel"; exit 1; }
+	@test -d build/x86_64/ports/usr || { echo "run make BOARD=wyse test-ports first, the guest needs zsh"; exit 1; }
+	@test -e uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi || $(MAKE) --no-print-directory uefi-build
+	python3 -I scripts/debroot-caches.py $(DEBIAN_DIR)/base $(DEBIAN_DIR)/gtk $(DEBIAN_DIR)/firefox
+
+debian-pkgs: pack debian-base debian-gtk $(DEBIAN_CACHES)
 	@rm -rf $(DEBIAN_DIR)/pkg
 	$(DEBROOT) pack --pack $(PACK) --out $(DEBIAN_DIR)/pkg --name debian-base --version $(DEBIAN_VERSION) --summary "Debian 13 C library, shells, Python, Perl, Git and curl for glibc programs" $(DEBIAN_DIR)/base
 	$(DEBROOT) pack --pack $(PACK) --out $(DEBIAN_DIR)/pkg --name debian-gtk --version $(DEBIAN_VERSION) --depends debian-base --lower $(DEBIAN_DIR)/base --summary "Debian 13 GTK 3 with its demo programs, icons and fonts" $(DEBIAN_DIR)/gtk
 	cat $(DEBIAN_DIR)/pkg/debian-base.recipes $(DEBIAN_DIR)/pkg/debian-gtk.recipes > $(DEBIAN_DIR)/pkg/recipes
 
 FIREFOX_VERSION := 153.5.1
+# Parts changed since 153.5.1 was published: part 1 holds defaults/pref/bramble.js, which gained
+# the title-bar and video settings on 20 Dec. Only that part goes up, so an upgrade is 35 MB.
+FIREFOX_PART_VERSIONS := debian-firefox-1=153.5.1.1
+# The repo record and the .app both name the CPU, and which one it is comes from the Debian
+# architecture in force: the Wyse runs the amd64 browser, a Pi the arm64 one.
+DEBIAN_REPO_ARCH_amd64 := x86_64
+DEBIAN_REPO_ARCH_arm64 := aarch64
+# A repository is for one machine, and `pkgrepo.py build --arch x86_64` puts its index and pool in
+# an x86_64 subfolder of the folder it is given, while the aarch64 one stays at the top. Anything
+# installing from it is pointed at the machine's own folder.
+DEBIAN_REPO_LOCAL = $(if $(filter x86_64,$(DEBIAN_REPO_ARCH_$(DEBIAN_ARCH))),$(DEBIAN_REPO)/x86_64,$(DEBIAN_REPO))
+FIREFOX_ARCH := $(if $(filter x86_64-%,$(ZIG_TRIPLE_$(BOARD))),x86_64,aarch64)
 DEBIAN_REPO := $(DEBIAN_DIR)/repo
 DEBIAN_REPO_KEY := $(DEBIAN_DIR)/repo.key
 FIREFOX_ICON := $(DEBIAN_DIR)/firefox/usr/share/icons/hicolor/128x128/apps/firefox-esr.png
 
-debian-firefox-pkgs: pack debian-firefox
+debian-firefox-pkgs: pack debian-firefox $(DEBIAN_CACHES)
 	@mkdir -p $(DEBIAN_DIR)/pkg build/linux
 	install -m 644 sdk/debian/firefox-prefs.js $(DEBIAN_DIR)/firefox/usr/lib/firefox-esr/defaults/pref/bramble.js
-	$(DEBROOT) pack --pack $(PACK) --out $(DEBIAN_DIR)/pkg --name debian-firefox --version $(FIREFOX_VERSION) --depends debian-gtk --lower $(DEBIAN_DIR)/base --lower $(DEBIAN_DIR)/gtk --summary "Firefox ESR 153 from Debian 13" $(DEBIAN_DIR)/firefox
+	$(DEBROOT) pack --pack $(PACK) --out $(DEBIAN_DIR)/pkg --name debian-firefox --version $(FIREFOX_VERSION) $(addprefix --part-version ,$(FIREFOX_PART_VERSIONS)) --depends debian-gtk --lower $(DEBIAN_DIR)/base --lower $(DEBIAN_DIR)/gtk --summary "Firefox ESR 153 from Debian 13" $(DEBIAN_DIR)/firefox
 	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 sdk/debian/firefox-launcher.c -o build/linux/firefox-launcher
-	$(PACK) build/linux/firefox-launcher $(DEBIAN_DIR)/pkg/firefox.app --name firefox --version $(FIREFOX_VERSION) --title Firefox --permissions network,home --launchpad yes --icon $(FIREFOX_ICON) > /dev/null
+	$(PACK) build/linux/firefox-launcher $(DEBIAN_DIR)/pkg/firefox.app --name firefox --version $(FIREFOX_VERSION) --title Firefox --permissions network,home --launchpad yes --icon $(FIREFOX_ICON) --stack 8M --arch $(FIREFOX_ARCH) > /dev/null
 	echo "firefox $(FIREFOX_VERSION) firefox.app Firefox ESR, opened from the Launchpad on the desktop" >> $(DEBIAN_DIR)/pkg/debian-firefox.recipes
 
 debian-repo:
@@ -646,7 +950,7 @@ debian-repo:
 	@test -f $(DEBIAN_REPO_KEY) || python3 -I scripts/pkgrepo.py keygen $(DEBIAN_REPO_KEY) > /dev/null
 	@rm -rf $(DEBIAN_REPO)
 	cat $(DEBIAN_DIR)/pkg/debian-base.recipes $(DEBIAN_DIR)/pkg/debian-gtk.recipes $(DEBIAN_DIR)/pkg/debian-firefox.recipes > $(DEBIAN_DIR)/pkg/local.recipes
-	python3 -I scripts/pkgrepo.py build $(DEBIAN_DIR)/pkg/local.recipes $(DEBIAN_REPO) $(DEBIAN_REPO_KEY) --info sdk/debian/package-info.txt
+	python3 -I scripts/pkgrepo.py build $(DEBIAN_DIR)/pkg/local.recipes $(DEBIAN_REPO) $(DEBIAN_REPO_KEY) --info sdk/debian/package-info.txt --arch $(DEBIAN_REPO_ARCH_$(DEBIAN_ARCH))
 
 debian-sources: debian-base debian-gtk debian-firefox
 	$(DEBROOT) sources --cache $(DEBIAN_CACHE) --out $(DEBIAN_DIR)/sources $(DEBIAN_DIR)/base $(DEBIAN_DIR)/gtk $(DEBIAN_DIR)/firefox
@@ -1087,6 +1391,43 @@ test-kiosk-run: card-apps wayland-libs $(GUI_IMG)
 
 test-decoders:
 	cd sdk/crates/bramble-gui && $(CARGO) test --release --target $(HOST) --test decoders
+	cd sdk/crates/bramble-gui && $(CARGO) test --release --target $(HOST) --test gifplay
+
+# Animated GIFs in Preview on the Dell: six looks at one picture to show that it
+# moves and comes round again, and the process's own CPU while it plays, while it is
+# minimised and after its loop count runs out, against an empty window and a still of
+# the same size. VM is the slot gate a machine with several agents running needs; on
+# its own the rule runs the emulator directly.
+GIF_DIR := build/gif
+VM ?= env
+
+test-gifplay: card-apps
+	@python3 -I scripts/preview-gif-assets.py --out $(GIF_DIR)/pictures
+	@rm -rf $(GIF_DIR)/apps && mkdir -p $(GIF_DIR)/apps $(GIF_DIR)/shots
+	@cp $(CARD_APPS_DIR)/preview.app $(GIF_DIR)/apps/
+	@python3 -I scripts/mkcpio.py $(GIF_DIR).cpio apps=$(GIF_DIR)/apps docs=@$(GIF_DIR)/pictures system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
+	@$(VM) python3 -I scripts/wyse-run.py --label gif --prod-kernel \
+		--cpio-cmd 'python3 -I scripts/mkcpio.py $(GIF_DIR).cpio apps=$(GIF_DIR)/apps docs=@$(GIF_DIR)/pictures system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)' \
+		--cpio $(GIF_DIR).cpio -- python3 -I scripts/preview-gif-test.py --shots $(GIF_DIR)/shots -- @QEMU@
+
+# EV_SHOWN on the Dell: the same GIF in Preview in front, behind another window,
+# minimised and then restored, and the apps that draw on a timer shown and minimised,
+# every number read from /proc/<pid>/schedstat. Run it once with the apps as they were to
+# have both sides. `SHOWN_ARGS=--alarm` adds a Clock alarm rung with the window out of
+# sight, which cannot be read back over this console and so is off by default. The cpio is
+# made here as well as by --cpio-cmd because the runner wants to know its size first,
+# which a rule that had never run could not answer. VM is the slot gate, as above.
+SHOWN_DIR := build/shown
+SHOWN_ARGS ?=
+
+test-shown: card-apps system-apps
+	@python3 -I scripts/preview-gif-assets.py --out $(GIF_DIR)/pictures
+	@rm -rf $(SHOWN_DIR)/apps && mkdir -p $(SHOWN_DIR)/apps $(SHOWN_DIR)/shots
+	@cp $(CARD_APPS_DIR)/preview.app $(CARD_APPS_DIR)/clock.app $(SHOWN_DIR)/apps/
+	@python3 -I scripts/mkcpio.py $(SHOWN_DIR).cpio apps=$(SHOWN_DIR)/apps docs=@$(GIF_DIR)/pictures system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)
+	@$(VM) python3 -I scripts/wyse-run.py --label shown --prod-kernel \
+		--cpio-cmd 'python3 -I scripts/mkcpio.py $(SHOWN_DIR).cpio apps=$(SHOWN_DIR)/apps docs=@$(GIF_DIR)/pictures system=$(SYSTEM_DIR) sysapps=$(SYSAPPS_DIR) daemons=$(DAEMONS_DIR)' \
+		--cpio $(SHOWN_DIR).cpio -- python3 -I scripts/window-shown-test.py --shots $(SHOWN_DIR)/shots $(SHOWN_ARGS) -- @QEMU@
 
 test-eth:
 	cd tools/eth-host && $(CARGO) test --release --target $(HOST)
@@ -1148,7 +1489,7 @@ test-oss: pack test-audio-host $(TEST_IMG)
 launchd: pack
 	@mkdir -p $(SYSTEM_DIR)
 	@(cd system/launchd && $(CARGO) $(APP_BUILD) -q) || exit 1
-	@for t in $(LAUNCHD_TOOLS); do case $$t in launchd) p="--permissions $(PERMS_launchd)";; sshd) p="--permissions $(PERMS_sshd)";; plutil) p="--permissions $(PERMS_plutil)";; *) p="";; esac; $(PACK) $(LAUNCHD_BIN)/$$t $(SYSTEM_DIR)/$$t.app --name $$t --version 1.0.0 --launchpad no --stack 1M $$p > /dev/null || exit 1; done
+	@for t in $(LAUNCHD_TOOLS); do case $$t in launchd) p="--permissions $(PERMS_launchd)";; sshd) p="--permissions $(PERMS_sshd)";; vncd) p="--permissions $(PERMS_vncd)";; mdnsd) p="--permissions $(PERMS_mdnsd)";; plutil) p="--permissions $(PERMS_plutil)";; *) p="";; esac; $(PACK) $(LAUNCHD_BIN)/$$t $(SYSTEM_DIR)/$$t.app --name $$t --version 1.0.0 --launchpad no --stack 1M $$p > /dev/null || exit 1; done
 	@mkdir -p $(DAEMONS_DIR) && cp system/launchd/LaunchDaemons/*.plist $(DAEMONS_DIR)/
 
 system-apps: pack
@@ -1216,7 +1557,7 @@ test-update: $(TEST_IMG)
 	python3 -I scripts/update-test.py $(TEST_IMG) $(QEMU) -semihosting-config enable=on,target=native $(USB_$(BOARD)) -device usb-net,netdev=n0 -netdev user,id=n0
 
 # Nothing else here touches the real repository: the package tests sign and serve their own. This
-# boots with the key built into the kernel and installs what midi-serv serves today.
+# boots with the key built into the kernel and installs what the repository host serves today.
 test-repo: apps archivers $(TEST_IMG)
 	@test "$(BOARD)" = virt || { echo "the repository check runs on BOARD=virt"; exit 1; }
 	python3 -I scripts/repo-check.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD))
@@ -1369,6 +1710,14 @@ apps: pack
 	@PACK_ARCH=$(PACK_ARCH_$(BOARD)) $(PACK) build/linux/rfiles-$(arch) $(APPS_DIR)/rfiles-nohome.app --name rfiles-nohome --version 1.0$(TEST_APP_$(BOARD))
 
 
+clibffi: pack
+	sh sdk/ports/libffi/build.sh $(abspath $(LIBS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(LIBS_DIR))
+	@mkdir -p build/linux
+	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 user/linux/clibffi/main.c -I$(LIBS_WORK)/root/usr/include -L$(LIBS_WORK)/root/usr/lib -lffi -o build/linux/clibffi
+	@PACK_ARCH=$(PACK_ARCH_$(BOARD)) $(PACK) build/linux/clibffi build/linux/clibffi.app --name clibffi --version 1.0$(TEST_APP_$(BOARD))
+
+.PHONY: clibffi
+
 dropbear: pack
 	sh sdk/ports/dropbear/build.sh $(abspath build/dropbear) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(APPS_DIR)) $(abspath $(PORTS_USR))
 
@@ -1499,10 +1848,13 @@ archivers: pack
 # the tree rather than a checkout, so this copies the recipes and the port scripts over too, and then
 # rebuilds the index from the files that are actually on the host. Apps already in the pool are
 # re-indexed from the pool copy, so publishing a new port does not rebuild anything else.
-REPO_HOST ?= midi-serv
-REPO_HOME ?= /media/drive3/bramble
+# The host and its path are private to the publisher, so they come from the environment:
+# REPO_HOST=the-host REPO_HOME=/srv/bramble make publish-ports
+REPO_HOST ?=
+REPO_HOME ?= /srv/bramble
 
 publish-ports: archivers
+	@test -n "$(REPO_HOST)" || { echo "publish-ports: set REPO_HOST to the repository host"; exit 1; }
 	@for app in $(ARCHIVE_APPS); do \
 	    scp -q $(APPS_DIR)/$$app.app $(REPO_HOST):$(REPO_HOME)/prebuilt/$$app.app; \
 	    scp -q $(APPS_DIR)/$$app.version $(REPO_HOST):$(REPO_HOME)/prebuilt/$$app.version; \
@@ -1638,6 +1990,14 @@ test-dynlink: pack $(TEST_IMG)
 	@test "$(BOARD)" = virt || { echo "the dynamic linking test runs on BOARD=virt"; exit 1; }
 	@test -f $(LDSO) || { echo "run make devtools first"; exit 1; }
 	python3 -I scripts/dynlink-test.py $(PACK_APP) $(PACK) $(LDSO) build/dynlink-test.cpio $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/dynlink-test.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+
+# The Wyse counterpart of test-dynlink: the same checks, the test programs built with zig cc
+# (there is no aarch64 gcc for x86_64), the guest the test kernel through scripts/wyse-run.py.
+# The runner's stick is assembled with bramble-firmware.cpio = the test's cpio, so the guest
+# runs exactly the /lib/ld-musl-x86_64.so.1 the usbstick rule puts on the real stick.
+test-dynlink-wyse: $(LDSO_X86) $(WYSE_TEST_IMG)
+	python3 -I scripts/wyse-run.py --label dynlink --lazy --cpio $(CURDIR)/build/dynlink-wyse.cpio -- \
+	python3 -I scripts/dynlink-test.py --zig x86_64-linux-musl $(CURDIR)/$(LDSO_X86) $(CURDIR)/build/dynlink-wyse.cpio @QEMU@
 
 test-admin: $(if $(filter wyse,$(BOARD)),$(WYSE_TEST_IMG),$(TEST_IMG))
 ifeq ($(BOARD),wyse)
@@ -1797,6 +2157,12 @@ devtools:
 	python3 -I scripts/mkcpio.py $(DEVTOOLS) .=@build/gcc/out/usr
 	@ls -l $(DEVTOOLS)
 
+# musl 1.2.5 for x86_64, built with zig cc: the Wyse's /lib/ld-musl-x86_64.so.1. The build
+# is its own port (sdk/ports/muslx86), output in build/muslx86, stamped like the rest.
+musl-x86:
+	sh sdk/ports/muslx86/build.sh $(CURDIR)/build/muslx86
+	@ls -l $(LDSO_X86)
+
 clippy:
 ifeq ($(origin BOARD),command line)
 	@if [ "$(BOARD)" = "wyse" ]; then RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C target-cpu=$(CPU_wyse) $(EXTRA_RUSTFLAGS_wyse)" $(CARGO) clippy --release --no-default-features --features wyse $(WYSE_ZFLAGS) --target $(TRIPLE_wyse) --target-dir target/clippy-wyse -- -D warnings; else RUSTFLAGS="-C target-cpu=$(CPU_$(BOARD)) $(EXTRA_RUSTFLAGS_$(BOARD))" $(CARGO) clippy --release --no-default-features --features $(BOARD) --target $(TRIPLE_$(BOARD)) --target-dir target/clippy-$(BOARD) -- -D warnings; fi
@@ -1920,6 +2286,17 @@ system-release: sdcard
 
 clean:
 	rm -rf target build tools/fs-host/target tools/eth-host/target tools/bt-host/target tools/audio-host/target tools/hdmi-host/target tools/v3d-host/target tools/update-host/target tools/v3d45-host/target tools/fw-host/target user/target
+
+# The third-party crate licences of the programs we ship. `notices` rewrites
+# docs/third-party-crates.txt from the registry and ends with 1 while any crate
+# has no licence file or a licence outside the permissive set (a human looks);
+# `check-notices` fails if the file would change.
+.PHONY: notices check-notices
+notices:
+	python3 -I scripts/crate-notices.py
+
+check-notices:
+	python3 -I scripts/crate-notices.py --check
 
 # Stage 3 items 2 and 3: every C test program in user/linux/* built for the Wyse's
 # own architecture and run on the machine, one honest line each. This gate is a
@@ -2139,8 +2516,11 @@ test-hda: FORCE
 		python3 -I scripts/mkstick.py $(HDA_TONE_STICK) EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi \
 			bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(HDA_STICK))tone-firmware.cpio \
 			bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio; \
-		echo "== capture run: what the kernel played, into $(HDA_WAV), checked against the tone asked for =="; \
-		python3 -I scripts/wyse-hda-test.py $(HDA_TONE_STICK) --timeout 300 --smp $(SMP) --wav $(HDA_WAV) \
-			--tone $(HDA_TONE) --idle $(HDA_IDLE) --linger 15 \
-			--keep-log $(CURDIR)/build/wyse/hda-wav.log; \
+		echo "== capture runs: what the kernel played, into $(HDA_WAV), checked against the tone asked for =="; \
+		for m in off on; do \
+			echo "== codec with its amplifiers $$m =="; \
+			python3 -I scripts/wyse-hda-test.py $(HDA_TONE_STICK) --timeout 300 --smp $(SMP) --wav $(HDA_WAV) --mixer $$m \
+				--tone $(HDA_TONE) --idle $(HDA_IDLE) --linger 15 \
+				--keep-log $(CURDIR)/build/wyse/hda-wav-$$m.log || exit 1; \
+		done; \
 	fi

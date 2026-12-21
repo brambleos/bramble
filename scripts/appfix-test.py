@@ -86,7 +86,7 @@ def power_off(g):
 def login(g, dhcp=True):
     if not g.wait(rb"bramble login: ", 180, 0):
         fail("no login prompt")
-    if dhcp and not g.wait(rb"dhcp: eth0 received an acknowledgement", 90, 0):
+    if dhcp and not g.wait(rb"net: eth0 leased", 90, 0):
         fail("no DHCP lease")
     time.sleep(0.3)
     g.send("root\r")
@@ -428,7 +428,7 @@ def gui(work, qemu):
         g.mark = opened
         g.expect(GUI_PROMPT, "the Terminal did not start zsh", 60)
         end = time.time() + 90
-        while b"dhcp: eth0 received an acknowledgement" not in g.out:
+        while b"net: eth0 leased" not in g.out:
             if time.time() > end:
                 fail("no DHCP lease on the simulated USB network")
             g.pump(None, 0.5)

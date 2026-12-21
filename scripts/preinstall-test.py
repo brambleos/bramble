@@ -87,8 +87,11 @@ def main():
         raise SystemExit(f"FAIL: {packs} is missing; run make preinstall")
     wanted = [line.split("\t")[:2] for line in open(os.path.join(bundle, "installed")).read().splitlines() if line]
     serial = re.search(r"^serial (\d+)$", open(os.path.join(bundle, "index")).read(), re.M)[1]
-    listed = len(re.findall(r"^package ", open(os.path.join(cache, "index")).read(), re.M))
-    names = dict(wanted)
+    # A very large package (node) is in the second list, pool/index-large, and `pkg list`
+    # shows the first one only.
+    offered = set(re.findall(r"^package ([^\t]+)", open(os.path.join(cache, "index")).read(), re.M))
+    listed = len(offered)
+    names = {n: v for n, v in wanted if n in offered}
     work = tempfile.mkdtemp(prefix="bramble-preinstall-")
     www = os.path.join(work, "www")
     os.makedirs(www)
@@ -123,7 +126,7 @@ def main():
                 g.fail("no login prompt")
             if not first and b"from the card image" in g.out:
                 g.fail("a later start installed the card image's packages again")
-            if not g.pump("received an acknowledgement", 60):
+            if not g.pump("eth0 leased", 60):
                 g.fail("no DHCP lease")
             time.sleep(0.5)
             g.write("root\r")
@@ -141,7 +144,7 @@ def main():
         print(f"\n== round {name} passed in {time.time() - start:.0f} s")
 
     def ticks(r, have, gone=()):
-        text = r.ok("pkg list", [f"{listed} packages, {len(have)} installed ({TICK})."])
+        text = r.ok("pkg list", [f"{listed} packages, {len(offered.intersection(have))} installed ({TICK})."])
         for n, v in names.items():
             line = re.search(rf"^(.) {re.escape(n)} (\S+)  ", text, re.M)
             if not line:

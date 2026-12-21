@@ -24,7 +24,10 @@ bramble_fetch "$work" "autossh-$version.tgz" "$sha256" \
 cd "$work"
 eval "$(bramble_tool)"
 cd "$src"
-./configure --host=$PORT_HOST --prefix=/usr --with-ssh=/usr/bin/ssh \
+# This autoconf 2.59 configure silently drops the --with-ssh action (it only honours the
+# $ssh variable), so the target's ssh path is given through it; a value that no host has
+# in its PATH cannot be found by the search that follows.
+ssh=/usr/bin/ssh ./configure --host=$PORT_HOST --prefix=/usr --with-ssh=/usr/bin/ssh \
     ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes \
     CFLAGS="-O2 -g0 -DHAVE___PROGNAME" LDFLAGS=-static >configure.log 2>&1 || { tail -30 configure.log; exit 1; }
 make autossh >make.log 2>&1 || { tail -40 make.log; exit 1; }

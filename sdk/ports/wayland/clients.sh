@@ -2,6 +2,7 @@
 set -eu
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 . "$dir/../fetch.sh"
+. "$dir/../lib.sh"
 work=$(bramble_abs "$1")
 tool=$2
 pack=$3

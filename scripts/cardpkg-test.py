@@ -70,7 +70,7 @@ class Guest:
         self.boot_s = time.time() - self.t0
         if b"PANIC" in self.out:
             fail("the kernel panicked while starting")
-        self.pump("received an acknowledgement", 60)
+        self.pump("eth0 leased", 60)
         time.sleep(0.5)
         self.write("root\r")
         if not self.pump("Password: ", 20):

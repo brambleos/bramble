@@ -11,6 +11,9 @@ use crate::surface::{self, Pending, Popup, Role, Sub, Surface, Top, join};
 use crate::sys;
 use crate::wire::Reader;
 
+/// The server-decoration protocol's mode for "the compositor draws it".
+const KDE_SERVER: u32 = 2;
+
 const WIN_OPEN: u64 = 1025;
 const WIN_PRESENT: u64 = 1026;
 const WIN_CLOSE: u64 = 1028;
@@ -25,7 +28,9 @@ const STYLE_SIZE: u64 = 0x400;
 const TITLE_APP: u64 = 1;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
-const CLOSE_WAIT_MS: u64 = 1500;
+/// How long a client asked to close a window may leave a ping unanswered before its window is hidden.
+/// One that answers is alive and decides for itself: it may be asking about unsaved work.
+const CLOSE_WAIT_MS: u64 = 10_000;
 const FRAME_MS: u64 = 16;
 const CLIP_MAX: usize = 1 << 20;
 const MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
@@ -209,7 +214,7 @@ impl Bridge {
         while let Some(fd) = sys::accept(self.listen) {
             let id = self.next_client;
             self.next_client += 1;
-            let mut c = Client::new(fd);
+            let mut c = Client::new(fd, sys::peer_pid(fd));
             c.add(1, Iface::Display, 1, Data::None);
             self.clients.insert(id, c);
             println!("wayland: client {id} connected");
@@ -235,7 +240,7 @@ impl Bridge {
         }
         for c in self.clients.values() {
             for top in c.tops.values() {
-                if let Some(d) = top.close_at {
+                if let Some((_, d)) = top.close_at {
                     at(d.saturating_sub(now) as i64);
                 }
             }
@@ -369,6 +374,7 @@ impl Bridge {
             Iface::Popup => self.popup(cid, id, op, &mut r),
             Iface::DecoManager | Iface::Viewporter | Iface::FracManager => self.manager(cid, id, iface, op, &mut r),
             Iface::Decoration => self.decoration(cid, id, op),
+            Iface::KdeDecoManager | Iface::KdeDecoration => self.kde_decoration(cid, id, iface, op, &mut r),
             Iface::Viewport => self.viewport(cid, id, op, &mut r),
         }
         if r.bad
@@ -428,6 +434,10 @@ impl Bridge {
                 c.ev(new, 0).uint(1);
             }
             Iface::Output => send_output(c, new, ver, screen, int_scale),
+            // default_mode: 0 none, 1 client, 2 server. The desktop draws every title bar.
+            Iface::KdeDecoManager => {
+                c.ev(new, 0).uint(KDE_SERVER);
+            }
             Iface::Seat => {
                 c.ev(new, 0).uint(3);
                 if ver >= 2 {
@@ -819,7 +829,8 @@ impl Bridge {
         } else {
             String::from("Wayland")
         };
-        let id = syscall6(WIN_OPEN, title.as_ptr() as u64, title.len() as u64, lw.max(1) as u64, lh.max(1) as u64, 1, 0);
+        let owner = c.pid;
+        let id = syscall6(WIN_OPEN, title.as_ptr() as u64, title.len() as u64, lw.max(1) as u64, lh.max(1) as u64, 1, owner as u64);
         if id < 0 {
             println!("wayland: client {cid} could not open a window ({id})");
             let obj = top.obj;
@@ -838,7 +849,7 @@ impl Bridge {
             syscall(WIN_TITLE, id as u64, app.as_ptr() as u64, app.len() as u64, TITLE_APP);
         }
         self.windows.insert(id, (cid, sid));
-        println!("wayland: client {cid} window {id} {lw}x{lh} \"{title}\"");
+        println!("wayland: client {cid} window {id} {lw}x{lh} \"{title}\" pid {owner}");
         self.enter_outputs(cid, sid);
     }
 
@@ -1234,6 +1245,7 @@ impl Bridge {
                 s.xdg = Some(new);
                 c.add(new, Iface::XdgSurface, ver, Data::Surface(sid));
             }
+            3 => c.pong(r.uint()),
             _ => {}
         }
     }
@@ -1577,12 +1589,37 @@ impl Bridge {
             return;
         }
         let c = self.clients.get_mut(&cid).unwrap();
+        // 1 is client_side and 2 is server_side: the desktop draws every title bar.
         c.ev(id, 0).uint(2);
         let Some(sid) = c.surface_of(id) else { return };
         if c.surfaces.get(&sid).is_some_and(|s| s.configured)
             && let Some(cfg) = c.tops.get(&sid).map(|t| t.cfg)
         {
             self.configure_top(cid, sid, cfg);
+        }
+    }
+
+    /// org_kde_kwin_server_decoration_manager: `create(id, surface)` is its only request. The
+    /// decoration it makes has `release` (0) and `request_mode(mode)` (1), and whatever is asked,
+    /// the answer is the `mode` event with server: the desktop draws the title bar and its buttons.
+    fn kde_decoration(&mut self, cid: u32, id: u32, iface: Iface, op: u16, r: &mut Reader) {
+        let c = self.clients.get_mut(&cid).unwrap();
+        match (iface, op) {
+            (Iface::KdeDecoManager, 0) => {
+                let new = r.uint();
+                let target = r.uint();
+                if r.bad || !c.surfaces.contains_key(&target) {
+                    return;
+                }
+                c.add(new, Iface::KdeDecoration, 1, Data::Surface(target));
+                c.ev(new, 0).uint(KDE_SERVER);
+            }
+            (Iface::KdeDecoration, 0) => self.drop_obj(cid, id),
+            (Iface::KdeDecoration, 1) => {
+                let _asked = r.uint();
+                c.ev(id, 0).uint(KDE_SERVER);
+            }
+            _ => {}
         }
     }
 
@@ -1761,7 +1798,7 @@ impl Bridge {
         let mut late = Vec::new();
         for (cid, c) in &self.clients {
             for (sid, t) in &c.tops {
-                if let (Some(d), Some(win)) = (t.close_at, t.window)
+                if let (Some((_, d)), Some(win)) = (t.close_at, t.window)
                     && now >= d
                 {
                     late.push((*cid, *sid, win));
@@ -1769,7 +1806,7 @@ impl Bridge {
             }
         }
         for (cid, sid, win) in late {
-            println!("wayland: client {cid} is slow to close window {win}; hiding it");
+            println!("wayland: client {cid} does not answer, so its window {win} is hidden");
             self.close_window(cid, sid);
             if let Some(t) = self.clients.get_mut(&cid).and_then(|c| c.tops.get_mut(&sid)) {
                 t.hidden = true;
@@ -1818,13 +1855,8 @@ impl Bridge {
             syscall(WIN_CLOSE, win as u64, 0, 0, 0);
             return;
         };
-        let c = self.clients.get_mut(&cid).unwrap();
-        let top = c.tops.get_mut(&sid).unwrap();
-        if top.close_at.is_none() {
-            top.close_at = Some(sys::now_ms() + CLOSE_WAIT_MS);
-            let obj = top.obj;
-            c.ev(obj, 1);
-        }
+        let serial = self.next_serial();
+        self.clients.get_mut(&cid).unwrap().ask_close(sid, serial, sys::now_ms() + CLOSE_WAIT_MS);
     }
 
     pub fn zoom_focused(&mut self) {

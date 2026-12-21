@@ -178,12 +178,6 @@ def main():
     if not args.kernel:
         args.kernel = (os.path.join(ROOT, "build/wyse/bramble-wyse.img") if args.prod_kernel
                        else os.path.join(ROOT, "build/wyse/bramble-wyse-test.img"))
-    if not args.size_mib:
-        # A test cpio of its own fits in 64 MiB; the everyday firmware cpio and
-        # the package archive (the --packages stick) need the size usbstick uses.
-        args.size_mib = 64
-        if args.cpio is None or args.packages or os.path.getsize(args.cpio) > 2 << 20:
-            args.size_mib = 512
     workdir = tempfile.mkdtemp(prefix="bramble-wyse-run-")
     code = 1
     try:
@@ -193,6 +187,14 @@ def main():
                                env={**os.environ, "BOARD": "wyse"})
             if r.returncode != 0:
                 fail(f"--cpio-cmd {c!r} ended with {r.returncode}")
+        if not args.size_mib:
+            # A test cpio of its own fits in 64 MiB; the everyday firmware cpio and
+            # the package archive (the --packages stick) need the size usbstick uses.
+            # Measured here, after --cpio-cmd has made the one this run uses. One that is not
+            # there yet (--lazy: the script makes it) gets the big stick.
+            args.size_mib = 64
+            if args.cpio is None or args.packages or not os.path.exists(args.cpio) or os.path.getsize(args.cpio) > 2 << 20:
+                args.size_mib = 512
         if args.lazy:
             # Some scripts build their own cpio after the runner would have
             # baked the stick (conc, openssh, nginx). In lazy mode @QEMU@

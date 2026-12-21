@@ -637,6 +637,12 @@ def pack(args):
     shutil.rmtree(stage, ignore_errors=True)
     names = [f"{args.name}-{i + 1}" for i in range(len(parts))]
     recipes = []
+    # A part whose files changed after it was published gets a higher version of its own (the
+    # Debian version plus a fourth number), so an upgrade fetches that part and not all of them.
+    bumped = dict(v.split("=", 1) for v in args.part_version or [])
+    unknown = set(bumped) - set(names)
+    if unknown:
+        raise SystemExit(f"debroot: --part-version names no part of this pack: {', '.join(sorted(unknown))}")
 
     def place(name, files, depends, summary, extra):
         root = os.path.join(stage, name, ROOT)
@@ -650,13 +656,14 @@ def pack(args):
             with open(dest, "w") as f:
                 f.write(text)
         target = os.path.join(out, f"{name}.pkg")
-        cmd = [args.pack, "--kind", "files", os.path.join(stage, name), target, "--name", name, "--version", args.version]
+        version = bumped.get(name, args.version)
+        cmd = [args.pack, "--kind", "files", os.path.join(stage, name), target, "--name", name, "--version", version]
         if depends:
             cmd += ["--depends", ",".join(depends)]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(f"debroot: pack {name}: {r.stderr.strip() or r.stdout.strip()}")
-        recipes.append(f"{name} {args.version} {name}.pkg {summary}")
+        recipes.append(f"{name} {version} {name}.pkg {summary}")
         log(f"{name}: {os.path.getsize(target) >> 20} MiB, {len(files) + len(extra)} files")
 
     def manifest_of(debs):
@@ -704,6 +711,8 @@ def main():
     k.add_argument("--lower", action="append")
     k.add_argument("--name", required=True)
     k.add_argument("--version", required=True)
+    k.add_argument("--part-version", action="append", metavar="PART=VERSION",
+                   help="give one part its own version, e.g. debian-firefox-1=153.5.1.1")
     k.add_argument("--summary", required=True)
     k.add_argument("--depends", action="append")
     k.add_argument("--pack", required=True)

@@ -1,10 +1,11 @@
 use alloc::string::String;
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::launchpad::Launch;
 use super::planes::Layer;
-use super::{DOCK, Desktop, Drag, Ghost, Kind, M, PINNED, SEPARATOR, Slot, art, assoc, dock_icons, faded, files, kind_name, magnified_size, prefs, slot_key, theme, veil};
+use super::{DOCK, Desktop, Drag, Ghost, Kind, M, Mode, PINNED, SEPARATOR, Slot, art, assoc, dock_icons, faded, files, kind_name, magnified_size, prefs, slot_key, theme, veil};
 use crate::gfx::font::{self, Face};
 use crate::gfx::{self, Rect, Surface, rgba};
 use crate::{app, timer};
@@ -900,6 +901,60 @@ impl Desktop {
         if !e.still() && e.frames.len() < 1024 {
             e.frames.push(us.min(u32::MAX as u64) as u32);
         }
+    }
+
+    /// The frame times of a magnification run - the pointer crossing the Dock,
+    /// where every move redraws the panel and, in glass, the plate underneath
+    /// may be old when a window has moved since the last look. One line when
+    /// the Dock settles back to its rest size, and silence otherwise: a still
+    /// desktop and a pointer elsewhere note nothing.
+    pub(super) fn note_magnify_frame(&mut self, us: u64) {
+        let on = self.prefs.magnify && matches!(self.mode, Mode::Desktop) && (self.dock_mag > 0.0 || self.dock_mag_goal > 0.0);
+        if on {
+            if self.dock_mag_frames.len() < 1024 {
+                self.dock_mag_frames.push(us.min(u32::MAX as u64) as u32);
+            }
+            return;
+        }
+        if self.dock_mag_frames.is_empty() || self.dock_mag > 0.0 {
+            return;
+        }
+        let mut v = core::mem::take(&mut self.dock_mag_frames);
+        v.sort_unstable();
+        let (med, worst) = (v[v.len() / 2], v[v.len() - 1]);
+        crate::println!("desktop: dock magnification {} frames, frame time median {}.{} ms, worst {}.{} ms", v.len(), med / 1000, med % 1000 / 100, worst / 1000, worst % 1000 / 100);
+    }
+
+    /// One line at the end of a drag, with the frame times of every frame the
+    /// window was in motion. The state while dragging is `Drag::Move`; the
+    /// release clears it and the line prints from then on. Called both from the
+    /// frame (when the next frame arrives after a release) and directly from
+    /// `on_up`, because a quiet desktop schedules no frame after the last one
+    /// and the line would otherwise wait for the next clock tick or never come.
+    pub(super) fn note_drag_frame(&mut self, us: u64) {
+        if matches!(self.drag, Some(Drag::Move { .. })) {
+            if self.drag_frames.len() < 4096 {
+                self.drag_frames.push(us.min(u32::MAX as u64) as u32);
+            }
+            return;
+        }
+        self.flush_drag_frames();
+    }
+
+    /// Print the drag line if frames were collected and the drag is over. Cheap
+    /// when nothing was dragged: one empty check.
+    pub(super) fn flush_drag_frames(&mut self) {
+        if self.drag_frames.is_empty() || matches!(self.drag, Some(Drag::Move { .. })) {
+            return;
+        }
+        let mut v = core::mem::take(&mut self.drag_frames);
+        v.sort_unstable();
+        let (med, worst) = (v[v.len() / 2], v[v.len() - 1]);
+        let at = match self.drag_rect.take() {
+            Some((id, r)) => alloc::format!(", window {id} at {} {} {}x{}", r.x, r.y, r.w, r.h),
+            None => String::new(),
+        };
+        crate::println!("desktop: window drag {} frames, frame time median {}.{} ms, worst {}.{} ms{}", v.len(), med / 1000, med % 1000 / 100, worst / 1000, worst % 1000 / 100, at);
     }
 
     fn tick_fly(&mut self, now: u64) {

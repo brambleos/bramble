@@ -717,6 +717,40 @@ impl App {
             return;
         }
         if cmd {
+            // While a name is being typed, no file shortcut may reach the item:
+            // only the field's own commands act on the text being edited. (⌘⌫
+            // clears the field, ⌘A marks the whole name with its extension,
+            // ⌘C/⌘V work on the text through the window's clipboard.) Any other
+            // Cmd combo ends the rename first, keeping the name typed so far (as
+            // a click elsewhere would do), and then does its own work, unless an
+            // alert came up over the ending.
+            if let Some(b) = self.browser(i)
+                && b.f().renaming()
+            {
+                let stop = match k {
+                    WKey::Back | WKey::Delete => {
+                        b.f().field_clear();
+                        true
+                    }
+                    WKey::Char('a') => {
+                        b.f().field_select_all();
+                        true
+                    }
+                    WKey::Char('c') => {
+                        b.f().field_copy();
+                        true
+                    }
+                    WKey::Char('v') => {
+                        b.f().field_paste();
+                        true
+                    }
+                    _ => b.f().end_rename(),
+                };
+                self.wins[i].dirty = true;
+                if stop {
+                    return;
+                }
+            }
             let c = match k {
                 WKey::Char(c) => c,
                 WKey::Up => '↑',
@@ -1004,6 +1038,9 @@ impl App {
                 }
             }
             Event::Open => {}
+            // Files draws when it is told to and on no timer of its own, so whether
+            // its window can be seen changes nothing here.
+            Event::Shown(_) => {}
         }
     }
 

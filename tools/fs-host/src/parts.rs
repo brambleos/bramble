@@ -5,7 +5,7 @@ use crate::fs::{self, part};
 use crate::fs::part::PartKind;
 use crate::img::{self, Attached};
 use crate::suites::Report;
-use crate::util::{Item, Rng, Tree, diff, fs_tree, scratch, sh, write_tree};
+use crate::util::{Item, Rng, Tree, diff, fs_tree, read_all, resolve, scratch, sh, write_tree};
 
 fn guid(s: &str) -> [u8; 16] {
     let h: Vec<u8> = s.bytes().filter(|c| *c != b'-').collect::<Vec<_>>().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
@@ -545,4 +545,66 @@ pub fn saved_suite(rep: &mut Report) {
     } else {
         Err("no match".into())
     });
+}
+
+/// A file that grows the way the file layer lets it: room first, then the data in pieces of
+/// 64 KiB. Nothing may be written twice, and what was not written must not be in the file.
+pub fn growing(work: &Path, rep: &mut Report) {
+    let dir = scratch(work, "growing");
+    for (label, bits, spc) in [("32 KiB clusters", 16, 64), ("4 KiB clusters", 32, 8)] {
+        let path = dir.join("g.img");
+        if let Err(e) = img::newfs_fat(&path, bits, 600, 512, Some(spc), "GROW") {
+            rep.bad("growing image", &e);
+            return;
+        }
+        let mut base = std::fs::read(&path).unwrap();
+        // What the disk held before, so that a gap that was not cleared shows.
+        let from = base.len() / 2;
+        base[from..].fill(0xEE);
+        let (mem, mut f) = super::suites::mount_image(base, 512, true).unwrap();
+        let mut rng = crate::util::Rng(7);
+        let want = rng.bytes((40 << 20) + 777);
+        let root = f.root();
+        let r = (|| -> Result<(), String> {
+            let e = |e: crate::fs::Error| format!("{e:?}");
+            let ino = f.create(root, "big.bin", false).map_err(e)?;
+            let before = mem.0.lock().unwrap().wbytes;
+            for (i, piece) in want.chunks(512 << 10).enumerate() {
+                let at = (i * (512 << 10)) as u64;
+                f.make_room(ino, at, at + piece.len() as u64).map_err(e)?;
+                for (k, part) in piece.chunks(64 << 10).enumerate() {
+                    let n = f.write(ino, at + (k * (64 << 10)) as u64, part).map_err(e)?;
+                    if n != part.len() {
+                        return Err(format!("only {n} bytes taken"));
+                    }
+                }
+            }
+            let data = mem.0.lock().unwrap().wbytes - before;
+            f.sync().map_err(e)?;
+            if data > want.len() as u64 * 11 / 10 {
+                return Err(format!("{data} bytes written for {}", want.len()));
+            }
+            // A gap: half a page further on, then one byte.
+            let gap = f.create(root, "gap.bin", false).map_err(e)?;
+            f.write(gap, 0, b"start").map_err(e)?;
+            f.make_room(gap, 200_003, 200_010).map_err(e)?;
+            f.write(gap, 200_003, b"the end").map_err(e)?;
+            let mut all = b"start".to_vec();
+            all.resize(200_003, 0);
+            all.extend_from_slice(b"the end");
+            f.sync().map_err(e)?;
+            std::fs::write(&path, mem.data()).unwrap();
+            img::fsck(&path, false)?;
+            let (_, mut g) = super::suites::mount_image(mem.data(), 512, false)?;
+            for (name, want) in [("big.bin", &want), ("gap.bin", &all)] {
+                let ino = resolve(&mut *g, name).map_err(e)?;
+                let size = g.meta(ino).map_err(e)?.size;
+                if read_all(&mut *g, ino, size).map_err(e)? != *want {
+                    return Err(format!("{name} came back different"));
+                }
+            }
+            Ok(())
+        })();
+        rep.check(&format!("a growing file is written once ({label})"), r);
+    }
 }

@@ -11,6 +11,9 @@ const ZOOM: u32 = 0x200;
 
 pub struct Client {
     pub proc: u32,
+    /// The program this window is *of*, when the process that opened it only carried it: the
+    /// Wayland bridge answers the events (`proc`), the package owns the tile and the name.
+    pub owner: Option<u32>,
     pub app: String,
     pub title: String,
     pub closing: Option<u64>,
@@ -23,8 +26,13 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(proc: u32, app: &str, title: &str) -> Self {
-        Client { proc, app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default(), bare: false }
+    pub fn new(proc: u32, owner: u32, app: &str, title: &str) -> Self {
+        Client { proc, owner: (owner != proc).then_some(owner), app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default(), bare: false }
+    }
+
+    /// The program to show this window under: the claim if there was one.
+    pub fn owner(&self) -> u32 {
+        self.owner.unwrap_or(self.proc)
     }
 
     pub fn full(&self) -> bool {
@@ -86,7 +94,8 @@ use crate::input;
 use crate::shell::proc::{self as procs, Event, Menu, MenuItem};
 use crate::{sys, timer};
 
-const CLOSE_GRACE_US: u64 = 2_000_000;
+/// A second click on the close button within this time is the same request.
+const CLOSE_AGAIN_US: u64 = 1_000_000;
 
 pub struct Proc {
     pub id: u32,
@@ -180,6 +189,15 @@ pub fn key_event(window: u32, k: Key) -> Event {
     Event { kind: procs::EV_KEY, window, a, b: held, c, ..Event::default() }
 }
 
+/// Which program a window is of: the one named at the open, falling back to the process that
+/// opened it. Events still go to `client_of`, which is the process that can answer them.
+fn owned_by(w: &Window) -> Option<u32> {
+    match &w.app {
+        App::Client(c) => Some(c.owner()),
+        _ => None,
+    }
+}
+
 fn client_of(w: &Window) -> Option<u32> {
     match &w.app {
         App::Client(c) => Some(c.proc),
@@ -197,7 +215,9 @@ fn fixed(kind: u32) -> usize {
     match kind {
         procs::M_PROC => 3,
         procs::M_EXIT => 2,
-        procs::M_OPEN => 13,
+        // Fourteen since the open carries the program the window is of (da-ffapp): read the
+        // word count here and not in the handler, or the app name lands where a text starts.
+        procs::M_OPEN => 14,
         procs::M_CLOSE | procs::M_TITLE | procs::M_APP | procs::M_MENUS | procs::M_URL => 1,
         procs::M_STYLE | procs::M_ACCEPT | procs::M_DRAG => 2,
         procs::M_SIZE => 3,
@@ -324,6 +344,29 @@ impl Desktop {
             self.sync_dock();
         }
         self.send_focus();
+        self.send_shown();
+    }
+
+    /// Say to each app whether any of its windows can be seen, once each time the
+    /// answer changes and never twice the same. One pass over the windows, here where
+    /// `send_focus` already runs, so the cost is nothing per frame and nothing per
+    /// mouse move: this runs once a pass of the desktop's loop, at the end of it, and
+    /// every way a window becomes unseen or visible again — the Dock's minimise, its
+    /// tile restoring a window, Hide, Hide Others, Show All, a tab closing or opening,
+    /// an app that died, and the relay going round again — happens earlier in the same
+    /// pass or in the one before. `Desktop::kiosk_tick` and `handle_requests` run
+    /// after this in a pass, so what they hide or show is answered on the next one,
+    /// which is at worst the loop's own second-long wake.
+    fn send_shown(&mut self) {
+        let mut rows = core::mem::take(&mut self.shown_rows);
+        rows.clear();
+        rows.extend(self.windows.iter().filter_map(|w| Some((w.id, client_of(w)?, !w.hidden()))));
+        let mut out: Vec<(u32, u32, u32)> = Vec::new();
+        super::shown::changes(&rows, &mut self.shown_sent, &mut out);
+        self.shown_rows = rows;
+        for (window, pid, on) in out {
+            self.send(pid, Event { kind: procs::EV_SHOWN, window, a: on, ..Event::default() });
+        }
     }
 
     fn message(&mut self, m: Message) {
@@ -340,7 +383,9 @@ impl Desktop {
                 let Some(i) = self.procs.iter().position(|p| p.id == w(0)) else { return };
                 let p = self.procs.remove(i);
                 self.dock_sync = true;
-                let ids: Vec<u32> = self.windows.iter().filter(|x| client_of(x) == Some(p.id)).map(|x| x.id).collect();
+                // A window goes with the program it is of and with the process that holds its connection:
+                // a browser's windows are opened by its Wayland relay under the browser's name.
+                let ids: Vec<u32> = self.windows.iter().filter(|x| owned_by(x) == Some(p.id) || client_of(x) == Some(p.id)).map(|x| x.id).collect();
                 for id in ids {
                     self.remove_window(id);
                 }
@@ -429,6 +474,7 @@ impl Desktop {
         self.procs.clear();
         self.held.clear();
         self.focus_sent = None;
+        self.shown_sent.clear();
         self.dock_sync = true;
     }
 
@@ -437,6 +483,9 @@ impl Desktop {
             return;
         }
         let (id, proc) = (v[0], v[1]);
+        // Word 13 names the program the window is *of* when the process that opened it only
+        // carried it: the Wayland bridge keeps the events, this one owns the tile and the name.
+        let owner = v.get(13).copied().filter(|o| *o != 0).unwrap_or(proc);
         let (fw, fh) = (v[5] as i32, v[6] as i32);
         let hinted = v[7] != 0;
         let m = self.m;
@@ -451,9 +500,9 @@ impl Desktop {
         } else {
             self.place(fw, fh)
         };
-        let client = Box::new(super::client::Client::new(proc, app, title));
+        let client = Box::new(super::client::Client::new(proc, owner, app, title));
         self.add_window_with(id, App::Client(client), frame);
-        if let Some(p) = self.procs.iter_mut().find(|p| p.id == proc) {
+        if let Some(p) = self.procs.iter_mut().find(|p| p.id == owner) {
             p.windows.push(id);
         }
         if hinted
@@ -575,8 +624,8 @@ impl Desktop {
     pub(super) fn close_client(&mut self, id: u32) -> bool {
         let Some(i) = self.index(id) else { return false };
         let App::Client(c) = &mut self.windows[i].app else { return false };
-        if c.closing.is_none() {
-            c.closing = Some(timer::deadline_us(CLOSE_GRACE_US));
+        if c.closing.is_none_or(|d| timer::now() >= d) {
+            c.closing = Some(timer::deadline_us(CLOSE_AGAIN_US));
             sys::call(sys::WS_RELAY, [sys::R_CLOSE, id as u64, 0, 0, 0, 0]);
         }
         true

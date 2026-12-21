@@ -1131,13 +1131,20 @@ def clip(line, n):
 def first_error(output):
     """The program's own first complaint. A `crashed:` line is not an error message
     from the program - it is the kernel's report, and it has its own channel, which
-    keeps the pc whole. Reporting it here as well is what cut eleven pcs in run 4."""
-    for line in output.splitlines():
-        line = line.strip()
+    keeps the pc whole. Reporting it here as well is what cut eleven pcs in run 4.
+    A line carrying FAILED is a check's own verdict and comes first: a pass line
+    that only holds the word error ("answered every round, with no error") used to
+    be reported as the reason for another check's failure. Without a FAILED line,
+    this answers exactly what it did before."""
+    lines = [l.strip() for l in output.splitlines()]
+    for line in lines:
+        if line and "FAILED" in line and not CRASH.search(line):
+            return clip(line, 140)
+    for line in lines:
         if line and ERRORISH.search(line) and not CRASH.search(line):
             return clip(line, 140)
-    for line in (l.strip() for l in output.splitlines() if l.strip()):
-        if not CRASH.search(line):
+    for line in lines:
+        if line and not CRASH.search(line):
             return clip(line, 140)
     return ""
 

@@ -868,7 +868,7 @@ pub fn oom(own: u64, exe: &str) -> bool {
     if let Some(v) = victim {
         println!("swap: out of memory: killed {} ({}), {} MiB", v.pid, v.name, v.mem.div_ceil(MIB));
         if v.kind == process::Kind::Window {
-            crate::shell::procfs::signal("oom", 0, v.pid as i64, 9);
+            crate::shell::procfs::signal("oom", 0, 0, v.pid as i64, 9);
         } else {
             process::post(v.pid, 9, 0, 0);
         }

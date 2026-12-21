@@ -16,7 +16,6 @@
 #define OFF_MODE 16
 #define OFF_SHIFT 20
 #define OFF_MULT 24
-#define OFF_CNTVCT 80
 #define OFF_CNTVCT 56
 
 static uint32_t rd32(unsigned long base, long off) { return *(volatile uint32_t *)(base + off); }
@@ -30,7 +29,7 @@ int main(void) {
         return 0;
     printf("probe: step2 code_magic %08x\n", rd32(ehdr, 0));
     fflush(stdout);
-    printf("probe: step3 data_magic %08x mode %u seq %u mult %llu shift %u cntvct_delta %lld\n",
+    printf("probe: step3 data_magic %08x mode %u seq %u mult %llu shift %llu cntvct_delta %lld\n",
            rd32(ehdr + 0x1000, OFF_MODE - 8), rd32(ehdr + 0x1000, OFF_MODE), rd32(ehdr + 0x1000, OFF_SEQ) & 1u,
            (unsigned long long)rd64(ehdr + 0x1000, OFF_MULT), (unsigned long long)rd32(ehdr + 0x1000, OFF_SHIFT),
            (long long)rd64(ehdr + 0x1000, OFF_CNTVCT));

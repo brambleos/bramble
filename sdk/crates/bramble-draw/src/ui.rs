@@ -516,3 +516,49 @@ pub fn draw_centered(s: &mut Surface, cx: i32, base: i32, face: Face, size: f32,
     let w = font::measure(face, size, text);
     font::draw(s, (cx - w / 2) as f32, base, face, size, text, color, clip);
 }
+
+/// Draw a panel of glass into an app's own surface.
+///
+/// The sheet is the desktop's, from [`crate::glass`], so a glass card in an app
+/// and the Dock are cut from one material: the body, the rim along the top and
+/// down the sides, the shade inside the bottom edge and the hairline all match,
+/// and all of it follows the appearance and the Style setting.
+///
+/// What an app cannot do is gather: it has no pixels from behind its own window,
+/// so the backdrop here is the surface as it already stands - the panel colour
+/// the theme gave the app. The windowserver, which can see the screen, blurs a
+/// plate and lays the same sheet over that instead. An app that draws a picture
+/// of the desktop - a Settings thumbnail, say - passes a backdrop it painted,
+/// which is why the caller fills `s` before asking for a sheet.
+pub fn glass_sheet(s: &mut Surface, at: Rect, radius: f32, ink: &theme::Sheet, m: &M) {
+    crate::glass::lines(s, at, radius, m, ink);
+}
+
+/// The corners of a glass panel, scaled with the interface like everything else.
+pub fn glass_radius(m: &M, design: f32) -> f32 {
+    m.f(design.max(1.0))
+}
+
+/// The sheet for the appearance in use.
+pub fn glass_ink() -> theme::Sheet {
+    theme::sheet()
+}
+
+/// The wallpaper as a backdrop to paint a small picture of the desktop on: a
+/// theme by number, a colour by number, or a picture off the disk.
+pub fn wallpaper_backdrop(w: i32, h: i32, key: &str) -> Surface {
+    use crate::art;
+    match key.split_once(' ') {
+        Some(("theme", n)) => art::theme_thumb(n.parse::<usize>().unwrap_or(0).min(art::THEMES.len() - 1), w, h),
+        Some(("color", n)) => {
+            let mut s = Surface::new(w, h, art::COLORS[n.parse::<usize>().unwrap_or(0).min(art::COLORS.len() - 1)].1 | 0xFF00_0000);
+            s.vgradient(s.bounds(), crate::with_alpha(rgb(255, 255, 255), 18), crate::with_alpha(rgb(0, 0, 0), 26));
+            s
+        }
+        // A picture on the wall: the app hands the backdrop over in `key`'s
+        // place by asking for it itself, since decoding is the GUI crate's job
+        // and not this one's.
+        Some(("picture", _)) => art::theme_thumb(0, w, h),
+        _ => art::theme_thumb(0, w, h),
+    }
+}

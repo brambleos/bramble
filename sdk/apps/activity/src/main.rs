@@ -854,13 +854,20 @@ fn main() {
     ui::sync_appearance();
     let mut mon = Monitor::new();
     let mut due = Instant::now();
+    // Whether the window can be seen. Out of sight the sample is not taken and the
+    // window is not drawn, which is the whole of what a minute hand costs here.
+    let mut shown = true;
     draw(&mut win, &mut fonts, &mon);
     win.present();
     let mut dirty = false;
     while win.open {
         win.set_menus(&menus(&mon));
-        let wait = SAMPLE_MS.saturating_sub(due.elapsed().as_millis()) as i64;
-        let changed = match win.next(wait.max(1)).map(Event::shortcut) {
+        // -1 is "until something happens", and out of sight nothing is due. The clamp that
+        // keeps a shown window from spinning must not swallow it, or the app polls at a
+        // millisecond and hidden costs more than visible, which is the reverse of the point.
+        let wait = if shown { SAMPLE_MS.saturating_sub(due.elapsed().as_millis()) as i64 } else { -1 };
+        let changed = match win.next(if shown { wait.max(1) } else { -1 }).map(Event::shortcut) {
+            None if !shown => false,
             None => {
                 due = Instant::now();
                 mon.take(true);
@@ -873,6 +880,15 @@ fn main() {
                 mon.active = f;
                 ui::sync_appearance();
                 true
+            }
+            Some(Event::Shown(on)) => {
+                shown = on;
+                if on {
+                    due = Instant::now();
+                    mon.take(true);
+                }
+                ui::sync_appearance();
+                on
             }
             Some(Event::Down { x, y, mods, .. }) => {
                 click(&mut mon, &win, x, y, mods & ALT != 0);
@@ -903,7 +919,7 @@ fn main() {
             _ => false,
         };
         dirty |= changed;
-        if dirty && !win.more() {
+        if dirty && shown && !win.more() {
             draw(&mut win, &mut fonts, &mon);
             win.present();
             dirty = false;

@@ -1,0 +1,4 @@
+#!/bin/sh
+REAL=/opt/homebrew/bin/zig
+[ -x "$REAL" ] || REAL=/usr/local/bin/zig
+exec "$REAL" ranlib "$@"

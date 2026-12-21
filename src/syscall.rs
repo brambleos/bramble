@@ -17,6 +17,7 @@ pub const EINTR: i64 = -4;
 pub const EIO: i64 = -5;
 pub const EAGAIN: i64 = -11;
 pub const EBUSY: i64 = -16;
+pub const ENODEV: i64 = -19;
 pub const ENOSPC: i64 = -28;
 pub const ERANGE: i64 = -34;
 pub const ENOTEMPTY: i64 = -39;
@@ -31,6 +32,7 @@ pub const ESRCH: i64 = -3;
 pub const ELOOP: i64 = -40;
 pub const ENOTTY: i64 = -25;
 pub const ETIMEDOUT: i64 = -110;
+pub const EMSGSIZE: i64 = -90;
 pub const ENOSYS: i64 = -38;
 pub const EOPNOTSUPP: i64 = -95;
 
@@ -290,7 +292,7 @@ pub enum Call {
     Seccomp,
 }
 
-const CALLS: [(u64, Call); 261] = [
+const CALLS: [(u64, Call); 262] = [
     (64, Call::Write),
     (93, Call::Exit),
     (94, Call::ExitGroup),
@@ -538,6 +540,7 @@ const CALLS: [(u64, Call); 261] = [
     (1054, Call::WinServer(1054)),
     (1055, Call::WinServer(1055)),
     (1056, Call::WinServer(1056)),
+    (1057, Call::WinServer(1057)),
     (274, Call::SchedSetattr),
     (275, Call::SchedGetattr),
     (425, Call::IoUring),

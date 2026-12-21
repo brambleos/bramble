@@ -24,9 +24,9 @@ ISA_EXIT = int(os.environ.get("BRAMBLE_ISA_EXIT", "0"))
 TIMEOUT = 900 * SLOW
 BOOT_LINE = "net: eth0 52:54:00:12:34:56 10.0.2.15/24 via 10.0.2.2"
 PROMPT = "# "
-LAN = "192.168.77."
+LAN = "192.0.2."
 MDNS_MAC = bytes.fromhex("01005e0000fb")
-FAKE_MAC = bytes.fromhex("020000770a0a")
+FAKE_MAC = bytes.fromhex("020002000a0a")
 
 
 def docker(*args, check=True):
@@ -462,7 +462,10 @@ class FakeLan:
             if not reply:
                 continue
             src_ip = FAKE["Test NAS"]["ip"]
-            if sport == 5353:
+            # The question that wears the unicast mark is answered to the one that asked
+            # alone, the way a machine of the network does (RFC 6762 5.4); the one that
+            # does not wear it is answered to the group.
+            if sport == 5353 and not any(c & 0x8000 for _, _, c in qs):
                 self.send_udp(MDNS_MAC, src_ip, "224.0.0.251", 5353, 5353, reply)
             else:
                 self.send_udp(frame[6:12], src_ip, src, 5353, sport, reply, ttl=64)
@@ -483,17 +486,17 @@ def mdns_part(qemu):
     g = Guest(q)
     try:
         g.login(dhcp=False)
-        g.run("ifconfig eth0 192.168.77.2/24", "fixed address 192.168.77.2/24", "ifconfig failed")
+        g.run("ifconfig eth0 192.0.2.2/24", "fixed address 192.0.2.2/24", "ifconfig failed")
         text = g.run("cat /proc/bramble/network", "Test NAS", "no servers found", 30)
         want = [
-            "Office PC\toffice-pc.local\t192.168.77.11\t445\tsmb:445",
-            "Test NAS\ttestnas.local\t192.168.77.10\t445\tsmb:445,nfs:2049",
+            "Office PC\toffice-pc.local\t192.0.2.11\t445\tsmb:445",
+            "Test NAS\ttestnas.local\t192.0.2.10\t445\tsmb:445,nfs:2049",
         ]
         for w in want:
             if w not in text:
                 g.fail(f"/proc/bramble/network lacks: {w!r}")
         evidence("mDNS browse via fake LAN: " + " | ".join(want))
-        g.run("smbutil lookup testnas.local", "IP address of testnas.local: 192.168.77.10", ".local lookup failed")
+        g.run("smbutil lookup testnas.local", "IP address of testnas.local: 192.0.2.10", ".local lookup failed")
         evidence(".local name resolved over multicast")
         bad = [x for x in lan.queries if x["dst"] != "224.0.0.251" or x["dst_mac"] != MDNS_MAC or x["ttl"] != 255]
         if not lan.queries or bad:

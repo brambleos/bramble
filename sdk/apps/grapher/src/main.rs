@@ -1327,6 +1327,9 @@ fn main() {
                     read_desktop();
                     Dirty::Full
                 }
+                // Grapher draws when it is told to and on no timer of its own, so
+                // being unseen costs it nothing it could save.
+                Event::Shown(_) => Dirty::None,
                 Event::Open | Event::Drop { .. } => {
                     let mut got = None;
                     while let Some(p) = window::opened() {

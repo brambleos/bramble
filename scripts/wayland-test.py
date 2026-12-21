@@ -212,8 +212,13 @@ def main():
         go(fx + 14, fy + 15)
         click()
         pump(None, 0.5)
-        if b"wlhello: closing" not in out[mark:]:
+        if b"wlhello: asking before closing" not in out[mark:]:
             click()
+        expect(r"wlhello: asking before closing", "the close button did not reach the Wayland client")
+        pump(r"stopping it|is hidden|wayland: client 1 closed window", 12)
+        late = re.search(rb"[^\r\n]*(?:stopping it|is hidden|wayland: client 1 closed window)[^\r\n]*", out[mark:])
+        assert not late, "a client that asks before closing lost its window: " + late[0].decode(errors="replace")
+        click()
         expect_all([("wlhello: closing", "the close button did not reach the Wayland client"), ("wlhello: bye", "the Wayland client did not end cleanly"), (r"wayland: client 1 disconnected", "the bridge did not notice the client leaving")])
 
         go(term[0] + term[2] // 4, term[1] + term[3] - 30)

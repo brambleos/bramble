@@ -1,0 +1,44 @@
+[build]
+target = "aarch64-unknown-linux-musl"
+
+[target.aarch64-unknown-linux-musl]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "linker=rust-lld",
+    "-C", "link-self-contained=yes",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=4096",
+]
+
+[target.x86_64-unknown-linux-musl]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "target-cpu=goldmont-plus",
+    "-C", "linker=rust-lld",
+    "-C", "link-self-contained=yes",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=4096",
+]
+
+# boringtun depends on ring, and ring's build script compiles C and asm for the
+# target: zig is already the C toolchain of this fleet, so it is the CC here too.
+
+# boringtun depends on ring, and ring builds C for the target: zig, which is this
+# fleet's C toolchain, named through the variables the cc crate reads. The triple
+# rides in CFLAGS because the cc crate splits the compiler name at spaces.
+# boringtun depends on ring, and ring builds C and asm for the target. Apple clang
+# cross-assembles both supported musl targets from the rust triple directly, and
+# the host archiver takes ELF members, so the stock toolchain pair is enough.
+# boringtun depends on ring, and ring's bundled cc-rs is too old for the zig musl
+# triples: the shim dir holds a zig wrapper that rewrites them and an archiver
+# that takes ELF objects, which the host ar does not.
+[env]
+CC_aarch64_unknown_linux_musl = "zig cc"
+CC_x86_64_unknown_linux_musl = "zig cc"
+PATH_aarch64_unknown_linux_musl = "/tmp/n-wireguard/user/linux/wireguardd/build-tool/shim"
+SHIM_PATH_aarch64 = "/tmp/n-wireguard/user/linux/wireguardd/build-tool/shim"
+PATH_x86_64_unknown_linux_musl = "/tmp/n-wireguard/user/linux/wireguardd/build-tool/shim"

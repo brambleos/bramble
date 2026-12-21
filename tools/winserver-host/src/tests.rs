@@ -4,7 +4,7 @@ use bramble_draw::metrics::M;
 
 use crate::check::{self, Buffer, Denied, Entry, Refusal, Throttle};
 use crate::framebuffer::Framebuffer;
-use crate::{cursor, gpu};
+use crate::{cursor, gpu, shown};
 
 static CURSOR: Mutex<()> = Mutex::new(());
 
@@ -13,7 +13,7 @@ fn bytes(e: &Entry) -> Vec<u8> {
 }
 
 fn owned() -> Vec<Buffer> {
-    vec![check::buffer(1, 0x10_0000, 640, 480).unwrap(), check::buffer(2, 0x80_0000, 64, 64).unwrap(), check::buffer(7, 0x100_0000, 1920, 1080).unwrap()]
+    vec![check::buffer(1, 0x10_0000, 640, 480, 1).unwrap(), check::buffer(2, 0x80_0000, 64, 64, 2).unwrap(), check::buffer(7, 0x100_0000, 1920, 1080, 7).unwrap()]
 }
 
 fn inside(b: &Buffer, p: &check::Placed) -> bool {
@@ -118,7 +118,7 @@ fn random_plane_lists_never_point_outside_owned_memory() {
 
 #[test]
 fn flushes_are_clipped_to_the_screen_and_the_buffer() {
-    let b = check::buffer(1, 0, 800, 600).unwrap();
+    let b = check::buffer(1, 0, 800, 600, 1).unwrap();
     assert_eq!(check::flush_rect(&b, (640, 480), (0, 0, 640, 480)), Some((0, 0, 640, 480)));
     assert_eq!(check::flush_rect(&b, (640, 480), (-10, -10, 20, 20)), Some((0, 0, 10, 10)));
     assert_eq!(check::flush_rect(&b, (640, 480), (630, 470, 100, 100)), Some((630, 470, 10, 10)));
@@ -348,4 +348,104 @@ fn cursor_pictures_must_fit() {
     assert!(!cursor::set_image(22, &[RED; 4], 0, 4, (0, 0)));
     assert!(cursor::set_image(23, &[RED; 4], 2, 2, (0, 0)));
     cursor::stop();
+}
+
+fn shown_pass(rows: &[shown::Row], sent: &mut Vec<(u32, bool)>) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    shown::changes(rows, sent, &mut out);
+    out
+}
+
+#[test]
+fn shown_sends_once_per_change() {
+    // One window, minimised and restored three times over: the answer goes out when
+    // it changes and nowhere in between, however many passes the desktop makes.
+    let mut sent = Vec::new();
+    assert_eq!(shown_pass(&[(7, 21, true)], &mut sent), vec![(7, 21, 1)]);
+    for _ in 0..30 {
+        assert!(shown_pass(&[(7, 21, true)], &mut sent).is_empty());
+    }
+    assert_eq!(shown_pass(&[(7, 21, false)], &mut sent), vec![(7, 21, 0)]);
+    for _ in 0..30 {
+        assert!(shown_pass(&[(7, 21, false)], &mut sent).is_empty());
+    }
+    assert_eq!(shown_pass(&[(7, 21, true)], &mut sent), vec![(7, 21, 1)]);
+}
+
+#[test]
+fn shown_answers_every_window_of_an_app_that_has_several() {
+    // An app with a window on two tabs: one is hidden with the tab and the other is
+    // not, so each gets its own answer and closing the tab changes only one of them.
+    let mut sent = Vec::new();
+    assert_eq!(shown_pass(&[(3, 40, true), (4, 40, true)], &mut sent), vec![(3, 40, 1), (4, 40, 1)]);
+    assert_eq!(shown_pass(&[(3, 40, true), (4, 40, false)], &mut sent), vec![(4, 40, 0)]);
+    assert_eq!(shown_pass(&[(3, 40, false), (4, 40, false)], &mut sent), vec![(3, 40, 0)]);
+    assert_eq!(shown_pass(&[(3, 40, true), (4, 40, true)], &mut sent), vec![(3, 40, 1), (4, 40, 1)]);
+}
+
+#[test]
+fn shown_forgets_a_window_that_is_gone_and_answers_its_number_again() {
+    // A closed window leaves the table, so a later window that happens to be given the
+    // same number is a window nobody has told anything yet.
+    let mut sent = Vec::new();
+    shown_pass(&[(9, 5, true)], &mut sent);
+    shown_pass(&[], &mut sent);
+    assert!(sent.is_empty());
+    assert_eq!(shown_pass(&[(9, 5, true)], &mut sent), vec![(9, 5, 1)]);
+    // And the same number going out to a different process is answered too, rather
+    // than going quiet because the desktop last spoke to someone else about it.
+    shown_pass(&[(9, 6, true)], &mut sent);
+    assert_eq!(sent, vec![(9, true)]);
+    assert_eq!(shown_pass(&[(9, 6, false)], &mut sent), vec![(9, 6, 0)]);
+}
+
+#[test]
+fn shown_is_quiet_while_only_the_front_window_moves() {
+    // Raise, move, resize and a click change which window is focused and where it is,
+    // and none of them is a reason to tell anybody anything about being seen.
+    let mut sent = Vec::new();
+    shown_pass(&[(1, 10, true), (2, 11, true)], &mut sent);
+    for _ in 0..50 {
+        assert!(shown_pass(&[(2, 11, true), (1, 10, true)], &mut sent).is_empty());
+    }
+}
+
+#[test]
+fn shown_survives_hide_hide_others_and_show_all() {
+    // The three of them in a row on four windows, with what each leaves sent.
+    let win = [(1u32, 10u32), (2, 10), (3, 11), (4, 12)];
+    let mut sent = Vec::new();
+    let rows = |vis: &[bool]| win.iter().zip(vis).map(|((id, pid), v)| (*id, *pid, *v)).collect::<Vec<shown::Row>>();
+    assert_eq!(shown_pass(&rows(&[true; 4]), &mut sent).len(), 4);
+    assert_eq!(shown_pass(&rows(&[false, false, false, true]), &mut sent), vec![(1, 10, 0), (2, 10, 0), (3, 11, 0)]); // Hide
+    assert_eq!(shown_pass(&rows(&[true, true, true, false]), &mut sent), vec![(1, 10, 1), (2, 10, 1), (3, 11, 1), (4, 12, 0)]); // Show All, then Hide Others
+    assert!(shown_pass(&rows(&[true, true, true, false]), &mut sent).is_empty());
+    assert_eq!(shown_pass(&rows(&[true, true, true, true]), &mut sent), vec![(4, 12, 1)]);
+}
+
+/// What the compare costs on a desktop where nothing changed, which is every frame and
+/// every event of a running system, and what a pass with one change costs. It asserts
+/// nothing, since a timing assertion would fail on somebody else's machine; read it with
+/// `cargo test --release -- --ignored`, which is how these numbers were taken.
+#[test]
+#[ignore]
+fn shown_compare_reports_what_it_costs() {
+    let rows: Vec<shown::Row> = (1..=24u32).map(|i| (i, 10 + i % 4, true)).collect();
+    let mut sent: Vec<(u32, bool)> = rows.iter().map(|(id, _, _)| (*id, true)).collect();
+    let mut out: Vec<(u32, u32, u32)> = Vec::new();
+    let n = 200_000;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        out.clear();
+        shown::changes(&rows, &mut sent, &mut out);
+    }
+    let quiet = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        out.clear();
+        sent[7].1 = false;
+        shown::changes(&rows, &mut sent, &mut out);
+    }
+    let moved = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+    println!("{quiet:.3} us for 24 windows when nothing changed, {moved:.3} us when one of them turned");
 }

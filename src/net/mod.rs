@@ -16,6 +16,7 @@ pub mod gem;
 pub mod hwaddr;
 pub mod ipv6;
 mod mcast;
+pub mod tun;
 pub use udp::Join;
 /// How many groups one socket may hold, for the layer that has to say `ENOMEM` before a port
 /// exists to hold them (RFC 3678 §4.1).
@@ -114,6 +115,13 @@ pub trait Device: Send {
     }
     fn speed(&self) -> Option<mii::Link> {
         None
+    }
+    /// Whether the device carries IP packets rather than Ethernet frames. A layer-3
+    /// device sees no MAC header, no ARP and no neighbour discovery, and the stack
+    /// sends it the packet the routing table and the filter have already agreed to.
+    /// One call per registration; the answer is kept in the interface's row.
+    fn layer3(&self) -> bool {
+        false
     }
 }
 
@@ -238,6 +246,17 @@ pub struct Info {
     pub name: String,
     pub mac: Mac,
     pub up: bool,
+    /// Layer-3 interface (a tunnel): no carrier, no MAC, an MTU of its own.
+    pub l3: bool,
+    pub mtu: u16,
+    /// The prefixes the owner routed through this interface, in the order they came.
+    pub routes4: Vec<(Ip, u8)>,
+    pub routes6: Vec<(Ip6, u8)>,
+    /// The static routes of `ip route add` on a physical interface, each with the next
+    /// hop it named. Empty on every interface nobody configured, and on tunnels.
+    pub static4: Vec<(Ip, u8, Ip)>,
+    /// Whether this row is a tunnel of `/dev/net/tun`, for the display that names it.
+    pub tun: bool,
     pub addr: Option<(Ip, u8)>,
     pub gateway: Option<Ip>,
     pub dns: Vec<Ip>,
@@ -274,6 +293,14 @@ struct Iface {
     dev: Box<dyn Device>,
     mac: Mac,
     up: bool,
+    /// A tunnel row: IP packets both ways, and no link to watch.
+    l3: bool,
+    mtu: u16,
+    routes4: Vec<(Ip, u8)>,
+    routes6: Vec<(Ip6, u8)>,
+    /// The `ip route add` rows of a physical link: prefix, length, next hop.
+    static4: Vec<(Ip, u8, Ip)>,
+    tun: Option<tun::State>,
     addr: Option<(Ip, u8)>,
     gateway: Option<Ip>,
     dns: Vec<Ip>,
@@ -290,6 +317,39 @@ struct Iface {
 }
 
 impl Iface {
+    /// The interface a tunnel device stands on: no ARP table, no queue of frames, no
+    /// DHCP client worth having, and the owner's state where a card has a carrier.
+    fn tunnel(dev: tun::TunDev, state: tun::State) -> Iface {
+        Iface {
+            dev: Box::new(dev),
+            mac: [0; 6],
+            up: false,
+            l3: true,
+            mtu: state.mtu,
+            routes4: Vec::new(),
+            routes6: Vec::new(),
+            static4: Vec::new(),
+            tun: Some(state),
+            addr: None,
+            gateway: None,
+            dns: Vec::new(),
+            dhcp: dhcp::Client::new(),
+            manual: None,
+            arp: Vec::new(),
+            waiting: VecDeque::new(),
+            txq: VecDeque::new(),
+            tx_since: 0,
+            stats: Stats::default(),
+            v6: ipv6::V6::new(),
+            mcast: mcast::Mcast::new(),
+        }
+    }
+
+    /// What the owner of a tunnel asked for, which is the carrier an l3 interface has.
+    fn tun_want_up(&self) -> bool {
+        self.tun.as_ref().is_some_and(|t| t.open && t.want_up)
+    }
+
     fn use_manual(&mut self, m: &Manual) {
         self.forget();
         self.dhcp.stop();
@@ -307,6 +367,29 @@ impl Iface {
         self.stats.dropped += (self.waiting.len() + self.txq.len()) as u64;
         self.waiting.clear();
         self.txq.clear();
+    }
+
+    /// A tunnel row whose device let go: down, nameless, and empty of every
+    /// address, route and join, yet the row stays. Its place in the list is
+    /// the interface's number, and IPv6 scope ids and multicast joins are
+    /// numbers; only the next tunnel may wear the place again. Unlike a
+    /// physical link resting, a dead tunnel keeps nothing: it has no owner
+    /// left to give anything back to.
+    fn tunnel_dead(&mut self) {
+        self.forget();
+        self.tun = None;
+        self.up = false;
+        self.static4.clear();
+        self.routes4.clear();
+        self.routes6.clear();
+        self.v6 = ipv6::V6::new();
+        self.mtu = 0;
+        self.dev = alloc::boxed::Box::new(tun::TunDev::new(""));
+    }
+
+    /// Whether this row is a tunnel place waiting for its next tunnel.
+    fn tun_dead(&self) -> bool {
+        self.l3 && self.tun.is_none()
     }
 
     fn send_backlog(&mut self, now: u64) {
@@ -452,10 +535,17 @@ pub fn register(dev: Box<dyn Device>) {
     let mut s = NET.lock();
     let mac = dev.mac();
     s.seed ^= u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]).rotate_left(17) ^ timer::now();
+    let l3 = dev.layer3();
     s.ifaces.push(Iface {
         dev,
         mac,
         up: false,
+        l3,
+        mtu: 1500,
+        routes4: Vec::new(),
+        routes6: Vec::new(),
+        static4: Vec::new(),
+        tun: None,
         addr: None,
         gateway: None,
         dns: Vec::new(),
@@ -644,11 +734,18 @@ pub fn interfaces() -> Vec<Info> {
     let s = NET.read();
     s.ranked()
         .map(|k| (k, &s.ifaces[k]))
+        .filter(|(_, f)| !f.tun_dead())
         .map(|(k, f)| Info {
             index: k as u32 + 1,
             name: f.dev.name().to_string(),
             mac: f.mac,
             up: f.up,
+            l3: f.l3,
+            mtu: f.mtu,
+            routes4: f.routes4.clone(),
+            routes6: f.routes6.clone(),
+            static4: f.static4.clone(),
+            tun: f.tun.is_some(),
             addr: f.addr,
             gateway: f.gateway,
             dns: f.dns.clone(),
@@ -715,6 +812,59 @@ pub fn pick_mac(found: Option<Mac>, board: bool, port: u8) -> (Mac, &'static str
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 15 && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// How many `ip route add` rows one interface may hold. A route is a decision somebody
+/// asked for by name, and no honest configuration asks for thirty.
+const STATIC_ROUTE_MAX: usize = 32;
+
+/// `ip route add DEST[/LEN] via GW dev NAME`: a route of a physical link, kept for as
+/// long as the link lives. This is how a full tunnel keeps its own way out: the peer's
+/// address with a `/32` through the gateway the machine had before the tunnel came.
+/// An existing prefix is replaced, which is what `change` and `replace` mean here too.
+pub fn add_static_route(name: &str, net: Ip, prefix: u8, gw: Ip) -> Result<(), &'static str> {
+    add_static_route_on(&mut NET.lock(), name, net, prefix, gw)
+}
+
+/// The body of [`add_static_route`] for a caller that already holds the stack lock,
+/// which is how a tunnel's own `TUNSETCONF phyroute` line reaches it without asking
+/// for a lock it is holding.
+fn add_static_route_on(s: &mut Stack, name: &str, net: Ip, prefix: u8, gw: Ip) -> Result<(), &'static str> {
+    let i = s.ifaces.iter().position(|f| f.dev.name() == name).ok_or("no such interface")?;
+    if s.ifaces[i].l3 {
+        return Err("a tunnel's routes belong to its owner");
+    }
+    let list = &mut s.ifaces[i].static4;
+    let want = (net, prefix, gw);
+    if let Some(x) = list.iter_mut().find(|x| x.0 == net && x.1 == prefix) {
+        *x = want;
+    } else {
+        if list.len() >= STATIC_ROUTE_MAX {
+            return Err("no room for another route");
+        }
+        list.push(want);
+    }
+    happened();
+    Ok(())
+}
+
+/// `ip route del DEST[/LEN] dev NAME`, answered by prefix alone: a route was named by
+/// where it goes, and one row per prefix is all the table holds.
+pub fn del_static_route(name: &str, net: Ip, prefix: u8) -> Result<(), &'static str> {
+    del_static_route_on(&mut NET.lock(), name, net, prefix)
+}
+
+/// The body of [`del_static_route`] for a caller that holds the stack lock.
+fn del_static_route_on(s: &mut Stack, name: &str, net: Ip, prefix: u8) -> Result<(), &'static str> {
+    let i = s.ifaces.iter().position(|f| f.dev.name() == name).ok_or("no such interface")?;
+    let list = &mut s.ifaces[i].static4;
+    let had = list.len();
+    list.retain(|x| !(x.0 == net && x.1 == prefix));
+    if list.len() == had {
+        return Err("no such route");
+    }
+    happened();
+    Ok(())
 }
 
 pub fn configure(name: &str, manual: Option<Manual>, save: bool) -> Result<bool, String> {
@@ -834,7 +984,7 @@ pub fn load_config() {
 pub fn dns_servers() -> Vec<Ip> {
     let s = NET.read();
     let mut v: Vec<Ip> = Vec::new();
-    for ip in s.preferred().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
+    for ip in s.dns_ranked().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
         if !v.contains(ip) {
             v.push(*ip);
         }
@@ -1566,7 +1716,7 @@ impl Stack {
         if now >= self.due {
             return Some(LAP_DUE);
         }
-        if self.ifaces.iter().any(|f| f.dev.link_up() != f.up || !f.dev.quiet(now)) {
+        if self.ifaces.iter().any(|f| if f.l3 { f.tun_want_up() != f.up } else { f.dev.link_up() != f.up || !f.dev.quiet(now) }) {
             return Some(LAP_DEVICE);
         }
         None
@@ -1582,6 +1732,13 @@ impl Stack {
         self.backlog = false;
         let mut frames = 0;
         for i in 0..self.ifaces.len() {
+            if self.ifaces[i].l3 {
+                // A tunnel has no carrier to watch, no queue to drain and no advertisements
+                // to time: one comparison of what the owner wants against what the interface
+                // is, and the lap moves on.
+                self.tun_link(i);
+                continue;
+            }
             self.link(i, now);
             self.ifaces[i].send_backlog(now);
             let mut budget = RX_BUDGET;
@@ -1997,9 +2154,44 @@ impl Stack {
         }
     }
 
+    /// Interfaces in DNS order: a tunnel first, because the configuration that brought it
+    /// up named the resolver it wants used while it is up, and the physical links after it
+    /// in the ordinary rank.
+    fn dns_ranked(&self) -> impl Iterator<Item = &Iface> + '_ {
+        let l3 = self.ifaces.iter().filter(|f| f.l3 && f.tun.is_some());
+        let rest = self.ranked().map(move |i| &self.ifaces[i]).filter(|f| !f.l3);
+        l3.chain(rest)
+    }
+
+    /// Does a tunnel own the whole world: a written default for either
+    /// family. When it does, its servers are the only ones to ask, because
+    /// every other answer would leave by the interface that traffic has
+    /// just been routed away from.
+    fn tunnel_owns_default(&self) -> bool {
+        self.ifaces.iter().any(|f| {
+            f.l3 && f.tun.is_some() && f.up
+                && (f.routes4.iter().any(|(_, len)| *len == 0) || f.routes6.iter().any(|(_, len)| *len == 0))
+        })
+    }
+
     fn name_servers(&self) -> Vec<(Ip6, u32)> {
         let mut v: Vec<(Ip6, u32)> = Vec::new();
-        for ip in self.preferred().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
+        if self.tunnel_owns_default() {
+            for f in self.ifaces.iter().filter(|f| {
+                f.l3 && f.tun.is_some() && f.up && f.addr.is_some()
+                    && (f.routes4.iter().any(|(_, len)| *len == 0) || f.routes6.iter().any(|(_, len)| *len == 0))
+            }) {
+                for ip in f.dns.iter().map(|i| (ipv6::mapped(*i), 0)).chain(f.v6.dns.iter().map(|(i, s)| (*i, *s as u32))) {
+                    if !v.contains(&ip) {
+                        v.push(ip);
+                    }
+                }
+            }
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        for ip in self.dns_ranked().filter(|f| f.up && f.addr.is_some()).flat_map(|f| f.dns.iter()) {
             let s = (ipv6::mapped(*ip), 0);
             if !v.contains(&s) {
                 v.push(s);
@@ -2067,7 +2259,15 @@ impl Stack {
     fn route_from(&self, src: Option<Ip>, dst: Ip) -> Result<(usize, Ip, Ip), Error> {
         let link = |i: usize| {
             let f = &self.ifaces[i];
-            route::Link { wired: wired(f.dev.name()), up: f.up, addr: f.addr, gateway: f.gateway }
+            route::Link {
+                wired: wired(f.dev.name()),
+                up: f.up,
+                addr: f.addr,
+                gateway: f.gateway,
+                routes: if f.l3 { &f.routes4 } else { &[] },
+                static_routes: &f.static4,
+                l3: f.l3,
+            }
         };
         match route::choose(self.ifaces.len(), link, src, dst) {
             Some(r) => Ok(r),
@@ -2093,7 +2293,11 @@ impl Stack {
         self.fw_out4(i, (ip, dst), proto, payload)?;
         let id = self.next_id();
         let packet = wire::ipv4_ttl(ip, dst, proto, id, ttl, payload);
-        self.send_to(i, hop, packet, now);
+        if self.ifaces[i].l3 {
+            self.tun_send(i, &packet);
+        } else {
+            self.send_to(i, hop, packet, now);
+        }
         Ok(())
     }
 

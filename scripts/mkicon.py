@@ -386,7 +386,40 @@ def icon_glance():
     write(OUTPUT, px)
 
 
-ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap, "glance": icon_glance, "diskutil": icon_diskutil}
+def icon_wireguard():
+    px = blank()
+    rounded_rect(px, 0, 0, SIZE, SIZE, 0, (36, 84, 108), (16, 34, 58), 115.0)
+    # a hexagon drawn as a ring: the max of six axis distances is a hexagonal
+    # metric, and a band around one radius is a stroke
+    cx, cy, rad, w = 128.0, 122.0, 76.0, 13.0
+    axes = [(math.cos(math.radians(k * 60 + 90)), math.sin(math.radians(k * 60 + 90))) for k in range(6)]
+    ink = (236, 244, 250)
+    for y in range(SIZE):
+        for x in range(SIZE):
+            dx, dy = x + 0.5 - cx, y + 0.5 - cy
+            s = max(abs(dx * nx + dy * ny) for nx, ny in axes)
+            cov = min(max(rad + w / 2 + 0.5 - s, 0.0), 1.0) * min(max(s - (rad - w / 2) + 0.5, 0.0), 1.0)
+            if cov > 0:
+                px[y][x] = blend(px[y][x], ink, cov)
+    # a keyhole inside it: a round hole with a stem, in the same ink
+    kcov = 0.0
+    for y in range(104, 176):
+        for x in range(104, 152):
+            dx, dy = x + 0.5 - cx, y + 0.5 - 116.0
+            if math.hypot(dx, dy) <= 20.0:
+                cov = 1.0
+            else:
+                top, bottom, wa, wb = 116.0, 162.0, 12.0, 20.0
+                if not (top <= y + 0.5 <= bottom):
+                    continue
+                half = wa + (wb - wa) * (y + 0.5 - top) / (bottom - top)
+                cov = min(max(half - abs(dx) + 0.5, 0.0), 1.0)
+            if cov > 0:
+                px[y][x] = blend(px[y][x], ink, cov)
+    write(OUTPUT, px)
+
+
+ICONS = {"packages": icon_packages, "terminal": icon_terminal, "calendar": icon_calendar, "calculator": icon_calculator, "notes": icon_notes, "installer": icon_installer, "accounts": icon_accounts, "archive": icon_archive, "sysinfo": icon_sysinfo, "settings": icon_settings, "console": icon_console, "characters": icon_characters, "grapher": icon_grapher, "clock": icon_clock, "diskmap": icon_diskmap, "glance": icon_glance, "diskutil": icon_diskutil, "wireguard": icon_wireguard}
 
 
 def main():

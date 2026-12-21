@@ -7,11 +7,16 @@ use alloc::vec::Vec;
 
 use super::check::{MAX_CLUSTERS, STEP, Scan, clock_us, join};
 use super::{Error, FileSystem, Ino, Meta};
-use crate::{block, clock};
+use crate::{block, clock, timer};
 
 pub(super) const MAX_IO: usize = 128 << 10;
 pub(super) const DIRECT: usize = 32 << 10;
 pub(super) const CACHE_BYTES: usize = 4 << 20;
+/// Pieces of data on their way to the disk at one time. Whoever has to read or sync waits for
+/// them, so there are no more than keep the disk busy.
+const SENT_MOST: usize = 3;
+const ANSWER_US: u64 = 20_000_000;
+const LATE_US: u64 = 1_000_000;
 pub(super) const MAX_DIRS: usize = 64;
 const MAX_DIR: u32 = 2 << 20;
 const MAX_SIZE: u64 = 0xFFFF_FFFF;
@@ -56,6 +61,11 @@ pub(super) struct Disk {
     ra: Vec<u8>,
     ra_off: u64,
     seq: u64,
+    /// Writes the disk has been given and has not answered: the request, and its bytes from
+    /// and to.
+    sent: Vec<(u64, u64, u64)>,
+    /// One of them has failed since the last sync.
+    lost: bool,
 }
 
 impl Disk {
@@ -77,7 +87,7 @@ impl Disk {
         }
         let base = start.checked_mul(bs).ok_or(Error::Io)?;
         let len = blocks.checked_mul(bs).ok_or(Error::Io)?;
-        Ok(Self { dev, bs, base, len, tmp: vec![0; bs as usize], ra: Vec::new(), ra_off: 0, seq: u64::MAX })
+        Ok(Self { dev, bs, base, len, tmp: vec![0; bs as usize], ra: Vec::new(), ra_off: 0, seq: u64::MAX, sent: Vec::new(), lost: false })
     }
 
     fn span(&self, off: u64, n: usize) -> Result<u64, Error> {
@@ -87,7 +97,77 @@ impl Disk {
         }
     }
 
+    /// How many pieces `send` takes now; None for a disk without a queue.
+    fn room(&mut self) -> Option<usize> {
+        if self.dev.info.read_only || !self.dev.queues() {
+            return None;
+        }
+        self.reap();
+        Some(self.dev.room().min(SENT_MOST.saturating_sub(self.sent.len())))
+    }
+
+    /// Gives a piece to the disk without waiting for it; false when it was not taken. What is
+    /// left of the last sector of a file that ends in this piece becomes zeros.
+    fn send(&mut self, off: u64, buf: &[u8], ends: bool) -> bool {
+        let n = buf.len().next_multiple_of(self.bs as usize);
+        let Ok(abs) = self.span(off, n) else { return false };
+        if !abs.is_multiple_of(self.bs) || (n != buf.len() && !ends) || self.room().unwrap_or(0) == 0 {
+            return false;
+        }
+        let to = abs + n as u64;
+        // A disk may do what it has in its hands in any order.
+        if self.sent.iter().any(|s| abs < s.2 && s.1 < to) {
+            self.wait();
+        }
+        let Some(mut q) = block::Buffer::new(n) else { return false };
+        let b = q.bytes_mut();
+        b[..buf.len()].copy_from_slice(buf);
+        b[buf.len()..n].fill(0);
+        let Ok(id) = self.dev.write_async(&[(abs / self.bs, n as u64 / self.bs)], q) else { return false };
+        self.sent.push((id, abs, to));
+        self.fresh(off, buf);
+        true
+    }
+
+    fn reap(&mut self) {
+        let lost = &mut self.lost;
+        self.sent.retain(|s| match block::finished(s.0) {
+            None => true,
+            Some(f) => {
+                *lost |= matches!(f, block::Finished::Failed);
+                false
+            }
+        });
+    }
+
+    /// Stands still until the disk has answered everything it was given: a few pieces at most.
+    fn wait(&mut self) {
+        self.reap();
+        let began = timer::now();
+        while !self.sent.is_empty() {
+            block::poll();
+            self.reap();
+            if timer::now().saturating_sub(began) > timer::us_to_ticks(ANSWER_US) {
+                self.abandon();
+                self.lost = true;
+            }
+        }
+    }
+
+    fn abandon(&mut self) {
+        for s in self.sent.drain(..) {
+            block::abandon(s.0);
+        }
+    }
+
+    /// When the last answer is expected; None when nothing is on its way.
+    fn due(&mut self) -> Option<u64> {
+        self.reap();
+        self.sent.iter().map(|s| block::eta(s.0)).max()
+    }
+
     pub(super) fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.wait();
         let mut abs = self.span(off, buf.len())?;
         let bs = self.bs as usize;
         let mut done = 0;
@@ -136,17 +216,25 @@ impl Disk {
     }
 
     pub(super) fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), Error> {
+        self.wait();
         let r = self.write_raw(off, buf);
         if r.is_err() {
             self.ra.clear();
-        } else if !self.ra.is_empty() {
+        } else {
+            self.fresh(off, buf);
+        }
+        r
+    }
+
+    /// Keeps what was read ahead as new as the disk.
+    fn fresh(&mut self, off: u64, buf: &[u8]) {
+        if !self.ra.is_empty() {
             let a = off.max(self.ra_off);
             let b = (off + buf.len() as u64).min(self.ra_off + self.ra.len() as u64);
             if a < b {
                 self.ra[(a - self.ra_off) as usize..(b - self.ra_off) as usize].copy_from_slice(&buf[(a - off) as usize..(b - off) as usize]);
             }
         }
-        r
     }
 
     fn write_raw(&mut self, off: u64, buf: &[u8]) -> Result<(), Error> {
@@ -174,8 +262,24 @@ impl Disk {
     }
 
     pub(super) fn flush(&mut self) -> Result<(), Error> {
+        self.wait();
         self.dev.flush().map_err(io)
     }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+/// What becomes of the new part of a file that grows.
+#[derive(Clone, Copy, PartialEq)]
+enum Fill<'a> {
+    Bytes(&'a [u8]),
+    Zeros,
+    /// Left as it is on the disk: the caller writes it, or it is never read.
+    Nothing,
 }
 
 pub(super) fn fold(c: char) -> char {
@@ -356,7 +460,8 @@ pub struct Fat {
     last_check: Option<String>,
     problem: Option<String>,
     est: Option<u32>,
-    no_fill: bool,
+    /// Since when the tables and entries of files that grew wait in `cache` (microseconds).
+    late: Option<u64>,
 }
 
 enum Phase {
@@ -741,7 +846,7 @@ impl Fat {
             last_check: None,
             problem: None,
             est: None,
-            no_fill: false,
+            late: None,
         };
         fs.unclean = match bits {
             Bits::F12 => false,
@@ -1111,6 +1216,7 @@ impl Fat {
 
     fn fail(&mut self) {
         self.broken = true;
+        self.late = None;
         self.cache.retain(|_, c| c.dirty == 0);
         self.bytes = self.cache.values().map(|c| c.buf.len()).sum();
         self.dirs.clear();
@@ -1143,6 +1249,22 @@ impl Fat {
         self.cache.get(&key).is_some_and(|ch| ch.dirty & (1u128 << (o / self.sec as usize)) != 0)
     }
 
+    /// The tables and the entry of a file that grew: at once, or, on a disk that takes its data
+    /// without a wait, within `LATE_US`. Every other change writes them out before its own.
+    fn commit_late(&mut self, last: u32) -> Result<(), Error> {
+        if self.check.is_some() || !self.disk.dev.queues() {
+            return self.commit(last);
+        }
+        if self.late.is_none() {
+            self.late = Some(clock_us());
+        }
+        Ok(())
+    }
+
+    fn catch_up(&mut self) -> Result<(), Error> {
+        if self.late.is_some() { self.commit(0) } else { Ok(()) }
+    }
+
     fn commit(&mut self, last: u32) -> Result<(), Error> {
         let fat_end = self.fat_off + self.fat_need;
         let mut fat = Vec::new();
@@ -1156,6 +1278,7 @@ impl Fat {
                 }
             }
         }
+        self.late = None;
         if fat.is_empty() && dir.is_empty() {
             return Ok(());
         }
@@ -1314,15 +1437,25 @@ impl Fat {
     }
 
     fn data_write(&mut self, dev: u64, buf: &[u8]) -> Result<(), Error> {
+        self.drop_chunks(dev, buf.len());
+        self.disk.write(dev, buf)
+    }
+
+    /// A file's data, through the disk's queue when there is room in it.
+    fn data_send(&mut self, dev: u64, buf: &[u8], ends: bool) -> Result<(), Error> {
+        self.drop_chunks(dev, buf.len());
+        if self.disk.send(dev, buf, ends) { Ok(()) } else { self.disk.write(dev, buf) }
+    }
+
+    fn drop_chunks(&mut self, dev: u64, len: usize) {
         let lo = dev.saturating_sub(self.cs as u64 - 1).max(self.data_off);
-        let hi = dev + buf.len() as u64;
+        let hi = dev + len as u64;
         if lo < hi {
             let stale: Vec<u64> = self.cache.range(lo..hi).map(|(&k, _)| k).collect();
             for k in stale {
                 self.drop_chunk(k);
             }
         }
-        self.disk.write(dev, buf)
     }
 
     fn file(&self, ino: Ino) -> Result<&Node, Error> {
@@ -1365,19 +1498,24 @@ impl Fat {
         Ok((self.at(c) + pos % cs, left as u64 * cs - pos % cs))
     }
 
-    fn put_data(&mut self, ino: Ino, off: u64, data: Option<&[u8]>, len: u64) -> Result<(), Error> {
-        if data.is_none() && self.zero.is_empty() {
+    fn put_data(&mut self, ino: Ino, off: u64, data: Fill, len: u64) -> Result<(), Error> {
+        if data == Fill::Nothing {
+            return Ok(());
+        }
+        if data == Fill::Zeros && self.zero.is_empty() {
             self.zero = vec![0; MAX_IO];
         }
+        let size = self.file(ino)?.size as u64;
         let mut done = 0u64;
         while done < len {
             let (dev, avail) = self.map(ino, off + done)?;
             let n = (len - done).min(avail).min(MAX_IO as u64) as usize;
+            let ends = off + done + n as u64 >= size;
             match data {
-                Some(d) => self.data_write(dev, &d[done as usize..done as usize + n])?,
-                None => {
+                Fill::Bytes(d) => self.data_send(dev, &d[done as usize..done as usize + n], ends)?,
+                _ => {
                     let z = core::mem::take(&mut self.zero);
-                    let r = self.data_write(dev, &z[..n]);
+                    let r = self.data_send(dev, &z[..n], ends);
                     self.zero = z;
                     r?
                 }
@@ -1399,7 +1537,7 @@ impl Fat {
         self.put(key, off, &e)
     }
 
-    fn grow(&mut self, ino: Ino, off: u64, data: Option<&[u8]>, len: u64) -> Result<u64, Error> {
+    fn grow(&mut self, ino: Ino, off: u64, data: Fill, len: u64) -> Result<u64, Error> {
         self.chain(ino, true)?;
         let first = self.file(ino)?.first;
         self.touch(first);
@@ -1418,7 +1556,7 @@ impl Fat {
             got = self.alloc(need - have, last)?;
             if (got.len() as u32) < need - have {
                 let cap = (have as u64 + got.len() as u64) * cs;
-                if cap <= off || (data.is_none() && cap < end) {
+                if cap <= off || (!matches!(data, Fill::Bytes(_)) && cap < end) {
                     return Err(Error::NoSpace);
                 }
                 len = cap - off;
@@ -1450,12 +1588,9 @@ impl Fat {
         r.map(|_| len)
     }
 
-    fn grow_data(&mut self, ino: Ino, size: u64, off: u64, data: Option<&[u8]>, len: u64) -> Result<(), Error> {
-        if self.no_fill && data.is_none() {
-            return Ok(());
-        }
+    fn grow_data(&mut self, ino: Ino, size: u64, off: u64, data: Fill, len: u64) -> Result<(), Error> {
         if off > size {
-            self.put_data(ino, size, None, off - size)?;
+            self.put_data(ino, size, Fill::Zeros, off - size)?;
         }
         self.put_data(ino, off, data, len)
     }
@@ -1465,11 +1600,11 @@ impl Fat {
             self.claim(got)?;
             if last != 0 {
                 if !self.sector_dirty(last) {
-                    self.commit(0)?;
+                    self.commit_late(0)?;
                 }
                 self.set(last, got[0])?;
             }
-            self.commit(last)?;
+            self.commit_late(last)?;
         }
         let first = if first == 0 { got.first().copied().unwrap_or(0) } else { first };
         let now = clock::now();
@@ -1483,7 +1618,7 @@ impl Fat {
             e[24..26].copy_from_slice(&d.to_le_bytes());
             e[18..20].copy_from_slice(&d.to_le_bytes());
         })?;
-        self.commit(0)?;
+        self.commit_late(0)?;
         if first != 0 && *self.owner.entry(first).or_insert(ino) != ino {
             self.cross.insert(first);
         }
@@ -2117,7 +2252,7 @@ impl FileSystem for Fat {
             return Err(Error::TooBig);
         }
         let len = (data.len() as u64).min(MAX_SIZE - offset);
-        let r = self.grow(ino, offset, Some(&data[..len as usize]), len).map(|n| n as usize);
+        let r = self.grow(ino, offset, Fill::Bytes(&data[..len as usize]), len).map(|n| n as usize);
         self.done(r)
     }
 
@@ -2128,19 +2263,44 @@ impl FileSystem for Fat {
             return Err(Error::TooBig);
         }
         let r = if size > cur {
-            self.grow(ino, size, None, 0).map(|_| ())
+            self.grow(ino, size, Fill::Zeros, 0).map(|_| ())
         } else {
+            self.catch_up()?;
             self.shrink(ino, size)
         };
         self.done(r)
     }
 
+    fn make_room(&mut self, ino: Ino, from: u64, size: u64) -> Result<(), Error> {
+        self.writable()?;
+        if size > MAX_SIZE {
+            return Err(Error::TooBig);
+        }
+        let had = self.file(ino)?.size as u64;
+        if size <= had {
+            return Ok(());
+        }
+        let from = from.clamp(had, size);
+        let r = self.grow(ino, from, Fill::Nothing, size - from).map(|_| ());
+        self.done(r)
+    }
+
+    fn room(&mut self) -> Option<usize> {
+        if self.ro || self.broken { None } else { self.disk.room() }
+    }
+
+    fn queued(&mut self) -> Option<u64> {
+        self.disk.due()
+    }
+
     fn create(&mut self, dir: Ino, name: &str, is_dir: bool) -> Result<Ino, Error> {
+        self.catch_up()?;
         let r = self.create_at(dir, name, is_dir);
         self.done(r)
     }
 
     fn remove(&mut self, dir: Ino, name: &str) -> Result<(), Error> {
+        self.catch_up()?;
         let r = self.remove_at(dir, name);
         self.done(r)
     }
@@ -2151,10 +2311,8 @@ impl FileSystem for Fat {
             return Err(Error::TooBig);
         }
         let ino = self.create(dir, name, false)?;
-        self.no_fill = true;
-        let r = self.grow(ino, bytes, None, 0).map(|_| ());
-        self.no_fill = false;
-        let r = self.done(r);
+        let r = self.grow(ino, 0, Fill::Nothing, bytes).map(|_| ());
+        let r = self.done(r).and_then(|()| self.catch_up());
         if let Err(e) = r {
             let _ = self.remove(dir, name);
             return Err(e);
@@ -2167,16 +2325,17 @@ impl FileSystem for Fat {
         if bytes > MAX_SIZE {
             return Err(Error::TooBig);
         }
-        if bytes <= self.file(ino)?.size as u64 {
+        let size = self.file(ino)?.size as u64;
+        if bytes <= size {
             return Ok(());
         }
-        self.no_fill = true;
-        let r = self.grow(ino, bytes, None, 0).map(|_| ());
-        self.no_fill = false;
-        self.done(r)
+        let r = self.grow(ino, size, Fill::Nothing, bytes - size).map(|_| ());
+        self.done(r)?;
+        self.catch_up()
     }
 
     fn extents(&mut self, ino: Ino) -> Result<Vec<(u64, u64)>, Error> {
+        self.disk.wait();
         self.chain(ino, true)?;
         let runs = self.file(ino)?.chain.as_ref().map(|c| c.0.clone()).ok_or(Error::Io)?;
         let bs = self.disk.bs;
@@ -2193,11 +2352,13 @@ impl FileSystem for Fat {
     }
 
     fn rename(&mut self, dir: Ino, name: &str, to_dir: Ino, to_name: &str) -> Result<(), Error> {
+        self.catch_up()?;
         let r = self.rename_at(dir, name, to_dir, to_name);
         self.done(r)
     }
 
     fn replace(&mut self, dir: Ino, name: &str, from: &str) -> Result<(), Error> {
+        self.catch_up()?;
         let r = self.replace_at(dir, name, from);
         self.done(r)
     }
@@ -2233,10 +2394,15 @@ impl FileSystem for Fat {
         if r.is_err() {
             self.fail();
         }
-        r
+        // The disk refused some of what was written since the last sync; the volume itself is
+        // whole. Whoever asks for the sync is told once.
+        if core::mem::take(&mut self.disk.lost) { r.and(Err(Error::Io)) } else { r }
     }
 
     fn background(&mut self, budget_us: u64) -> bool {
+        if self.late.is_some_and(|t| clock_us().wrapping_sub(t) >= LATE_US) && !self.broken {
+            let _ = self.commit(0);
+        }
         if self.check.is_none() || self.broken || self.ro {
             return false;
         }
@@ -2301,7 +2467,7 @@ impl FileSystem for Fat {
 
 impl Fat {
     fn done<T>(&mut self, r: Result<T, Error>) -> Result<T, Error> {
-        if r.is_err() && self.cache.values().any(|c| c.dirty != 0) {
+        if r.is_err() && self.late.is_none() && self.cache.values().any(|c| c.dirty != 0) {
             self.fail();
         }
         self.trim();
@@ -2330,7 +2496,7 @@ impl Fat {
                 self.put(key, 0, &e)?;
             }
         }
-        self.commit(0)?;
+        self.commit_late(0)?;
         self.node_mut(ino)?.mtime = dos_to_unix(d, t);
         Ok(())
     }

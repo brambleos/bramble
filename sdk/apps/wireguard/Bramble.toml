@@ -1,0 +1,8 @@
+name = "wireguard"
+title = "WireGuard"
+version = "1.0.0"
+permissions = ["window", "shell", "home", "drives"]
+icon = "icon.png"
+instances = "one"
+removable = false
+group = "Utilities"

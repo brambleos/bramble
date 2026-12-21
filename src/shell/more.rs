@@ -615,7 +615,10 @@ fn sha256(data: &[u8], hash: &mut [u8; 32]) {
         h[7] = h[7].wrapping_add(hh);
     };
     let (blocks, rest) = data.as_chunks::<64>();
-    blocks.iter().for_each(&mut block);
+    for some in blocks.chunks(1024) {
+        some.iter().for_each(&mut block);
+        crate::fiber::share();
+    }
     let mut tail = [0u8; 128];
     tail[..rest.len()].copy_from_slice(rest);
     tail[rest.len()] = 0x80;
@@ -692,7 +695,10 @@ fn md5(data: &[u8], hash: &mut [u8; 16]) {
         h[3] = h[3].wrapping_add(d);
     };
     let (blocks, rest) = data.as_chunks::<64>();
-    blocks.iter().for_each(&mut block);
+    for some in blocks.chunks(1024) {
+        some.iter().for_each(&mut block);
+        crate::fiber::share();
+    }
     let mut tail = [0u8; 128];
     tail[..rest.len()].copy_from_slice(rest);
     tail[rest.len()] = 0x80;

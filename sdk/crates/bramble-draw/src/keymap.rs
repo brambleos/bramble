@@ -8,6 +8,14 @@ pub enum Layout {
 
 pub const LAYOUTS: [Layout; 4] = [Layout::Us, Layout::British, Layout::BritishApple, Layout::Polish];
 
+/// The unshifted character for each of the 53 keyboard usages, in the kernel's
+/// usage order (usage = 0x04 + index). Shared by the input path and the VNC
+/// server so the two always agree about which key produces which character.
+pub const PLAIN: [u8; 53] = *b"abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\x7f\t -=[]\\#;'`,./";
+
+/// The shifted character for each usage, same order as `PLAIN`.
+pub const SHIFTED: [u8; 53] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\x7f\t _+{}|~:\"~<>?";
+
 const TYPOGRAPHY: [(u8, char, char); 10] = [
     (0x1E, '¡', '\0'),
     (0x21, '¢', '\0'),

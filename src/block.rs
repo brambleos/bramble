@@ -151,6 +151,14 @@ const SLOWEST_KB_US: u64 = 40;
 const SOONEST_US: u64 = 100;
 
 static DEV: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Why a queued request was refused: the device gone or the request out of range, the device in
+/// someone else's hands at that moment, or its queue full. The real Dell printed "the disk refused
+/// a queued read" 30 times on 0.170.0 and these say which of the three it was.
+static REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn refusals() -> [u64; 3] {
+    core::array::from_fn(|i| REFUSED[i].load(Ordering::Relaxed))
+}
 
 fn dev_part(i: usize, since: u64) {
     DEV[2 * i].fetch_add(1, Ordering::Relaxed);
@@ -467,6 +475,7 @@ impl Handle {
         let bs = self.info.block_size;
         let total: u64 = runs.iter().map(|r| r.1).sum();
         if self.gone.load(Ordering::Acquire) || runs.is_empty() || total as usize * bs > buf.len() || runs.iter().any(|&(lba, n)| self.check(lba, n as usize * bs).is_err()) {
+            REFUSED[0].fetch_add(1, Ordering::Relaxed);
             return Err(buf);
         }
         let mut jobs = Vec::new();
@@ -476,7 +485,10 @@ impl Handle {
             at += n as usize * bs;
         }
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        let Some(mut dev) = self.dev.take() else { return Err(buf) };
+        let Some(mut dev) = self.dev.take() else {
+            REFUSED[1].fetch_add(1, Ordering::Relaxed);
+            return Err(buf);
+        };
         #[cfg(feature = "qemu-exit")]
         if write {
             for &(lba, n, at) in &jobs {
@@ -487,6 +499,7 @@ impl Handle {
         let queued = dev.queue(id, &jobs, write);
         dev_part(3, t);
         if !queued {
+            REFUSED[2].fetch_add(1, Ordering::Relaxed);
             return Err(buf);
         }
         {

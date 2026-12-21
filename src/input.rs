@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
-use bramble_draw::keymap::{self, Layout};
+use bramble_draw::keymap::{self, Layout, PLAIN, SHIFTED};
 
 use crate::sync::SpinLock;
 use crate::{console, timer};
@@ -22,6 +22,8 @@ pub const KEY_LOCK: u8 = 0x89;
 pub const KEY_PREV_APP: u8 = 0x8A;
 pub const KEY_SHOT_SCREEN: u8 = 0x8B;
 const SHOT_CLIP: u8 = 3;
+pub const KEY_MENUBAR: u8 = 0x91;
+pub const KEY_FORCE_QUIT: u8 = 0x92;
 
 const MOD_CTRL: u8 = 0x01 | 0x10;
 const MOD_SHIFT: u8 = 0x02 | 0x20;
@@ -85,6 +87,7 @@ fn text(out: &mut [u8; 8], c: char) -> usize {
 #[derive(Clone, Copy, Default)]
 pub struct Mouse {
     pub buttons: u8,
+    pub mods: u8,
     pub dx: i32,
     pub dy: i32,
     pub wheel: i32,
@@ -95,12 +98,12 @@ pub struct Mouse {
 struct Events {
     mouse: [(u64, Mouse); EVENTS],
     mouse_len: usize,
-    shortcuts: [(u64, u8); EVENTS],
+    shortcuts: [(u64, u8, u8); EVENTS],
     shortcut_len: usize,
 }
 
 static EVENTS_QUEUE: SpinLock<Events> =
-    SpinLock::new(Events { mouse: [(0, Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0, x: 0, y: 0 }); EVENTS], mouse_len: 0, shortcuts: [(0, 0); EVENTS], shortcut_len: 0 });
+    SpinLock::new(Events { mouse: [(0, Mouse { buttons: 0, mods: 0, dx: 0, dy: 0, wheel: 0, x: 0, y: 0 }); EVENTS], mouse_len: 0, shortcuts: [(0, 0, 0); EVENTS], shortcut_len: 0 });
 
 pub fn desktop_active() -> bool {
     DESKTOP.load(Ordering::Relaxed)
@@ -121,7 +124,7 @@ pub fn events_waiting() -> bool {
     e.mouse_len > 0 || e.shortcut_len > 0 || POWER_KEY.load(Ordering::Acquire)
 }
 
-pub fn take_shortcuts_marked(out: &mut alloc::vec::Vec<(u64, u8)>) {
+pub fn take_shortcuts_marked(out: &mut alloc::vec::Vec<(u64, u8, u8)>) {
     let mut e = EVENTS_QUEUE.lock();
     out.extend_from_slice(&e.shortcuts[..e.shortcut_len]);
     e.shortcut_len = 0;
@@ -146,6 +149,18 @@ fn shortcut(usage: u8, mods: u8) -> Option<u8> {
     let ctrl_shift = mods & MOD_CTRL != 0 && shift;
     if mods & MOD_CTRL != 0 && !gui && usage == 0x2B {
         return Some(if shift { KEY_PREV_TAB } else { KEY_NEXT_TAB });
+    }
+    // F2's usage is 0x3B (F1..F4 run 0x3A..0x3D); Escape is 0x29 (usage 0x04
+    // + index 37 in the keymap table). Ctrl+F2 focuses the menu bar and
+    // Cmd-Option-Escape opens Force Quit; both are desktop-only.
+    if mods & MOD_CTRL != 0 && !gui && usage == 0x3B {
+        return Some(KEY_MENUBAR);
+    }
+    // Cmd-Option-Escape: at least one Cmd and at least one Option, and the
+    // MOD_* constants each OR in the left+right variants, so test presence
+    // rather than equality.
+    if mods & MOD_GUI != 0 && mods & MOD_ALT != 0 && usage == 0x29 {
+        return Some(KEY_FORCE_QUIT);
     }
     if !gui && !ctrl_shift {
         return None;
@@ -193,12 +208,12 @@ pub fn take_power_key() -> bool {
     POWER_KEY.swap(false, Ordering::AcqRel)
 }
 
-const PLAIN: &[u8; 53] = b"abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\x7f\t -=[]\\#;'`,./";
-const SHIFTED: &[u8; 53] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\x7f\t _+{}|~:\"~<>?";
 const KEYPAD: &[u8; 16] = b"/*-+\r1234567890.";
 
 struct State {
-    queue: [u8; QUEUE_LEN],
+    /// Each byte with the modifiers its key was pressed with: by the time the
+    /// desktop reads it, a quick hand has let go of them.
+    queue: [(u8, u8); QUEUE_LEN],
     head: usize,
     tail: usize,
     pushed: u64,
@@ -210,7 +225,7 @@ struct State {
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
-    queue: [0; QUEUE_LEN],
+    queue: [(0, 0); QUEUE_LEN],
     head: 0,
     tail: 0,
     pushed: 0,
@@ -222,13 +237,13 @@ static STATE: SpinLock<State> = SpinLock::new(State {
 });
 
 impl State {
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8], mods: u8) {
         let free = (self.tail + QUEUE_LEN - self.head - 1) % QUEUE_LEN;
         if bytes.len() > free {
             return;
         }
         for &b in bytes {
-            self.queue[self.head] = b;
+            self.queue[self.head] = (b, mods);
             self.head = (self.head + 1) % QUEUE_LEN;
         }
         self.pushed += bytes.len() as u64;
@@ -238,7 +253,7 @@ impl State {
         let mut out = [0u8; 8];
         let n = translate(usage, mods, self.caps, self.num, &mut out);
         if n > 0 {
-            self.push(&out[..n]);
+            self.push(&out[..n], mods);
         }
     }
 }
@@ -385,7 +400,7 @@ pub fn key(usage: u8, pressed: bool, mods: u8, now: u64) {
                 let mut e = EVENTS_QUEUE.lock();
                 if e.shortcut_len < EVENTS {
                     let n = e.shortcut_len;
-                    e.shortcuts[n] = (at, c);
+                    e.shortcuts[n] = (at, c, mods);
                     e.shortcut_len += 1;
                 }
                 return;
@@ -456,23 +471,54 @@ pub fn has_input() -> bool {
 }
 
 pub fn read_byte() -> Option<u8> {
-    read_byte_marked().map(|(_, b)| b)
+    read_byte_marked().map(|(_, b, _)| b)
 }
 
-pub fn read_byte_marked() -> Option<(u64, u8)> {
+pub fn read_byte_marked() -> Option<(u64, u8, u8)> {
     let mut s = STATE.lock();
     if s.head == s.tail {
         return None;
     }
-    let b = s.queue[s.tail];
+    let (b, mods) = s.queue[s.tail];
     s.tail = (s.tail + 1) % QUEUE_LEN;
     s.taken += 1;
-    Some((s.taken - 1, b))
+    Some((s.taken - 1, b, mods))
 }
 
 #[cfg_attr(not(feature = "wyse"), allow(dead_code))]
 pub fn mouse_events() -> u64 {
     MOUSE_EVENTS.load(Ordering::Relaxed)
+}
+
+/// The pointer of a Screen Sharing viewer, which says where it is and not how
+/// far it went. The desktop gets an event like a mouse's, only without the
+/// acceleration.
+pub fn vnc_mouse(buttons: u8, x: i32, y: i32, wheel: i32) {
+    let (x0, y0) = crate::cursor::moved(0, 0);
+    crate::cursor::warp(x, y);
+    let (x, y) = crate::cursor::moved(0, 0);
+    if DESKTOP.load(Ordering::Relaxed) {
+        arrived(timer::now());
+        queue_mouse(Mouse { buttons, mods: modifiers(), dx: x - x0, dy: y - y0, wheel, x, y });
+    }
+}
+
+/// One event for the desktop; moves and turns of the wheel add up in the last
+/// one while the buttons and modifiers stay as they are.
+fn queue_mouse(m: Mouse) {
+    let at = STATE.lock().pushed;
+    let mut e = EVENTS_QUEUE.lock();
+    let n = e.mouse_len;
+    if n > 0 && e.mouse[n - 1].0 == at && (e.mouse[n - 1].1.buttons, e.mouse[n - 1].1.mods) == (m.buttons, m.mods) {
+        let last = &mut e.mouse[n - 1].1;
+        last.dx += m.dx;
+        last.dy += m.dy;
+        last.wheel += m.wheel;
+        (last.x, last.y) = (m.x, m.y);
+    } else if n < EVENTS {
+        e.mouse[n] = (at, m);
+        e.mouse_len += 1;
+    }
 }
 
 pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
@@ -483,19 +529,7 @@ pub fn mouse(buttons: u8, dx: i32, dy: i32, wheel: i32) {
     if DESKTOP.load(Ordering::Relaxed) {
         arrived(timer::now());
         let (x, y) = crate::cursor::moved(dx, dy);
-        let at = STATE.lock().pushed;
-        let mut e = EVENTS_QUEUE.lock();
-        let n = e.mouse_len;
-        if n > 0 && e.mouse[n - 1].1.buttons == buttons && e.mouse[n - 1].0 == at {
-            let last = &mut e.mouse[n - 1].1;
-            last.dx += dx;
-            last.dy += dy;
-            last.wheel += wheel;
-            (last.x, last.y) = (x, y);
-        } else if n < EVENTS {
-            e.mouse[n] = (at, Mouse { buttons, dx, dy, wheel, x, y });
-            e.mouse_len += 1;
-        }
+        queue_mouse(Mouse { buttons, mods: modifiers(), dx, dy, wheel, x, y });
         return;
     }
     console::move_pointer(dx, dy, buttons);

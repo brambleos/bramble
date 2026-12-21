@@ -146,6 +146,8 @@ bramble_tool_finish "$src/COPYING" "$src/COPYING.LIB" "$src/AUTHORS"
 rm -f "$out/vlc.pkg"
 cargo=$("$tool" env | sed -n 's/^# cargo: //p')
 [ -n "$cargo" ] || { echo "!! vlc: bramble-app env gave no cargo command" >&2; exit 1; }
+# Panic messages carry the paths of the toolchain and of this folder: they are cut to what says something to anybody.
+cargo="$cargo --config 'target.$PORT_RUST_TRIPLE.rustflags=[\"--remap-path-prefix=$HOME/.rustup/toolchains=toolchain\",\"--remap-path-prefix=$HOME/.cargo=cargo\",\"--remap-path-prefix=$(cd "$dir/../../.." && pwd)=bramble\"]'"
 (cd "$dir/launcher" && export CARGO_TARGET_DIR="$work/launcher" && eval "$cargo" >"$work/launcher.log" 2>&1) \
     || { tail -30 "$work/launcher.log"; exit 1; }
 "$pack" "$work/launcher/$PORT_RUST_TRIPLE/release/vlc" "$out/vlc.app" --name vlc --version "$version" --title VLC \

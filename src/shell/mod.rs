@@ -3,7 +3,7 @@ mod altstack;
 mod app;
 mod cores;
 mod cputime;
-mod files;
+pub mod files;
 mod group;
 mod sock;
 mod schedattr;
@@ -20,6 +20,7 @@ mod event;
 mod faultcode;
 pub mod fast;
 mod edge;
+mod exe;
 mod service;
 // The sound command surface and the OSS device files are in every build:
 // the Wyse mixes like the Pi does, and its output is the HD Audio driver's.
@@ -38,7 +39,12 @@ mod msgq;
 mod net;
 mod netfs;
 mod parse;
+// The sed half is kept and tested but has no command yet (see `sed` in commands.rs).
+#[allow(dead_code)]
 mod pattern;
+mod procps;
+mod ps;
+mod stat;
 mod pfctl;
 mod pkg;
 mod pkgetc;
@@ -68,6 +74,7 @@ mod gui_jobs;
 // following its number into a later process. Board-independent.
 pub mod pidfd;
 mod remote_login;
+mod vnc;
 #[cfg(not(feature = "wyse"))]
 mod hatctl;
 mod ending;
@@ -742,6 +749,7 @@ impl Session {
         if !self.remote {
             self.leave();
             self.pid = crate::process::start(1, account.uid, "sh", crate::process::Kind::Shell);
+            crate::process::set_args(self.pid, &["-sh"]);
             service::login(account.uid, Seat::Console);
         }
         let home = vfs::with(|fs| fs.resolve(vfs::ROOT, account.home).is_ok()).unwrap_or(false);

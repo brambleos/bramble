@@ -178,6 +178,27 @@ pub fn accept(fd: i32) -> Option<i32> {
     (r >= 0).then_some(r as i32)
 }
 
+/// getsockopt(SOL_SOCKET, SO_PEERCRED): the process that connected this socket. The kernel
+/// records the peer of a unix connection when it builds the pair (`sock.rs` `creds`, and
+/// `accept` hands that socket over unchanged), so this is the client's real pid and not a number
+/// the client could choose.
+const SO_PEERCRED: u64 = 17;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETSOCKOPT: u64 = 209;
+#[cfg(target_arch = "x86_64")]
+const SYS_GETSOCKOPT: u64 = 55;
+
+pub fn peer_pid(fd: i32) -> u32 {
+    let mut cred = [0u8; 12];
+    let mut len = 12u32;
+    let r = syscall6(SYS_GETSOCKOPT, fd as u64, SOL_SOCKET as u64, SO_PEERCRED,
+                     cred.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0);
+    if r < 0 {
+        return 0;
+    }
+    u32::from_le_bytes([cred[0], cred[1], cred[2], cred[3]])
+}
+
 #[repr(C)]
 struct MsgHdr {
     name: u64,

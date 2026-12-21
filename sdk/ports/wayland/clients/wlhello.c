@@ -138,8 +138,14 @@ static void top_configure(void *data, struct xdg_toplevel *top, int32_t w, int32
 }
 
 static void top_close(void *data, struct xdg_toplevel *top) {
+    static int asked;
     struct app *a = data;
     (void)top;
+    if (!asked++) {
+        printf("wlhello: asking before closing\n");
+        fflush(stdout);
+        return;
+    }
     printf("wlhello: closing\n");
     fflush(stdout);
     a->running = 0;

@@ -111,6 +111,18 @@ pub const fn cmd_wide(cad: u8, nid: u8, verb: u8, payload: u16) -> u32 {
     ((cad as u32) << 28) | ((nid as u32) << 20) | ((verb as u32 & 0xF) << 16) | payload as u32
 }
 
+/// Which verb of a batch the answer numbered `seq` is for. A codec answers every
+/// verb, in the order they were sent (spec 4.4.1.3), so the answers are counted
+/// and the count is the name. `mark` is the number of the batch's first verb plus
+/// one, so that zero means no batch; `n` is how many verbs it had.
+pub const fn answer_of(mark: u64, n: u64, seq: u64) -> Option<usize> {
+    if mark == 0 || seq + 1 < mark || seq + 1 - mark >= n {
+        None
+    } else {
+        Some((seq + 1 - mark) as usize)
+    }
+}
+
 /// Decode the codec address field of a command (spec 7.1.2).
 pub const fn cmd_cad(c: u32) -> u8 {
     ((c >> 28) & 0xF) as u8

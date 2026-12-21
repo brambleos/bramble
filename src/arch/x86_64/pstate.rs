@@ -89,7 +89,7 @@ pub fn average(base_mhz: u32, actual: u64, steady: u64) -> Option<u32> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use machine::{begin, cap, cap_check, measured, read, report, write};
+pub use machine::{begin, cap, cap_check, measured, read, report, speeds, write};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod machine {
@@ -287,6 +287,12 @@ mod machine {
         }
         let [actual, steady] = counters()?;
         average(base as u32 * BUS_MHZ, actual.wrapping_sub(SEEN[0].swap(actual, Relaxed)), steady.wrapping_sub(SEEN[1].swap(steady, Relaxed)))
+    }
+
+    /// The base and the highest speed in MHz, as core 0 found them at start-up.
+    pub fn speeds() -> Option<(u32, u32)> {
+        let [base, top, ..] = FOUND.load(Relaxed).to_le_bytes();
+        (base != 0).then_some((base as u32 * BUS_MHZ, top as u32 * BUS_MHZ))
     }
 
     /// The start-up line, or None where the speed is not this kernel's to set.

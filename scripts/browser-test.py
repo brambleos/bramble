@@ -249,7 +249,7 @@ def answer(g, command):
 
 
 def processes(g):
-    return [r for r in answer(g, "ps aux") if len(r.split()) >= 11]
+    return [r for r in answer(g, "ps auxc") if len(r.split()) >= 11]
 
 
 def named(rows, *names):
@@ -483,7 +483,7 @@ def start(g, url, public):
     g.expect("desktop: root logged in", "login failed")
     term = [int(v) for v in g.expect_re(r"desktop: Terminal opened window \d+ at (-?\d+) (-?\d+) (\d+)x(\d+)", "the Terminal app did not open")]
     end = time.time() + 120
-    while b"dhcp: eth0 received an acknowledgement" not in g.out or b"wayland: listening on /run/user/0/wayland-0" not in g.out:
+    while b"net: eth0 leased" not in g.out or b"wayland: listening on /run/user/0/wayland-0" not in g.out:
         if time.time() > end:
             raise AssertionError("no DHCP lease or no Wayland bridge")
         g.pump(None, 0.5)

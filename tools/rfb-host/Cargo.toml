@@ -1,0 +1,16 @@
+[package]
+name = "rfb-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+des = "=0.9.0"
+cipher = "=0.5.2"
+miniz_oxide = "=0.9.1"
+jpeg-encoder = "=0.7.1"
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[workspace]

@@ -766,7 +766,7 @@ static void cost_probe(void) {
    has the lock waits as long as that takes. With the protocol the holder is
    lent the good thread's standing and is picked ahead of them all: the lock
    comes back sooner. The same shape is run with an ordinary mutex and with the
-   lending one, five rounds each, and the medians are compared: the lending one
+   lending one, ROUNDS rounds each in turn, and the medians are compared: the lending one
    has to be at least twice as fast. Every wait carries a time, so that a
    kernel that never lends is slow rather than stuck. */
 
@@ -774,7 +774,8 @@ static void cost_probe(void) {
 #define BUSY 12      /* busy threads of ordinary standing beside the holder */
 #define BURSTS 60    /* hand-backs of the processor in one hold of the lock */
 #define BURN_WORK 3000  /* one lap of a busy thread, between two hand-backs */
-#define ROUNDS 5     /* rounds of each shape, medians taken */
+#define ROUNDS 11    /* rounds of each shape, medians taken; a round runs in well under a second,
+                       so more rounds than it used to, while the whole stays short */
 
 static volatile int stop;
 static volatile double inv_latency;
@@ -825,10 +826,12 @@ static void *low_thread(void *arg) {
     for (int i = 0; i < 12 && !stop; i++) {
         if (pi_take(lk, HOLD))
             return NULL;
-        inv_asked = 0;
         inv_holding = 1;
         inv_b = BURSTS;
-        /* the hold proper begins when the good thread has asked for the lock */
+        /* the hold proper begins when the good thread has asked for the lock. The ask is set
+           once and stays set until the good thread finishes its take, so a re-take of the lock
+           by this thread cannot cancel a question already asked (the old reset here deadlocked
+           both until the 3 s timeout whenever the asker's wake took more than this 1 ms nap). */
         while (!inv_asked && !stop)
             sched_yield();
         for (int b = 0; b < BURSTS; b++) {
@@ -857,6 +860,7 @@ static void *high_thread(void *arg) {
     inv_call_left = inv_b;
     int took = pi_take(lk, 3000000);
     inv_latency = now_us() - began;
+    inv_asked = 0;    /* the ask is spent; until this moment it survived any re-take */
     if (!took)
         fx((void *)lk, FUTEX_UNLOCK_PI, 0, NULL);
     return NULL;
@@ -892,7 +896,6 @@ static void *low_plain(void *arg) {
     for (int i = 0; i < 12 && !stop; i++) {
         if (plain_take(lk, HOLD))
             return NULL;
-        inv_asked = 0;
         inv_holding = 1;
         inv_b = BURSTS;
         while (!inv_asked && !stop)
@@ -922,6 +925,7 @@ static void *high_plain(void *arg) {
     inv_call_left = inv_b;
     int took = plain_take(lk, 3000000);
     inv_latency = now_us() - began;
+    inv_asked = 0;    /* the ask is spent; until this moment it survived any re-take */
     if (!took)
         plain_give(lk);
     return NULL;
@@ -1661,19 +1665,19 @@ int main(int argc, char **argv) {
         static volatile uint32_t one;
         double plain[ROUNDS], lent[ROUNDS];
         int errs = 0;
+        /* The two shapes run in turn, not five of one after five of the other: a change of load on
+           the machine between the blocks used to fall on one side only and cut the ratio under its
+           limit while every errno was zero. Alternating, each side meets the same load. */
         for (int r = 0; r < ROUNDS; r++) {
             say("inversion: round %d, ordinary", r + 1);
             plain[r] = inversion_plain(&one);
             errs |= inv_bad;
-            nap(200);
-        }
-        for (int r = 0; r < ROUNDS; r++) {
             say("inversion: round %d, lending", r + 1);
             lent[r] = inversion(&one);
             errs |= inv_bad;
             nap(200);
         }
-        /* medians of five */
+        /* medians */
         for (int i = 0; i < ROUNDS; i++)
             for (int j = i + 1; j < ROUNDS; j++) {
                 if (plain[j] < plain[i]) { double t = plain[i]; plain[i] = plain[j]; plain[j] = t; }

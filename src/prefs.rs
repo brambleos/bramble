@@ -21,12 +21,15 @@ const SAVE_DELAY_US: u64 = 1_500_000;
 
 pub use bramble_draw::art::Wallpaper;
 pub use bramble_draw::keymap::Layout;
+pub use bramble_draw::theme::Style;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
     pub wallpaper: Wallpaper,
     pub accent: usize,
     pub appearance: u8,
+    /// Which material the desktop draws: `Style::Classic` or `Style::Glass`.
+    pub style: Style,
     pub dock_size: f32,
     pub magnify: bool,
     pub magnify_size: f32,
@@ -74,6 +77,7 @@ const DEFAULT: Prefs = Prefs {
     wallpaper: Wallpaper::Theme(0),
     accent: 0,
     appearance: 0,
+    style: Style::Classic,
     dock_size: 0.5,
     magnify: true,
     magnify_size: 0.5,
@@ -126,6 +130,7 @@ pub fn update(f: impl FnOnce(&mut Prefs)) {
     if *p != before {
         ACCENT.store(ACCENTS[p.accent].1, Ordering::Relaxed);
         bramble_draw::theme::set_accent(ACCENTS[p.accent].1);
+        bramble_draw::theme::set_style(p.style);
         GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -183,6 +188,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
         Wallpaper::Image(_) => String::from("theme 0"),
     };
     let appearance = ["light", "dark", "auto"][p.appearance.min(2) as usize];
+    let style = p.style.name();
     let dock_order = dock_line("dock order", &p.dock_order);
     let dock_keep = dock_line("dock keep", &p.dock_keep);
     let dock_hidden = dock_line("dock hidden", &p.dock_hidden);
@@ -194,6 +200,7 @@ pub fn to_text(p: &Prefs, now: u64) -> String {
          wallpaper = {wallpaper}\n\
          accent = {}\n\
          appearance = {appearance}\n\
+         style = {style}\n\
          dock size = {:.3}\n\
          magnification = {}\n\
          magnification size = {:.3}\n\
@@ -278,6 +285,17 @@ pub fn from_text(text: &str) -> (Prefs, Option<u64>) {
     }
     if let Some(i) = get("appearance").and_then(|v| ["light", "dark", "auto"].iter().position(|a| a.eq_ignore_ascii_case(v))) {
         p.appearance = i as u8;
+    }
+    if let Some(v) = get("style") {
+        // The number and the name both land, so a hand-written `style = 1`
+        // reads back the same as `style = liquid glass`.
+        p.style = match v {
+            "1" => Style::Glass,
+            "0" => Style::Classic,
+            v if v.eq_ignore_ascii_case(Style::Glass.name()) => Style::Glass,
+            v if v.eq_ignore_ascii_case(Style::Classic.name()) => Style::Classic,
+            _ => p.style,
+        };
     }
     for (k, slot) in [
         ("dock size", &mut p.dock_size),
@@ -462,3 +480,14 @@ pub fn bump() {
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+
+/// The wallpaper as one text value, so an app can tell which backdrop it is
+/// drawing on without parsing the settings file. Same words the file uses.
+pub fn wallpaper_text(p: &Prefs) -> String {
+    match &p.wallpaper {
+        Wallpaper::Theme(i) => format!("theme {i}"),
+        Wallpaper::Color(i) => format!("color {i}"),
+        Wallpaper::Image(path) if !path.contains(['\n', '\r']) => format!("picture {path}"),
+        Wallpaper::Image(_) => String::from("theme 0"),
+    }
+}

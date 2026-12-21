@@ -205,9 +205,44 @@ pub fn wrap(face: &Face, size: f32, text: &str, width: i32) -> Vec<alloc::string
 
 static DARK_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static ACCENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(rgb(10, 122, 255));
+/// The desktop material, 0 Classic and 1 Liquid Glass, and a hash of the
+/// wallpaper line that goes with it. Both arrive on the same page the dark
+/// mode and the accent come from, and both are part of `sync_appearance`'s
+/// answer, so an app that redraws for light and dark redraws for these too.
+static STYLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WALL_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn dark() -> bool {
     DARK_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when the desktop is in Liquid Glass, so chrome can pick the glass
+/// sheet rather than the flat fill.
+pub fn glass() -> bool {
+    STYLE.load(core::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// Changes whenever the wallpaper behind the glass changes. An app that keeps
+/// a blurred copy of the backdrop makes a new one when this moves; it reads
+/// the `wallpaper=` line off the same page to find out what to draw.
+pub fn backdrop_key() -> u64 {
+    WALL_KEY.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The style, for the one app that changes it. Every other app reads it; the
+/// Settings pane that writes it has to show the new look in its own chrome a
+/// frame before the desktop's reply comes back.
+pub fn set_style(on: u32) -> bool {
+    STYLE.swap(on.min(1), core::sync::atomic::Ordering::Relaxed) != on.min(1)
+}
+
+/// A stable 64-bit hash of the backdrop's name.
+fn key_of(text: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in text.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x1000_0000_01b3);
+    }
+    h
 }
 
 pub fn accent() -> u32 {
@@ -225,6 +260,14 @@ pub fn sync_appearance() -> bool {
     for line in text.lines() {
         match line.split_once('=') {
             Some(("dark", v)) => changed |= DARK_ON.swap(v == "1", Relaxed) != (v == "1"),
+            Some(("style", v)) => {
+                let on = (v.trim_end() == "1") as u32;
+                changed |= STYLE.swap(on, Relaxed) != on;
+            }
+            Some(("wallpaper", v)) => {
+                let key = key_of(v.trim_end());
+                changed |= WALL_KEY.swap(key, Relaxed) != key;
+            }
             Some(("accent", v)) => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x000A_7AFF) | 0xFF00_0000;
                 changed |= ACCENT.swap(c, Relaxed) != c;

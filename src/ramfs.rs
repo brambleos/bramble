@@ -1215,8 +1215,11 @@ pub fn init(hostname: &str, board: &str, commands: &[&str]) {
     let (used, size) = crate::heap::usage();
     QUOTA.store((size.saturating_sub(used) / 2).max(QUOTA_MIN), Ordering::Relaxed);
     let mut fs = Fs::new();
-    for dir in ["/bin", "/dev", "/etc", "/home", "/root", "/tmp"] {
+    for dir in ["/bin", "/dev", "/etc", "/home", "/root", "/tmp", "/var/run/wireguard"] {
         let _ = fs.mkdir_all(dir, 0, 0);
+    }
+    if let Ok(wg) = fs.resolve(ROOT, "/var/run/wireguard") {
+        let _ = fs.set_mode(wg, 0o700);
     }
     if let Ok(tmp) = fs.resolve(ROOT, "/tmp") {
         let _ = fs.set_mode(tmp, 0o1777);
@@ -1230,6 +1233,10 @@ pub fn init(hostname: &str, board: &str, commands: &[&str]) {
         }
         if let Ok(pts) = fs.mkdir_all("/dev/pts", 0, 0) {
             let _ = fs.set_mode(pts, 0o755);
+        }
+        if let Ok(net) = fs.mkdir_all("/dev/net", 0, 0) {
+            let _ = fs.set_mode(net, 0o755);
+            let _ = fs.create_kind(net, "tun", Kind::Null, 0o600, 0, 0);
         }
         if let Ok(shm) = fs.mkdir_all("/dev/shm", 0, 0) {
             let _ = fs.set_mode(shm, 0o1777);

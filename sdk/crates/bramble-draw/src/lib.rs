@@ -7,6 +7,7 @@ pub mod brand;
 pub mod date;
 pub mod fileicons;
 pub mod font;
+pub mod glass;
 pub mod keymap;
 mod lock;
 pub mod metrics;
