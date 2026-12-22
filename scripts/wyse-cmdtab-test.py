@@ -1564,8 +1564,7 @@ def main():
             # twelve, the terminal among them.
             fetch(HANG)
             pump(2)
-            copies = "cp %s %s; " % tuple(
-                x for i in range(len(CLONES)) for x in (HANG, CLONES[i]))
+            copies = "".join("cp %s %s; " % (HANG, c) for c in CLONES)
             ask(copies + "chmod 755 " + " ".join([HANG] + CLONES),
                 120, show="eleven copies of the hang app")
             model.launch(BTERM)
