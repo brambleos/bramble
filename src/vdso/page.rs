@@ -213,7 +213,10 @@ impl Snapshot {
     /// caller can forget it.
     pub const fn mono_ns(&self, counter: u64) -> u64 {
         let counter = counter.wrapping_add(self.cntvct_delta);
+        // A counter read a moment before the base was taken is the base, and not a delta
+        // of almost 2^64 ticks.
         let delta = counter.wrapping_sub(self.base_counter);
+        let delta = if delta > 1 << 63 { 0 } else { delta };
         self.base_sec
             .saturating_mul(NANOS)
             .saturating_add(self.base_nsec)

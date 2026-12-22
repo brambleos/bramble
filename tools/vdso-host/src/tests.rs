@@ -100,13 +100,12 @@ fn the_multiply_keeps_its_precision_over_a_wide_range_of_counters() {
 
 #[test]
 fn a_counter_reading_never_wraps_into_the_past() {
-    // Saturation, not wraparound: after 584 years the answer stops rather than
-    // becoming 1970 again.
-    // At 1 GHz a nanosecond is a tick, so u64::MAX ticks is u64::MAX ns plus the
-    // rounding, which has nowhere to go.
+    // At 1 GHz a nanosecond is a tick. Up to 2^63 ticks, 292 years, are time that
+    // went by; anything above is a counter read just before the base was taken, and
+    // that is the base itself, not a time 584 years ahead.
     let s = snapshot(1_000_000_000);
-    assert_eq!(s.mono_ns(u64::MAX), u64::MAX);
-    assert!(s.mono_ns(u64::MAX / 2) < u64::MAX);
+    assert!(s.mono_ns(1 << 63) > s.mono_ns((1 << 63) - 10) && s.mono_ns(1 << 63) < u64::MAX);
+    assert_eq!(s.mono_ns(u64::MAX), s.mono_ns(0));
 }
 
 #[test]

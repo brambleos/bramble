@@ -30,7 +30,7 @@ CARD = 4 << 30
 PACKS = "bramble-packages.cpio"
 TEAL = (0x2A, 0x9D, 0x8F)
 PAGE = b'<!doctype html><html><head><title>Bramble Firefox</title></head><body style="margin:0;background:#2a9d8f;color:#fff;font:40px sans-serif"><h1 id="h">Firefox on Bramble</h1><script>document.getElementById("h").textContent += " " + 6 * 7;</script></body></html>'
-WINDOW = r"desktop: Wayland opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)"
+WINDOW = r"desktop: (?:Wayland|Firefox) opened window (\d+) at (-?\d+) (-?\d+) (\d+)x(\d+)"
 KERNEL = re.compile(rb"[^\r\n]*(?:unknown system call|crashed|seccomp kill|out of memory|killed by the memory)[^\r\n]*")
 NAMES = {" ": "spc", "-": "minus", ".": "dot", "\n": "ret", "/": "slash", ":": "shift-semicolon", "=": "equal", "_": "shift-minus"}
 DEBIAN = "/usr/compat/debian/usr/bin"
@@ -156,7 +156,7 @@ def main():
             dock = [int(v) for v in re.findall(rb"desktop: dock at ([\d ]+)", g.out)[-1].split()]
             g.mark = len(g.out)
             g.click(dock[1], dock[-1], 1.0)
-            g.expect_re(r"launchpad: (\d+) apps, (\d+) installed", "the Launchpad did not open from the dock")
+            g.expect_re(r"launchpad: (\d+) apps installed", "the Launchpad did not open from the dock")
             tiles = {}
             for part in g.last(r"launchpad: tiles ([^\r\n]*)").split("; "):
                 n, at = part.rsplit("@", 1)
@@ -164,7 +164,7 @@ def main():
             assert "Firefox" in tiles, f"the Launchpad has no Firefox tile: {sorted(tiles)}"
             save_png(g.shot("launchpad"), pkgapp.WIDTH, pkgapp.HEIGHT, os.path.join(shots, "launchpad.png"))
             g.click(*tiles["Firefox"], 1.0)
-            g.expect("desktop: opening /Packages/firefox.app in a terminal", "the Firefox tile did not start the launcher")
+            g.expect("desktop: opening /Packages/firefox.app", "the Firefox tile did not start the launcher")
             launched = time.time()
         win, fx, fy, fw, fh = (int(v) for v in g.expect_re(WINDOW, "Firefox did not open a window through the Wayland bridge", 1200))
         notes.append(f"Firefox opened Wayland window {win}, {fw}x{fh} at {fx},{fy}, {time.time() - launched:.0f} s after it was started")

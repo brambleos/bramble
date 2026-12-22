@@ -79,16 +79,19 @@ export RUST_LLD=$sysroot/lib/rustlib/$host/bin/rust-lld
 crt=$sysroot/lib/rustlib/$PORT_RUST_TRIPLE/lib/self-contained
 [ -x "$RUST_LLD" ] && [ -f "$crt/Scrt1.o" ] || { echo "!! rustup target add $PORT_RUST_TRIPLE" >&2; exit 1; }
 # musl keeps all of these in one file; the unwinder is the one Rust brings.
-libc=${ARTCRAFT_LIBC:-$sdk/../build/muslx86/lib/ld-musl-$PORT_CPU.so.1}
-[ -f "$libc" ] || { echo "!! no $libc: build sdk/ports/muslx86 first" >&2; exit 1; }
+case $PORT_ARCH in aarch64) musl=gcc/out ;; *) musl=muslx86 ;; esac
+libc=${ARTCRAFT_LIBC:-$sdk/../build/$musl/lib/ld-musl-$PORT_CPU.so.1}
+[ -f "$libc" ] || { echo "!! no $libc: build the C library of $PORT_ARCH first" >&2; exit 1; }
 ln -sf "$(CDPATH= cd -- "$(dirname -- "$libc")" && pwd -P)/$(basename "$libc")" "$tc/lib/libc.so"
 for l in dl m pthread rt util; do printf '!<arch>\n' > "$tc/lib/lib$l.a"; done
 cp -f "$crt/libunwind.a" "$tc/lib/libgcc_s.a"
 
+# One Pi package serves the Pi 3, 4 and 5; armv8-a, the C name for that, is not a name rustc has.
+case $PORT_ARCH in aarch64) cpu=${ARTCRAFT_CPU:-generic} ;; *) cpu=${ARTCRAFT_CPU:-$PORT_CPU_MODEL} ;; esac
 up=$(printf %s "$PORT_RUST_TRIPLE" | tr 'a-z-' 'A-Z_')
 low=$(printf %s "$PORT_RUST_TRIPLE" | tr - _)
 export "CC_$low=$tc/cc" "CXX_$low=$tc/cxx" "AR_$low=$tc/ar"
-export "CARGO_TARGET_${up}_RUSTFLAGS=-C target-feature=-crt-static -C relocation-model=pic${PORT_CPU_MODEL:+ -C target-cpu=${ARTCRAFT_CPU:-$PORT_CPU_MODEL}} -C linker=$dir/link/ld.lld -C linker-flavor=ld.lld -C link-self-contained=yes -L native=$tc/lib"
+export "CARGO_TARGET_${up}_RUSTFLAGS=-C target-feature=-crt-static -C relocation-model=pic -C target-cpu=$cpu -C linker=$dir/link/ld.lld -C linker-flavor=ld.lld -C link-self-contained=yes -L native=$tc/lib"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 # opt-level 2 instead of s makes a package a third larger and a typed letter twice as fast. Link

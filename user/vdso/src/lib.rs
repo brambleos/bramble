@@ -20,10 +20,11 @@
 //!   kernel, through the same physical frame at another address.
 //! - Never crash the caller. If anything is not exactly as expected - the mode
 //!   says there is no fast path, the clock is one we do not answer, the
-//!   seqlock will not hold still, the pointer is null - return an error and let
-//!   the caller do the system call. `-ENOSYS` in particular is the documented
-//!   "fall back" answer that both musl and glibc act on.
-//! - No floating point, no allocations, no libcalls, no syscalls.
+//!   seqlock will not hold still, the pointer is null - do the system call here
+//!   and return its answer, as Linux's own image does. Returning `-ENOSYS` is
+//!   not enough: musl then does the system call itself, but glibc hands the
+//!   program a failed clock_gettime, and GLib ends the program for that.
+//! - No floating point, no allocations, no libcalls.
 
 #![no_std]
 // The page module is shared with the kernel, so it carries definitions this file does
@@ -37,8 +38,28 @@ mod page;
 
 use page::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, MODE_NONE, MAGIC, NANOS, VERSION};
 
-const ENOSYS: i32 = -38;
-const EFAULT: i32 = -14;
+/// The system call each entry point falls back to: clock_gettime and gettimeofday.
+#[cfg(target_arch = "x86_64")]
+const CALLS: (usize, usize) = (228, 96);
+#[cfg(target_arch = "aarch64")]
+const CALLS: (usize, usize) = (113, 169);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn syscall(nr: usize, a: usize, b: usize) -> isize {
+    let r: isize;
+    unsafe { core::arch::asm!("syscall", inlateout("rax") nr as isize => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack)) };
+    r
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn syscall(nr: usize, a: usize, b: usize) -> isize {
+    let r: isize;
+    unsafe { core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a as isize => r, in("x1") b, options(nostack)) };
+    r
+}
+
 /// The page carries the layout version; a mismatch means the kernel and the
 /// image were built from different text, which the build rules are supposed to
 /// prevent and which the caller survives by doing the system call.
@@ -202,21 +223,17 @@ pub unsafe extern "C" fn kernel_clock_gettime(clock: i32, ts: *mut u64) -> i32 {
 
 #[inline(always)]
 unsafe fn fast(clock: i32, ts: *mut u64) -> i32 {
-    if ts.is_null() {
-        return EFAULT;
+    if !ts.is_null()
+        && let Some(ns) = now(clock)
+    {
+        unsafe { put_timespec(ts, ns) };
+        return 0;
     }
-    match now(clock) {
-        Some(ns) => {
-            unsafe { put_timespec(ts, ns) };
-            0
-        }
-        None => ENOSYS,
-    }
+    unsafe { syscall(CALLS.0, clock as usize, ts as usize) as i32 }
 }
 
 /// `gettimeofday`. A timezone argument is not something the fast path can
-/// answer without the kernel's timezone state, so it declines and the caller
-/// does the system call, which is what Linux's vDSO does too.
+/// answer without the kernel's timezone state, so that one is a system call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_gettimeofday(tv: *mut i64, tz: *mut u8) -> i32 {
     unsafe { fast_timeofday(tv, tz) }
@@ -229,27 +246,20 @@ pub unsafe extern "C" fn kernel_gettimeofday(tv: *mut i64, tz: *mut u8) -> i32 {
 
 #[inline(always)]
 unsafe fn fast_timeofday(tv: *mut i64, tz: *mut u8) -> i32 {
-    if !tz.is_null() {
-        return ENOSYS;
-    }
-    if tv.is_null() {
-        return EFAULT;
-    }
-    match now(CLOCK_REALTIME) {
-        Some(ns) => {
-            unsafe {
-                core::ptr::write_volatile(tv, (ns / NANOS) as i64);
-                core::ptr::write_volatile(tv.add(1), (ns % 1_000_000_000 / 1_000) as i64);
-            }
-            0
+    if tz.is_null()
+        && !tv.is_null()
+        && let Some(ns) = now(CLOCK_REALTIME)
+    {
+        unsafe {
+            core::ptr::write_volatile(tv, (ns / NANOS) as i64);
+            core::ptr::write_volatile(tv.add(1), (ns % 1_000_000_000 / 1_000) as i64);
         }
-        None => ENOSYS,
+        return 0;
     }
+    unsafe { syscall(CALLS.1, tv as usize, tz as usize) as i32 }
 }
 
-/// `time`. Returns seconds, or -ENOSYS as a value, which is indistinguishable
-/// from a clock reading of 38 seconds before the epoch; callers that care ask a
-/// clock. The C library only routes here when the symbol is present.
+/// `time`. Returns seconds. The C library only routes here when the symbol is present.
 ///
 /// Both `__vdso_*` and `__kernel_*` spellings are exported, on both
 /// architectures. Linux grew the short names on x86_64 and kept the legacy ones
@@ -269,14 +279,16 @@ pub unsafe extern "C" fn kernel_time(t: *mut i64) -> i64 {
 
 #[inline(always)]
 unsafe fn fast_time(t: *mut i64) -> i64 {
-    match now(CLOCK_REALTIME) {
-        Some(ns) => {
-            let sec = (ns / NANOS) as i64;
-            if !t.is_null() {
-                unsafe { core::ptr::write_volatile(t, sec) };
-            }
-            sec
+    let sec = match now(CLOCK_REALTIME) {
+        Some(ns) => (ns / NANOS) as i64,
+        None => {
+            let mut ts = [0u64; 2];
+            unsafe { syscall(CALLS.0, CLOCK_REALTIME as usize, ts.as_mut_ptr() as usize) };
+            unsafe { core::ptr::read_volatile(&ts[0]) as i64 }
         }
-        None => -ENOSYS as i64,
+    };
+    if !t.is_null() {
+        unsafe { core::ptr::write_volatile(t, sec) };
     }
+    sec
 }

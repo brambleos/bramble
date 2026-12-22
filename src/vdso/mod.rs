@@ -285,8 +285,8 @@ pub fn publish() {
     // Take the counter first and derive the base from that same reading, so the
     // triple (base_counter, base_sec, base_nsec) is exact at publish time and
     // the multiply only ever has to cover the interval since then.
+    let delta = apart();
     let c0 = counter();
-    let u0 = user_counter();
     let mono = ns_at(c0);
     let (mult, shift) = page::mult_shift(crate::timer::freq().max(1));
     // SAFETY: DATAPAGE names the leaked PAGE-sized frame this module owns, and
@@ -307,7 +307,7 @@ pub fn publish() {
     p.base_sec = mono / page::NANOS;
     p.base_nsec = mono % page::NANOS;
     p.realtime_offset_ns = crate::clock::offset();
-    p.cntvct_delta = c0.wrapping_sub(u0);
+    p.cntvct_delta = delta;
     core::sync::atomic::fence(Ordering::Release);
     unsafe { core::ptr::write_volatile(&mut p.seq, page::seq_end(base)) };
 }
@@ -398,10 +398,35 @@ pub fn reconcile() {
     // a stale read only means the next call checks again.
     // SAFETY: one field of the module's own page.
     let published = unsafe { core::ptr::read_volatile(&(*(frame as *const Page)).cntvct_delta) };
-    let now = counter().wrapping_sub(user_counter());
-    if published != now {
+    if !near(published, apart()) {
         publish();
     }
+}
+
+/// How far the counter a program reads is behind the kernel's. A reading that falls
+/// between two of the kernel's own is the same counter, however long an interrupt or an
+/// emulator took in between; otherwise the tightest of a few pairs tells the distance.
+fn apart() -> u64 {
+    let (mut width, mut best) = (u64::MAX, 0);
+    for _ in 0..4 {
+        let (a, u, b) = (counter(), user_counter(), counter());
+        if u.wrapping_sub(a) <= b.wrapping_sub(a) {
+            return 0;
+        }
+        if b.wrapping_sub(a) < width {
+            (width, best) = (b.wrapping_sub(a), a.wrapping_sub(u));
+        }
+    }
+    if near(best, 0) { 0 } else { best }
+}
+
+/// The two counters are read one after the other, so on real hardware their difference
+/// comes out a tick or two apart each time. Within 2 us it is the same difference: taking
+/// every tick for a move rewrote the page on most system calls for the time, on every core
+/// at once, and programs then found the page busy.
+fn near(a: u64, b: u64) -> bool {
+    let d = a.wrapping_sub(b) as i64;
+    d.unsigned_abs() <= (crate::timer::freq() / 500_000).max(2)
 }
 
 /// Image hash for the boot line, so the embedded page and the file it came from

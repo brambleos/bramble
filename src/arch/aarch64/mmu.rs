@@ -7,10 +7,9 @@ const ENTRIES: usize = 512;
 const L2_TABLES: usize = 6;
 const GIB: u64 = 1 << 30;
 const BLOCK_SIZE: u64 = 2 << 20;
-#[cfg(feature = "pi3")]
+// 12 MiB on every board, the same limit as the ASSERT in link.ld: a kernel past this
+// window panics in `init`, before there is a picture, so the linker has to refuse it first.
 const KERNEL_BLOCKS: usize = 6;
-#[cfg(not(feature = "pi3"))]
-const KERNEL_BLOCKS: usize = 4;
 pub const KERNEL_SPAN: u64 = KERNEL_BLOCKS as u64 * BLOCK_SIZE;
 const PAGE_SIZE: u64 = 4096;
 const TLB_BY_PAGE_MAX: u64 = 64;

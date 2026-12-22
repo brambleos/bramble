@@ -604,3 +604,21 @@ index f0cef2a..4b4e48e 100644
      }
  }
  
+diff --git a/crates/sandbox/src/linux.rs b/crates/sandbox/src/linux.rs
+index 5d7039a..c3c928a 100644
+--- a/crates/sandbox/src/linux.rs
++++ b/crates/sandbox/src/linux.rs
+@@ -32,10 +32,10 @@ const SYS_REMOVEXATTRAT: libc::c_long = 466;
+ const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
+ const SYS_FILE_SETATTR: libc::c_long = 469;
+ // `libc` names no kexec_file_load on riscv64 (0.2.190). It takes 294 from the kernel's generic
+-// table there, as on aarch64, where `libc` names it.
+-#[cfg(target_arch = "riscv64")]
++// table there, as on aarch64, where `libc` names it for glibc and not for musl.
++#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+ const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
+-#[cfg(not(target_arch = "riscv64"))]
++#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
+ const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
+ 
+ pub fn support() -> Support {

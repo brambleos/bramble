@@ -211,13 +211,14 @@ static void udp_round(const char *ip) {
     close(s);
 }
 
-static int listen_on(const char *ip, int port) {
+static int listen_as(const char *ip, int port, int reuse) {
     struct sockaddr_storage a;
     socklen_t al;
     int one = 1;
     set_addr(&a, &al, ip, port);
     int l = socket(a.ss_family, SOCK_STREAM, 0);
     if (a.ss_family == AF_INET6) setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    if (reuse) setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (l < 0 || bind(l, (struct sockaddr *)&a, al) != 0 || listen(l, 4) != 0) {
         int e = errno;
         close(l);
@@ -225,6 +226,10 @@ static int listen_on(const char *ip, int port) {
         return -1;
     }
     return l;
+}
+
+static int listen_on(const char *ip, int port) {
+    return listen_as(ip, port, 0);
 }
 
 static int reaches(const char *ip, int port, int listener) {
@@ -253,8 +258,10 @@ static void both_families(void) {
     }
     close(six);
     close(four);
-    int again = listen_on("127.0.0.1", port);
-    check(again >= 0, "the port is free again once both close");
+    // The accepted ends closed first, so the port is in TIME_WAIT: a server asks for it with
+    // SO_REUSEADDR, as on Linux.
+    int again = listen_as("127.0.0.1", port, 1);
+    check(again >= 0, "SO_REUSEADDR takes the port again once both close");
     check(listen_on("127.0.0.1", port) < 0 && errno == EADDRINUSE, "a second IPv4 listener on it is EADDRINUSE");
     close(again);
 }
@@ -530,6 +537,8 @@ static void home_parents(void) {
     check(mkdir("/home", 0755) < 0 && errno == EEXIST, "mkdir /home is EEXIST");
     errno = 0;
     check(opendir("/home") == NULL && errno == EACCES, "/home still cannot be listed");
+    check(opendir("/dev") != NULL, "/dev can be listed");
+    check(open("/dev/made-here", O_CREAT | O_WRONLY, 0600) < 0 && errno == EACCES, "nothing can be made in /dev");
     check(open("/home/kg-beside", O_CREAT | O_WRONLY, 0644) < 0 && errno == EACCES, "nothing can be made beside the home folder");
     check(stat("/root", &st) < 0 && errno == EACCES, "other folders stay closed");
     check(access("/home", R_OK) < 0 && errno == EACCES, "/home is not readable");

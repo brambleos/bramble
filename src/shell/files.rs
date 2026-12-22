@@ -1893,7 +1893,9 @@ fn allowed(permissions: u32, home: &str, path: &str, write: bool) -> bool {
     if under(&path, "/tmp") || under(&path, super::runtime::ROOT) {
         return true;
     }
-    !write && (path == "/" || under(&path, "/usr") || under(&path, "/lib") || under(&path, "/cores") || under(&path, "/Applications") || under(&path, vfs::PACKAGES) || under(&path, "/etc") || under(&path, "/System") || under(&path, "/Library") || under(&path, "/var/log") || under(&path, "/var/run"))
+    // The names in /dev only: what a device lets a program do is asked when it is opened.
+    // Firefox on the Pi lists the folder for its sandbox, to look for video decoders.
+    !write && (path == "/" || path == "/dev" || under(&path, "/usr") || under(&path, "/lib") || under(&path, "/cores") || under(&path, "/Applications") || under(&path, vfs::PACKAGES) || under(&path, "/etc") || under(&path, "/System") || under(&path, "/Library") || under(&path, "/var/log") || under(&path, "/var/run"))
 }
 
 

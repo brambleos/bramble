@@ -7,7 +7,7 @@ Ticked items were fixed in this pass.
 ## Keyboard
 
 - [x] ⌘Tab: macOS switches to the most recently used other app and brings all its windows forward; ⌘⇧Tab goes the other way. Bramble raised the bottom window of any app. Now switches apps in most-recent order. S, window server.
-- [ ] ⌘Tab switcher panel: macOS shows a row of app icons while ⌘ is held and switches on release. Bramble has no panel; quick ⌘Tab taps behave like macOS, holding ⌘ and pressing Tab again steps further back without a panel. M, window server (needs a modifier-release record from the kernel input path).
+- [x] ⌘Tab switcher panel: macOS shows a row of app icons while ⌘ is held and switches on release. Bramble had no panel; it has one since 0.174. M, window server.
 - [x] ⌘`: macOS cycles the windows of the frontmost app only. Bramble cycled every window. S, window server.
 - [x] ⌘H hides the frontmost app, ⌥⌘H hides the others. Bramble had neither. S, window server.
 - [x] ⌘N on the desktop opens a new Files window (Finder's ⌘N); ⌘⇧N on the desktop makes a new folder. Bramble opened a Terminal and had no ⌘⇧N. S, window server.
