@@ -1,0 +1,23 @@
+.Dd December 21, 2026
+.Dt VNCPASSWD 8
+.Os
+.Sh NAME
+.Nm vncpasswd
+.Nd set the password for Screen Sharing
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+asks twice for the password that a viewer needs to connect to
+.Xr vncd 8 .
+It must have at least 8 characters, of which the first 8 count.
+Viewers that connect from then on need the new password.
+Only an administrator can set it.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /root/.vnc/passwd
+the password.
+.El
+.Sh SEE ALSO
+.Xr passwd 1 ,
+.Xr vncd 8

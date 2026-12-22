@@ -46,7 +46,10 @@ const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     k << 24 | ((r as u32 * k + 127) / 255) << 16 | ((g as u32 * k + 127) / 255) << 8 | ((b as u32 * k + 127) / 255)
 }
 
-pub static LIGHT: Palette = Palette {
+pub static LIGHT: Palette = LIGHT_FLAT;
+pub static DARK: Palette = DARK_FLAT;
+
+const LIGHT_FLAT: Palette = Palette {
     dark: false,
     window: rgb(246, 246, 247),
     content: rgb(255, 255, 255),
@@ -85,7 +88,7 @@ pub static LIGHT: Palette = Palette {
     knob_edge: argb(36, 0, 0, 0),
 };
 
-pub static DARK: Palette = Palette {
+const DARK_FLAT: Palette = Palette {
     dark: true,
     window: rgb(32, 32, 34),
     content: rgb(30, 30, 32),
@@ -124,10 +127,61 @@ pub static DARK: Palette = Palette {
     knob_edge: argb(60, 0, 0, 0),
 };
 
+/// The windows of Liquid Glass: white (or near black) to the edge with the
+/// toolbar part of the page, borderless grey cards, flat grey controls.
+pub static LIGHT_GLASS: Palette = Palette {
+    window: rgb(255, 255, 255),
+    sidebar: rgb(238, 238, 239),
+    sidebar_off: rgb(242, 242, 243),
+    toolbar: rgb(255, 255, 255),
+    toolbar_off: rgb(255, 255, 255),
+    card: rgb(247, 247, 247),
+    card_border: 0,
+    line: rgb(235, 235, 235),
+    divider: rgb(226, 226, 228),
+    // Apple's grey for second lines is lighter; this one holds 4.5:1 on a card.
+    dim: rgb(108, 108, 113),
+    control: rgb(228, 228, 228),
+    button: rgb(228, 228, 228),
+    button_border: 0,
+    title: rgb(255, 255, 255),
+    title_off: rgb(255, 255, 255),
+    title_text: rgb(38, 38, 40),
+    selection_off: rgb(215, 215, 216),
+    track: rgb(223, 223, 223),
+    ..LIGHT_FLAT
+};
+
+pub static DARK_GLASS: Palette = Palette {
+    window: rgb(29, 29, 31),
+    content: rgb(29, 29, 31),
+    sidebar: rgb(36, 37, 42),
+    sidebar_off: rgb(36, 37, 42),
+    toolbar: rgb(29, 29, 31),
+    toolbar_off: rgb(29, 29, 31),
+    card: rgb(36, 36, 38),
+    card_border: 0,
+    line: rgb(46, 46, 48),
+    divider: rgb(24, 24, 27),
+    control: rgb(52, 52, 54),
+    button: rgb(52, 52, 54),
+    button_border: 0,
+    title: rgb(29, 29, 31),
+    title_off: rgb(29, 29, 31),
+    selection_off: rgb(66, 67, 71),
+    track: rgb(57, 57, 59),
+    ..DARK_FLAT
+};
+
 static ON: AtomicBool = AtomicBool::new(false);
 
 pub fn get() -> &'static Palette {
-    if ON.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
+    match (glass(), ON.load(Ordering::Relaxed)) {
+        (false, false) => &LIGHT,
+        (false, true) => &DARK,
+        (true, false) => &LIGHT_GLASS,
+        (true, true) => &DARK_GLASS,
+    }
 }
 
 pub fn dark() -> bool {
@@ -205,35 +259,55 @@ pub struct Sheet {
     pub shade: u32,
     pub edge: u32,
     pub radius: f32,
+    /// How far the colours of the blurred backdrop are pulled from their own grey
+    /// before the tint goes over them, 256 leaving them alone. The tint evens out
+    /// the brightness, which is what text needs, and would take the colour with it.
+    pub vivid: u32,
+    pub dark: bool,
 }
 
 /// Glass over the wallpaper, or over any backdrop drawn to be frosted. Measured
 /// against the panel in fleet/ref/tahoe-apps-view.png: a backdrop of about 15
 /// comes out at about 26, a bright one comes down.
+///
+/// Both were fitted to Apple's own glass drawn over these wallpapers and a grid
+/// (out/glass-gaps-2.md): a grey Y behind the sheet comes out at 146 + 0.43 Y in
+/// light and 39 + 0.30 Y in dark, and colour keeps about 85 % of its strength.
+/// Text therefore reads on any backdrop: the light sheet never falls under 146,
+/// the dark one never rises over 116.
 pub const GLASS_LIGHT: Sheet = Sheet {
-    // A light sheet is mostly its own white: at 96 of 255 a third of the
-    // backdrop came through and the ink of the Control Centre's second line
-    // sat at about 2.6:1 on the darkest wallpaper. At 168 the sheet keeps
-    // about a third of the backdrop and every line of ink on it clears 4.5:1
-    // on every wallpaper (measured in out/glass.md).
-    body: rgb(252, 252, 254),
-    mix: 168,
-    lift: 268,
-    rim: 120,
-    shade: 34,
-    edge: 90,
-    radius: 22.0,
+    body: rgb(255, 255, 255),
+    mix: 146,
+    lift: 256,
+    rim: 100,
+    shade: 0,
+    edge: 62,
+    radius: 30.0,
+    vivid: 500,
+    dark: false,
 };
 
 pub const GLASS_DARK: Sheet = Sheet {
-    body: rgb(190, 200, 218),
-    mix: 26,
-    lift: 214,
+    body: rgb(56, 56, 58),
+    mix: 178,
+    lift: 256,
     rim: 74,
-    shade: 70,
-    edge: 52,
-    radius: 22.0,
+    shade: 0,
+    edge: 80,
+    radius: 30.0,
+    vivid: 740,
+    dark: true,
 };
+
+/// The glass of a control in a window's toolbar. The page behind it is one flat
+/// colour, so the body is opaque and only the edges say glass.
+pub fn control_sheet() -> Sheet {
+    if dark() {
+        Sheet { body: rgb(50, 50, 53), mix: 255, ..GLASS_DARK }
+    } else {
+        Sheet { mix: 255, rim: 0, edge: 24, ..GLASS_LIGHT }
+    }
+}
 
 impl Sheet {
     /// The colour of the lit line along the top and the sides. Glass always
@@ -248,20 +322,20 @@ impl Sheet {
         rgb(0, 0, 0)
     }
 
-    /// The colour of the hairline around the shape, which is what holds a light
-    /// sheet's silhouette on a bright backdrop.
+    /// The colour of the hairline around the shape, which is what holds a
+    /// sheet's silhouette on its backdrop. Dark in both appearances.
     pub fn edge_ink(&self) -> u32 {
-        if self.is_dark() { rgb(255, 255, 255) } else { rgb(58, 62, 70) }
+        rgb(0, 0, 0)
     }
 
     pub fn is_dark(&self) -> bool {
-        self.lift < 256
+        self.dark
     }
 
     /// The ink as one number, so a cached shape or plate can tell two apart.
     pub fn id(&self) -> u64 {
         let s = if self.is_dark() { 1u64 } else { 2 };
-        (s << 63) | (self.mix as u64) << 40 | (self.lift as u64) << 28 | (self.rim as u64) << 20 | (self.shade as u64) << 12 | (self.edge as u64) << 4 | (self.radius.to_bits() as u64 & 15)
+        (s << 63) | (self.mix as u64) << 40 | (self.lift as u64) << 28 | (self.rim as u64) << 20 | (self.shade as u64) << 12 | (self.edge as u64) << 4 | (self.radius.to_bits() as u64 & 15) ^ (self.body as u64).rotate_left(23)
     }
 }
 

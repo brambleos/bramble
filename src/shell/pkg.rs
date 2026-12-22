@@ -796,7 +796,10 @@ fn seed(bundled: &[Bundled], index: Option<&vfs::Packed>, db: &mut Vec<Installed
     let mut todo: Vec<&Bundled> = bundled
         .iter()
         .filter(|b| match db.iter().find(|i| i.name == b.name) {
-            Some(i) => done.contains(&b.name) && newer(&b.version, &i.version),
+            // The same version with other contents is a rebuild that came with a new system
+            // image. A tree of it is read in place from that image, so the old one's files
+            // are gone and the record has to follow.
+            Some(i) => done.contains(&b.name) && (newer(&b.version, &i.version) || (b.version == i.version && b.digest != i.digest)),
             None => !done.contains(&b.name),
         })
         .collect();

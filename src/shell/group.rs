@@ -172,7 +172,7 @@ pub fn clone_times() -> [u64; 15] {
 pub fn waited_out() -> u64 {
     WAITED_OUT.load(core::sync::atomic::Ordering::Relaxed)
 }
-const KEYED_RETRY_US: u64 = 100_000;
+pub(super) const KEYED_RETRY_US: u64 = 100_000;
 
 /// The poll-pass cadence for a group with no local interactive member: the
 /// pass then only reports usage, runs the context poll and sweeps tty
@@ -1196,6 +1196,10 @@ impl Group {
             if !resume {
                 let now = timer::now();
                 let until = now + timer::us_to_ticks(WANT_US);
+                if m.away && smp::short() {
+                    m.wanted = until;
+                    return true;
+                }
                 if m.wanted == 0 && smp::reclaim(mask, until) {
                     m.wanted = until;
                 }

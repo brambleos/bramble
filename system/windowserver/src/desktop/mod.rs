@@ -1,6 +1,7 @@
 #![allow(irrefutable_let_patterns, unreachable_patterns)]
 
 mod anim;
+mod appswitch;
 pub mod assoc;
 pub mod art;
 mod decoder;
@@ -222,17 +223,23 @@ impl Corners {
                 }
                 continue;
             };
-            for x in area.x..area.right() {
-                let lx = x - frame.x;
-                let cx = if lx < ri {
-                    lx
-                } else if lx >= frame.w - ri {
-                    frame.w - 1 - lx
+            // Between the two corners the row is whole: copied at once, so a longer
+            // corner costs only its own pixels.
+            let (m0, m1) = ((frame.x + ri).clamp(area.x, area.right()), (frame.right() - ri).clamp(area.x, area.right()));
+            if m0 < m1 {
+                let from = &src.px[srow + (m0 - frame.x) as usize..srow + (m1 - frame.x) as usize];
+                let to = &mut dst.px[drow + m0 as usize..drow + m1 as usize];
+                if opaque {
+                    to.copy_from_slice(from);
                 } else {
-                    let d = &mut dst.px[drow + x as usize];
-                    *d = if opaque { src.px[srow + lx as usize] } else { blend(*d, src.px[srow + lx as usize]) };
-                    continue;
-                };
+                    for (d, &sp) in to.iter_mut().zip(from) {
+                        *d = blend(*d, sp);
+                    }
+                }
+            }
+            for x in (area.x..m0).chain(m1.max(m0)..area.right()) {
+                let lx = x - frame.x;
+                let cx = if lx < ri { lx } else { frame.w - 1 - lx };
                 let a = self.a[(cy * ri + cx) as usize] as u32;
                 let d = &mut dst.px[drow + x as usize];
                 if a == 255 {
@@ -691,8 +698,11 @@ pub struct Desktop {
     wifi_level: (u32, bool),
     bt_level: Option<bool>,
     wifi_check: u64,
+    /// Connected Screen Sharing viewers, for the mark in the menu bar. The
+    /// kernel rings the bell when the number changes, so no timer is needed.
+    vnc_viewers: u32,
     wifi_icon: Rect,
-    status_rects: [Rect; 5],
+    status_rects: [Rect; 6],
     sound_shown: (f32, bool),
     spot_icon: Rect,
     spot: Option<spotlight::Spotlight>,
@@ -712,6 +722,17 @@ pub struct Desktop {
     menu: Option<OpenMenu>,
     alert: Option<Alert>,
     force_quit: Option<ForceQuit>,
+    /// The Cmd+Tab switcher: the session from the first switch key until the
+    /// release record arrives, and the glass panel when the hold outlives
+    /// `appswitch::OPEN_US`.
+    appswitch: Option<appswitch::Panel>,
+    /// True while the kernel's modifier state says a Cmd is held: it is set
+    /// from the record stream and cleared by the release record, and it is the
+    /// release, not a key, that commits the switcher.
+    cmd_held: bool,
+    /// The last tick any input record arrived: the watchdog ends a held-Cmd
+    /// state that never sends its release.
+    last_input: u64,
     damage: Damage,
     next_frame: u64,
     tab_groups: Vec<Vec<u32>>,
@@ -781,6 +802,8 @@ pub struct Desktop {
     pinned: Vec<(String, String)>,
     dock_sync: bool,
     focus_sent: Option<u32>,
+    /// The look has changed since the windows were last told.
+    look_moved: bool,
     /// What each client window was last told about being seen, and the scratch the
     /// pass over the windows is built in. Both are kept so the sends of one pass cost
     /// no allocation, which is the pass `send_focus` already makes.
@@ -921,8 +944,9 @@ impl Desktop {
             wifi_level: (0, false),
             bt_level: None,
             wifi_check: 0,
+            vnc_viewers: 0,
             wifi_icon: Rect::new(0, 0, 0, 0),
-            status_rects: [Rect::default(); 5],
+            status_rects: [Rect::default(); 6],
             sound_shown: (-1.0, false),
             spot_icon: Rect::default(),
             spot: None,
@@ -990,6 +1014,9 @@ impl Desktop {
             context_at: (0, 0),
             clock_rect: Rect::default(),
             icon_day: prefs::local(clock::now()) / 86_400,
+            appswitch: None,
+            cmd_held: false,
+            last_input: 0,
             procs: Vec::new(),
             held: Vec::new(),
             relay_buf: Vec::new(),
@@ -1002,6 +1029,7 @@ impl Desktop {
             pinned: Vec::new(),
             dock_sync: false,
             focus_sent: None,
+            look_moved: false,
             shown_sent: Vec::new(),
             shown_rows: Vec::new(),
             focus_drawn: None,
@@ -1463,6 +1491,7 @@ impl Desktop {
             self.dock_scaled.clear();
         }
         if old.accent != p.accent {
+            self.look_moved = true;
             for w in &mut self.windows {
                 w.redraw = true;
             }
@@ -1477,6 +1506,13 @@ impl Desktop {
         // holding the wrong backdrop in it.
         if theme::set_style(p.style) || old.style != p.style {
             glass::drop_plates();
+            // The two looks cut windows to different corners.
+            if self.kiosk.is_none() {
+                self.m = M::chosen_for(self.screen.w, self.screen.h, p.scale);
+                self.shadow_active = shadow(&self.m, true);
+                self.shadow_inactive = shadow(&self.m, false);
+                self.corners = Corners::new(self.m.radius);
+            }
             self.restyle();
             // Whatever is standing on the desktop at the moment of the change
             // takes the new material at once, as the appearance does: the menu
@@ -1521,6 +1557,7 @@ impl Desktop {
     }
 
     fn restyle(&mut self) {
+        self.look_moved = true;
         // The plates hold the wallpaper's pixels tinted, and so does every other
         // cached surface of it, so both go when the appearance changes.
         glass::drop_plates();
@@ -1550,6 +1587,14 @@ impl Desktop {
             self.pad = Some(lp);
             self.pad_damage();
         }
+        // An open switcher panel takes the new material at once: the hold's
+        // clock reopens it on the next tick with a fresh plate and a fresh
+        // look.
+        if let Some(p) = self.appswitch.as_mut().filter(|p| p.open) {
+            p.open = false;
+            p.backdrop = None;
+            p.apps.clear();
+        }
         self.dock_dirty = true;
         self.menubar_dirty = true;
         self.full_damage();
@@ -1576,6 +1621,13 @@ impl Desktop {
         self.dock_area = self.dock;
         self.close_menu();
         self.close_spotlight();
+        // The panel's surface was sized at the old scale: the hold's clock
+        // reopens it at the new one.
+        if let Some(p) = self.appswitch.as_mut().filter(|p| p.open) {
+            p.open = false;
+            p.backdrop = None;
+            p.apps.clear();
+        }
         self.pad = None;
         self.pad_out = None;
         self.pad_kept = None;
@@ -2047,6 +2099,23 @@ impl Desktop {
         if let Some((_, _, until)) = &self.banner {
             t = Some(t.map_or(*until, |v| v.min(*until)));
         }
+        // The hold's own clocks: the panel opens OPEN_US after the switch
+        // key even when the keyboard sends nothing in the meantime, and the
+        // last-resort stop (LOST_US of silence with a hold running) is named
+        // here, the way the loop reads it, or a quiet machine never wakes
+        // for it.
+        if self.cmd_held
+            && let Some(p) = self.appswitch.as_ref().filter(|p| !p.open)
+            && p.key_at + timer::us_to_ticks(appswitch::OPEN_US) > now
+        {
+            let d = p.key_at + timer::us_to_ticks(appswitch::OPEN_US);
+            t = Some(t.map_or(d, |v| v.min(d)));
+        }
+        if let Some(d) = self.hold_deadline()
+            && d > now
+        {
+            t = Some(t.map_or(d, |v| v.min(d)));
+        }
         if let Some(d) = self.thumb_deadline(now) {
             t = Some(t.map_or(d, |v| v.min(d)));
         }
@@ -2114,6 +2183,7 @@ impl Desktop {
     }
 
     fn tick_ui(&mut self, now: u64) {
+        self.tick_appswitch(now);
         self.tick_thumb(now);
         self.tick_shelf();
         self.tick_dock(now);
@@ -2230,6 +2300,15 @@ impl Desktop {
                 self.menubar_dirty = true;
             }
         }
+        // The Screen Sharing mark: the kernel rings the bell when a viewer
+        // comes or goes, so the mark follows the viewers without a timer.
+        if matches!(self.mode, Mode::Desktop) {
+            let n = crate::kernel::vnc_viewers();
+            if n != self.vnc_viewers {
+                self.vnc_viewers = n;
+                self.menubar_dirty = true;
+            }
+        }
     }
 
     fn frame(&mut self, now: u64) {
@@ -2296,6 +2375,12 @@ impl Desktop {
             self.render_dock();
         }
         self.dock_dirty = false;
+        // The desktop moved under an open switcher: the plate it stands on is
+        // stale, and so is the row it shows - an app that exited or opened
+        // changes it.
+        if self.appswitch.as_ref().is_some_and(|p| p.open && (self.damage.stamp() != p.stamp || self.windows.len() != p.wins || self.procs.len() != p.procs)) {
+            self.appswitch_paint();
+        }
         self.redraw_focus();
         let focused = self.focused();
         let m = self.m;
@@ -2450,16 +2535,27 @@ impl Desktop {
     fn poll_input(&mut self, now: u64) {
         let mut items = core::mem::take(&mut self.scratch_input);
         input::fetch(&mut items);
+        if !items.is_empty() {
+            self.last_input = now;
+        }
         for &(mods, item) in &items {
             input::hold(mods);
-            if !matches!(item, input::Item::Key(_)) {
+            self.cmd_held = mods & input::GUI != 0;
+            if !matches!(item, input::Item::Key(_) | input::Item::CmdRelease) {
                 self.lone_escape();
             }
             match item {
                 input::Item::Key(b) => self.key(b, now),
-                input::Item::Shortcut(c) => self.shortcut(c),
+                input::Item::Shortcut(c, _) => self.shortcut(c),
                 input::Item::Power => self.power_key(),
                 input::Item::Mouse(e) => self.mouse(e, now),
+                // The last of the held Cmd keys went up: the switcher commits
+                // here, and on no key. An old server never sees this record,
+                // and then the watchdog below ends a hold on its own.
+                input::Item::CmdRelease => {
+                    self.cmd_held = false;
+                    self.appswitch_release();
+                }
             }
         }
         self.lone_escape();
@@ -2474,7 +2570,11 @@ impl Desktop {
         }
         if self.app_esc == 1 {
             self.app_esc = 0;
-            self.app_key(Key::Esc);
+            if self.appswitch.as_ref().is_some_and(|p| !p.row.is_empty()) {
+                self.appswitch_cancel();
+            } else {
+                self.app_key(Key::Esc);
+            }
         }
     }
 
@@ -2637,6 +2737,57 @@ impl Desktop {
             self.login_key(b, now);
             return;
         }
+        // While a switch session runs, the keyboard belongs to it: a Tab or
+        // an arrow that still carries the Cmd bit walks the selection, a
+        // held-Cmd Return commits, and a held-Cmd Esc dismisses. The escape
+        // state machine keeps a lone Esc apart from the 0x1B that starts an
+        // F-key or arrow sequence. A held-Cmd Return or Esc arrives as a
+        // shortcut instead, which the shortcut handler answers the same way.
+        // A key that arrives *without* the Cmd bit is the release having been
+        // lost on the way in: it ends the session the way the release would
+        // have - the selection commits - and goes on to the app it lands in.
+        if self.appswitch.as_ref().is_some_and(|p| !p.row.is_empty()) {
+            let k = self.decode_key(b);
+            let held = input::modifiers() & input::GUI != 0;
+            match k {
+                Some(Key::Esc) if held => {
+                    self.appswitch_cancel();
+                    return;
+                }
+                Some(Key::Enter) if held => {
+                    self.appswitch_commit();
+                    return;
+                }
+                Some(Key::Tab) if held => {
+                    self.appswitch_step(input::modifiers() & input::SHIFT != 0);
+                    return;
+                }
+                Some(Key::Up) if held => {
+                    self.appswitch_step(true);
+                    return;
+                }
+                Some(Key::Left) if held => {
+                    self.appswitch_step(true);
+                    return;
+                }
+                Some(Key::Down) if held => {
+                    self.appswitch_step(false);
+                    return;
+                }
+                Some(Key::Right) if held => {
+                    self.appswitch_step(false);
+                    return;
+                }
+                _ => {
+                    self.cmd_held = false;
+                    self.appswitch_release();
+                    if let Some(k) = k {
+                        self.app_key(k);
+                    }
+                    return;
+                }
+            }
+        }
         if self.force_quit.is_some() {
             if let Some(k) = self.decode_key(b) {
                 self.force_quit_key(k);
@@ -2709,7 +2860,11 @@ impl Desktop {
             }
             (1, _) => {
                 self.app_esc = 0;
-                self.app_key(Key::Esc);
+                if self.appswitch.as_ref().is_some_and(|p| !p.row.is_empty()) {
+                    self.appswitch_cancel();
+                } else {
+                    self.app_key(Key::Esc);
+                }
                 self.decode_key(b)
             }
             (2, b';') => {
@@ -2791,6 +2946,82 @@ impl Desktop {
             return;
         }
         if !matches!(self.mode, Mode::Desktop) || self.alert.is_some() {
+            return;
+        }
+        // A switch key while the switcher's hold is running steers it: Tab and
+        // its mirror move the selection, the arrows do the same, Return commits,
+        // Esc dismisses, Q quits and H hide the app under the selection while
+        // the panel stays over what is left, a lock ends the hold and locks,
+        // and the rest of the held-Cmd shortcuts (a Space, a screenshot) go
+        // nowhere until the release. Tab alone keeps the quick-tap path so a
+        // quick Cmd+Tab stays a switch. The arrows steer only while that
+        // session runs: with no session they are the text cursor keys, which
+        // the app answers.
+        let switcher_active = self.appswitch.as_ref().is_some_and(|p| !p.row.is_empty());
+        if switcher_active {
+            // The steering keys keep the session; every other held-Cmd
+            // shortcut (a Space, a screenshot) ends it the way a lost release
+            // would - the selection commits - and goes on to do what it does
+            // anywhere else on the desktop.
+            let steered = match c {
+                b'\t' | input::KEY_PREV_APP => {
+                    self.appswitch_step(c == input::KEY_PREV_APP);
+                    true
+                }
+                b'\r' => {
+                    self.appswitch_commit();
+                    true
+                }
+                b'\x1b' => {
+                    self.appswitch_cancel();
+                    true
+                }
+                input::KEY_LEFT | input::KEY_UP => {
+                    self.appswitch_step(true);
+                    true
+                }
+                input::KEY_RIGHT | input::KEY_DOWN => {
+                    self.appswitch_step(false);
+                    true
+                }
+                b'q' => {
+                    self.appswitch_quit_selected();
+                    true
+                }
+                b'h' => {
+                    self.appswitch_hide_selected();
+                    true
+                }
+                input::KEY_LOCK => {
+                    self.lock();
+                    true
+                }
+                _ => {
+                    // A character is not a steering key: it ends the hold -
+                    // the selection commits - and then falls through below,
+                    // where client_shortcut hands it, with Cmd, to the app
+                    // the selection just committed to.  The desktop's own
+                    // commands (Q quits, H hides, ...) keep the menu
+                    // meaning they have everywhere else on the desktop.
+                    self.cmd_held = false;
+                    self.appswitch_release();
+                    false
+                }
+            };
+            if steered {
+                return;
+            }
+        }
+        // Without a session a held-Cmd arrow is not a desktop shortcut: it is
+        // the text cursor key the app answers (line start and end), so it goes
+        // to the focused app with the modifiers it was pressed with, and it
+        // never starts a session.
+        if !switcher_active
+            && matches!(c, input::KEY_UP | input::KEY_DOWN | input::KEY_LEFT | input::KEY_RIGHT)
+        {
+            if !self.client_shortcut(c) {
+                self.beep();
+            }
             return;
         }
         // While a name is typed, Cmd-Backspace clears the field and Cmd-A marks the whole
@@ -2895,7 +3126,11 @@ impl Desktop {
                 return;
             }
             b'\t' | input::KEY_PREV_APP => {
-                self.switch_app(c == input::KEY_PREV_APP);
+                // The switcher's hold starts here and ends with the release
+                // record: a quick tap is committed by the release with the
+                // panel never shown, which is the old switch; a Cmd that stays
+                // held opens the panel instead.
+                self.appswitch_start(c == input::KEY_PREV_APP, timer::now());
                 return;
             }
             _ => {
@@ -2945,29 +3180,56 @@ impl Desktop {
         }
     }
 
-    fn switch_app(&mut self, back: bool) {
-        let mut apps: Vec<String> = Vec::new();
-        for w in self.windows.iter().rev().filter(|w| !w.tab_hidden) {
-            if let Some(p) = self.owner(w)
-                && !apps.contains(&p)
-            {
-                apps.push(p);
+    /// The owning apps in order of use: the focused one first, then the rest
+    /// most-recently-used first. A launch stamps the first use; every switch
+    /// stamps a new one, so the row the Cmd+Tab switcher walks follows the
+    /// way the apps were actually used, not the stack order of their windows.
+    /// The switcher's row: the signed-in user's own running apps, most
+    /// recently used first, the focused one at the front.  Built from the
+    /// process list, not the windows: a hung app keeps its process and its one
+    /// drawn frame long after it stops answering the relay, and several
+    /// instances of the same kind each hold a window slot, so a row built only
+    /// from live windows loses the instances the relay never got a frame out
+    /// of.  The Force Quit filter already draws the line at the signed-in
+    /// user's own apps, so the switcher walks the same set.
+    fn app_row(&self) -> Vec<String> {
+        let mut row: Vec<String> = Vec::new();
+        for p in self.procs.iter() {
+            if is_force_quit_app(p) && !row.contains(&p.path) {
+                row.push(p.path.clone());
             }
         }
-        let front = self.focused_owner();
-        if let Some(f) = &front {
-            apps.retain(|p| p != f);
-            apps.insert(0, f.clone());
+        let used = |p: &str| self
+            .procs
+            .iter()
+            .filter(|q| &q.path == p && q.exited.is_none())
+            .map(|q| q.used)
+            .max()
+            .unwrap_or(0);
+        row.sort_by(|a, b| used(b).cmp(&used(a)));
+        // The focused app stands at the front only if it is one of the row's
+        // own: the focused window's owner is a user app, but never add one the
+        // filter did not keep.
+        if let Some(f) = self.focused_owner()
+            && row.contains(&f)
+        {
+            row.retain(|p| p != &f);
+            row.insert(0, f);
         }
-        let pick = match (front.is_some(), back) {
-            (false, false) => 0,
-            (true, false) => 1,
-            (_, true) => apps.len().saturating_sub(1),
-        };
-        if let Some(path) = apps.get(pick).filter(|p| Some(*p) != front.as_ref()).cloned() {
-            crate::println!("desktop: switched to {path}");
-            self.activate_app(&path);
+        row
+    }
+
+    /// The last-resort stop of a running hold: LOST_US after the last input
+    /// record while Cmd is still held. `None` while no hold runs, because
+    /// the release is only lost somewhere there is a hold to end.
+    fn hold_deadline(&self) -> Option<u64> {
+        if !self.cmd_held {
+            return None;
         }
+        if !self.appswitch.as_ref().is_some_and(|p| !p.row.is_empty()) {
+            return None;
+        }
+        Some(self.last_input + timer::us_to_ticks(appswitch::LOST_US))
     }
 
     fn activate_app(&mut self, path: &str) -> bool {
@@ -2985,8 +3247,339 @@ impl Desktop {
                 self.raise(id);
             }
         }
+        if let Some(p) = self.procs.iter_mut().find(|p| p.path == path && p.exited.is_none()) {
+            p.used = timer::now();
+        }
         self.focus_changed();
         true
+    }
+
+    /// The switcher's hold begins on a switch key: the session runs until the
+    /// release record, and a quick tap commits with the panel never shown,
+    /// which is the switch it used to be.
+    fn appswitch_start(&mut self, back: bool, now: u64) {
+        if self.alert.is_some() {
+            return;
+        }
+        let row = self.app_row();
+        if row.is_empty() {
+            return;
+        }
+        self.close_force_quit();
+        self.close_spotlight();
+        self.close_launchpad();
+        let n = row.len();
+        // The hand is already on the focused app (or on the most used one
+        // where nothing is focused): the session starts there, and the key
+        // that began it makes the first step - forward to the next most
+        // used app, backward to the last - the step the old switch made on
+        // a tap. A quick tap commits that one step with the panel never
+        // shown; a hold keeps walking from it, so a walk out and back
+        // lands on the app it left and counts as a stay.
+        let sel = if n > 1 { if back { n - 1 } else { 1 } } else { 0 };
+        crate::println!("desktop: app switcher, {n} apps: {}", row.join(" "));
+        let mut p = appswitch::Panel::session(row, now, sel);
+        p.last_back = back;
+        self.appswitch = Some(p);
+    }
+
+    /// A switch key or an arrow while the hold runs: the selection walks one
+    /// step. The panel is never opened by a key: it opens on the hold's own
+    /// clock (OPEN_US after the first switch key) and on nothing else, so a
+    /// quick tap stays a switch. Outside a hold an arrow is not a switch
+    /// key at all - it never starts a session - and is the text cursor key,
+    /// which the app under it answers.
+    fn appswitch_step(&mut self, back: bool) {
+        let Some(p) = self.appswitch.as_mut() else { return };
+        let n = p.row.len();
+        if n == 0 {
+            return;
+        }
+        p.sel = if back { (p.sel + n - 1) % n } else { (p.sel + 1) % n };
+        p.last_back = back;
+        if p.open {
+            self.appswitch_paint();
+        }
+    }
+
+    /// The hold has outlived the quick-tap window: the panel opens, centered,
+    /// its plate gathered from the desktop as it stands.
+    fn appswitch_open(&mut self) {
+        if !self.appswitch.as_ref().is_some_and(|p| !p.open && !p.row.is_empty()) {
+            return;
+        }
+        let m = self.m;
+        let row = self.appswitch.as_ref().unwrap().row.clone();
+        let screen = self.screen;
+        // The plate is cut to the row's geometry; the panel itself takes the
+        // same rectangle again in layout, so only the icon size comes out of
+        // this call.
+        let (_rect, icon) = appswitch::Panel::geometry(row.len(), screen, &m);
+        let apps = self.build_apps(&row, icon);
+        let backdrop = if self.glass() { Some(self.glass_plate(_rect, &self.ink(), true)) } else { None };
+        let stamp = self.damage.stamp();
+        let wins = self.windows.len();
+        let procs = self.procs.len();
+        let p = self.appswitch.as_mut().unwrap();
+        p.layout(screen, &m);
+        p.apps = apps;
+        p.stamp = stamp;
+        p.wins = wins;
+        p.procs = procs;
+        p.backdrop = backdrop;
+        p.open = true;
+        crate::println!("desktop: app switcher panel opened");
+        self.appswitch_paint();
+    }
+
+    /// The hold's clockwork: OPEN_US after a switch key, a still-held Cmd
+    /// opens the panel, and the panel stays for as long as Cmd is held -
+    /// a held key is a hold, and a minute of thinking is not a bug. What the
+    /// release cannot come through (a keyboard pulled, a viewer gone that
+    /// sent nothing) ends the hold on its own after LOST_US, the last
+    /// resort: it is named in `next_tick`, so a quiet machine still wakes
+    /// for it.
+    fn tick_appswitch(&mut self, now: u64) {
+        // The release never came: a minute of silence with the hold still up
+        // ends it the way the release would have - the selection commits -
+        // rather than leaving a panel over the scene forever.
+        if let Some(d) = self.hold_deadline()
+            && now >= d
+        {
+            self.cmd_held = false;
+            crate::println!("desktop: app switcher: release never came; the selection is committed");
+            self.appswitch_release();
+        }
+        // An open panel standing over a scene that moved - an app that
+        // started or ended, a window that painted - repaints its row over
+        // the new scene with the choice kept. A changed scene is what asks
+        // for the frame, so a closed or quiet panel does none of this.
+        let stale = self.appswitch.as_ref().is_some_and(|p| p.open
+            && (self.damage.stamp() != p.stamp || self.windows.len() != p.wins || self.procs.len() != p.procs));
+        if stale {
+            self.appswitch_paint();
+        }
+        let due = self.appswitch.as_ref().is_some_and(|p| !p.open && now >= p.key_at + timer::us_to_ticks(appswitch::OPEN_US));
+        if due && self.cmd_held {
+            self.appswitch_open();
+        }
+    }
+
+    /// The row's apps: a display name and an icon for each path, the icons the
+    /// dock knows how to draw.
+    fn build_apps(&self, row: &[String], icon: i32) -> Vec<appswitch::App> {
+        row.iter().map(|path| {
+            let name = self
+                .procs
+                .iter()
+                .find(|p| &p.path == path && p.exited.is_none())
+                .map(|p| p.display.clone())
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or_default().to_string());
+            appswitch::App { name: name.clone(), icon: art::app_icon_for(icon, path, &name) }
+        }).collect()
+    }
+
+    /// The panel's pixels: the sheet over its plate, or the old card, then the
+    /// row of icons, the selected tile's icon lit in the accent.
+    fn appswitch_paint(&mut self) {
+        if !self.appswitch.as_ref().is_some_and(|p| p.open) {
+            return;
+        }
+        let m = self.m;
+        let glass = self.glass();
+        let stamp = self.damage.stamp();
+        let wins = self.windows.len();
+        let procs = self.procs.len();
+        let (pstamp, pwins, pprocs, sel, plate_fit, old_row) = {
+            let p = self.appswitch.as_ref().unwrap();
+            let fit = p.backdrop.as_ref().is_some_and(|b| b.w != p.rect.w || b.h != p.rect.h);
+            (p.stamp, p.wins, p.procs, p.sel, fit, p.row.clone())
+        };
+        // The desktop moved under the panel: the plate is stale, and so is
+        // the row it stands over - an app that exited or opened, a Q and an H
+        // among them, changes it. The choice stays on the app it was on, and
+        // gone is a neighbour.
+        if pstamp != stamp || pwins != wins || pprocs != procs || (glass && plate_fit) {
+            let row = self.app_row();
+            let sel = old_row.get(sel).cloned()
+                .and_then(|chosen| row.iter().position(|r| *r == chosen))
+                .unwrap_or_else(|| sel.min(row.len().saturating_sub(1)));
+            let screen = self.screen;
+            let (rect2, icon) = appswitch::Panel::geometry(row.len(), screen, &m);
+            let apps = self.build_apps(&row, icon);
+            {
+                let p = self.appswitch.as_mut().unwrap();
+                p.stamp = stamp;
+                p.wins = wins;
+                p.procs = procs;
+                p.row = row;
+                p.apps = apps;
+                p.sel = sel;
+                // A row that has changed size gets its geometry again: the
+                // rectangle, the tiles, and later a plate cut to the new size.
+                p.layout(screen, &m);
+            }
+            let backdrop = if glass { Some(self.glass_plate(rect2, &self.ink(), true)) } else { None };
+            {
+                let p = self.appswitch.as_mut().unwrap();
+                p.backdrop = backdrop;
+                if p.row.len() != old_row.len() {
+                    let name = p.apps.get(p.sel).map(|a| a.name.as_str()).unwrap_or("");
+                    let n = p.row.len();
+                    crate::println!("desktop: app switcher: row now {n} apps, on {name}");
+                }
+                if p.row != old_row {
+                    // A change under the panel is activity: the hold is being
+                    // watched, and the stuck watchdog's clock starts again
+                    // instead of dismissing a hold whose only silence is an
+                    // app dying somewhere else on the machine.
+                    self.last_input = timer::now();
+                }
+            }
+        }
+        let m2 = self.m;
+        self.appswitch.as_mut().unwrap().paint(&m2);
+        let rect = self.appswitch.as_ref().unwrap().rect;
+        let blur = m.p(16.0);
+        let r = Rect::new(rect.x - 2 * blur, rect.y - 2 * blur, rect.w + 4 * blur, rect.h + 4 * blur + m.p(8.0));
+        self.layer_damage(Layer::AppSwitch, r);
+    }
+
+    /// The selection is sent off: the app under it is activated, unless it is
+    /// the one already in front.  The row is re-derived the moment the release
+    /// lands: an app that died while the hold ran (a Q, a crash, a kill) has
+    /// its window out of the relay's book, and the selection walks to the
+    /// neighbour the way a tab past it would, instead of committing onto a
+    /// row no one else can see.
+    fn appswitch_commit(&mut self) {
+        let Some(p) = self.appswitch.take() else { return };
+        if p.open {
+            let m = self.m;
+            let blur = m.p(16.0);
+            self.add_damage(Rect::new(p.rect.x - 2 * blur, p.rect.y - 2 * blur, p.rect.w + 4 * blur, p.rect.h + 4 * blur + m.p(8.0)));
+        }
+        let mut row = self.app_row();
+        row.retain(|r| !p.quit.iter().any(|q| q == r));
+        let n = row.len();
+        let sel = if n == 0 {
+            0
+        } else {
+            let picked = p.row.get(p.sel).map(String::as_str).unwrap_or("");
+            row.iter().position(|r| r == picked).unwrap_or_else(|| p.sel.min(n - 1))
+        };
+        let path = row.get(sel).cloned().unwrap_or_default();
+        let f = self.focused_owner();
+        if path.is_empty() || f.as_deref() == Some(path.as_str()) {
+            // The release landed on the app already in front: the hold was a
+            // stay, and so it counts.
+            if let Some(f) = f {
+                crate::println!("desktop: app switcher: stayed with {f}");
+            }
+        } else {
+            self.activate_app(&path);
+            crate::println!("desktop: app switcher: switched to {path}");
+        }
+    }
+
+    /// The release record: the hold is over, the selection commits. This is
+    /// also what the stuck watchdog calls when the release never arrives.
+    fn appswitch_release(&mut self) {
+        self.appswitch_commit();
+    }
+
+    /// Esc abandons the hold: Cmd is still down, and the release that follows
+    /// finds nothing to commit.
+    fn appswitch_cancel(&mut self) {
+        let Some(p) = self.appswitch.take() else { return };
+        if p.open {
+            let m = self.m;
+            let blur = m.p(16.0);
+            self.add_damage(Rect::new(p.rect.x - 2 * blur, p.rect.y - 2 * blur, p.rect.w + 4 * blur, p.rect.h + 4 * blur + m.p(8.0)));
+        }
+        crate::println!("desktop: app switcher dismissed");
+    }
+
+    /// Q with the switcher up: the app under the selection quits, and the hold
+    /// carries on over whatever is left.  The row drops the app at once - the
+    /// relay may keep its window a frame or two longer, and a window that is
+    /// going is not a choice that stands - the selection walks to the
+    /// neighbour, and an empty row ends the hold.
+    fn appswitch_quit_selected(&mut self) {
+        let path = self.appswitch.as_ref().and_then(|p| p.row.get(p.sel)).cloned();
+        let Some(path) = path else { return };
+        let Some(pid) = self.procs.iter().find(|p| p.path == path && p.exited.is_none()).map(|p| p.id) else {
+            return;
+        };
+        crate::println!("desktop: app switcher: quit {path}");
+        self.quit_proc(pid);
+        // The window the relay sends for it cannot rebuild the row around it
+        // again, so the row the panel stands over drops the path now, and the
+        // selection moves on to the neighbour in the direction the hand was
+        // walking.
+        let empty = self.appswitch.as_mut().is_some_and(|p| {
+            let n = p.row.len();
+            if n == 0 {
+                return true;
+            }
+            let i = p.row.iter().position(|r| r == &path).unwrap_or(p.sel.min(n.saturating_sub(1)));
+            let next = if p.last_back { (i + n - 1) % n } else { (i + 1) % n };
+            let target = p.row.get(next).cloned();
+            p.row.remove(i);
+            p.quit.push(path.clone());
+            p.sel = target.as_ref().and_then(|t| p.row.iter().position(|r| r == t))
+                .unwrap_or_else(|| p.sel.min(p.row.len().saturating_sub(1)));
+            p.row.is_empty()
+        });
+        if empty {
+            self.appswitch_cancel();
+            return;
+        }
+        if self.appswitch.as_ref().is_some_and(|p| p.open) {
+            let (row, sel) = {
+                let p = self.appswitch.as_ref().unwrap();
+                (p.row.clone(), p.sel)
+            };
+            // The row lost one: its tiles and its plate change with it, so the
+            // panel takes its geometry again and so do its surface and shadow.
+            let icon = appswitch::Panel::geometry(row.len(), self.screen, &self.m).1;
+            let apps = self.build_apps(&row, icon);
+            let m = self.m;
+            {
+                let p = self.appswitch.as_mut().unwrap();
+                p.row = row;
+                p.apps = apps;
+                p.sel = sel;
+                p.layout(self.screen, &m);
+            }
+            let name = self.appswitch.as_ref().unwrap().apps.get(sel).map(|a| a.name.as_str()).unwrap_or("");
+            let n = self.appswitch.as_ref().unwrap().row.len();
+            crate::println!("desktop: app switcher: row now {n} apps, on {name}");
+            self.appswitch_paint();
+        }
+    }
+
+    /// H with the switcher up: the app under the selection hides, and the hold
+    /// carries on; a switch to it brings it back the way a switch always has.
+    /// The app keeps its place in the row, but the selection moves on to the
+    /// neighbour in the direction walked, so the release does not commit onto
+    /// what is out of sight.
+    fn appswitch_hide_selected(&mut self) {
+        let path = self.appswitch.as_ref().and_then(|p| p.row.get(p.sel)).cloned();
+        let Some(path) = path else { return };
+        self.hide_where(|o| o == Some(path.as_str()));
+        {
+            let n = self.appswitch.as_ref().map_or(0, |p| p.row.len());
+            if let Some(p) = self.appswitch.as_mut()
+                && n > 1
+            {
+                let i = p.row.iter().position(|r| r == &path).unwrap_or(p.sel);
+                p.sel = if p.last_back { (i + n - 1) % n } else { (i + 1) % n };
+            }
+        }
+        crate::println!("desktop: app switcher: hidden {path}");
+        if self.appswitch.as_ref().is_some_and(|p| p.open) {
+            self.appswitch_paint();
+        }
     }
 
     fn reveal(&mut self, ids: &[u32]) {
@@ -3093,6 +3686,7 @@ impl Desktop {
         // Locking takes the desktop away: close Force Quit and abandon any
         // in-progress rename (its name stays on disk unchanged).
         self.close_force_quit();
+        self.appswitch_cancel();
         self.desk_rename_finish(false);
         self.close_menu();
         self.close_spotlight();
@@ -3760,6 +4354,7 @@ impl Desktop {
         // Logging out takes the desktop away: close Force Quit and abandon any
         // in-progress rename (its name stays on disk unchanged).
         self.close_force_quit();
+        self.appswitch_cancel();
         self.desk_rename_finish(false);
         let ids: Vec<u32> = self.windows.iter().map(|w| w.id).collect();
         for id in ids {
@@ -4543,7 +5138,7 @@ impl Desktop {
         let (lx, ly) = (x - w.frame.x, y - w.frame.y);
         let (x0, cy) = lights_origin(&self.m, unified(w));
         (0..3).find(|&i| {
-            let cx = x0 + self.m.p(20.0 * i as f32);
+            let cx = x0 + self.m.p(light_step() * i as f32);
             let r = self.m.p(7.0);
             (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) <= r * r
         })
@@ -4551,7 +5146,7 @@ impl Desktop {
 
     fn lights_rect(&self, w: &Window) -> Rect {
         let (x0, cy) = lights_origin(&self.m, unified(w));
-        Rect::new(w.frame.x + x0 - self.m.p(10.0), w.frame.y + cy - self.m.title_h / 2, self.m.p(66.0), self.m.title_h)
+        Rect::new(w.frame.x + x0 - self.m.p(10.0), w.frame.y + cy - self.m.title_h / 2, self.m.p(26.0 + 2.0 * light_step()), self.m.title_h)
     }
 
     fn content_top(&self, i: usize) -> i32 {
@@ -4565,6 +5160,18 @@ impl Desktop {
         let mut cursor = CursorKind::Arrow;
         if let Mode::Login(l) = &mut self.mode {
             let _ = l;
+            self.cursor = cursor;
+            return;
+        }
+        // An open switcher takes the pointer: a hovered tile becomes the
+        // selection, and nothing behind the panel gets hover.
+        if self.appswitch.as_ref().is_some_and(|p| p.open) {
+            if let Some(i) = self.appswitch.as_ref().unwrap().tile_at(&self.m, x, y)
+                && i != self.appswitch.as_ref().unwrap().sel
+            {
+                self.appswitch.as_mut().unwrap().sel = i;
+                self.appswitch_paint();
+            }
             self.cursor = cursor;
             return;
         }
@@ -4855,6 +5462,18 @@ impl Desktop {
         self.last_click = (now, x, y);
         if let Mode::Login(_) = &self.mode {
             self.login_click(x, y);
+            return;
+        }
+        if self.appswitch.as_ref().is_some_and(|p| p.open) {
+            // A press commits: a hand with the mouse is not holding Cmd, and a
+            // VNC client steers the selection with the pointer first. A press
+            // beside the panel abandons the hold instead, without switching.
+            if let Some(i) = self.appswitch.as_ref().unwrap().tile_at(&self.m, x, y) {
+                self.appswitch.as_mut().unwrap().sel = i;
+                self.appswitch_commit();
+            } else {
+                self.appswitch_cancel();
+            }
             return;
         }
         if let Some(alert) = &self.alert {
@@ -5618,11 +6237,15 @@ impl Desktop {
         let wifi_hw = self.wifi_level.1;
         let wf = Rect::new(sp.x - if wifi_hw { slot } else { 0 }, top, if wifi_hw { slot } else { 0 }, hh);
         let bt = Rect::new(wf.x - if self.bt_level.is_some() { slot } else { 0 }, top, if self.bt_level.is_some() { slot } else { 0 }, hh);
-        let vol = Rect::new(bt.x - slot, top, slot, hh);
+        // A small display with a lit dot, shown while somebody is connected
+        // to Screen Sharing.
+        let vnc = self.vnc_viewers > 0;
+        let vn = Rect::new(bt.x - if vnc { slot } else { 0 }, top, if vnc { slot } else { 0 }, hh);
+        let vol = Rect::new(vn.x - slot, top, slot, hh);
         let label = self.prefs.layout.short();
         let lw = font::measure(Face::Bold, m.small, label) + m.p(8.0);
         let inp = Rect::new(vol.x - lw - m.p(12.0), top, lw + m.p(12.0), hh);
-        for (k, r) in [inp, wf, cc, vol, bt].iter().enumerate() {
+        for (k, r) in [inp, wf, cc, vol, bt, vn].iter().enumerate() {
             if open == Some(STATUS + k) && r.w > 0 {
                 s.rounded(*r, m.f(5.0), lit);
             }
@@ -5642,6 +6265,13 @@ impl Desktop {
         }
         if let Some(on) = self.bt_level {
             art::bluetooth(&mut s, (bt.x + bt.w / 2) as f32, h as f32 / 2.0, m.f(14.0), if on { ink } else { with_alpha(ink, 90) });
+        }
+        if vnc {
+            let (cx, cy) = (vn.x as f32 + vn.w as f32 / 2.0, h as f32 / 2.0);
+            let (w2, h2) = (m.f(8.0), m.f(6.0));
+            let vb = Rect::new((cx - w2) as i32, (cy - h2) as i32, (2.0 * w2) as i32, (2.0 * h2) as i32);
+            s.rounded_border(vb, m.f(2.5), m.stroke(1.4), ink);
+            s.circle(cx, cy, m.f(1.7), ink);
         }
         let sound = crate::sound::settings();
         let waves = if sound.volume <= 0.0 { 0 } else { 1 + (sound.volume * 2.99) as u32 };
@@ -5664,7 +6294,7 @@ impl Desktop {
         if self.status_rects[3] != Rect::new(vol.x, 0, vol.w, h) {
             crate::println!("desktop: volume item at {} {}", vol.x + vol.w / 2, h / 2);
         }
-        self.status_rects = [Rect::new(inp.x, 0, inp.w, h), Rect::new(wf.x, 0, wf.w, h), Rect::new(cc.x, 0, cc.w, h), Rect::new(vol.x, 0, vol.w, h), Rect::new(bt.x, 0, bt.w, h)];
+        self.status_rects = [Rect::new(inp.x, 0, inp.w, h), Rect::new(wf.x, 0, wf.w, h), Rect::new(cc.x, 0, cc.w, h), Rect::new(vol.x, 0, vol.w, h), Rect::new(bt.x, 0, bt.w, h), Rect::new(vn.x, 0, vn.w, h)];
         self.spot_icon = Rect::new(sp.x, 0, sp.w, h);
         // The shadow behind the marks, put on once every mark is there, so the
         // clock's digits have one too and a mark overlapping another is counted
@@ -5841,7 +6471,7 @@ impl Desktop {
         if let Some(old) = self.menu.take() {
             self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
         }
-        self.menu = Some(OpenMenu { index, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
+        self.menu = Some(OpenMenu { index, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, if theme::glass() { glass::menu(&m) } else { m.f(7.0) }, blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
         self.redraw_menu();
         self.menubar_dirty = true;
     }
@@ -5884,7 +6514,7 @@ impl Desktop {
         if let Some(old) = self.menu.take() {
             self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
         }
-        self.menu = Some(OpenMenu { index: usize::MAX, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, m.f(7.0), blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
+        self.menu = Some(OpenMenu { index: usize::MAX, rect, surface: Surface::new(w, h, 0), shadow: Mask::shadow(w, h, if theme::glass() { glass::menu(&m) } else { m.f(7.0) }, blur, 80), items, rows, hover: None, fresh: false, tiles: false, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
         self.redraw_menu();
     }
 
@@ -5961,7 +6591,7 @@ impl Desktop {
         let b = s.bounds();
         match &plate {
             Some((p, _)) => {
-                glass::sheet(s, p, b, glass::panel(&m), &m, ink.as_ref().expect("glass"));
+                glass::sheet(s, p, b, glass::menu(&m), &m, ink.as_ref().expect("glass"));
             }
             None => {
                 s.rounded(b, m.f(7.0), solid(t.menu));
@@ -6007,7 +6637,7 @@ impl Desktop {
             }
             let hover = menu.hover == Some(i) && it.enabled;
             if hover {
-                s.rounded(*r, m.f(4.0), accent);
+                s.rounded(*r, m.f(if plate.is_some() { 8.0 } else { 4.0 }), accent);
             }
             let color = if hover {
                 WHITE
@@ -6109,6 +6739,16 @@ impl Desktop {
                 v.push(item("Bluetooth Settings…", "", Cmd::Pane(settings::PANE_BLUETOOTH), true));
                 v
             }
+            5 => {
+                let n = self.vnc_viewers;
+                let count = format!("{} viewer{} connected", n, if n == 1 { "" } else { "s" });
+                vec![
+                    item("Screen Sharing", "", Cmd::Nothing, false),
+                    item(if n == 0 { "No viewers" } else { count.as_str() }, "", Cmd::Nothing, false),
+                    sep(),
+                    item("Screen Sharing Settings…", "", Cmd::Pane(settings::PANE_NETWORK), true),
+                ]
+            }
             _ => {
                 let net = crate::wifi::status().ok().and_then(|s| s.network);
                 let mut wifi = item(&format!("Wi-Fi\n{}", net.as_deref().unwrap_or("Not connected")), "", Cmd::Pane(0), true);
@@ -6158,7 +6798,7 @@ impl Desktop {
             if let Some(old) = self.menu.take() {
                 self.add_damage(old.rect.grow(2 * blur + m.p(4.0)));
             }
-            self.menu = Some(OpenMenu { index: STATUS + k, rect, surface: Surface::new(w, y, 0), shadow: Mask::shadow(w, y, m.f(16.0), blur, 80), items, rows, hover: None, fresh: true, tiles: true, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
+            self.menu = Some(OpenMenu { index: STATUS + k, rect, surface: Surface::new(w, y, 0), shadow: if theme::glass() { tiles_shadow(w, y, &tiles_of(&rows), glass::tile(&m), blur, 80) } else { Mask::shadow(w, y, m.f(16.0), blur, 80) }, items, rows, hover: None, fresh: true, tiles: true, jump: String::new(), jump_at: 0, jump_utf8: (0, 0) });
             crate::println!("desktop: Control Centre opened");
         } else if k == 3 {
             self.open_sound(items, anchor);
@@ -6519,6 +7159,36 @@ impl Desktop {
     }
 }
 
+/// The tiles of the Control Centre: the first two rows share one.
+fn tiles_of(rows: &[Rect]) -> Vec<Rect> {
+    let mut tiles: Vec<Rect> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if i == 1 && !tiles.is_empty() {
+            tiles[0] = tiles[0].union(r);
+        } else {
+            tiles.push(*r);
+        }
+    }
+    tiles
+}
+
+/// One shadow for a set of tiles that stand on nothing, made when they open. The
+/// same size and margins as [`Mask::shadow`] of a panel around them all.
+fn tiles_shadow(w: i32, h: i32, tiles: &[Rect], radius: f32, blur: i32, strength: u32) -> Mask {
+    let pad = blur * 2;
+    let mut mask = Mask::new(w + 2 * pad, h + 2 * pad);
+    for t in tiles {
+        for y in 0..t.h {
+            for x in 0..t.w {
+                let cov = gfx::rounded_coverage(t.w, t.h, radius, x, y);
+                mask.a[((y + t.y + pad) * mask.w + x + t.x + pad) as usize] = (cov * strength as f32) as u8;
+            }
+        }
+    }
+    mask.blur(blur);
+    mask
+}
+
 fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32, plate: Option<(&Surface, Rect)>, ink: Option<&glass::Ink>) {
     let s = &mut menu.surface;
     s.px.fill(0);
@@ -6540,14 +7210,7 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32, plate
             s.rounded_border(b.grow(-1), m.f(15.0), 1.0, rgba(255, 255, 255, 26));
         }
     }
-    let mut modules: Vec<Rect> = Vec::new();
-    for (i, r) in menu.rows.iter().enumerate() {
-        if i == 1 && !modules.is_empty() {
-            modules[0] = modules[0].union(r);
-        } else {
-            modules.push(*r);
-        }
-    }
+    let modules = tiles_of(&menu.rows);
     if !glass_on {
         // Classic: each module is a flat tile on the panel - a lighter fill in
         // light, a lighter one in dark, a soft shadow line under it and a
@@ -6562,27 +7225,13 @@ fn draw_tiles(menu: &mut OpenMenu, m: &M, t: &theme::Palette, accent: u32, plate
             s.rounded_border(*r, m.f(12.0), 1.0, edge);
         }
     }
-    if let (Some((p, at)), Some(ink)) = (plate, ink) {
-        glass::sheet(s, p, b, glass::panel(m), m, ink);
+    if let (Some((p, _)), Some(ink)) = (plate, ink) {
         let radius = glass::tile(m);
-        // A tile is its own shape on the panel: white with a hairline in dark,
-        // white in light but with a firmer fill and a dark hairline. Tint and
-        // ring follow the tile's own rounded coverage so the corners are clean.
-        let (tint, alpha, ring_c) = if t.dark { (rgb(255, 255, 255), 30u32, rgba(255, 255, 255, 34)) } else { (rgb(255, 255, 255), 88u32, rgba(0, 0, 0, 22)) };
+        // Every tile is a piece of glass of its own, straight on the desktop: no
+        // slab behind them. The surface is clear in between.
         for r in &modules {
-            let src = r.offset(-at.x, -at.y);
-            glass::sheet_over_part(s, p, src, *r, radius, m, ink);
-            let rr = r.intersect(&s.bounds());
-            for y in 0..rr.h {
-                for x in 0..rr.w {
-                    let cov = (crate::gfx::rounded_coverage(r.w, r.h, radius, rr.x + x - r.x, rr.y + y - r.y) * 255.0) as u32;
-                    if cov > 0 {
-                        let o = ((rr.y + y) as usize) * (s.w as usize) + (rr.x + x) as usize;
-                        s.px[o] = blend(s.px[o], with_alpha(tint, alpha * cov / 255));
-                    }
-                }
-            }
-            s.rounded_border(*r, radius, 1.0, ring_c);
+            // The plate is the panel's own size and the tiles are laid out in it.
+            glass::sheet_over_part(s, p, *r, *r, radius, m, ink);
         }
     }
     // The module contents - disc, glyph, title and second line - go on top of the
@@ -6848,6 +7497,11 @@ fn unified(w: &Window) -> bool {
     matches!(&w.app, App::Client(c) if c.full())
 }
 
+/// How far apart the three round buttons of a window stand.
+fn light_step() -> f32 {
+    if theme::glass() { 23.0 } else { 20.0 }
+}
+
 fn lights_origin(m: &M, unified: bool) -> (i32, i32) {
     if unified { (m.p(26.0), m.p(26.0)) } else { (m.p(14.0), m.title_h / 2) }
 }
@@ -6865,15 +7519,19 @@ pub fn chrome(s: &mut Surface, m: &M, title: &str, active: bool, hover: bool, pr
     let (x0, cy) = lights_origin(m, unified);
     let cy = if unified { m.f(26.0) } else { cy as f32 + if th % 2 == 1 { 0.5 } else { 0.0 } };
     for (i, (fill, edge)) in colors.iter().enumerate() {
-        let cx = x0 as f32 + m.f(20.0 * i as f32);
-        let r = m.f(6.0);
+        let cx = x0 as f32 + m.f(light_step() * i as f32);
+        let r = m.f(if theme::glass() { 7.0 } else { 6.0 });
         let (mut fill, mut edge) = if active || hover { (*fill, *edge) } else if pal.dark { (rgb(78, 78, 80), rgb(64, 64, 66)) } else { (rgb(214, 214, 216), rgb(194, 194, 197)) };
         if pressed == Some(i) {
             fill = gfx::mix(fill, rgb(0, 0, 0), 55);
             edge = gfx::mix(edge, rgb(0, 0, 0), 55);
         }
-        s.circle(cx, cy, r, edge);
-        s.circle(cx, cy, r - m.f(0.6).max(0.6), fill);
+        if theme::glass() {
+            s.circle(cx, cy, r, fill);
+        } else {
+            s.circle(cx, cy, r, edge);
+            s.circle(cx, cy, r - m.f(0.6).max(0.6), fill);
+        }
         if hover {
             let k = r * 0.46;
             let ink = [rgba(110, 4, 0, 230), rgba(146, 84, 0, 230), rgba(0, 98, 10, 230)][i];
@@ -6902,7 +7560,12 @@ pub fn chrome(s: &mut Surface, m: &M, title: &str, active: bool, hover: bool, pr
             text.pop();
             text.push('…');
         }
-        draw_centered(s, w / 2, (th + asc - desc) / 2, Face::Bold, m.font, &text, color, clip);
+        if theme::glass() {
+            // The title follows the buttons instead of standing in the middle.
+            font::draw(s, m.f(84.0), (th + asc - desc) / 2, Face::Bold, m.font, &text, color, clip);
+        } else {
+            draw_centered(s, w / 2, (th + asc - desc) / 2, Face::Bold, m.font, &text, color, clip);
+        }
     }
 }
 

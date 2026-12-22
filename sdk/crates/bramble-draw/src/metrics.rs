@@ -51,7 +51,7 @@ impl M {
 
     pub fn scaled(s: f32) -> Self {
         let p = |v: f32| crate::round(v * s);
-        Self { s, menu_h: p(24.0), title_h: p(28.0), toolbar_h: p(52.0), radius: 10.0 * s, font: 13.0 * s, small: 11.0 * s, mono: 12.0 * s, icon: p(56.0) }
+        Self { s, menu_h: p(24.0), title_h: p(28.0), toolbar_h: p(52.0), radius: if crate::theme::glass() { 23.0 } else { 10.0 } * s, font: 13.0 * s, small: 11.0 * s, mono: 12.0 * s, icon: p(56.0) }
     }
 
     pub fn p(&self, v: f32) -> i32 {

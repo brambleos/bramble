@@ -201,6 +201,7 @@ fn read_desktop() -> bool {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k {
             "dark" => changed |= theme::set_dark(v == "1"),
+            "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             "accent" => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;
@@ -1642,16 +1643,16 @@ impl App {
         let y = tb.y + (tb.h - 1 - bh) / 2;
         let back = Rect::new(pad, y, m.p(30.0), bh);
         let can_back = self.root != 0;
-        ui::button(s, m, back, "", false);
+        ui::tool_button(s, m, back, "");
         ui::chevron(s, m, (back.x + back.w / 2) as f32, (back.y + back.h / 2) as f32, m.f(10.0), 0, if can_back { t.text } else { t.faint });
         if can_back {
             self.hits.push((back, Hit::Back));
         }
         let rescan = ui::button_rect(m, tb.w - pad, tb.y, tb.h - 1, "Rescan");
-        ui::button(s, m, rescan, "Rescan", false);
+        ui::tool_button(s, m, rescan, "Rescan");
         self.hits.push((rescan, Hit::Rescan));
         let disks = ui::button_rect(m, rescan.x - m.p(8.0), tb.y, tb.h - 1, "All Disks");
-        ui::button(s, m, disks, "All Disks", false);
+        ui::tool_button(s, m, disks, "All Disks");
         self.hits.push((disks, Hit::Disks));
         let c = |r: Rect| format!("{} {}", r.x + r.w / 2, r.y + r.h / 2);
         self.log_once("toolbar", format!("diskmap: toolbar back at {}; all disks at {}; rescan at {}", c(back), c(disks), c(rescan)));

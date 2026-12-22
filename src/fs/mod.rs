@@ -7,6 +7,7 @@ pub mod ext4;
 pub mod fat;
 pub mod part;
 pub mod pkgimg;
+pub mod save;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -58,6 +59,19 @@ pub enum Started {
     Later,
 }
 
+/// How far a sync in stages has come; see [`FileSystem::sync_step`]. A new one starts at the
+/// beginning.
+#[derive(Default)]
+pub struct Stage {
+    step: u8,
+    /// The flush the disk was asked for and has not answered.
+    flush: Option<u64>,
+    /// What the file system had counted when the stage began, to see whether somebody else
+    /// wrote in between.
+    seen: u64,
+    tries: u8,
+}
+
 pub trait FileSystem: Send {
     fn kind(&self) -> &'static str;
     fn label(&self) -> String;
@@ -85,6 +99,17 @@ pub trait FileSystem: Send {
     }
     fn usage(&mut self) -> Result<(u64, u64), Error>;
     fn sync(&mut self) -> Result<(), Error>;
+    /// Makes the volume ready to be changed, without standing still while the disk empties its
+    /// cache: false means "call again on a later pass". Not calling it costs one wait inside the
+    /// first change.
+    fn mark_step(&mut self, _at: &mut Stage) -> Result<bool, Error> {
+        Ok(true)
+    }
+    /// [`FileSystem::sync`] in stages, for core 0: false means "call again on a later pass".
+    /// With `last` the volume is also marked clean again, when nobody else is changing it.
+    fn sync_step(&mut self, _at: &mut Stage, _last: bool) -> Result<bool, Error> {
+        self.sync().map(|()| true)
+    }
     fn background(&mut self, _budget_us: u64) -> bool {
         false
     }

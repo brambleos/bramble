@@ -107,6 +107,9 @@ pub struct Proc {
     pub menus: Vec<Menu>,
     pub drops: bool,
     pub dragging: Option<(u32, Vec<String>)>,
+    /// The last moment the app was put in front: the switcher's row is the
+    /// order of use, and a launch is the first use of its app.
+    pub used: u64,
 }
 
 impl Proc {
@@ -376,7 +379,7 @@ impl Desktop {
             procs::M_RESET => self.relay_reset(),
             procs::M_PROC => {
                 self.procs.retain(|p| p.id != w(0));
-                self.procs.push(Proc { id: w(0), name: t(0), display: t(1), path: t(2), exited: None, windows: Vec::new(), menus: Vec::new(), drops: false, dragging: None });
+                self.procs.push(Proc { id: w(0), name: t(0), display: t(1), path: t(2), exited: None, windows: Vec::new(), menus: Vec::new(), drops: false, dragging: None, used: timer::now() });
                 self.dock_sync = true;
             }
             procs::M_EXIT => {
@@ -598,6 +601,19 @@ impl Desktop {
 
     fn send_focus(&mut self) {
         let now = self.focused().filter(|id| self.windows.iter().any(|w| w.id == *id && client_of(w).is_some()));
+        // Apps read the look when their focus moves. A change of look says each window's
+        // focus again, once, so the ones behind follow without polling for it.
+        if core::mem::take(&mut self.look_moved) {
+            let all: Vec<(u32, u32)> = self.windows.iter().filter(|w| Some(w.id) != now && Some(w.id) != self.focus_sent).filter_map(|w| client_of(w).map(|p| (p, w.id))).collect();
+            for (pid, id) in all {
+                self.send(pid, Event { kind: procs::EV_FOCUS, window: id, a: 0, ..Event::default() });
+            }
+            if let Some(id) = now.filter(|_| now == self.focus_sent)
+                && let Some(pid) = self.windows.iter().find(|w| w.id == id).and_then(client_of)
+            {
+                self.send(pid, Event { kind: procs::EV_FOCUS, window: id, a: 1, ..Event::default() });
+            }
+        }
         if now == self.focus_sent {
             return;
         }
@@ -667,6 +683,8 @@ impl Desktop {
         true
     }
 
+    /// A shortcut the desktop has no use for goes to the app in front, always with Cmd: an
+    /// app that saw the bare letter would type it.
     pub(super) fn client_shortcut(&mut self, c: u8) -> bool {
         let Some(id) = self.focused() else { return false };
         let Some(pid) = self.focused_proc() else { return false };

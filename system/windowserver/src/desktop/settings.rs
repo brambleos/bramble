@@ -3,6 +3,7 @@ use crate::{net, wifi};
 pub const PANES: [&str; 15] =
     ["Wi-Fi", "Network", "About", "Storage", "Date & Time", "Appearance", "Desktop & Dock", "Displays", "Wallpaper", "Keyboard", "Mouse", "Users & Groups", "Sound", "Bluetooth", "General"];
 pub const PANE_KEYS: [&str; 15] = ["wifi", "network", "about", "storage", "time", "appearance", "dock", "displays", "wallpaper", "keyboard", "mouse", "users", "sound", "bluetooth", "general"];
+pub const PANE_NETWORK: usize = 1;
 pub const PANE_BLUETOOTH: usize = 13;
 pub const PANE_SOUND: usize = 12;
 pub const PANE_WALLPAPER: usize = 8;

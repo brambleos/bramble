@@ -508,12 +508,7 @@ impl Launchpad {
     /// through it: what is dark behind stays dark and what is white comes out as
     /// a grey that white names can still be read on.
     pub fn ink() -> glass::Ink {
-        let mut i = glass::ink();
-        if theme::get().dark {
-            i.lift = 158;
-            i.mix = 12;
-        }
-        i
+        glass::ink()
     }
 
     /// What lies behind the two sheets, blurred. Asked for at every opening; when

@@ -952,6 +952,8 @@ pub fn fail(why: &'static str) {
     *REASON.lock() = why;
 }
 
+
+
 pub fn active() -> bool {
     ENGINE.lock().is_some()
 }
@@ -1225,6 +1227,7 @@ mod sim {
             .collect();
         s.seen = Seen { at, words, planes };
     }
+
 
     pub fn base() -> Option<usize> {
         SIM.lock().as_ref().map(|s| s.base.as_ptr() as usize)

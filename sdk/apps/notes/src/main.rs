@@ -791,18 +791,25 @@ fn draw_bar(s: &mut Screen, fonts: &mut Fonts, app: &App, g: &Geo, k: f32) {
     let count = app.shown().len();
     let label = if count == 1 { String::from("1 note") } else { format!("{count} notes") };
     s.text(&mut fonts.regular, tx, (41.0 * k) as i32, 11.0 * k, &label, pal().dim);
+    let glass = ui::glass();
+    let round = |r: Rect| if glass { r.h as f32 / 2.0 } else { 6.0 * k };
+    if glass {
+        ui::capsule(s, g.compose, k);
+        ui::capsule(s, g.trash, k);
+    }
     if app.hot == Hot::Compose {
-        rounded(s, g.compose, 6.0 * k, pal().hover);
+        rounded(s, g.compose, round(g.compose), pal().hover);
     }
     if app.hot == Hot::Trash && app.sel.is_some() {
-        rounded(s, g.trash, 6.0 * k, pal().hover);
+        rounded(s, g.trash, round(g.trash), pal().hover);
     }
     draw_compose(s, g.compose, k, pal().icon);
     draw_trash(s, g.trash, k, if app.sel.is_some() { pal().icon } else { pal().icon_off });
     let searching = app.focus == Focus::Search && app.active;
-    rounded(s, g.search, 7.0 * k, if searching { GOLD } else { pal().field });
+    let sr = if glass { g.search.h as f32 / 2.0 } else { 7.0 * k };
+    rounded(s, g.search, sr, if searching { GOLD } else { pal().field });
     if searching {
-        rounded(s, g.search.inset((2.0 * k) as i32), 6.0 * k, pal().paper);
+        rounded(s, g.search.inset((2.0 * k) as i32), if glass { sr - 2.0 * k } else { 6.0 * k }, pal().paper);
     }
     let back = if searching { pal().paper } else { pal().field };
     let (mx, my) = (g.search.x as f32 + 15.0 * k, g.search.y as f32 + g.search.h as f32 / 2.0 - 1.0 * k);

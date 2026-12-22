@@ -530,7 +530,53 @@ def owners(tree):
         if f.endswith(".list"):
             for line in open(os.path.join(info, f)):
                 out.setdefault(line.strip().lstrip("/"), f[:-5])
+    docs = os.path.join(tree, "usr/share/doc/bramble-compat")
+    for f in sorted(os.listdir(docs)) if os.path.isdir(docs) else []:
+        if f.endswith(".apart"):
+            out.update(line.rstrip("\n").split("\t") for line in open(os.path.join(docs, f)))
     return out
+
+
+def apart(args):
+    """Move what this tree and another package's tree both hold into a folder of this tree's own.
+
+    pkg gives every file one owner, so two programs that both bring Debian's libnspr4 could not be
+    installed side by side. The shared libraries go to args.dir, where the program's launcher puts
+    them on LD_LIBRARY_PATH, their licences to usr/share/doc/NAME, and what only dpkg or an unused
+    device reads is left out. The .apart file says where each moved file came from; pack reads it
+    so that the package's .sources still names every Debian package. Run again it does nothing."""
+    tree = os.path.abspath(args.tree)
+    lower = [os.path.abspath(t) for t in args.lower or []]
+    own = owners(tree)
+    name = os.path.basename(args.dir)
+    moved, left = [], 0
+    for rel in list(walk(tree)):
+        if any(os.path.lexists(os.path.join(t, rel)) for t in lower) or not any(os.path.lexists(os.path.join(t, rel)) for t in args.beside):
+            continue
+        src = os.path.join(tree, rel)
+        if rel.startswith(("var/lib/dpkg/info/", "usr/share/alsa/")):
+            os.unlink(src)
+            left += 1
+            continue
+        if re.match(r"^usr/lib/[a-z0-9_]+-linux-gnu[a-z]*/[^/]+$", rel):
+            to = f"{args.dir}/{os.path.basename(rel)}"
+        elif rel.startswith("usr/share/doc/") and rel.endswith("/copyright"):
+            to = f"usr/share/doc/{name}/{rel.split('/')[3]}/copyright"
+        else:
+            raise SystemExit(f"debroot: {rel} is in both trees and has no place to go")
+        dest = os.path.join(tree, to)
+        if os.path.lexists(dest):
+            raise SystemExit(f"debroot: {to} is already there")
+        if os.path.islink(src) and "/" in os.readlink(src):
+            raise SystemExit(f"debroot: {rel} links outside its folder")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.rename(src, dest)
+        moved.append((to, own.get(rel, "")))
+    if moved:
+        with open(os.path.join(tree, f"usr/share/doc/bramble-compat/{name}.apart"), "a") as f:
+            f.writelines(f"{to}\t{deb}\n" for to, deb in moved)
+        prune_empty(tree)
+    log(f"{name}: {len(moved)} files moved to {args.dir}, {left} left out")
 
 
 def sources_of(tree):
@@ -718,6 +764,11 @@ def main():
     k.add_argument("--pack", required=True)
     k.add_argument("--out", required=True)
     k.add_argument("tree")
+    a = sub.add_parser("apart")
+    a.add_argument("--lower", action="append")
+    a.add_argument("--beside", action="append", required=True, help="the tree of a program this one must install next to")
+    a.add_argument("--dir", required=True, help="the program's own library folder, e.g. usr/lib/thunderbird")
+    a.add_argument("tree")
     o = sub.add_parser("sources")
     o.add_argument("--mirror", default=MIRROR)
     o.add_argument("--suite", default=SUITE)
@@ -744,6 +795,8 @@ def main():
         run(args)
     elif args.cmd == "pack":
         pack(args)
+    elif args.cmd == "apart":
+        apart(args)
     elif args.cmd == "sources":
         sources(args)
     else:

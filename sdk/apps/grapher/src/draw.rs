@@ -457,7 +457,7 @@ fn toolbar(app: &mut App, s: &mut Surface, m: &M) {
     for (label, hit) in [("Export PNG", Hit::Export), ("Copy", Hit::Copy), ("Fit", Hit::Fit)] {
         let r = ui::button_rect(m, right, tb.y, tb.h, label);
         let r = Rect::new(r.x - m.p(4.0), r.y, r.w + m.p(4.0), r.h);
-        ui::button(s, m, r, label, false);
+        ui::tool_button(s, m, r, label);
         app.hits.push((r, hit));
         right = r.x - m.p(8.0);
     }

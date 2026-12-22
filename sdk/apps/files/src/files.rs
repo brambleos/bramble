@@ -367,7 +367,14 @@ pub fn tab_bar(m: &M, w: i32, h: i32) -> Rect {
     Rect::new(side, m.p(TOOLBAR), w - side, h)
 }
 
+/// The height of the glass capsules a toolbar's buttons lie on.
+const CAPSULE: f32 = 36.0;
+
 fn nav_rects(m: &M, side: i32) -> [Rect; 2] {
+    if theme::glass() {
+        let a = Rect::new(side + m.p(12.0), (m.p(TOOLBAR) - m.p(CAPSULE)) / 2, m.p(36.0), m.p(CAPSULE));
+        return [a, a.offset(a.w, 0)];
+    }
     let y = (m.p(TOOLBAR) - m.p(26.0)) / 2;
     let a = Rect::new(side + m.p(12.0), y, m.p(26.0), m.p(26.0));
     [a, a.offset(m.p(30.0), 0)]
@@ -379,12 +386,16 @@ fn empty_rect(m: &M, w: i32) -> Rect {
 }
 
 fn view_rect(m: &M, w: i32) -> Rect {
+    if theme::glass() {
+        return Rect::new(w - m.p(12.0) - m.p(122.0), (m.p(TOOLBAR) - m.p(CAPSULE)) / 2, m.p(122.0), m.p(CAPSULE));
+    }
     Rect::new(w - m.p(14.0) - m.p(108.0), (m.p(TOOLBAR) - m.p(24.0)) / 2, m.p(108.0), m.p(24.0))
 }
 
 fn play_rect(m: &M, w: i32) -> Rect {
     let v = view_rect(m, w);
-    Rect::new(v.x - m.p(10.0) - m.p(34.0), v.y, m.p(34.0), v.h)
+    let pw = if theme::glass() { v.h } else { m.p(34.0) };
+    Rect::new(v.x - m.p(10.0) - pw, v.y, pw, v.h)
 }
 
 struct Big {
@@ -2190,14 +2201,20 @@ impl Files {
         }
         draw_centered(s, st.x + st.w / 2, base, Face::Regular, m.small, &text, theme::get().dim, clip);
         s.fill(Rect::new(side, 0, b.w - side, tb), if active { t.toolbar } else { t.toolbar_off });
-        s.fill(Rect::new(side, tb - 1, b.w - side, 1), t.line);
+        if !theme::glass() {
+            s.fill(Rect::new(side, tb - 1, b.w - side, 1), t.line);
+        }
         let nav = nav_rects(m, side);
+        let glass = theme::glass();
+        if glass {
+            ui::capsule(s, m, nav[0].union(&nav[1]));
+        }
         for (i, r) in nav.iter().enumerate() {
             let on = if i == 0 { self.can_back() } else { self.can_forward() };
             ui::chevron(s, m, (r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32, m.f(11.0), i as i32, if on { t.glyph } else { t.faint });
         }
         let v = view_rect(m, b.w);
-        let segs = ui::segmented(s, m, v, &["", "", ""], self.view as usize);
+        let segs = ui::segmented_bar(s, m, v, 3, self.view as usize);
         let ink = t.glyph;
         let g0 = segs[0];
         for k in 0..4 {
@@ -2216,7 +2233,11 @@ impl Files {
         let mut title_right = v.x;
         if !self.in_bin() && self.has_pictures() {
             let pr = play_rect(m, b.w);
-            ui::button(s, m, pr, "", false);
+            if glass {
+                ui::capsule(s, m, pr);
+            } else {
+                ui::button(s, m, pr, "", false);
+            }
             let (cx, cy) = ((pr.x + pr.w / 2) as f32, (pr.y + pr.h / 2) as f32);
             let u = m.f(1.0);
             crate::gfx::fill_polygon(s, &[(cx - 4.0 * u, cy - 6.0 * u), (cx + 6.0 * u, cy), (cx - 4.0 * u, cy + 6.0 * u)], ink, pr);
@@ -2224,7 +2245,13 @@ impl Files {
         }
         if self.in_bin() {
             let e = empty_rect(m, b.w);
-            ui::button(s, m, e, "Empty", false);
+            if glass {
+                ui::capsule(s, m, e);
+                let (asc, desc) = font::metrics(Face::Regular, m.font);
+                draw_centered(s, e.x + e.w / 2, e.y + (e.h + asc - desc) / 2, Face::Regular, m.font, "Empty", t.text, clip);
+            } else {
+                ui::button(s, m, e, "Empty", false);
+            }
             title_right = e.x;
         }
         let title = ui::ellipsize(Face::Bold, m.f(15.0), &self.title(), title_right - nav[1].right() - m.p(24.0));
@@ -2244,7 +2271,7 @@ impl Files {
             let here = p.path == self.path;
             let drop = target.as_deref() == Some(p.path.as_str());
             if here || drop {
-                s.rounded(*r, m.f(6.0), if drop { with_alpha(accent, 70) } else { t.hover });
+                s.rounded(*r, m.f(if theme::glass() { 8.0 } else { 6.0 }), if drop { with_alpha(accent, 70) } else { t.hover });
             }
             let gx = (r.x + m.p(16.0)) as f32;
             let gy = (r.y + r.h / 2) as f32;

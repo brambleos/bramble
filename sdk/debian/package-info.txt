@@ -13,3 +13,8 @@ debian-firefox-3	Libraries	Debian 13, see its .sources
 debian-firefox	Network	MPL-2.0 and Debian 13, see its .sources
 firefox	Network	MPL-2.0	debian-firefox
 debian-firefox-4	Libraries	Debian 13, see its .sources
+debian-thunderbird-1	Libraries	Debian 13, see its .sources
+debian-thunderbird-2	Libraries	Debian 13, see its .sources
+debian-thunderbird-3	Libraries	Debian 13, see its .sources
+debian-thunderbird	Network	MPL-2.0 and Debian 13, see its .sources
+thunderbird	Network	MPL-2.0	debian-thunderbird

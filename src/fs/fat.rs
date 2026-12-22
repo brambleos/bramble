@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::check::{MAX_CLUSTERS, STEP, Scan, clock_us, join};
-use super::{Error, FileSystem, Ino, Meta};
+use super::{Error, FileSystem, Ino, Meta, Stage};
 use crate::{block, clock, timer};
 
 pub(super) const MAX_IO: usize = 128 << 10;
@@ -265,6 +265,36 @@ impl Disk {
         self.wait();
         self.dev.flush().map_err(io)
     }
+
+    /// Whether the disk still has writes in its hands.
+    fn pending(&mut self) -> bool {
+        self.reap();
+        !self.sent.is_empty()
+    }
+
+    /// A flush that is asked for on one pass and looked for on later ones. A disk that cannot
+    /// queue one, or refused it, gets the plain flush, which knows what each refusal means.
+    fn flush_step(&mut self, asked: &mut Option<u64>) -> Result<bool, Error> {
+        let Some(id) = *asked else {
+            if self.pending() {
+                return Ok(false);
+            }
+            return match self.dev.flush_async() {
+                block::Flush::Queued(id) => {
+                    *asked = Some(id);
+                    Ok(false)
+                }
+                block::Flush::Busy if !self.dev.gone() => Ok(false),
+                _ => self.flush().map(|()| true),
+            };
+        };
+        let Some(answer) = self.dev.flush_done(id) else { return Ok(false) };
+        *asked = None;
+        if answer.is_err() {
+            self.flush()?;
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for Disk {
@@ -444,6 +474,9 @@ pub struct Fat {
     info_dirty: bool,
     unclean: bool,
     marked: bool,
+    /// How often the dirty mark was written, and how often the tables and folders were.
+    flags: u64,
+    outs: u64,
     broken: bool,
     cache: BTreeMap<u64, Chunk>,
     bytes: usize,
@@ -830,6 +863,8 @@ impl Fat {
             info_dirty: false,
             unclean: false,
             marked: false,
+            flags: 0,
+            outs: 0,
             broken: false,
             cache: BTreeMap::new(),
             bytes: 0,
@@ -1293,6 +1328,7 @@ impl Fat {
         if !fat.is_empty() {
             self.mark()?;
         }
+        self.outs += 1;
         let sec = self.sec as usize;
         let (lk, lbit) = if last >= 2 {
             let (k, o, _) = self.fat_pos(last);
@@ -1343,6 +1379,7 @@ impl Fat {
 
     fn flag(&mut self, clean: bool) -> Result<(), Error> {
         let bit = if self.bits == Bits::F16 { 0x8000 } else { 0x0800_0000 };
+        self.flags += 1;
         let v = self.get(1)?;
         let early = self.sector_dirty(1);
         self.set(1, if clean { v | bit } else { v & !bit })?;
@@ -2399,6 +2436,47 @@ impl FileSystem for Fat {
         if core::mem::take(&mut self.disk.lost) { r.and(Err(Error::Io)) } else { r }
     }
 
+    fn mark_step(&mut self, at: &mut Stage) -> Result<bool, Error> {
+        if self.bits == Bits::F12 || self.unclean || self.marked || self.ro {
+            return Ok(true);
+        }
+        if self.broken {
+            return Err(Error::Io);
+        }
+        // Somebody else marked the volume and cleaned it again meanwhile: begin again.
+        if at.step == 0 || at.seen != self.flags {
+            if let Err(e) = self.flag(false) {
+                self.fail();
+                return Err(e);
+            }
+            (at.step, at.seen, at.flush) = (1, self.flags, None);
+        }
+        let r = self.disk.flush_step(&mut at.flush);
+        match r {
+            Ok(done) => self.marked |= done,
+            Err(_) => self.fail(),
+        }
+        r
+    }
+
+    fn sync_step(&mut self, at: &mut Stage, last: bool) -> Result<bool, Error> {
+        if self.ro {
+            return Ok(true);
+        }
+        if self.broken {
+            return Err(Error::Io);
+        }
+        let r = self.sync_staged(at, last);
+        if r.is_err() {
+            self.fail();
+        }
+        match r {
+            Ok(false) => Ok(false),
+            r if core::mem::take(&mut self.disk.lost) => r.and(Err(Error::Io)),
+            r => r,
+        }
+    }
+
     fn background(&mut self, budget_us: u64) -> bool {
         if self.late.is_some_and(|t| clock_us().wrapping_sub(t) >= LATE_US) && !self.broken {
             let _ = self.commit(0);
@@ -2501,7 +2579,8 @@ impl Fat {
         Ok(())
     }
 
-    fn sync_all(&mut self) -> Result<(), Error> {
+    /// Everything a sync writes, before the first flush.
+    fn put_down(&mut self) -> Result<(), Error> {
         self.commit(0)?;
         if self.info_dirty {
             if let Some((at, mut s)) = self.info.take() {
@@ -2513,6 +2592,50 @@ impl Fat {
             }
             self.info_dirty = false;
         }
+        Ok(())
+    }
+
+    /// [`Self::sync_all`] with the same writes in the same order, but every flush is asked for
+    /// and then looked for on later passes. Others may write in between, so the volume is only
+    /// marked clean when nothing went out since the flush; after a few tries it stays marked
+    /// for the next sync, as any volume in use is.
+    fn sync_staged(&mut self, at: &mut Stage, last: bool) -> Result<bool, Error> {
+        loop {
+            match at.step {
+                0 => {
+                    if self.disk.pending() {
+                        return Ok(false);
+                    }
+                    self.put_down()?;
+                    (at.step, at.seen) = (1, self.outs);
+                }
+                1 => {
+                    if !self.disk.flush_step(&mut at.flush)? {
+                        return Ok(false);
+                    }
+                    if !last || !self.marked {
+                        return Ok(true);
+                    }
+                    if self.outs != at.seen || self.late.is_some() || self.disk.pending() || self.cache.values().any(|c| c.dirty != 0) {
+                        if at.tries >= 3 {
+                            return Ok(true);
+                        }
+                        at.tries += 1;
+                        at.step = 0;
+                        continue;
+                    }
+                    self.flag(true)?;
+                    // From here on the next change has to mark the volume again.
+                    self.marked = false;
+                    at.step = 2;
+                }
+                _ => return self.disk.flush_step(&mut at.flush),
+            }
+        }
+    }
+
+    fn sync_all(&mut self) -> Result<(), Error> {
+        self.put_down()?;
         self.disk.flush()?;
         if self.marked {
             self.flag(true)?;

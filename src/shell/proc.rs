@@ -264,6 +264,9 @@ pub fn take_requests() -> Vec<Launch> {
 enum Wait {
     None,
     Until(u64),
+    /// A call that has to wait for one of the things its keys name, tried again when one of them
+    /// changes or the time comes.
+    Stir(files::Stirs, u64),
     Sleep(u64),
     Suspend,
     Event(u64, Option<u64>),
@@ -560,6 +563,11 @@ impl Proc {
         self.push(Event { kind: EV_DROP, window, x, y, a: paths.len() as u32, ..Event::default() });
     }
 
+    /// Whether the program has not read that this window is to close.
+    pub fn ignores_close(&self, window: u32) -> bool {
+        self.events.len() >= EVENTS_MAX || self.events.iter().any(|e| e.kind == EV_CLOSE && e.window == window)
+    }
+
     pub fn push(&mut self, e: Event) {
         if self.events.len() >= EVENTS_MAX {
             if let Some(i) = self.events.iter().position(|o| o.kind == EV_MOVE) {
@@ -627,6 +635,8 @@ impl Proc {
             _ if gone => None,
             Wait::None => Some(0),
             Wait::Until(t) | Wait::Sleep(t) => Some(*t),
+            Wait::Stir(stirs, _) if stirs.moved() => Some(0),
+            Wait::Stir(_, t) => Some(*t),
             Wait::Suspend => None,
             Wait::Event(..) if !self.events.is_empty() => Some(0),
             Wait::Event(..) if !self.watch.is_empty() && files::events() != self.watch_seen => Some(0),
@@ -741,20 +751,20 @@ impl Proc {
             let waiting = matches!(syscall::call(self.task.regs().x[8]), Some(Call::Ppoll | Call::Pselect6 | Call::EpollPwait | Call::EpollPwait2));
             let resume = match self.wait {
                 Wait::Child(want) => restart || self.zombie(want).is_some(),
-                Wait::Until(_) => restart && !waiting,
+                Wait::Until(_) | Wait::Stir(..) => restart && !waiting,
                 _ => false,
             };
-            let held = matches!(self.wait, Wait::Until(_)).then(|| self.task.held_write()).flatten();
+            let held = matches!(self.wait, Wait::Until(_) | Wait::Stir(..)).then(|| self.task.held_write()).flatten();
             match self.wait {
-                Wait::Until(_) if held.is_some() => {
+                Wait::Until(_) | Wait::Stir(..) if held.is_some() => {
                     self.task.drop_sync();
                     self.poll_until = None;
                     self.retry = None;
                     self.task.regs().pc += super::group::SYS_INSN;
                     super::fast::put_result(&mut self.task, held.unwrap_or(0) as u64);
                 }
-                Wait::Child(..) | Wait::Until(_) if resume => {}
-                Wait::Child(..) | Wait::Until(_) => {
+                Wait::Child(..) | Wait::Until(_) | Wait::Stir(..) if resume => {}
+                Wait::Child(..) | Wait::Until(_) | Wait::Stir(..) => {
                     self.poll_until = None;
                     self.retry = None;
                     self.task.regs().pc += super::group::SYS_INSN;
@@ -1409,6 +1419,12 @@ impl Proc {
         let now = timer::now();
         match self.wait {
             Wait::None => {}
+            Wait::Stir(ref mut stirs, t) => {
+                if now < t && !stirs.stirred() {
+                    return false;
+                }
+                self.wait = Wait::None;
+            }
             Wait::Until(t) | Wait::Sleep(t) if now < t => return false,
             Wait::Until(_) | Wait::Sleep(_) => self.wait = Wait::None,
             Wait::Suspend => return false,
@@ -1875,10 +1891,12 @@ impl Proc {
             keep_interrupt: true,
         };
         let mut buffer = Out::Buffer(core::mem::take(out));
+        // From before the call looks, so that nothing which happens while it does is missed.
+        let from = files::Stirs::start();
         let result = host::run_call(&mut ctx, task, &mut buffer, state, table, call);
         let result = if crate::netfs::leave(gate, matches!(result, Ok(v) if v != files::BLOCK)) { Ok(files::BLOCK) } else { result };
         *retry = table.retry_until.take().filter(|_| matches!(result, Ok(v) if v == files::BLOCK));
-        table.stirs = None;
+        let stirs = table.stirs.take();
         if let Some(action) = ctx.action.take() {
             super::request_action(&action);
         }
@@ -1888,8 +1906,17 @@ impl Proc {
         match result {
             Ok(v) if v == files::BLOCK => {
                 self.task.regs().pc -= super::group::SYS_INSN;
-                let next = timer::deadline_us(RETRY_US).min(self.retry.unwrap_or(u64::MAX));
-                self.wait = Wait::Until(self.task.deferred().map_or(next, |(t, _)| t));
+                let until = self.retry.unwrap_or(u64::MAX);
+                if let Some((t, _)) = self.task.deferred() {
+                    self.wait = Wait::Until(t);
+                    return None;
+                }
+                let stirs = match (stirs, call) {
+                    (Some(s), _) => Some(s),
+                    (None, Call::Pselect6) => super::edge::select_stirs(&self.table, &self.task, [a0, a1, a2, a3], Some(from)),
+                    (None, _) => super::edge::blocked_from(&self.table, Some(call), a0, me, from),
+                };
+                self.rest(stirs, until);
                 None
             }
             Ok(v) => Some(v),
@@ -1898,6 +1925,19 @@ impl Proc {
                 Some(0)
             }
         }
+    }
+
+    /// Waits for what `stirs` names. A window app used to try every call that waits again each two
+    /// milliseconds, on core 0, for as long as it waited; that is left for the few things without
+    /// a key. The long retry is the net under a change nobody reported, as for programs in a terminal.
+    fn rest(&mut self, stirs: Option<files::Stirs>, until: u64) {
+        self.wait = match stirs {
+            Some(s) => {
+                let t = timer::deadline_us(super::group::KEYED_RETRY_US).min(until).min(s.until);
+                Wait::Stir(s, t)
+            }
+            None => Wait::Until(timer::deadline_us(RETRY_US).min(until)),
+        };
     }
 
     fn sleep(&mut self, req: u64, since: u64) -> Option<i64> {
@@ -1912,6 +1952,7 @@ impl Proc {
         if count > 64 {
             return Some(EINVAL);
         }
+        let from = files::Stirs::start();
         let Some(mut raw) = self.task.read(fds, count * POLLFD as u64) else { return Some(EFAULT) };
         let mut ready = 0;
         for c in raw.as_chunks_mut::<POLLFD>().0.iter_mut() {
@@ -1961,7 +2002,8 @@ impl Proc {
         }
         self.poll_until = Some(until);
         self.task.regs().pc -= super::group::SYS_INSN;
-        self.wait = Wait::Until(until.min(timer::deadline_us(RETRY_US)));
+        let stirs = super::edge::ppoll_stirs(&self.table, &self.task, fds, count, Some(from));
+        self.rest(stirs, until);
         None
     }
 

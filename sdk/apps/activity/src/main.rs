@@ -576,13 +576,21 @@ fn draw(win: &mut Window, fonts: &mut Fonts, mon: &Monitor) {
     let q = l.quit;
     let (cx, cy, r) = (q.x as f32 + q.w as f32 / 2.0, q.y as f32 + q.h as f32 / 2.0, px(7.0));
     let ink = if mon.can_quit() { pal().text } else { pal().faint };
-    ring(s, cx, cy, r, px(1.4), ink, if mon.active { pal().window } else { pal().toolbar_off });
+    let glass = ui::glass();
+    if glass {
+        ui::capsule(s, q, px(1.0));
+    }
+    ring(s, cx, cy, r, px(1.4), ink, if glass { ui::capsule_fill() } else if mon.active { pal().window } else { pal().toolbar_off });
     line(s, cx - r * 0.4, cy - r * 0.4, cx + r * 0.4, cy + r * 0.4, px(1.4), ink);
     line(s, cx + r * 0.4, cy - r * 0.4, cx - r * 0.4, cy + r * 0.4, px(1.4), ink);
     let seg = Rect::new(l.tabs[0].x, l.tabs[0].y, l.tabs[3].x + l.tabs[3].w - l.tabs[0].x, l.tabs[0].h);
     rounded(s, seg, px(6.0), if ui::dark() { 0x1FFF_FFFF } else { 0x1200_0000 });
     for (i, r) in l.tabs.iter().enumerate() {
-        if i == mon.tab {
+        if i == mon.tab && glass {
+            rounded(s, *r, px(6.0), ui::accent());
+        } else if glass {
+            // Flat, and nothing between the parts.
+        } else if i == mon.tab {
             let k = r.inset(ip(2.0));
             rounded(s, Rect::new(k.x, k.y + 1, k.w, k.h), px(5.0), if ui::dark() { 0x5000_0000 } else { 0x2200_0000 });
             rounded(s, k, px(5.0), if ui::dark() { rgb(100, 100, 104) } else { WHITE });
@@ -591,10 +599,10 @@ fn draw(win: &mut Window, fonts: &mut Fonts, mon: &Monitor) {
         }
         let tw = text_width(&fonts.regular, small, TABS[i]);
         let base = baseline(&fonts.regular, small, r.y, r.h);
-        s.text(&mut fonts.regular, r.x + (r.w - tw) / 2, base, small, TABS[i], pal().text);
+        s.text(&mut fonts.regular, r.x + (r.w - tw) / 2, base, small, TABS[i], if glass && i == mon.tab { WHITE } else { pal().text });
     }
     let sr = l.search;
-    outline(s, sr, px(6.0), pal().content, if mon.searching { ui::accent() } else { pal().border });
+    outline(s, sr, if glass { sr.h as f32 / 2.0 } else { px(6.0) }, pal().content, if mon.searching { ui::accent() } else { pal().border });
     let (mx, my, mr) = (sr.x as f32 + px(13.0), sr.y as f32 + sr.h as f32 / 2.0 - px(1.0), px(4.5));
     ring(s, mx, my, mr, px(1.3), pal().dim, pal().content);
     line(s, mx + mr * 0.7, my + mr * 0.7, mx + mr * 1.5, my + mr * 1.5, px(1.4), pal().dim);

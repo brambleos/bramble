@@ -772,7 +772,7 @@ fn areas(win: &Window, v: &Viewer) -> (Rect, Rect, Rect, Rect) {
 
 fn controls(win: &Window) -> Vec<(Ctl, Rect)> {
     let w = win.screen.w;
-    let b = win.px(30.0);
+    let b = win.px(if ui::glass() { 34.0 } else { 30.0 });
     let y = (win.px(TOOLBAR) - b) / 2;
     let mut x = w - win.px(12.0) - b;
     let mut v = Vec::new();
@@ -1005,11 +1005,22 @@ fn draw(win: &mut Window, fonts: &mut Fonts, v: &Viewer) -> Option<Rect> {
 
     s.fill(bar.x, bar.y, bar.w, bar.h, t.window);
     s.fill(bar.x, bar.y + bar.h - 1, bar.w, 1, t.line);
+    let glass = ui::glass();
+    if glass {
+        // The zoom pair shares a capsule; every other button has a round one.
+        let of = |k: Ctl| ctl.iter().find(|(c, _)| *c == k).map(|(_, r)| *r);
+        if let (Some(a), Some(b)) = (of(Ctl::ZoomOut), of(Ctl::ZoomIn)) {
+            ui::capsule(s, cover(a, b), u);
+        }
+        for r in [Ctl::Rotate, Ctl::Inspector, Ctl::Sidebar].into_iter().filter_map(of) {
+            ui::capsule(s, r, u);
+        }
+    }
     for (c, r) in &ctl {
         let on = (*c == Ctl::Sidebar && v.sidebar && !v.items.is_empty()) || (*c == Ctl::Inspector && v.inspector);
-        let bg = if on { pal().picked } else { t.window };
+        let bg = if on { pal().picked } else if glass { ui::capsule_fill() } else { t.window };
         if on {
-            rounded(s, *r, 6.0 * u, bg);
+            rounded(s, *r, if glass { r.h as f32 / 2.0 } else { 6.0 * u }, bg);
         }
         let ink = if *c == Ctl::Sidebar && v.items.is_empty() { t.line } else { t.text };
         glyph(s, *c, *r, u, ink, bg, fonts);
@@ -1162,6 +1173,7 @@ fn main() {
         let (_, side, content, _) = areas(&win, &v);
         match e {
             Event::Resize { .. } => {}
+            Event::Focus(_) if ui::sync_appearance() => {}
             Event::Shown(on) => {
                 v.shown = on;
                 continue;

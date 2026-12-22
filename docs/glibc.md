@@ -15,6 +15,7 @@ the kernel: glibc (LGPL) and the GPL programs are ordinary user programs loaded 
 | `dpkg-query -W`, `dpkg -S` | work against the database the tree carries |
 | `dpkg -i`, `apt` | not tried, see below |
 | Firefox ESR 153 | headless: loads a page over HTTP, runs its script and saves a screenshot, on virt (`make test-glibc-firefox`); on the Pi 3 desktop it installs from the card and starts from the Launchpad but shows no window, see [Firefox](#firefox) |
+| Thunderbird ESR 140 | on the emulated Dell's desktop: opens from the Launchpad, sets up an account, reads, writes and sends mail over TLS (`make test-wyse-thunderbird`), see [Thunderbird](#thunderbird) |
 
 ## Using it
 
@@ -132,6 +133,7 @@ against Debian's `libpython3.13.so`, which is the same interpreter. Every other 
 | `make debian-gtk` | `build/debian/gtk`: base plus `sdk/debian/gtk.list` (323 MiB) |
 | `make debian-gui` | `build/debian/gui`: the GTK list alone, for the GUI test (150 MiB) |
 | `make debian-firefox` | `build/debian/firefox`: GTK plus `firefox-esr` (605 MiB) |
+| `make DEBIAN_ARCH=amd64 debian-thunderbird` | `build/debian-amd64/thunderbird`: GTK plus `sdk/debian/thunderbird.list` (283 MiB of its own) |
 | `make debian-sdk` | `build/debian/sdk`: gcc, g++, make and libc6-dev, for building tests (346 MiB, not shipped) |
 | `make debian-pkgs` | the packages, in `build/debian/pkg` |
 | `make debian-sources` | the Debian source packages of everything shipped, in `build/debian/sources` |
@@ -151,6 +153,8 @@ under the 64 MiB index limit; a single file larger than that (Firefox's `libxul.
 | `debian-gtk` 13.8 (depends on `debian-base`) | 60.3 + 27.7 MiB, and a 13 KiB meta package | 3,809 | 130 |
 | `debian-firefox` 153.5.1 (depends on `debian-gtk`) | 60.0 + 163.7 (`libxul.so`, in `pool/index-large`) + 57.7 MiB, and a 3 KiB meta package | 215 | 21 |
 | `firefox` 153.5.1 (an app; needs `debian-firefox`) | 66 KiB: the Launchpad's Firefox, `sdk/debian/firefox-launcher.c` | | |
+| `debian-thunderbird` 140.12.0, amd64 (depends on `debian-gtk`) | 34.7 + 165.6 (`libxul.so`) + 83.4 MiB (`omni.ja`; both in `pool/index-large`), and a 3 KiB meta package | 155 | 20 |
+| `thunderbird` 140.12.0 (an app; needs `debian-thunderbird`) | 53 KiB: the Launchpad's Thunderbird, `sdk/debian/thunderbird-launcher.c` | | |
 
 `debian-gtk` holds only files that `debian-base` lacks, GTK's own caches (schemas, pixbuf loaders, icons, MIME,
 fonts) included. Four files exist in both trees and stay as `debian-base` has them: `etc/ld.so.cache` (glibc
@@ -218,6 +222,39 @@ The blockers met on the way, in order:
    processes keep polling (`clock_gettime`, `epoll_pwait`, `read` and `recvmsg` lead the call counts) with little
    CPU each, and memory is not short (about 260 MiB in use of 960). Finding what the parent waits for is next.
 
+## Thunderbird
+
+Thunderbird 140.12.0 ESR for the Dell (amd64) is Debian's own build, unmodified. `make BOARD=wyse DEBIAN_ARCH=amd64
+debian-thunderbird-pkgs debian-repo` builds and signs it, and `pkg install thunderbird` brings `debian-base` and
+`debian-gtk` along. It needed no kernel change. The arm64 packages were not built.
+
+- **Libraries shared with Firefox.** Both programs need libasound, libevent, NSPR, libvpx and libX11-xcb, which
+  neither `debian-base` nor `debian-gtk` has, and `pkg` gives every file one owner: the second program could not have
+  been installed. `debroot.py apart` moves Thunderbird's copies into `/usr/lib/thunderbird`, where the launcher's
+  `LD_LIBRARY_PATH` finds them, and notes in `thunderbird.apart` which Debian package each came from, so the
+  `.sources` file stays complete. Firefox's published packages do not change. The cost is a second copy of
+  those libraries in memory when both programs run.
+- **Left out** (`sdk/debian/thunderbird.list`): `x11-utils`, which would bring about 200 MB of Mesa and LLVM for a
+  crash dialog, and the dictionary and Emacs helper scripts. The US English dictionary is in.
+- **Settings** (`sdk/debian/thunderbird-prefs.js`, defaults that a user can change): software drawing, one content
+  process, no telemetry, no start page, and the session written every ten minutes, not every few seconds.
+- **The launcher** makes `~/.thunderbird/bramble` (mode 0700), sets the environment and becomes Thunderbird; there is
+  no extra process and nothing waits.
+- **Web links** in a letter open in Firefox when it is installed (`thunderbird-firefox.desktop`). A user's own
+  `~/.config/mimeapps.list` wins.
+
+Measured in the emulated Dell (QEMU without hardware virtualisation, 4 cores, 2 GiB), so the seconds are far
+from a real machine's: 21 to 35 s from the click to the first window, 10 to 16 s the second time; about 450 MiB more in use
+with the inbox open; the longest core 0 pass while it starts 20 to 52 ms the first time and 8 to 15 ms the second, nearly
+all of it the window server; core 0 1.9 to 3.8 % busy with the window open and idle.
+
+What does not work:
+
+- A link clicked while Firefox is already open shows "Firefox is already running, but is not responding": the
+  second Firefox does not reach the first, probably for want of D-Bus. The Dock also shows a Firefox opened this way as "Wayland".
+- No desktop notifications (no D-Bus). Sound is untested, and the ALSA plug-in files are left to Firefox's package.
+- Not run on the real Dell.
+
 ## Tests
 
 | Test | Boards | What |
@@ -228,6 +265,7 @@ The blockers met on the way, in order:
 | `make test-seccomp-firefox BOARD=virt` | virt | the same with Firefox's content sandbox on: the screenshot, and its child processes seen with `Seccomp: 2` in `/proc/PID/status` while it runs |
 | `make test-firefox-desktop BOARD=pi3 GPU=sim` | pi3 | seeds `debian-base`, `debian-gtk`, `debian-firefox` and the `firefox` app from a signed local repository on a card image, opens Firefox from the Launchpad, waits for its Wayland window and a page from the host drawn in it (fails on the Pi 3, see above) |
 | `make test-glibc-gui BOARD=pi3 GPU=sim` | pi3 | logs in on the desktop, starts `gtk3-demo` with `GDK_BACKEND=wayland` from the Terminal, waits for the Wayland client and its window, checks a screenshot for the window's light and dark areas and colours, closes it with ⌘W |
+| `make BOARD=wyse DEBIAN_ARCH=amd64 test-wyse-thunderbird` | wyse | installs `thunderbird` from a signed local repository, opens it from the Launchpad, and does a person's mail against a provider the script plays (`scripts/mailhost.py`); then Firefox beside it. `test-wyse-thunderbird-stick` does the building alone |
 
 On pi3 the test tree is cut to 207 MiB (no locale sources, Python's test suite, zoneinfo) to stay under the
 memory QEMU's Pi 3 loader leaves for an initramfs, and the network is a USB adapter.

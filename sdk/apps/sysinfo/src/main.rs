@@ -3,6 +3,7 @@ use std::fs;
 use bramble_draw::art::{self, Glyph, Look};
 use bramble_draw::brand;
 use bramble_draw::metrics::M;
+use bramble_draw::ui;
 use bramble_draw::ui::{Group, button, button_rect, ellipsize, human, mem_size};
 use bramble_draw::{Face, Rect, Surface, font, rgb, rgba, theme};
 use bramble_gui::sys::now_seconds;
@@ -83,6 +84,7 @@ fn read_theme() -> bool {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k {
             "dark" => changed |= theme::set_dark(v == "1"),
+            "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             "accent" => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;
@@ -290,9 +292,9 @@ impl App {
         for (i, r) in section_rects(m, self.full).into_iter().enumerate() {
             let picked = i == self.section;
             if picked {
-                s.rounded(r, m.f(6.0), if active { theme::accent() } else { t.selection_off });
+                ui::sidebar_pill(s, m, r, active);
             }
-            let lit = picked && active;
+            let lit = picked && ui::picked_accent(active);
             let ink = if lit { rgb(255, 255, 255) } else { t.glyph };
             let ic = Rect::new(r.x + m.p(4.0), r.y + (r.h - m.p(18.0)) / 2, m.p(18.0), m.p(18.0));
             art::glyph(s, MARKS[i], (ic.x + ic.w / 2) as f32, (ic.y + ic.h / 2) as f32, ic.w as f32, ink, if lit { theme::accent() } else { t.sidebar });

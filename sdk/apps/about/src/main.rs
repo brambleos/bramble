@@ -31,6 +31,9 @@ fn read_theme() {
             Some(("dark", v)) => {
                 theme::set_dark(v == "1");
             }
+            Some(("style", v)) => {
+                theme::set_style(theme::Style::of((v.trim() == "1") as u8));
+            }
             Some(("accent", v)) => theme::set_accent(u32::from_str_radix(v, 16).unwrap_or(0x00_7A_FF) | 0xFF00_0000),
             _ => {}
         }

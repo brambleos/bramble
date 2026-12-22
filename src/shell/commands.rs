@@ -320,6 +320,7 @@ pub const COMMANDS: &[(&str, &str, &str, Cmd)] = &[
     ("wc", "[-lwmc] [FILE]...", "count lines, words and bytes", wc),
     ("wget", "[-q] [-O FILE] URL", "download a file over http", net::wget),
     ("which", "NAME...", "show where a command is", which),
+    ("who", "", "show who is logged in", super::top::who),
     ("whoami", "", "print the user name", whoami),
     #[cfg(not(feature = "wyse"))]
     ("wifi", "status | scan | connect SSID [PASSWORD] | disconnect | known | forget SSID", "show, scan for, join and forget Wi-Fi networks", super::wifi::wifi),

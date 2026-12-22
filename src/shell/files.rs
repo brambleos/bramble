@@ -212,6 +212,8 @@ pub fn stamp(desc: &Desc) -> u64 {
     let keys = match desc {
         Desc::Pipe(end) => [end.key(), 0],
         Desc::Socket(sk) => sk.stir_keys(),
+        // A timer that runs out stirs nothing, so its key says nothing about how often it did.
+        Desc::Event(super::event::Event { kind: super::event::Kind::Timer { .. }, .. }) => [0, 0],
         Desc::Event(e) => e.stir_key().map_or([0, 0], |(k, _)| [k, 0]),
         _ => [0, 0],
     };
@@ -320,6 +322,11 @@ impl Stirs {
         if let Some(s) = this {
             s.keys.push(key);
         }
+    }
+
+    /// Whether anything happened since the last look, which `stirred` then tells apart.
+    pub fn moved(&self) -> bool {
+        EVENTS.load(Ordering::Acquire) != self.seen || (self.wakes == Wakes::Any && crate::net::events() != self.net) || (self.wakes >= Wakes::Notify && crate::notify::events() != self.notes)
     }
 
     pub fn stirred(&mut self) -> bool {

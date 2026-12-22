@@ -74,6 +74,7 @@ fn read_desktop() -> bool {
     for line in text.lines() {
         match line.split_once('=') {
             Some(("dark", v)) => changed |= theme::set_dark(v == "1"),
+            Some(("style", v)) => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             Some(("accent", v)) => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;
@@ -999,7 +1000,8 @@ impl App {
             if picked {
                 ui::sidebar_pill(s, m, r, self.active);
             }
-            let ink = if picked && self.active { WHITE } else { t.text };
+            let lit = picked && ui::picked_accent(self.active);
+            let ink = if lit { WHITE } else { t.text };
             let face = if indent == 0 { Face::Bold } else { Face::Regular };
             let x = r.x + m.p(10.0) + indent as i32 * m.p(14.0);
             font::draw(s, x as f32, base(face, m.font, r), face, m.font, &label, ink, clip);
@@ -1008,10 +1010,10 @@ impl App {
                 let tw = font::measure(Face::Bold, m.small, &text);
                 if v == View::Updates && n > 0 {
                     let pill = Rect::new(r.right() - m.p(8.0) - tw - m.p(12.0), r.y + (r.h - m.p(18.0)) / 2, tw + m.p(12.0), m.p(18.0));
-                    s.rounded(pill, m.f(9.0), if picked && self.active { WHITE } else { theme::accent() });
-                    font::draw(s, (pill.x + m.p(6.0)) as f32, base(Face::Bold, m.small, pill), Face::Bold, m.small, &text, if picked && self.active { theme::accent() } else { WHITE }, clip);
+                    s.rounded(pill, m.f(9.0), if lit { WHITE } else { theme::accent() });
+                    font::draw(s, (pill.x + m.p(6.0)) as f32, base(Face::Bold, m.small, pill), Face::Bold, m.small, &text, if lit { theme::accent() } else { WHITE }, clip);
                 } else {
-                    font::draw(s, (r.right() - m.p(10.0) - tw) as f32, base(Face::Bold, m.small, r), Face::Bold, m.small, &text, if picked && self.active { WHITE } else { t.dim }, clip);
+                    font::draw(s, (r.right() - m.p(10.0) - tw) as f32, base(Face::Bold, m.small, r), Face::Bold, m.small, &text, if lit { WHITE } else { t.dim }, clip);
                 }
             }
             self.hits.push((r, Hit::View(v)));
@@ -1049,7 +1051,11 @@ impl App {
         }
         for (text, hit, primary) in buttons {
             let r = button_rect(m, right, 0, area.h, text);
-            button_state(s, m, r, text, primary, false, enabled);
+            if primary {
+                button_state(s, m, r, text, true, false, enabled);
+            } else {
+                ui::tool_button_state(s, m, r, text, false, enabled);
+            }
             if enabled {
                 self.hits.push((r, hit));
             }

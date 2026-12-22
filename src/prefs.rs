@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::fs::save::Save;
 use crate::gfx::rgb;
 // sound/synth is the Pi's PCM alert bank; the Wyse mixer arrives with its
 // own step. The names stay so a prefs file round-trips identically on both.
@@ -109,13 +110,15 @@ const DEFAULT: Prefs = Prefs {
 static PREFS: SpinLock<Prefs> = SpinLock::new(DEFAULT);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static ACCENT: AtomicU32 = AtomicU32::new(ACCENTS[0].1);
-static SAVE: SpinLock<Saving> = SpinLock::new(Saving { saved: 0, seen: 0, due: 0, failed: false });
+static SAVE: SpinLock<Saving> = SpinLock::new(Saving { saved: 0, seen: 0, due: 0, failed: false, job: None });
 
 struct Saving {
     saved: u64,
     seen: u64,
     due: u64,
     failed: bool,
+    /// The save that is under way, and which state of the settings it holds.
+    job: Option<(u64, Save)>,
 }
 
 pub fn get() -> Prefs {
@@ -390,7 +393,20 @@ pub fn load() {
     println!("settings: loaded from the {}", if cfg!(feature = "wyse") { "disk" } else { "SD card" });
 }
 
+/// Whether a save is under way and wants another pass soon.
+pub fn saving() -> bool {
+    SAVE.lock().job.is_some()
+}
+
 pub fn autosave(now: u64) {
+    let job = SAVE.lock().job.take();
+    if let Some((g, mut job)) = job {
+        match vfs::with(|v| v.save_step(&mut job)) {
+            None | Some(Ok(false)) => SAVE.lock().job = Some((g, job)),
+            Some(r) => saved(g, r.map(|_| ())),
+        }
+        return;
+    }
     let g = generation();
     {
         let mut s = SAVE.lock();
@@ -406,28 +422,29 @@ pub fn autosave(now: u64) {
             return;
         }
     }
-    save_now();
-}
-
-pub fn save_at_exit() {
-    save(true);
-}
-
-fn save_now() {
-    save(false);
-}
-
-fn save(always: bool) {
-    let g = generation();
-    if SAVE.lock().saved == g && !always {
+    if !vfs::with(|v| v.can_save()).unwrap_or(false) {
+        SAVE.lock().saved = g;
         return;
     }
+    // In stages, over the next passes: the whole of it at once held core 0, and with it the
+    // desktop, for as long as the disk took to empty its cache four times.
+    let text = to_text(&get(), clock::now());
+    SAVE.lock().job = Some((g, Save::new(FILE, text.into_bytes())));
+}
+
+/// Everything at once, for the end: nothing runs after it that could be held up.
+pub fn save_at_exit() {
+    let g = generation();
+    SAVE.lock().job = None;
     if !vfs::with(|v| v.can_save()).unwrap_or(false) {
         SAVE.lock().saved = g;
         return;
     }
     let text = to_text(&get(), clock::now());
-    let result = vfs::with(|v| v.save(FILE, text.as_bytes())).unwrap_or(Err(vfs::Error::Busy));
+    saved(g, vfs::with(|v| v.save(FILE, text.as_bytes())).unwrap_or(Err(vfs::Error::Busy)));
+}
+
+fn saved(g: u64, result: Result<(), vfs::Error>) {
     let mut s = SAVE.lock();
     s.saved = g;
     match result {

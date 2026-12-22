@@ -115,6 +115,7 @@ pub struct Host {
     next_surface: u32,
     menus: Vec<u32>,
     programs: Vec<Program>,
+    told: Vec<u32>,
 }
 
 impl Default for Host {
@@ -140,6 +141,7 @@ impl Default for Host {
             next_surface: 1,
             menus: Vec::new(),
             programs: Vec::new(),
+            told: Vec::new(),
         }
     }
 }
@@ -455,6 +457,29 @@ impl Host {
         }
     }
 
+    /// Window-layer procs are spawned by the shell, which reaps them; the relay never waits
+    /// on them itself, so a death that did not go through the relay's own `quit` (a `kill -9`
+    /// from the shell, a crash) was invisible here and a killed app stayed in the switcher's
+    /// row. Ask the shell for each live proc, the way `reap_programs` does for the
+    /// non-window programs, and mark the ones that ended. The proc is kept (its `exited` is
+    /// set) so the exit still flows through the windowserver as `M_EXIT`.
+    /// Tell the windowserver a window-layer proc has exited: drop its windows, seen entries and
+    /// menus, and send the `M_CLOSE`/`M_EXIT` messages. Called as soon as `exited` is set (even
+    /// while the proc is still `away()` on a core, so a killed app leaves the switcher row at
+    /// once); the proc itself is only freed later, once it returns its slice.
+    fn announce_exit(&mut self, p: &Proc) {
+        let status = p.exited.expect("announce_exit only called for exited procs");
+        println!("desktop: {} (process {}) ended with status {status}", p.name, p.id);
+        let ids: Vec<u32> = self.wins.iter().filter(|w| w.proc == p.id).map(|w| w.id).collect();
+        for id in ids {
+            self.wins.retain(|w| w.id != id);
+            self.push(Msg::new(M_CLOSE).u(id));
+        }
+        self.seen.retain(|s| s.proc != p.id);
+        self.menus.retain(|&m| m != p.id);
+        self.push(Msg::new(M_EXIT).u(p.id).i(status));
+    }
+
     pub fn open_file(&mut self, task: &Task, proc: u32, at: u64, len: u64) -> i64 {
         let path = match read_text(task, at, len, PATH_MAX) {
             Ok(p) => p,
@@ -604,9 +629,14 @@ impl Host {
         let mut late = Vec::new();
         for w in self.wins.iter_mut().filter(|w| w.closing.is_some_and(|d| now >= d)) {
             w.closing = None;
-            late.push(w.proc);
+            late.push((w.proc, w.id));
         }
-        for pid in late {
+        for (pid, window) in late {
+            // A program that took the request is alive and may be asking whether to save: ending it
+            // would lose the work it asks about. One that never read it is stuck.
+            if self.procs.iter().any(|p| p.id == pid && !p.ignores_close(window)) {
+                continue;
+            }
             // The bridge carries every Wayland program's windows: ending it for one that is slow, or that
             // is asking "close all tabs?", would end them all. It watches its own clients (`Bridge::tick`).
             if let Some(p) = self.procs.iter_mut().find(|p| p.id == pid && p.exited.is_none() && !p.hosts()) {
@@ -624,22 +654,27 @@ impl Host {
         } else {
             self.run_on_cores(&mut list, now);
         }
+        // Announce exits whose proc is still `away()` on a core, so a killed app leaves the
+        // switcher row at once instead of waiting for its core to return the slice.
+        for p in list.iter() {
+            if p.exited.is_some() && !self.told.contains(&p.id) {
+                self.told.push(p.id);
+                self.announce_exit(p);
+            }
+        }
         let mut i = 0;
         while i < list.len() {
-            let Some(status) = list[i].exited.filter(|_| !list[i].away()) else {
+            let Some(_) = list[i].exited.filter(|_| !list[i].away()) else {
                 i += 1;
                 continue;
             };
             let p = list.remove(i);
-            println!("desktop: {} (process {}) ended with status {status}", p.name, p.id);
-            let ids: Vec<u32> = self.wins.iter().filter(|w| w.proc == p.id).map(|w| w.id).collect();
-            for id in ids {
-                self.wins.retain(|w| w.id != id);
-                self.push(Msg::new(M_CLOSE).u(id));
+            if self.told.contains(&p.id) {
+                self.told.retain(|&t| t != p.id);
+            } else {
+                self.told.push(p.id);
+                self.announce_exit(&p);
             }
-            self.seen.retain(|s| s.proc != p.id);
-            self.menus.retain(|&m| m != p.id);
-            self.push(Msg::new(M_EXIT).u(p.id).i(status));
         }
         list.append(&mut self.procs);
         self.procs = list;

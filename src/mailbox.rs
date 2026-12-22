@@ -115,6 +115,7 @@ impl Request {
     }
 
     #[cfg(feature = "pi3")]
+    #[allow(dead_code)]
     pub fn send_uncached(&mut self) -> Result<(), Error> {
         if self.overflow {
             return Err(Error::TooLarge);

@@ -34,6 +34,17 @@ pub fn svc_ends() -> [u64; 8] {
     SVC_ENDS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 static RECLAIM_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The cores a refused window app has asked for, until when, and when it last got one. The
+/// groups collect and repost their threads in one step, before the window apps are looked at,
+/// so with every core busy a window app that only tried would never find one free.
+static SEAT: AtomicU64 = AtomicU64::new(0);
+static SEAT_END: AtomicU64 = AtomicU64::new(0);
+static SEAT_GIVEN: AtomicU64 = AtomicU64::new(0);
+/// A kept core and a group's thread take turns, so neither side starves the other.
+static SEAT_TURN: AtomicBool = AtomicBool::new(true);
+static SEATS: AtomicU64 = AtomicU64::new(0);
+/// Longer than one slice (4 ms), so the claim lives until some core comes free.
+const SEAT_US: u64 = 5_000;
 static PARKS: AtomicU64 = AtomicU64::new(0);
 static HANDED: AtomicU64 = AtomicU64::new(0);
 static SERVE: AtomicU64 = AtomicU64::new(0);
@@ -420,9 +431,38 @@ pub fn usable() -> u64 {
     1 | runner_mask()
 }
 
+/// Whether a group's thread may take a core of the mask now.
 pub fn free(mask: u64) -> bool {
     let mask = runner_mask() & mask;
-    (1..MAX_CORES).any(|c| mask & (1 << c) != 0 && SLOTS[c].state.load(Ordering::Acquire) == IDLE)
+    idle_cores() & mask & !kept() != 0
+}
+
+fn idle_cores() -> u64 {
+    let runners = runner_mask();
+    (1..MAX_CORES).filter(|&c| runners & (1 << c) != 0 && SLOTS[c].state.load(Ordering::Acquire) == IDLE).fold(0, |m, c| m | 1 << c)
+}
+
+/// The idle core kept for a refused window app, as a mask; none when it has a choice of two.
+fn kept() -> u64 {
+    let seat = SEAT.load(Ordering::Relaxed);
+    if seat == 0 || timer::now() >= SEAT_END.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let idle = idle_cores() & seat;
+    if idle.count_ones() == 1 { idle } else { 0 }
+}
+
+/// Whether the window apps are short of cores: one has asked, or was given one within the last
+/// slice. A long-running thread then waits for its turn; on core 0 it would hold up the apps'
+/// calls, which are answered there.
+pub fn short() -> bool {
+    let now = timer::now();
+    SEAT.load(Ordering::Relaxed) != 0 && now < SEAT_END.load(Ordering::Relaxed)
+        || now.saturating_sub(SEAT_GIVEN.load(Ordering::Relaxed)) < timer::us_to_ticks(SEAT_US)
+}
+
+pub fn seats() -> u64 {
+    SEATS.load(Ordering::Relaxed)
 }
 
 /// Whether a thread on one of these cores is waiting there rather than
@@ -508,8 +548,19 @@ pub fn quick_faults() -> u64 {
 }
 
 pub fn post(task: &mut Task, deadline: u64, quick: bool) -> Option<usize> {
-    let core = place(task, deadline, quick, None);
-    if core.is_none() && RUNNERS.load(Ordering::Acquire) as u64 & task.affinity() != 0 {
+    let core = place(task, deadline, quick, None, 0);
+    let mask = runner_mask() & task.affinity();
+    if core.is_some() {
+        if SEAT.swap(0, Ordering::Relaxed) != 0 {
+            SEAT_GIVEN.store(timer::now(), Ordering::Relaxed);
+            SEAT_TURN.store(false, Ordering::Relaxed);
+            SEATS.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if mask != 0 {
+        if SEAT_TURN.load(Ordering::Relaxed) {
+            SEAT_END.store(timer::deadline_us(SEAT_US), Ordering::Relaxed);
+            SEAT.store(mask, Ordering::Relaxed);
+        }
         want();
     }
     core
@@ -517,7 +568,11 @@ pub fn post(task: &mut Task, deadline: u64, quick: bool) -> Option<usize> {
 
 pub fn post_fast(task: &mut Task, deadline: u64, fast: Option<&Fast>) -> Option<usize> {
     let _slices = section(LAP_SLICES);
-    place(task, deadline, false, fast)
+    let core = place(task, deadline, false, fast, kept());
+    if core.is_some() {
+        SEAT_TURN.store(true, Ordering::Relaxed);
+    }
+    core
 }
 
 pub fn reclaim(mask: u64, until: u64) -> bool {
@@ -547,8 +602,8 @@ pub fn reclaims() -> u64 {
     RECLAIMS.load(Ordering::Relaxed)
 }
 
-fn place(task: &mut Task, deadline: u64, quick: bool, fast: Option<&Fast>) -> Option<usize> {
-    let mask = RUNNERS.load(Ordering::Acquire) as u64 & task.affinity();
+fn place(task: &mut Task, deadline: u64, quick: bool, fast: Option<&Fast>, kept: u64) -> Option<usize> {
+    let mask = runner_mask() & task.affinity() & !kept;
     let free = |c: &usize| mask & (1 << c) != 0 && SLOTS[*c].state.load(Ordering::Acquire) == IDLE;
     let home = task.space_id();
     let core = (1..MAX_CORES).filter(free).find(|&c| crate::task::window(c) == home).or_else(|| (1..MAX_CORES).find(free))?;

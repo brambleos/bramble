@@ -131,6 +131,7 @@ fn read_theme(fixed: bool) -> bool {
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
         match k {
             "dark" if !fixed => changed |= theme::set_dark(v == "1"),
+            "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             "accent" => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;
@@ -572,6 +573,7 @@ impl App {
                 // followed by this event, and it has to count as a click on the button.
                 if !on {
                     self.pressed = None;
+                    read_theme(self.fixed);
                 } else {
                     read_theme(self.fixed);
                     // Free space changes without an event.
@@ -606,7 +608,11 @@ impl App {
 
     fn button(&mut self, s: &mut Surface, m: &M, r: Rect, text: &str, act: Act, primary: bool) {
         let on = self.can(act);
-        ui::button_state(s, m, r, text, primary, self.pressed == Some(act), on);
+        if matches!(act, Act::Go | Act::Cancel) {
+            ui::button_state(s, m, r, text, primary, self.pressed == Some(act), on);
+        } else {
+            ui::tool_button_state(s, m, r, text, self.pressed == Some(act), on);
+        }
         if on {
             self.hits.push((r, Hit::Do(act)));
         }
@@ -666,7 +672,7 @@ impl App {
             if picked {
                 ui::sidebar_pill(s, m, rr, self.active);
             }
-            let ink = if picked && self.active { rgb(255, 255, 255) } else { t.text };
+            let ink = if picked { ui::picked_ink(self.active) } else { t.text };
             let ix = rr.x + m.p(6.0) + indent;
             s.blit(&art::drive_icon(icon, external), ix, rr.y + (rr.h - icon) / 2, r);
             let tx = ix + icon + m.p(7.0);

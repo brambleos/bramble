@@ -103,6 +103,7 @@ pub mod prefs {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
                 "dark" => changed |= bramble_draw::theme::set_dark(v == "1"),
+                "style" => changed |= bramble_draw::theme::set_style(bramble_draw::theme::Style::of((v.trim() == "1") as u8)),
                 "accent" => {
                     if let Ok(c) = u32::from_str_radix(v, 16) {
                         let c = 0xFF00_0000 | c;

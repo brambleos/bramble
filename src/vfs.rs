@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering
 
 pub use crate::ramfs::{Error, ROOT};
 use crate::fs::part::{self, PartKind};
+use crate::fs::save::{Save, write_whole};
 use crate::fs::{self, FileSystem, Ino, Meta};
 use crate::sync::{Owned, SpinLock};
 use crate::task::{self, Object};
@@ -337,31 +338,6 @@ fn read_whole(fs: &mut dyn FileSystem, ino: Ino) -> Result<Vec<u8>, Error> {
     }
     buf.truncate(done);
     Ok(buf)
-}
-
-fn write_whole(fs: &mut dyn FileSystem, dir: Ino, name: &str, data: &[u8]) -> Result<(), Error> {
-    let tmp = format!("{name}.new");
-    let ino = match fs.lookup(dir, &tmp) {
-        Ok(ino) => ino,
-        Err(Error::NotFound) => fs.create(dir, &tmp, false)?,
-        Err(e) => return Err(e),
-    };
-    fs.truncate(ino, 0)?;
-    let mut done = 0;
-    while done < data.len() {
-        let wrote = fs.write(ino, done as u64, &data[done..])?;
-        if wrote == 0 {
-            return Err(Error::NoSpace);
-        }
-        done += wrote;
-    }
-    fs.sync()?;
-    match fs.remove(dir, name) {
-        Ok(()) | Err(Error::NotFound) => {}
-        Err(e) => return Err(e),
-    }
-    fs.rename(dir, &tmp, dir, name)?;
-    fs.sync()
 }
 
 fn copy_tree(src: &mut dyn FileSystem, sdir: Ino, dst: &mut dyn FileSystem, ddir: Ino, owner: (u32, u32), depth: usize, files: &mut u64) -> Result<(), Error> {
@@ -2981,6 +2957,23 @@ impl Vfs {
             write_whole(&mut **fs, s.dir, name, data)
         };
         self.after_raw();
+        r
+    }
+
+    /// [`Self::save`] in stages; false means "call again on a later pass".
+    pub fn save_step(&self, save: &mut Save) -> Result<bool, Error> {
+        let r = {
+            let sys = self.system.borrow();
+            let s = sys.as_ref().ok_or(Error::NotFound)?;
+            if s.read_only {
+                return Err(Error::ReadOnly);
+            }
+            let Some(mut fs) = s.fs.take() else { return Ok(false) };
+            save.go(&mut **fs, s.dir)
+        };
+        if !matches!(r, Ok(false)) {
+            self.after_raw();
+        }
         r
     }
 

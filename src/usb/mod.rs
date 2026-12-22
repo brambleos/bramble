@@ -2676,7 +2676,12 @@ impl<H: Host> Bus<H> {
             self.root_gone |= 1u32 << d.port.min(31);
         }
         if d.functions.iter().flatten().any(|f| f.kind == Kind::Keyboard) {
+            // The keyboard is gone, so whatever it held is gone: its keys are
+            // let go, and the modifiers it set come off with the release
+            // record they deserve - a switch session running on a held Cmd
+            // from this board ends the way a let-go of the key would.
             input::release_all();
+            input::set_modifiers(0);
         }
         if let Some(s) = d.storage {
             s.unregister();

@@ -81,6 +81,7 @@ pub use x86::Handler;
 #[allow(unused_imports)] // used by the aarch64 (pi4/pi5/virt) SD-line routing; not referenced on the wyse LAPIC path
 pub use controller::{LINES, pending, set_sd_line};
 #[cfg(feature = "pi5")]
+#[allow(unused_imports)] // route_audio is referenced on the aarch64 path; set_wifi_line is not
 pub use controller::{route_audio, set_wifi_line};
 
 #[cfg(not(feature = "wyse"))]

@@ -117,6 +117,17 @@ fn pretty(app_id: &str) -> String {
     }
 }
 
+/// What to call a program that never said its name (VLC does not): the name it runs under. Read
+/// once, when its window opens.
+fn program(pid: u32) -> String {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    match pretty(comm.trim()) {
+        s if s.is_empty() => String::from("Wayland"),
+        s if s == "Vlc" => String::from("VLC"),
+        s => s,
+    }
+}
+
 impl Bridge {
     pub fn new(listen: i32) -> Bridge {
         let mut b = Bridge {
@@ -827,7 +838,7 @@ impl Bridge {
         } else if !top.app_id.is_empty() {
             pretty(&top.app_id)
         } else {
-            String::from("Wayland")
+            program(c.pid)
         };
         let owner = c.pid;
         let id = syscall6(WIN_OPEN, title.as_ptr() as u64, title.len() as u64, lw.max(1) as u64, lh.max(1) as u64, 1, owner as u64);
@@ -844,7 +855,8 @@ impl Bridge {
         top.asked = None;
         top.close_at = None;
         top.damage = Some(Rect::new(0, 0, top.px.0, top.px.1));
-        let app = pretty(&top.app_id);
+        // The window server passes this over when it knows the program itself.
+        let app = if top.app_id.is_empty() { program(owner) } else { pretty(&top.app_id) };
         if !app.is_empty() {
             syscall(WIN_TITLE, id as u64, app.as_ptr() as u64, app.len() as u64, TITLE_APP);
         }

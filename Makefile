@@ -184,7 +184,7 @@ INITRD_virt := 0x58000000
 PACK = target/pack/$(HOST)/release/pack
 PACK_APP = target/pack/$(HOST)/release/bramble-app
 
-.PHONY: test-idle-policy test-shown test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-dynlink-wyse musl-x86 test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-gifplay test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-wg test-tun test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-repo test-firefox-desktop test-wyse-firefox-app test-wyse-utf8 debian-caches usbstick test-boot test-wyse-boot test-wyse-procchild procchild test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-likedell test-wyse-launchd test-wyse-splash test-wyse-wget usbstick
+.PHONY: test-idle-policy test-shown test-hat-host launchd test-launchd libs sysroot test-libs gl test-gl test-gl-native gears shot-gears tools test-tools vlc test-vlc test-vlc-display test-calls test-dynlink test-dynlink-wyse musl-x86 test-fileio test-pcache test-ext4 test-admin sim sim-build sim-run system-apps test-decoders test-gifplay test-eth test-tcp test-dtb test-bt-host dropbear nano textports test-ports test-man man-index $(TEXT_PORTS) devports vim lua sqlite jq gnumake tmux git test-ports2 devtools test-cc test-devtools-sd test-ssh all all-boards run test test-input test-net test-netfs test-gui test-files-netfs test-files-copy test-storage test-commands test-commands2 test-top test-links test-sd test-persist test-repo test-archrepo test-archrepo-wyse test-repo-wyse archrepo-apps test-archive test-archive-gui test-users test-apps test-apps-sd test-pkg test-gui-apps card-apps test-all test-image test-fs apps pack clippy adduser sdcard clean FORCE archivers publish-ports test-audio test-audio-host test-ipv6 test-store preinstall test-preinstall test-preinst test-usroverlay test-kgaps zsh test-zsh test-zsh-gui test-hdmi test-gl-v3d test-v3d-host test-surf test-launchd-gui test-launchd3 test-update system-release test-fw test-wg test-tun test-oss test-v3d45-host wayland-libs wayland-clients test-wayland test-swap test-sshpane test-appfix test-pkgapp nettools gitpkg test-nettools browser browserpkg test-browser test-browser-display test-browser-scale test-smpthreads test-smpstress test-winserver test-winserver-calls test-winserver-restart test-sigchld test-sigchld-gui test-flicker test-webkern webkern-run node test-node nginxpkg test-nginx test-bootsplash test-bootsplash-run test-kiosk test-kiosk-run opensshpkg test-openssh debian-sdk debian-base debian-gtk debian-firefox debian-gui debian-pkgs debian-sources test-glibc-firefox glibc-tests test-glibc glibc-run test-glibc-gui test-glibc-pkg test-browser-speed test-dock test-dock-run test-preview test-pi5fix test-pi5fix-ssh test-pi5fix-desktop test-storegrow test-testfix testfix-run test-cardpkg test-launchpad test-launchpad-run test-swap-pressure debian-firefox-pkgs debian-thunderbird debian-thunderbird-pkgs debian-repo test-firefox-desktop test-wyse-firefox-app test-wyse-thunderbird test-wyse-thunderbird-stick test-wyse-utf8 debian-caches usbstick test-boot test-wyse-boot test-wyse-procchild procchild test-wyse-smpstress test-stage2 test-stage2-persist test-wyse-screen test-wyse-reboot test-wyse-likedell test-wyse-launchd test-wyse-splash test-wyse-wget usbstick test-vnc test-vnc-planes
 
 all: $(if $(filter wyse,$(BOARD)),$(WYSE_IMG),$(IMG))
 
@@ -437,6 +437,49 @@ test-wyse-proccmds: FORCE
 	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
 	python3 -I scripts/wyse-proccmds-test.py $(USBSTICK)
 
+# n-cmdtab2: the echo test app (a test scaffold, never on the stick): it draws every key it
+# receives on its own window, the background red while Cmd was held for the key and plain
+# otherwise, so a screendump records both what the switcher delivered and whether the release
+# had already gone out. Built and packed like hang, served from cmdtab-apps.
+CMDTAB_APPS := build/cmdtab-apps
+# The cmdtab test runs on the Wyse (x86_64) stick: force the wyse triple and the
+# x86_64 pack label in the recipe, so a bare `make cmdtab-apps` (no BOARD) never
+# hands the guest an arm64 app it cannot run - the guest rejects a mispacked
+# binary with "packed for arm64, and this Bramble runs x86_64" and the switcher
+# then sees one app, not the test's row.
+cmdtab-apps: FORCE
+	@mkdir -p $(CMDTAB_APPS)
+	@(cd sdk/apps/hang && PACK_ARCH=x86_64 $(CURDIR)/$(PACK_APP) build --release --target $(USER_TRIPLE_wyse) > /dev/null) || exit 1
+	@(cd scripts/echo-app && PACK_ARCH=x86_64 $(CURDIR)/$(PACK_APP) build --release --target $(USER_TRIPLE_wyse) > /dev/null) || exit 1
+	cp sdk/apps/hang/hang.app $(CMDTAB_APPS)/
+	cp scripts/echo-app/echo.app $(CMDTAB_APPS)/
+
+# n-cmdtab2: the Cmd+Tab switcher, second round: the panel opens on the hold's own clock (never
+# on an arrow), arrows steer only inside a running session, a key that arrives ends the session
+# the way a lost release would and goes on to the app, a minute of thinking is not a bug but a
+# minute with no release ends the hold on its own, and a cut connection or a pulled keyboard
+# sends the release on the viewer's or the board's behalf. One QEMU boot of the stick, the USB
+# keyboard and the serial console as the input, a VNC viewer as the hand; the proof is the
+# serial log and the screendumps in $(CURDIR)/build/wyse/cmdtab.
+test-wyse-cmdtab: cmdtab-apps FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-cmdtab-test.py --stick $(USBSTICK) \
+	  --appdir $(CMDTAB_APPS) --out $(CURDIR)/build/wyse/cmdtab --mode behavior
+
+# The same panel in the four looks: each one opens it at two, five and twelve
+# apps, screendumped; the look descriptions come out on the serial console
+# for the report.
+test-wyse-cmdtab-looks: cmdtab-apps FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-cmdtab-test.py --stick $(USBSTICK) \
+	  --appdir $(CMDTAB_APPS) --out $(CURDIR)/build/wyse/cmdtab-looks --mode looks
+
+# A window opened while every core that runs programs is busy must draw at once.
+test-wyse-starve: FORCE
+	@test -f $(USBSTICK) || { echo "build the stick first: make BOARD=wyse usbstick"; exit 1; }
+	python3 -I scripts/wyse-starve-test.py --stick $(USBSTICK) --kernel $(WYSE_IMG) \
+	  --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio --out $(CURDIR)/build/wyse/starve
+
 # The keyboard in a Files window: renaming in both views, Cmd-A, Cmd-C and Cmd-V in the name, the
 # shortcuts that end a rename, typing to jump. Needs the everyday stick.
 test-wyse-fileskeys: FORCE
@@ -484,6 +527,30 @@ test-wyse-firefox-app: debian-firefox-pkgs debian-repo system-apps usbstick FORC
 	  --app $(DEBIAN_DIR)/pkg/firefox.app \
 	  --deb "$(DEBIAN_DIR)/pkg/debian-*.pkg" --repo $(DEBIAN_REPO_LOCAL)/index \
 	  --out $(FIREFOX_APP_DIR)/shots
+
+# Mail on the desktop: `pkg install thunderbird` from this tree's signed repository, an account set
+# up in its own form against a provider the script plays, mail read, sent and pushed, a second
+# start, and Firefox next to it.
+#
+# Needs the amd64 Debian tree: make BOARD=wyse DEBIAN_ARCH=amd64 test-wyse-thunderbird
+# test-wyse-thunderbird-stick does all of the building, so that a turn at the emulator holds the
+# boot alone.
+THUNDERBIRD_APP_DIR := build/wyse/tbapp
+test-wyse-thunderbird-stick: debian-firefox-pkgs debian-thunderbird-pkgs system-apps usbstick FORCE
+	@test "$(BOARD)" = wyse || { echo "the mail desktop test runs on BOARD=wyse"; exit 1; }
+	@test "$(DEBIAN_ARCH)" = amd64 || { echo "and with DEBIAN_ARCH=amd64, the programs of this board"; exit 1; }
+	$(MAKE) --no-print-directory debian-repo
+	@rm -rf $(THUNDERBIRD_APP_DIR)
+	@mkdir -p $(THUNDERBIRD_APP_DIR)
+	python3 -I scripts/mkstick.py $(THUNDERBIRD_APP_DIR)/stick.img --size-mib $(FIREFOX_CARD_MIB) \
+	  EFI/BOOT/BOOTX64.EFI=uefi/target/uefi/x86_64-unknown-uefi/release/bramble-uefi.efi \
+	  bramble-wyse.img=$(WYSE_IMG) bramble-firmware.cpio=$(dir $(USBSTICK))bramble-firmware.cpio \
+	  bramble-packages.cpio=$(dir $(USBSTICK))bramble-packages.cpio
+
+test-wyse-thunderbird: test-wyse-thunderbird-stick FORCE
+	python3 -I scripts/wyse-thunderbird-app-test.py --stick $(THUNDERBIRD_APP_DIR)/stick.img \
+	  --kernel $(WYSE_IMG) --cpio $(dir $(WYSE_IMG))bramble-firmware.cpio \
+	  --repo $(DEBIAN_REPO) --out $(THUNDERBIRD_APP_DIR)/shots
 
 # Multicast on the wire (mcast2): one boot of the Wyse with this script's Python program as the
 # only other machine on the link, `cmulticast.app` running in the guest, and every frame the guest
@@ -867,6 +934,7 @@ endif
 DEBIAN_LISTS_base := sdk/debian/base.list
 DEBIAN_LISTS_gtk := sdk/debian/base.list sdk/debian/gtk.list
 DEBIAN_LISTS_firefox := sdk/debian/base.list sdk/debian/gtk.list sdk/debian/firefox.list
+DEBIAN_LISTS_thunderbird := sdk/debian/base.list sdk/debian/gtk.list sdk/debian/thunderbird.list
 DEBIAN_LISTS_gui := sdk/debian/gtk.list
 
 define DEBIAN_TREE
@@ -877,11 +945,12 @@ $(DEBIAN_DIR)/$(1).built: $(DEBIAN_DIR)/python3.13 scripts/debroot.py scripts/de
 	$(if $(filter firefox,$(1)),sed -e 's/@MULTIARCH@/$(MULTIARCH_$(DEBIAN_ARCH))/' sdk/debian/asound.conf > $(DEBIAN_DIR)/$(1)/etc/asound.conf)
 	touch $$@
 endef
-$(foreach t,base gtk firefox gui,$(eval $(call DEBIAN_TREE,$(t))))
+$(foreach t,base gtk firefox thunderbird gui,$(eval $(call DEBIAN_TREE,$(t))))
 
 debian-base: $(DEBIAN_DIR)/base.built
 debian-gtk: $(DEBIAN_DIR)/gtk.built
 debian-firefox: $(DEBIAN_DIR)/firefox.built
+debian-thunderbird: $(DEBIAN_DIR)/thunderbird.built
 debian-gui: $(DEBIAN_DIR)/gui.built
 
 # H.264 and AAC for Firefox: an FFmpeg of our own, decoders only, shared, in the
@@ -945,15 +1014,32 @@ debian-firefox-pkgs: pack debian-firefox $(DEBIAN_CACHES)
 	$(PACK) build/linux/firefox-launcher $(DEBIAN_DIR)/pkg/firefox.app --name firefox --version $(FIREFOX_VERSION) --title Firefox --permissions network,home --launchpad yes --icon $(FIREFOX_ICON) --stack 8M --arch $(FIREFOX_ARCH) > /dev/null
 	echo "firefox $(FIREFOX_VERSION) firefox.app Firefox ESR, opened from the Launchpad on the desktop" >> $(DEBIAN_DIR)/pkg/debian-firefox.recipes
 
+THUNDERBIRD_VERSION := 140.12.0
+THUNDERBIRD_ICON := $(DEBIAN_DIR)/thunderbird/usr/share/icons/hicolor/128x128/apps/thunderbird.png
+
+# `apart` moves the libraries Firefox also ships into Thunderbird's own folder: a file has one
+# owner in pkg, and either program must install, update and go without the other.
+debian-thunderbird-pkgs: pack debian-thunderbird debian-firefox $(DEBIAN_CACHES)
+	@mkdir -p $(DEBIAN_DIR)/pkg build/linux
+	install -m 644 sdk/debian/thunderbird-prefs.js $(DEBIAN_DIR)/thunderbird/usr/share/thunderbird/defaults/pref/bramble.js
+	@mkdir -p $(DEBIAN_DIR)/thunderbird/usr/share/thunderbird/xdg/applications
+	install -m 644 sdk/debian/thunderbird-firefox.desktop $(DEBIAN_DIR)/thunderbird/usr/share/thunderbird/xdg/applications/thunderbird-firefox.desktop
+	install -m 644 sdk/debian/thunderbird-mimeapps.list $(DEBIAN_DIR)/thunderbird/usr/share/thunderbird/xdg/applications/mimeapps.list
+	$(DEBROOT) apart --lower $(DEBIAN_DIR)/base --lower $(DEBIAN_DIR)/gtk --beside $(DEBIAN_DIR)/firefox --dir usr/lib/thunderbird $(DEBIAN_DIR)/thunderbird
+	$(DEBROOT) pack --pack $(PACK) --out $(DEBIAN_DIR)/pkg --name debian-thunderbird --version $(THUNDERBIRD_VERSION) --depends debian-gtk --lower $(DEBIAN_DIR)/base --lower $(DEBIAN_DIR)/gtk --summary "Thunderbird ESR 140 from Debian 13" $(DEBIAN_DIR)/thunderbird
+	zig cc -target $(ZIG_TRIPLE_$(BOARD)) -fPIE -pie -O2 sdk/debian/thunderbird-launcher.c -o build/linux/thunderbird-launcher
+	$(PACK) build/linux/thunderbird-launcher $(DEBIAN_DIR)/pkg/thunderbird.app --name thunderbird --version $(THUNDERBIRD_VERSION) --title Thunderbird --permissions network,home --launchpad yes --icon $(THUNDERBIRD_ICON) --stack 8M --arch $(FIREFOX_ARCH) > /dev/null
+	echo "thunderbird $(THUNDERBIRD_VERSION) thunderbird.app Thunderbird mail, calendar and address book" >> $(DEBIAN_DIR)/pkg/debian-thunderbird.recipes
+
 debian-repo:
 	@test -f $(DEBIAN_DIR)/pkg/debian-base.recipes && test -f $(DEBIAN_DIR)/pkg/debian-gtk.recipes && test -f $(DEBIAN_DIR)/pkg/debian-firefox.recipes || { echo "run make debian-pkgs debian-firefox-pkgs first"; exit 1; }
 	@test -f $(DEBIAN_REPO_KEY) || python3 -I scripts/pkgrepo.py keygen $(DEBIAN_REPO_KEY) > /dev/null
 	@rm -rf $(DEBIAN_REPO)
-	cat $(DEBIAN_DIR)/pkg/debian-base.recipes $(DEBIAN_DIR)/pkg/debian-gtk.recipes $(DEBIAN_DIR)/pkg/debian-firefox.recipes > $(DEBIAN_DIR)/pkg/local.recipes
+	cat $(DEBIAN_DIR)/pkg/debian-base.recipes $(DEBIAN_DIR)/pkg/debian-gtk.recipes $(DEBIAN_DIR)/pkg/debian-firefox.recipes $(wildcard $(DEBIAN_DIR)/pkg/debian-thunderbird.recipes) > $(DEBIAN_DIR)/pkg/local.recipes
 	python3 -I scripts/pkgrepo.py build $(DEBIAN_DIR)/pkg/local.recipes $(DEBIAN_REPO) $(DEBIAN_REPO_KEY) --info sdk/debian/package-info.txt --arch $(DEBIAN_REPO_ARCH_$(DEBIAN_ARCH))
 
-debian-sources: debian-base debian-gtk debian-firefox
-	$(DEBROOT) sources --cache $(DEBIAN_CACHE) --out $(DEBIAN_DIR)/sources $(DEBIAN_DIR)/base $(DEBIAN_DIR)/gtk $(DEBIAN_DIR)/firefox
+debian-sources: debian-base debian-gtk debian-firefox debian-thunderbird
+	$(DEBROOT) sources --cache $(DEBIAN_CACHE) --out $(DEBIAN_DIR)/sources $(DEBIAN_DIR)/base $(DEBIAN_DIR)/gtk $(DEBIAN_DIR)/firefox $(DEBIAN_DIR)/thunderbird
 
 # The glibc test programs: compiled inside the Debian sdk tree with gcc when
 # docker is available (the arm64 path), otherwise on the host with zig's
@@ -1252,6 +1338,13 @@ test-winserver:
 test-winserver-restart: system-apps dropbear $(GUI_IMG)
 	@test "$(BOARD)" = pi3 || { echo "the window server restart test runs on BOARD=pi3"; exit 1; }
 	python3 -I scripts/winserver-restart-test.py build/winserver-restart.cpio $(APPS_DIR) $(SYSTEM_DIR) $(SYSAPPS_DIR) $(DAEMONS_DIR) $(QEMU) -kernel $(call BOOT,$(GUI)) $(USB_$(BOARD)) -device loader,file=build/winserver-restart.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+
+test-vnc-planes: system-apps launchd $(GUI_IMG)
+	@test "$(BOARD)" = pi3 || { echo "the VNC planes test runs on BOARD=pi3"; exit 1; }
+	python3 -I scripts/vnc-planes-test.py build/vnc-planes.cpio $(APPS_DIR) $(SYSTEM_DIR) $(SYSAPPS_DIR) $(DAEMONS_DIR) $(QEMU) -kernel $(call BOOT,$(GUI)) $(USB_$(BOARD)) -device loader,file=build/vnc-planes.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
+
+test-vnc:
+	$(MAKE) --no-print-directory test-vnc-planes BOARD=pi3 GPU=sim
 
 test-pi5fix:
 	cd tools/pi5fix-host && $(CARGO) test --release --target $(HOST)
@@ -2310,7 +2403,7 @@ test-abi:
 	python3 -I scripts/abi-check.py
 STAGE3_APPS := chello cpath cposix csigchld cconc fileio cseccomp cptrace csock cnet6 smpthreads \
 	smpstress cipc cread cfiles cgrow pcache cstore cadmin ckgaps osstone clatency \
-	swaptest swappress tzc termfile fwatch netstall fwtest cpty manpty cvdso cgsbase cepoll cfpu cflags cabi csigwait cpidfd \
+	swaptest swappress tzc termfile fwatch netstall fwtest cpty manpty cvdso cgsbase cepoll ctimerfd cfpu cflags cabi csigwait cpidfd \
 	cattach cacross cleave csockopt cslic slicebench cpi cmulticast
 # A folder with strace.app and gdb.app for x86_64 adds the rows that run them.
 STAGE3_SAVED_APPS ?=

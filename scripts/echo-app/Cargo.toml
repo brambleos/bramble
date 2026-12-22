@@ -1,0 +1,14 @@
+[package]
+name = "echo"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bramble-gui = { path = "../../sdk/crates/bramble-gui" }
+bramble-draw = { path = "../../sdk/crates/bramble-draw" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

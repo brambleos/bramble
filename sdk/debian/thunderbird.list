@@ -1,0 +1,11 @@
+thunderbird
+hunspell-en-us
+# The dictionary's package asks for Debian's Emacs and dictionary registries, which only its
+# maintainer scripts use. The .aff and .dic files are all Thunderbird reads.
+!dictionaries-common
+!emacsen-common
+# Only Debian's start script calls these two: xmessage for its error boxes and killall for its
+# debugger option. The launcher here starts the program itself. x11-utils would bring Mesa and
+# LLVM, 200 MB of them.
+!x11-utils
+!psmisc

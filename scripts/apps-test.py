@@ -231,27 +231,39 @@ class Guest:
         cmd = qemu + ["-monitor", f"unix:{self.sock},server,nowait"]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.out = b""
+        self._lock = threading.Lock()
+        self._dead = False
         self.deadline = time.time() + TIMEOUT
         self.mon = None
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        # The pipe has its own reader: when the main thread is busy elsewhere
+        # (a viewer socket, a file to appear) the 64 KiB pipe would fill and
+        # QEMU's monitor would stop answering.
+        while True:
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                self._dead = True
+                return
+            with self._lock:
+                self.out += chunk
+            sys.stdout.write(chunk.decode(errors="replace"))
+            sys.stdout.flush()
 
     def read(self, seconds):
-        r, _, _ = select.select([self.proc.stdout], [], [], seconds)
-        if not r:
-            return True
-        chunk = os.read(self.proc.stdout.fileno(), 65536)
-        if not chunk:
-            return False
-        self.out += chunk
-        sys.stdout.write(chunk.decode(errors="replace"))
-        sys.stdout.flush()
-        return True
+        time.sleep(seconds)
+        return not self._dead
 
     def wait(self, pattern, seconds, since):
         end = min(self.deadline, time.time() + seconds * SLOW)
         while True:
-            m = re.compile(pattern).search(self.out, since)
-            if m or time.time() >= end or not self.read(0.05):
+            with self._lock:
+                snapshot = self.out
+            m = re.compile(pattern).search(snapshot, since)
+            if m or time.time() >= end or self._dead:
                 return m
+            time.sleep(0.05)
 
     def send(self, text):
         self.proc.stdin.write(text.encode())

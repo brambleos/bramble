@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox
+TryExec=/Packages/firefox.app
+Exec=/usr/bin/env -u LD_LIBRARY_PATH /Packages/firefox.app %u
+MimeType=x-scheme-handler/http;x-scheme-handler/https;

@@ -183,6 +183,12 @@ impl State {
             let from = old.or(self.plane_rect);
             self.plane_rect = plane.map(|p| Rect::new(p.x, p.y, p.w, p.h));
             gpu::move_cursor(plane, from);
+            // Screen Sharing reads the pointer from the slot page: its copy
+            // is made while this lock still holds the buffer it came from.
+            if let Some(p) = &plane {
+                let buf = &self.buffers[self.front];
+                crate::winserver::vnc::cursor_touch(from, self.visible(), p.x, p.y, p.w, p.h, buf.as_ptr(), SIDE as usize);
+            }
             return;
         }
         if self.frozen > 0 {
@@ -290,6 +296,15 @@ pub fn shown() -> bool {
     s.on && s.shown
 }
 
+/// A viewer just came, or the pointer's state may have changed unseen: one
+/// more refresh, so whatever reads the pointer from the slot page sees what
+/// the screen shows.
+pub fn nudge() {
+    let mut s = STATE.lock();
+    let old = s.plane_rect;
+    s.refresh(old);
+}
+
 /// The pointer picture: key, size, hot spot, and the trimmed pixels.
 pub fn picture() -> (u64, i32, i32, (i32, i32), Option<Vec<u32>>) {
     let s = STATE.lock();
@@ -305,9 +320,17 @@ pub fn picture() -> (u64, i32, i32, (i32, i32), Option<Vec<u32>>) {
 
 pub fn warp(x: i32, y: i32) {
     let mut s = STATE.lock();
+    let nx = x.clamp(0, (s.fb.width as i32 - 1).max(0)) as f32;
+    let ny = y.clamp(0, (s.fb.height as i32 - 1).max(0)) as f32;
+    if nx == s.x && ny == s.y {
+        // A viewer's pointer reports where it is; the same place twice is not
+        // a move, and it must not mark the pointer's box as damage or re-show
+        // the display's list for nothing.
+        return;
+    }
     let old = s.rect();
-    s.x = x.clamp(0, (s.fb.width as i32 - 1).max(0)) as f32;
-    s.y = y.clamp(0, (s.fb.height as i32 - 1).max(0)) as f32;
+    s.x = nx;
+    s.y = ny;
     s.refresh(Some(old));
 }
 
@@ -316,11 +339,20 @@ pub fn moved(dx: i32, dy: i32) -> (i32, i32) {
     if dx == 0 && dy == 0 {
         return (s.x as i32, s.y as i32);
     }
-    let old = s.rect();
     let (fx, fy) = (dx as f32, dy as f32);
     let gain = if s.accel { (0.8 + crate::gfx::sqrt(fx * fx + fy * fy) * 0.09).min(3.0) * s.scale * s.gain } else { 1.0 };
-    s.x = (s.x + fx * gain).clamp(0.0, (s.fb.width as i32 - 1).max(0) as f32);
-    s.y = (s.y + fy * gain).clamp(0.0, (s.fb.height as i32 - 1).max(0) as f32);
+    let nx = (s.x + fx * gain).clamp(0.0, (s.fb.width as i32 - 1).max(0) as f32);
+    let ny = (s.y + fy * gain).clamp(0.0, (s.fb.height as i32 - 1).max(0) as f32);
+    if nx == s.x && ny == s.y {
+        // Pushed against the edge of the screen: the pointer did not go
+        // anywhere, so nothing is redrawn.  A relative device keeps reporting
+        // the push while the absolute target is off-screen, and that push
+        // must not keep re-showing the display.
+        return (s.x as i32, s.y as i32);
+    }
+    let old = s.rect();
+    s.x = nx;
+    s.y = ny;
     s.refresh(Some(old));
     (s.x as i32, s.y as i32)
 }

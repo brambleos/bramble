@@ -66,6 +66,10 @@ pub const DARK: Theme = Theme {
     button_hi: rgb(100, 100, 104),
 };
 
+/// The same for the windows of Liquid Glass, which are one plain page to the edge.
+pub const LIGHT_GLASS: Theme = Theme { window: rgb(255, 255, 255), dim: rgb(108, 108, 113), line: rgb(235, 235, 235), button: rgb(228, 228, 228), button_hi: rgb(215, 215, 216), ..LIGHT };
+pub const DARK_GLASS: Theme = Theme { window: rgb(29, 29, 31), panel: rgb(36, 36, 38), line: rgb(46, 46, 48), button: rgb(52, 52, 54), button_hi: rgb(69, 69, 72), ..DARK };
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Rect {
     pub x: i32,
@@ -216,6 +220,26 @@ pub fn dark() -> bool {
     DARK_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The body of a toolbar's glass capsule.
+pub fn capsule_fill() -> u32 {
+    if dark() { rgb(50, 50, 53) } else { rgb(255, 255, 255) }
+}
+
+/// A glass capsule under toolbar buttons: a hairline, the bright line inside it in
+/// dark, and the body. `u` is the scale.
+pub fn capsule(s: &mut Screen, r: Rect, u: f32) {
+    let k = (u + 0.5).max(1.0) as i32;
+    let round = r.h as f32 / 2.0;
+    if dark() {
+        rounded(s, r, round, rgb(96, 96, 100));
+        rounded(s, r.inset(k), round - k as f32, capsule_fill());
+    } else {
+        rounded(s, Rect::new(r.x - k, r.y, r.w + 2 * k, r.h + 2 * k), round + k as f32, 0x0A00_0000);
+        rounded(s, r, round, rgb(228, 228, 229));
+        rounded(s, r.inset(1), round - 1.0, capsule_fill());
+    }
+}
+
 /// True when the desktop is in Liquid Glass, so chrome can pick the glass
 /// sheet rather than the flat fill.
 pub fn glass() -> bool {
@@ -250,7 +274,12 @@ pub fn accent() -> u32 {
 }
 
 pub fn theme() -> &'static Theme {
-    if dark() { &DARK } else { &LIGHT }
+    match (glass(), dark()) {
+        (false, false) => &LIGHT,
+        (false, true) => &DARK,
+        (true, false) => &LIGHT_GLASS,
+        (true, true) => &DARK_GLASS,
+    }
 }
 
 pub fn sync_appearance() -> bool {

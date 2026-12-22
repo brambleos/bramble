@@ -931,6 +931,27 @@ impl<H: Host> Bus<H> {
         true
     }
 
+    /// Queue a cache flush behind the writes the lane holds. A disk that has said it knows no
+    /// such command, or that has no lane, is left to the plain flush.
+    fn lane_flush(&mut self, index: usize, lun: u8, req: u64) -> block::Flush {
+        if !self.lun(index, lun).is_some_and(|l| l.state == State::Ready && l.sync) {
+            return block::Flush::Unsupported;
+        }
+        {
+            let mut lanes = LANES.lock();
+            let Some(lane) = lanes.get_mut(&lane_key(self.number, index)) else { return block::Flush::Unsupported };
+            if lane.left.len() >= LANE_DEPTH {
+                return block::Flush::Busy;
+            }
+            lane.left.insert(req, (1, true));
+            let mut cdb = [0u8; 16];
+            cdb[0] = SYNC_CACHE;
+            lane.queued.push_back(Job { req, lun, write: true, cdb, cdb_len: 10, at: 0, bytes: 0, tag: 0, phase: Phase::Command, deadline: 0, got: 0, tries: 0 });
+        }
+        self.lane_pump(index);
+        block::Flush::Queued(req)
+    }
+
     /// Advance the lane: finish the running job if its phase is over, start the
     /// next. Never waits for the device; a phase that has not completed returns.
     pub(super) fn lane_pump(&mut self, index: usize) {
@@ -983,7 +1004,8 @@ impl<H: Host> Bus<H> {
         job.tag = s.tag;
         let s = *s;
         let Some((bounce, small)) = LANES.lock().get(&lane_key(self.number, index)).map(|l| (l.bounce, l.small)) else { return false };
-        if job.write {
+        // A cache flush moves no data and has no buffer.
+        if job.write && job.bytes > 0 {
             let data = unsafe { core::slice::from_raw_parts(job.at as *const u8, job.bytes) };
             dma::copy_in(bounce, data);
         }
@@ -1083,6 +1105,10 @@ impl<H: Host> Bus<H> {
     }
 
     fn lane_again(&mut self, index: usize, job: &mut Job) -> Step {
+        if job.bytes == 0 {
+            // A refused flush: who asked does it the plain way, which reads why it was refused.
+            return Step::Over(false);
+        }
         job.tries += 1;
         if job.tries >= LANE_TRIES {
             let name = self.disk_name(index, job.lun);
@@ -1208,6 +1234,17 @@ impl block::Device for Disk {
             return Ok(());
         }
         self.with(|bus, index, lun| bus.disk_flush(index, lun))
+    }
+
+    fn queue_flush(&mut self, req: u64) -> block::Flush {
+        if self.read_only {
+            return block::Flush::Unsupported;
+        }
+        match self.with(|bus, index, lun| Ok(bus.lane_flush(index, lun, req))) {
+            Ok(f) => f,
+            Err(block::Error::Busy) => block::Flush::Busy,
+            Err(_) => block::Flush::Unsupported,
+        }
     }
 
     fn queues(&self) -> bool {

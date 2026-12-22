@@ -25,8 +25,40 @@ pub enum Key {
     PageDown,
 }
 
+/// The glass capsule a toolbar's buttons lie on in Liquid Glass: round when it
+/// holds one button, long when it holds a group. Drawn once with the toolbar.
+pub fn capsule(s: &mut Surface, m: &M, r: Rect) {
+    let round = r.h as f32 / 2.0;
+    if !theme::dark() {
+        s.rounded(r.offset(0, m.p(1.0)).grow(m.p(1.0)), round + m.p(1.0) as f32, rgba(0, 0, 0, 9));
+    }
+    crate::glass::lines(s, r, round, m, &theme::control_sheet());
+}
+
+/// The corners of a grouped card.
+pub fn card_radius(m: &M) -> f32 {
+    if theme::glass() { m.f(17.0) } else { m.f(8.0) }
+}
+
+/// The ink of a picked row in a sidebar. Liquid Glass picks with grey and keeps
+/// the text as it is; the classic look picks with the accent and writes in white.
+pub fn picked_ink(focused: bool) -> u32 {
+    if focused && !theme::glass() { rgb(255, 255, 255) } else { theme::get().text }
+}
+
+/// Whether a picked row is filled with the accent, so marks on it must turn.
+pub fn picked_accent(focused: bool) -> bool {
+    focused && !theme::glass()
+}
+
 pub fn bezel(s: &mut Surface, m: &M, r: Rect, primary: bool, pressed: bool) {
     let t = theme::get();
+    if theme::glass() {
+        let base = if primary { theme::accent() } else { t.button };
+        let fill = if pressed { crate::mix(base, rgb(0, 0, 0), if t.dark { 40 } else { 26 }) } else { base };
+        s.rounded(r, m.f(6.0).min(r.h as f32 / 2.0), fill);
+        return;
+    }
     let rad = m.f(5.5).min(r.h as f32 / 2.0);
     s.rounded(r.offset(0, 1), rad, if t.dark { rgba(0, 0, 0, 70) } else { rgba(0, 0, 0, 34) });
     if primary {
@@ -45,6 +77,34 @@ pub fn bezel(s: &mut Surface, m: &M, r: Rect, primary: bool, pressed: bool) {
 
 pub fn button(s: &mut Surface, m: &M, r: Rect, text: &str, primary: bool) {
     button_state(s, m, r, text, primary, false, true);
+}
+
+/// A button with words in a toolbar: a glass capsule of its own in Liquid Glass.
+pub fn tool_button(s: &mut Surface, m: &M, r: Rect, text: &str) {
+    tool_button_state(s, m, r, text, false, true);
+}
+
+pub fn tool_button_state(s: &mut Surface, m: &M, r: Rect, text: &str, pressed: bool, enabled: bool) {
+    if !theme::glass() {
+        return button_state(s, m, r, text, false, pressed, enabled);
+    }
+    capsule(s, m, r);
+    if pressed && enabled {
+        s.rounded(r, r.h as f32 / 2.0, theme::get().hover);
+    }
+    label(s, m, r, text, if enabled { theme::get().text } else { theme::get().faint });
+}
+
+/// The words of a toolbar button, for one that shares its capsule with others.
+pub fn tool_label(s: &mut Surface, m: &M, r: Rect, text: &str) {
+    label(s, m, r, text, theme::get().text);
+}
+
+fn label(s: &mut Surface, m: &M, r: Rect, text: &str, ink: u32) {
+    let clip = s.bounds();
+    let (asc, desc) = font::metrics(Face::Regular, m.font);
+    let tw = font::measure(Face::Regular, m.font, text);
+    font::draw(s, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, text, ink, clip);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -80,6 +140,21 @@ pub fn popup_rect(m: &M, right: i32, top: i32, row_h: i32, text: &str) -> Rect {
 }
 
 pub fn popup(s: &mut Surface, m: &M, r: Rect, text: &str, enabled: bool) {
+    if theme::glass() {
+        let t = theme::get();
+        let ink = if enabled { t.text } else { t.faint };
+        let d = m.p(20.0).min(r.h);
+        let (cx, cy) = (r.right() as f32 - d as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        s.circle(cx, cy, d as f32 / 2.0, t.button);
+        double_chevron(s, m, cx, cy, m.f(9.0), ink);
+        let (asc, desc) = font::metrics(Face::Regular, m.font);
+        let inner = Rect::new(r.x, r.y, r.w - d - m.p(8.0), r.h);
+        let text = ellipsize(Face::Regular, m.font, text, inner.w);
+        let x = inner.right() - font::measure(Face::Regular, m.font, &text);
+        let clip = inner.intersect(&s.bounds());
+        font::draw(s, x as f32, r.y + (r.h + asc - desc) / 2, Face::Regular, m.font, &text, ink, clip);
+        return;
+    }
     bezel(s, m, r, false, false);
     let t = theme::get();
     let clip = s.bounds();
@@ -112,8 +187,10 @@ pub fn text_field(s: &mut Surface, m: &M, r: Rect, text: &str, placeholder: &str
         focus_ring(s, m, r, rad);
     }
     s.rounded(r, rad, t.field);
-    s.rounded_border(r, rad, 1.0, t.button_border);
-    if !t.dark {
+    // Glass buttons have no border; a field without one could not be seen.
+    let border = if !theme::glass() { t.button_border } else if t.dark { rgba(255, 255, 255, 44) } else { rgba(0, 0, 0, 40) };
+    s.rounded_border(r, rad, 1.0, border);
+    if !t.dark && !theme::glass() {
         s.blend_fill(Rect::new(r.x + rad as i32, r.y, r.w - 2 * rad as i32, 1), rgba(0, 0, 0, 22));
     }
     let (asc, desc) = font::metrics(Face::Regular, m.font);
@@ -160,7 +237,7 @@ pub fn search_glass(s: &mut Surface, cx: f32, cy: f32, r: f32, width: f32, color
 
 pub fn search_field(s: &mut Surface, m: &M, r: Rect, text: &str, focused: bool) -> Option<Rect> {
     let t = theme::get();
-    let rad = m.f(6.0).min(r.h as f32 / 2.0);
+    let rad = if theme::glass() { r.h as f32 / 2.0 } else { m.f(6.0).min(r.h as f32 / 2.0) };
     if focused {
         focus_ring(s, m, r, rad);
         s.rounded(r, rad, t.field);
@@ -217,6 +294,10 @@ pub fn sidebar_header(s: &mut Surface, m: &M, x: i32, base: i32, text: &str) {
 
 pub fn sidebar_pill(s: &mut Surface, m: &M, r: Rect, focused: bool) {
     let t = theme::get();
+    if theme::glass() {
+        s.rounded(r, m.f(8.0), if focused { t.selection_off } else { t.hover });
+        return;
+    }
     s.rounded(r, m.f(5.0), if focused { theme::accent() } else { t.selection_off });
 }
 
@@ -299,8 +380,8 @@ impl Group<'_> {
         let m = self.m;
         let total: i32 = heights.iter().sum();
         let r = Rect::new(self.x, self.y, self.w, total.max(1));
-        self.s.rounded(r, m.f(8.0), theme::get().card);
-        self.s.rounded_border(r, m.f(8.0), 1.0, theme::get().card_border);
+        self.s.rounded(r, card_radius(m), theme::get().card);
+        self.s.rounded_border(r, card_radius(m), 1.0, theme::get().card_border);
         let mut out = Vec::new();
         let mut top = self.y;
         for (i, &h) in heights.iter().enumerate() {
@@ -362,7 +443,7 @@ pub fn row(label: &str, value: impl Into<String>) -> (String, String, Option<u32
 }
 
 pub fn toggle_rect(m: &M, r: Rect) -> Rect {
-    let (w, h) = (m.p(32.0), m.p(19.0));
+    let (w, h) = if theme::glass() { (m.p(36.0), m.p(16.0)) } else { (m.p(32.0), m.p(19.0)) };
     Rect::new(r.right() - m.p(12.0) - w, r.y + (r.h - h) / 2, w, h)
 }
 
@@ -371,6 +452,15 @@ pub fn toggle(s: &mut Surface, m: &M, r: Rect, on: bool, enabled: bool) {
     let t = theme::get();
     let bg = if on { theme::accent() } else if t.dark { rgba(255, 255, 255, 40) } else { rgba(0, 0, 0, 24) };
     s.rounded(r, rad, if enabled { bg } else { crate::with_alpha(bg, 110) });
+    if theme::glass() {
+        // A pill for a knob, three fifths of the switch long.
+        let gap = m.p(1.5).max(1);
+        let w = r.w * 3 / 5 - gap;
+        let k = Rect::new(if on { r.right() - gap - w } else { r.x + gap }, r.y + gap, w, r.h - 2 * gap);
+        s.rounded(k.offset(0, 1), k.h as f32 / 2.0, rgba(0, 0, 0, 30));
+        s.rounded(k, k.h as f32 / 2.0, if enabled || !t.dark { rgb(255, 255, 255) } else { rgb(170, 170, 172) });
+        return;
+    }
     s.rounded_border(r, rad, 1.0, if on { rgba(0, 0, 0, 24) } else { t.card_border });
     let k = rad - m.f(1.5);
     let cx = if on { r.right() as f32 - rad } else { r.x as f32 + rad };
@@ -382,7 +472,7 @@ pub fn toggle(s: &mut Surface, m: &M, r: Rect, on: bool, enabled: bool) {
 pub fn slider_track(m: &M, r: Rect, left: i32) -> Rect {
     let left = left.max(r.x + r.w * 2 / 5);
     let w = (r.right() - m.p(22.0) - left).max(m.p(60.0));
-    Rect::new(r.right() - m.p(22.0) - w, r.y + r.h / 2 - m.p(2.0), w, m.p(4.0).max(2))
+    Rect::new(r.right() - m.p(22.0) - w, r.y + r.h / 2 - m.p(if theme::glass() { 3.0 } else { 2.0 }), w, m.p(if theme::glass() { 6.0 } else { 4.0 }).max(2))
 }
 
 pub fn slider(s: &mut Surface, m: &M, track: Rect, value: f32, ends: Option<(&str, &str)>, enabled: bool) {
@@ -394,9 +484,15 @@ pub fn slider(s: &mut Surface, m: &M, track: Rect, value: f32, ends: Option<(&st
     s.rounded(fill, rad, if enabled { theme::accent() } else { theme::get().faint });
     let cy = track.y as f32 + rad;
     let kr = m.f(9.5);
+    if theme::glass() {
+        let k = Rect::new(crate::round(kx) - m.p(10.0), crate::round(cy) - m.p(8.0), m.p(20.0), m.p(16.0));
+        s.rounded(k.offset(0, m.p(1.0)).grow(1), k.h as f32 / 2.0 + 1.0, rgba(0, 0, 0, 34));
+        s.rounded(k, k.h as f32 / 2.0, rgb(255, 255, 255));
+    } else {
     s.circle(kx, cy + m.f(0.8), kr + m.f(0.6), rgba(0, 0, 0, 40));
     s.circle(kx, cy, kr + m.f(0.5), theme::get().knob_edge);
     s.circle(kx, cy, kr, if theme::get().dark { rgb(206, 206, 208) } else { rgb(255, 255, 255) });
+    }
     if let Some((a, b)) = ends {
         let clip = s.bounds();
         let size = m.f(10.0);
@@ -436,9 +532,31 @@ pub fn slider_value(track: Rect, x: i32) -> f32 {
     ((x - track.x) as f32 / track.w.max(1) as f32).clamp(0.0, 1.0)
 }
 
+/// The segments of a toolbar's view switch. In Liquid Glass they share one glass
+/// capsule and the picked one is a grey capsule inside it.
+pub fn segmented_bar(s: &mut Surface, m: &M, r: Rect, n: usize, selected: usize) -> Vec<Rect> {
+    if !theme::glass() {
+        return segmented(s, m, r, &alloc::vec![""; n], selected);
+    }
+    capsule(s, m, r);
+    let (n, pad) = (n.max(1) as i32, m.p(4.0));
+    let w = (r.w - 2 * pad) / n;
+    (0..n)
+        .map(|i| {
+            let seg = Rect::new(r.x + pad + i * w, r.y, w, r.h);
+            if i as usize == selected {
+                let k = Rect::new(seg.x, r.y + pad, w, r.h - 2 * pad);
+                s.rounded(k, k.h as f32 / 2.0, theme::get().hover);
+            }
+            seg
+        })
+        .collect()
+}
+
 pub fn segmented(s: &mut Surface, m: &M, r: Rect, labels: &[&str], selected: usize) -> Vec<Rect> {
     let t = theme::get();
-    s.rounded(r, m.f(6.0), t.fill);
+    let glass = theme::glass();
+    s.rounded(r, m.f(6.0), if glass { t.button } else { t.fill });
     let n = labels.len().max(1) as i32;
     let w = r.w / n;
     let clip = s.bounds();
@@ -448,7 +566,11 @@ pub fn segmented(s: &mut Surface, m: &M, r: Rect, labels: &[&str], selected: usi
     let mut out = Vec::new();
     for (i, l) in labels.iter().enumerate() {
         let seg = Rect::new(r.x + i as i32 * w, r.y, if i as i32 == n - 1 { r.right() - (r.x + i as i32 * w) } else { w }, r.h);
-        if i == selected {
+        if i == selected && glass {
+            s.rounded(seg, m.f(6.0), theme::accent());
+        } else if glass {
+            // Flat, and nothing between the parts.
+        } else if i == selected {
             let k = seg.grow(-m.p(2.0));
             s.rounded(k.offset(0, 1), m.f(4.5), rgba(0, 0, 0, if t.dark { 60 } else { 26 }));
             s.rounded(k, m.f(4.5), if t.dark { rgb(100, 100, 104) } else { rgb(255, 255, 255) });
@@ -457,7 +579,7 @@ pub fn segmented(s: &mut Surface, m: &M, r: Rect, labels: &[&str], selected: usi
         }
         let l = ellipsize(Face::Regular, size, l, seg.w - m.p(8.0));
         let tw = font::measure(Face::Regular, size, &l);
-        font::draw(s, (seg.x + (seg.w - tw) / 2) as f32, seg.y + (seg.h + asc - desc) / 2, Face::Regular, size, &l, theme::get().text, clip);
+        font::draw(s, (seg.x + (seg.w - tw) / 2) as f32, seg.y + (seg.h + asc - desc) / 2, Face::Regular, size, &l, if glass && i == selected { rgb(255, 255, 255) } else { t.text }, clip);
         out.push(seg);
     }
     out

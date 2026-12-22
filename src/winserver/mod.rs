@@ -50,6 +50,8 @@ const H_DO: u64 = 6;
 const H_FRAME: u64 = 7;
 const H_REPORT: u64 = 8;
 const H_PRESENT: u64 = 9;
+/// The number of connected Screen Sharing viewers, for the menu-bar mark.
+const H_VNC: u64 = 10;
 
 const D_BUFFER: u64 = 0;
 const D_FREE: u64 = 1;
@@ -93,6 +95,9 @@ const IN_KEY: u8 = 1;
 const IN_SHORTCUT: u8 = 2;
 const IN_MOUSE: u8 = 3;
 const IN_POWER: u8 = 4;
+/// The Cmd (GUI) keys went from held to let go. Newer kernels send it; an
+/// older window server skips it, having nothing it needed it for.
+const IN_CMD_RELEASE: u8 = 5;
 const IN_RECORD: usize = 24;
 const IN_ROOM: u64 = 16 << 10;
 
@@ -154,6 +159,7 @@ fn quiet<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 const POLL_US: u64 = 20_000;
+const SAVE_STEP_US: u64 = 4_000;
 
 static WAKE: AtomicBool = AtomicBool::new(true);
 static AWAY: AtomicBool = AtomicBool::new(false);
@@ -198,9 +204,25 @@ pub fn next_wake() -> Option<u64> {
     quiet(|st| {
         let lost = st.lost;
         let procs = if st.relay.hosting() { st.relay.next_wake() } else { None };
-        [lost, procs].into_iter().flatten().min()
+        [lost, procs, saving_wake()].into_iter().flatten().min()
     })
     .flatten()
+}
+
+/// While the settings are being saved, the next stage is looked for a few milliseconds on.
+fn saving_wake() -> Option<u64> {
+    crate::prefs::saving().then(|| timer::now().saturating_add(timer::us_to_ticks(SAVE_STEP_US)))
+}
+
+/// A viewer came or went: ring the window server's bell so it draws or
+// erases its menu-bar mark without any polling of its own.
+pub fn ring_server() {
+    if SERVER.load(Ordering::Acquire) != 0 {
+        let _ = quiet(|st| {
+            ring(st);
+            ()
+        });
+    }
 }
 
 fn ring(st: &mut State) {
@@ -275,7 +297,8 @@ pub fn poll(now: u64) {
             ring(st);
         }
         let procs = if st.relay.hosting() { st.relay.next_wake() } else { None };
-        let next = [st.lost, procs].into_iter().flatten().min().unwrap_or(u64::MAX);
+        let saving = saving_wake();
+        let next = [st.lost, procs, saving].into_iter().flatten().min().unwrap_or(u64::MAX);
         NEXT.store(next.min(timer::now().saturating_add(timer::us_to_ticks(POLL_US))), Ordering::Release);
         AWAY.store(st.relay.away() || crate::winserver::decoder::working(), Ordering::Release);
     });
@@ -615,6 +638,7 @@ fn hello_op(st: &mut State, task: &mut Task, a: [u64; 6]) -> i64 {
             put(task, a[1], a[2], &crate::winserver::stats::report(ram))
         }
         H_PRESENT => PRESENTED.load(Ordering::Acquire) as i64,
+        H_VNC => vnc::viewers() as i64,
         _ => EINVAL,
     }
 }
@@ -755,25 +779,57 @@ fn take_input(task: &mut Task, at: u64, len: u64) -> i64 {
     input::take_shortcuts_marked(&mut keys);
     let mut mice = Vec::new();
     input::take_mouse_marked(&mut mice);
-    let (mut k, mut m) = (0, 0);
+    let mut releases = Vec::new();
+    input::take_releases_marked(&mut releases);
+    let (mut k, mut m, mut r) = (0, 0, 0);
     let mut events_before = |out: &mut Vec<u8>, upto: u64| {
         loop {
             let key = keys.get(k).filter(|s| s.0 <= upto);
             let mouse = mice.get(m).filter(|e| e.0 <= upto);
-            match (key, mouse) {
-                (Some(s), Some(e)) if e.0 < s.0 => {
-                    record(out, IN_MOUSE, e.1.buttons, e.1.mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
-                    m += 1;
+            // A release carries the pushed count it happened at, the same
+            // counting as the shortcuts, so it clears a barrier the same way
+            // they do: out before the byte that came next, after the one
+            // before, and never ahead of its own key.
+            let rel = releases.get(r).filter(|e| e.0 <= upto);
+            // The smallest count goes first; on a tie the order is shortcut,
+            // release, mouse - whoever shares a count with a release was
+            // pressed while it was still held.
+            let (_, rank) = match (key, rel, mouse) {
+                (None, None, None) => break,
+                (a, b, c) => {
+                    let mut best: (u64, u8) = (u64::MAX, 3);
+                    if let Some(s) = a {
+                        best = (s.0, 0);
+                    }
+                    if let Some(e) = b {
+                        if e.0 < best.0 {
+                            best = (e.0, 1);
+                        }
+                    }
+                    if let Some(e) = c {
+                        if e.0 < best.0 {
+                            best = (e.0, 2);
+                        }
+                    }
+                    best
                 }
-                (Some(s), _) => {
-                    record(out, IN_SHORTCUT, s.1, s.2, [0; 5]);
+            };
+            match rank {
+                0 => {
+                    let s = keys[k];
                     k += 1;
+                    record(out, IN_SHORTCUT, s.1, s.2, [0; 5]);
                 }
-                (None, Some(e)) => {
-                    record(out, IN_MOUSE, e.1.buttons, e.1.mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
+                1 => {
+                    let e = releases[r];
+                    r += 1;
+                    record(out, IN_CMD_RELEASE, 0, e.1, [e.0 as i32, 0, 0, 0, 0]);
+                }
+                _ => {
+                    let e = mice[m];
                     m += 1;
+                    record(out, IN_MOUSE, e.1.buttons, e.1.mods, [e.1.dx, e.1.dy, e.1.wheel, e.1.x, e.1.y]);
                 }
-                (None, None) => break,
             }
         }
     };

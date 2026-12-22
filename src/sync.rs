@@ -29,20 +29,37 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let daif = cpu::irq_save();
         if !MMU_ON.load(Ordering::Relaxed) {
-            return SpinGuard { lock: self, daif, held: false };
+            return SpinGuard { lock: self, daif: Some(daif), held: false };
         }
         let mine = (self.ticket.fetch_add(NEXT, Ordering::Acquire) >> 16) as u16;
         while self.ticket.load(Ordering::Acquire) as u16 != mine {
             core::hint::spin_loop();
         }
-        SpinGuard { lock: self, daif, held: true }
+        SpinGuard { lock: self, daif: Some(daif), held: true }
+    }
+
+    /// `lock`, but the waiter keeps the interrupts on. On the one virtual
+    /// processor a waiter that disables them starves the process that holds
+    /// the lock and the machine freezes, so the locks taken from more than
+    /// one process at once wait this way instead: the timer keeps the holder
+    /// running between the waiter's turns and the ticket itself is atomic.
+    /// Only for locks no interrupt handler ever takes.
+    pub fn lock_soft(&self) -> SpinGuard<'_, T> {
+        if !MMU_ON.load(Ordering::Relaxed) {
+            return SpinGuard { lock: self, daif: None, held: false };
+        }
+        let mine = (self.ticket.fetch_add(NEXT, Ordering::Acquire) >> 16) as u16;
+        while self.ticket.load(Ordering::Acquire) as u16 != mine {
+            core::hint::spin_loop();
+        }
+        SpinGuard { lock: self, daif: None, held: true }
     }
 
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
         let daif = cpu::irq_save();
         let now = self.ticket.load(Ordering::Relaxed);
         if (now >> 16) as u16 == now as u16 && self.ticket.compare_exchange(now, now.wrapping_add(NEXT), Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            Some(SpinGuard { lock: self, daif, held: true })
+            Some(SpinGuard { lock: self, daif: Some(daif), held: true })
         } else {
             cpu::irq_restore(daif);
             None
@@ -63,7 +80,8 @@ impl<T> SpinLock<T> {
 
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
-    daif: u64,
+    /// The interrupts as they were before the lock turned them off; none when it left them alone.
+    daif: Option<u64>,
     held: bool,
 }
 
@@ -85,7 +103,9 @@ impl<T> Drop for SpinGuard<'_, T> {
         if self.held {
             self.lock.unlock();
         }
-        cpu::irq_restore(self.daif);
+        if let Some(daif) = self.daif {
+            cpu::irq_restore(daif);
+        }
     }
 }
 

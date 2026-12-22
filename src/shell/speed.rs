@@ -465,7 +465,7 @@ pub fn proc_text() -> String {
     #[cfg(feature = "wyse")]
     crate::net::rtl8111::pci::report(&mut out);
     let _ = write!(out, "{}", super::unavail::speed_line());
-    let _ = writeln!(out, "reclaims {} waited_out {}", crate::smp::reclaims(), super::group::waited_out());
+    let _ = writeln!(out, "reclaims {} waited_out {} kept_for_apps {}", crate::smp::reclaims(), super::group::waited_out(), crate::smp::seats());
     // What a removal is waiting on before it can hand its pages back. `lost` is the one
     // that matters, and it is the count behind the `pages lost` line; `taken` says how
     // often the .bss backlog was not enough and a heap receipt carried the wait instead,

@@ -154,7 +154,7 @@ fn desktop() -> String {
         u8::from(prefs::wants_dark(&p, now)),
         p.style.id(),
         prefs::wallpaper_text(&p),
-        bramble_draw::theme::accent() & 0xFF_FFFF,
+        prefs::accent() & 0xFF_FFFF,
         crate::tz::offset(now) / 60,
         crate::tz::name(),
         crate::tz::abbr(now),

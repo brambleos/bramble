@@ -224,6 +224,13 @@ pub mod status {
     }
 }
 
+/// The number of connected Screen Sharing viewers, for the mark in the menu
+// bar. The kernel rings the window server's bell when the number changes, so
+// this is read on wake rather than on a timer of its own.
+pub fn vnc_viewers() -> u32 {
+    crate::sys::call(crate::sys::WS_HELLO, [crate::sys::H_VNC, 0, 0, 0, 0, 0]) as u32
+}
+
 pub mod sound {
     use super::status;
 
@@ -430,6 +437,7 @@ pub mod input {
     use std::sync::Mutex;
 
     pub const CTRL: u8 = 0x11;
+    pub const SHIFT: u8 = 0x03;
     pub const KEY_UP: u8 = 0x80;
     pub const KEY_DOWN: u8 = 0x81;
     pub const KEY_RIGHT: u8 = 0x82;
@@ -450,10 +458,17 @@ pub mod input {
     pub const KEY_MENUBAR: u8 = 0x91;
     pub const KEY_FORCE_QUIT: u8 = 0x92;
 
+    /// The GUI (Cmd) bits of the modifier byte: left and right.
+    pub const GUI: u8 = 0x08 | 0x80;
+
     const KEY: u8 = 1;
     const SHORTCUT: u8 = 2;
     const MOUSE: u8 = 3;
     const POWER: u8 = 4;
+    /// The Cmd (GUI) keys went from held to let go. Kernels older than the
+    /// one that invented it never send it, so a desktop must treat its
+    /// absence as "the hold will end on its own", which it always does.
+    const CMD_RELEASE: u8 = 5;
     const RECORD: usize = 24;
 
     #[derive(Clone, Copy, Default, Debug)]
@@ -469,9 +484,16 @@ pub mod input {
     #[derive(Clone, Copy, Debug)]
     pub enum Item {
         Key(u8),
-        Shortcut(u8),
+        /// The shortcut's byte and the modifiers that were held for it: the
+        /// byte folds away a Shift that the map cannot carry on a symbol, so
+        /// the modifiers are along to give it back.
+        Shortcut(u8, u8),
         Power,
         Mouse(Mouse),
+        /// Both Cmd keys are up. It arrives, in order with the surrounding
+        /// keys, when the last of them was let go, and not when one of a pair
+        /// held was let go.
+        CmdRelease,
     }
 
     struct State {
@@ -495,9 +517,10 @@ pub mod input {
             let v = |i: usize| i32::from_le_bytes([r[4 + i * 4], r[5 + i * 4], r[6 + i * 4], r[7 + i * 4]]);
             let item = match r[0] {
                 KEY => Item::Key(r[1]),
-                SHORTCUT => Item::Shortcut(r[1]),
+                SHORTCUT => Item::Shortcut(r[1], r[2]),
                 POWER => Item::Power,
                 MOUSE => Item::Mouse(Mouse { buttons: r[1], dx: v(0), dy: v(1), wheel: v(2), x: v(3), y: v(4) }),
+                CMD_RELEASE => Item::CmdRelease,
                 _ => continue,
             };
             out.push((r[2], item));

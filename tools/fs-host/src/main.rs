@@ -146,6 +146,10 @@ fn main() {
         println!("replace: config.txt swapped in one step, with power cuts");
         replace::suite(&work, &mut rep);
     }
+    if all || what == "save" {
+        println!("save: the settings saved in stages, with power cuts and a disk cache that forgets");
+        replace::save_suite(&work, &mut rep);
+    }
     if all || what == "bfs" {
         println!("bfs: BrambleFS");
         bfstest::suite(&mut rep, only.as_deref() == Some("quick"), &work);

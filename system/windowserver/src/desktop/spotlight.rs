@@ -286,7 +286,7 @@ impl Spotlight {
             let f = &self.index[i];
             let on = n == self.sel;
             if on {
-                s.rounded(*r, m.f(6.0), accent);
+                s.rounded(*r, m.f(if theme::glass() { 10.0 } else { 6.0 }), accent);
             }
             let ink = if on { WHITE } else { sheet_ink };
             let dim = if on { 0xD9D9_D9D9 } else { sheet_dim };

@@ -22,6 +22,16 @@ use super::ENODEV;
 
 const PAGE: u64 = 4096;
 
+/// The pointer's own block on the slot page, past the first kilobyte: present,
+/// x, y, w, h, then its pixels. A finished frame never writes it; a moved
+/// pointer does, and the SEQ is what wakes the daemon.
+const CURSOR_AT: u64 = 1024;
+const CURSOR_PX: u64 = 1056;
+const CURSOR_BYTES: u64 = (crate::cursor::SIDE as u64) * (crate::cursor::SIDE as u64) * 4;
+/// The pages the slot object holds: the frame and the pointer.
+const SLOT_PAGES: u64 = (CURSOR_PX + CURSOR_BYTES + PAGE - 1) / PAGE;
+const SLOT_BYTES: u64 = SLOT_PAGES * PAGE;
+
 /// Where the daemon may live: the signed package, or a system install.
 pub const PATHS: [&str; 2] = [
     "/Packages/vnc-server.app",
@@ -58,6 +68,9 @@ pub const I_CLIP_GET: u64 = 8;
 pub const I_CLIP_SET: u64 = 9;
 pub const I_VIEWERS: u64 = 10;
 pub const I_INFO: u64 = 11;
+/// The daemon asks the pointer for a refresh, so the slot page's pointer
+/// block holds the picture the screen is showing right now.
+pub const I_CURSOR_NUDGE: u64 = 12;
 
 /// The daemon's door: its own grant, never the window server's.
 pub fn op(task: &mut Task, caller: u32, permissions: u32, a: [u64; 6]) -> i64 {
@@ -66,7 +79,17 @@ pub fn op(task: &mut Task, caller: u32, permissions: u32, a: [u64; 6]) -> i64 {
     }
     match a[0] {
         I_ATTACH => attach(task, caller),
-        _ if !VNC.lock().0.belongs_to(caller) => EPERM,
+        I_CURSOR_NUDGE => {
+            // The pointer's own lock is taken inside the nudge, so this one
+            // must be let go first: the order is this lock, then that one.
+            let ok = VNC.lock_soft().0.belongs_to(caller);
+            if !ok {
+                return EPERM;
+            }
+            crate::cursor::nudge();
+            0
+        }
+        _ if !VNC.lock_soft().0.belongs_to(caller) => EPERM,
         I_MAP => map_buffer(task, a[1] as u32, a[2]),
         I_DETACH => detach(task),
         I_UNMAP if a[1] == 0 || a[2] == 0 => EINVAL,
@@ -93,7 +116,7 @@ pub fn op(task: &mut Task, caller: u32, permissions: u32, a: [u64; 6]) -> i64 {
 /// The clipboard, through the relay's one clip: the daemon and the desktop
 /// share it the same way the windowserver does.
 pub fn clip(task: &mut Task, caller: u32, permissions: u32, a: [u64; 6], host: &mut Host) -> i64 {
-    if permissions & crate::app::PERM_VNC == 0 || !VNC.lock().0.belongs_to(caller) {
+    if permissions & crate::app::PERM_VNC == 0 || !VNC.lock_soft().0.belongs_to(caller) {
         return EPERM;
     }
     match a[0] {
@@ -135,6 +158,8 @@ struct Vnc {
     slot: Option<Slot>,
     viewers: u32,
     shown: Shown,
+    /// The pointer's last place on the screen, for the slot page's block.
+    cursor: Option<crate::gfx::Rect>,
 }
 
 impl Vnc {
@@ -143,8 +168,12 @@ impl Vnc {
     }
 
     fn reset(&mut self) {
+        if self.viewers != 0 {
+            super::ring_server();
+        }
         self.slot = None;
         self.viewers = 0;
+        self.cursor = None;
     }
 }
 
@@ -158,6 +187,7 @@ static VNC: SpinLock<VncBox> = SpinLock::new(VncBox(Vnc {
     slot: None,
     viewers: 0,
     shown: Shown { w: 0, h: 0, n: 0, planes: [Plane { buffer: 0, stamp: 0, start: 0, area: (0, 0, 0, 0), look: 0 }; PLANE_MAX] },
+    cursor: None,
 }));
 
 /// The grant: a system program, root, out of one of the daemon's paths.
@@ -168,7 +198,11 @@ pub fn granted(by_system: bool, path: &str, uid: u32) -> bool {
 /// One finished frame in the CPU path: the backing buffer is the whole
 /// composited screen and the damage is the list the kernel was asked to copy.
 pub fn frame_cpu(b: &Buffer, rects: &[Area], w: u32, h: u32) {
-    let v = &mut VNC.lock().0;
+    // The daemon's part of this lock is short and never waits on the desktop
+    // lock, so the compositor may wait on it: a frame the viewers miss would
+    // not come back on a still screen.
+    let mut g = VNC.lock_soft();
+    let v = &mut g.0;
     v.shown = Shown { w, h, n: 1, ..v.shown };
     v.shown.planes[0] = Plane { buffer: b.id, stamp: b.stamp, start: 0, area: (0, 0, w as i32, h as i32), look: OPAQUE | 255 };
     emit(v, Some(rects));
@@ -176,7 +210,8 @@ pub fn frame_cpu(b: &Buffer, rects: &[Area], w: u32, h: u32) {
 
 /// One finished frame in the GPU path: the planes the engine blends.
 pub fn frame_gpu(placed: &[Placed], owned: &[Buffer], w: u32, h: u32) {
-    let v = &mut VNC.lock().0;
+    let mut g = VNC.lock_soft();
+    let v = &mut g.0;
     let old = v.shown;
     v.shown = Shown { w, h, n: 0, ..old };
     let mut changed = Vec::new();
@@ -236,17 +271,87 @@ fn emit(v: &mut Vnc, rects: Option<&[Area]>) {
     crate::shell::futex_post(slot.key);
 }
 
+/// The pointer moved, or its picture changed. The slot page's pointer block
+/// is written here, not by a finished frame: a frame's SEQ says the planes
+/// changed, this one says the pointer did. The caller holds the cursor's
+/// state lock, so the pixels are read through the pointer it hands over and
+/// no cursor lock is taken here.
+pub fn cursor_touch(from: Option<crate::gfx::Rect>, visible: bool, x: i32, y: i32, w: i32, h: i32, px: *const u32, stride: usize) {
+    let v = &mut VNC.lock_soft().0;
+    if v.viewers == 0 {
+        return;
+    }
+    let Some(slot) = v.slot.as_mut().filter(|s| process::alive(s.pid)) else {
+        return v.reset();
+    };
+    let screen = crate::gfx::Rect::new(0, 0, v.shown.w as i32, v.shown.h as i32);
+    let to = crate::gfx::Rect::new(x, y, w, h).intersect(&screen);
+    let on = visible && !to.is_empty();
+    let last = v.cursor;
+    v.cursor = on.then_some(to);
+    // What a redraw must cover: where it is now, where it was, and what the
+    // pointer leaves behind when it goes away.
+    let from = from.map(|r| r.intersect(&screen)).or(last);
+    let r = match (on, from) {
+        (true, Some(f)) => f.union(&to),
+        (true, None) => to,
+        (false, Some(f)) => f,
+        (false, None) => crate::gfx::Rect::new(0, 0, 0, 0),
+    };
+    slot.seq = slot.seq.wrapping_add(1);
+    let seq = slot.seq.to_le_bytes();
+    let mut block = [0u8; 20];
+    let words = [u32::from(on), to.x.max(0) as u32, to.y.max(0) as u32, to.w.max(0) as u32, to.h.max(0) as u32];
+    for (i, wd) in words.iter().enumerate() {
+        block[i * 4..i * 4 + 4].copy_from_slice(&wd.to_le_bytes());
+    }
+    let mut px_bytes = Vec::new();
+    if on {
+        let ix = (to.x - x).max(0) as usize;
+        let iy = (to.y - y).max(0) as usize;
+        for cy in 0..to.h as usize {
+            let row = unsafe { px.add((iy + cy) * stride).add(ix) };
+            for cx in 0..to.w as usize {
+                px_bytes.extend_from_slice(&unsafe { row.add(cx).read_volatile().to_ne_bytes() });
+            }
+        }
+    }
+    let mut nr = [0u8; 4];
+    let mut rect = [0u8; 16];
+    if !r.is_empty() {
+        nr = 1u32.to_le_bytes();
+        for (i, wd) in [r.x as u32, r.y as u32, r.w as u32, r.h as u32].iter().enumerate() {
+            rect[i * 4..i * 4 + 4].copy_from_slice(&wd.to_le_bytes());
+        }
+    }
+    // GEN first, SEQ last, as the frame does it.
+    slot.object.write(4, &seq);
+    fence(Ordering::SeqCst);
+    slot.object.write(CURSOR_AT, &block);
+    for (i, chunk) in px_bytes.chunks(PAGE as usize).enumerate() {
+        slot.object.write(CURSOR_PX + i as u64 * PAGE, chunk);
+    }
+    slot.object.write(24, &nr);
+    slot.object.write(RECTS_AT as u64, &rect);
+    fence(Ordering::SeqCst);
+    slot.object.write(0, &seq);
+    crate::shell::futex_post(slot.key);
+}
+
 /// The daemon attaches: it gets the slot page to read.
 fn attach(task: &mut Task, caller: u32) -> i64 {
-    let v = &mut VNC.lock().0;
+    let v = &mut VNC.lock_soft().0;
     if v.slot.as_ref().is_some_and(|s| process::alive(s.pid)) {
         return EBUSY;
     }
     v.reset();
-    let object = Object::new(PAGE);
+    let object = Object::new(SLOT_BYTES);
     object.pin(true);
-    object.write(0, &[0u8; PAGE as usize]);
-    let Ok(at) = task.map_object(0, PAGE, 1, 1, (object.clone(), 0, false)) else {
+    let z = [0u8; PAGE as usize];
+    for pg in 0..SLOT_PAGES {
+        object.write(pg * PAGE, &z);
+    }
+    let Ok(at) = task.map_object(0, SLOT_BYTES, 1, 1, (object.clone(), 0, false)) else {
         return ENOMEM;
     };
     let key = object.futex_key(0);
@@ -255,9 +360,9 @@ fn attach(task: &mut Task, caller: u32) -> i64 {
 }
 
 fn detach(task: &mut Task) -> i64 {
-    let v = &mut VNC.lock().0;
+    let v = &mut VNC.lock_soft().0;
     if let Some(s) = &v.slot {
-        let _ = task.munmap(s.at, PAGE);
+        let _ = task.munmap(s.at, SLOT_BYTES);
     }
     v.reset();
     0
@@ -302,11 +407,27 @@ fn cursor_image(task: &mut Task, at: u64, len: u64) -> i64 {
     if task.write(at, &a[..fits]) { 0 } else { EFAULT }
 }
 
-/// How many viewers there are. The first one gets the screen as it is now.
+/// How many viewers there are, for the menu-bar mark and the settings pane.
+pub fn viewers() -> u32 {
+    VNC.lock_soft().0.viewers
+}
+
+/// How many viewers there are. The first one gets the screen as it is now, and
+/// the last one going takes its modifiers off the keyboard with it: a viewer
+/// that dies with a Cmd held would otherwise leave it held forever, the way
+/// a pulled keyboard does, so the release record goes out on its behalf.
 fn viewers_set(n: u32) -> i64 {
-    let v = &mut VNC.lock().0;
+    let v = &mut VNC.lock_soft().0;
     let first = v.viewers == 0 && n > 0;
+    let last = v.viewers > 0 && n == 0;
+    if v.viewers != n {
+        // The window server draws its mark when a viewer comes or goes.
+        super::ring_server();
+    }
     v.viewers = n;
+    if last {
+        input::set_modifiers(0);
+    }
     if first && v.shown.n > 0 {
         emit(v, None);
     }

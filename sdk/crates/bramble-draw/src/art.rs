@@ -350,7 +350,9 @@ pub fn theme_thumb(i: usize, w: i32, h: i32) -> Surface {
 }
 
 pub fn squircle_radius(size: f32) -> f32 {
-    size * 0.225
+    // The continuous curve of Liquid Glass begins its bend earlier.
+    let smooth = size * 0.225 * crate::SMOOTH_REACH;
+    if smooth >= 16.0 && crate::theme::glass() { smooth } else { size * 0.225 }
 }
 
 pub fn icon_canvas(size: i32) -> (Surface, Rect) {

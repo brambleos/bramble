@@ -8,6 +8,10 @@
 // One thread watches that page and gives every viewer the places where the desktop has drawn.
 // Every viewer has two threads: one hears it and hands keys and pointer straight to the kernel,
 // the other one sends it a picture when it has asked for one and there is something new.
+//
+// A viewer whose options carry `view-only` does not hand anything back: its keys,
+// pointer and clipboard are dropped, while the picture and the desktop's clipboard still
+// go out to it.
 // With no viewer all of them sleep and the kernel writes no frames into the page.
 
 #[path = "../rfb.rs"]
@@ -45,6 +49,11 @@ const DEFAULT_PORT: u16 = 5900;
 const WAIT: Duration = Duration::from_secs(5);
 const LISTEN_WAIT: Duration = Duration::from_secs(30);
 const PASSWD_FILE: &str = "/root/.vnc/passwd";
+/// The viewer options, one name per line: `view-only`, `ssh-only`.
+const OPTIONS_FILE: &str = "/root/.vnc/options";
+/// The daemon's own door for commands that need a word with it mid-run.
+const CTL_SOCKET: &str = "/var/run/com.bramble.vncd.ctl";
+
 const MAX_UNAUTH: usize = 8;
 const MAX_VIEWERS: usize = 8;
 /// For a connection to say its first word, and for the few messages after the password.
@@ -126,6 +135,117 @@ fn parse_port(text: Option<&str>) -> Option<u16> {
 
 fn taken(port: u16) -> bool {
     matches!(TcpListener::bind(("0.0.0.0", port)), Err(e) if e.kind() == ErrorKind::AddrInUse)
+}
+
+/// The two options as they stand on disk; a missing file is neither on.
+pub fn options() -> (bool, bool) {
+    let text = fs::read_to_string(OPTIONS_FILE).unwrap_or_default();
+    let mut view = false;
+    let mut ssh = false;
+    for l in text.lines() {
+        match l.trim() {
+            "view-only" => view = true,
+            "ssh-only" => ssh = true,
+            _ => {}
+        }
+    }
+    (view, ssh)
+}
+
+fn write_options(view: bool, ssh: bool) -> Result<(), String> {
+    if fs::create_dir_all(DIR).is_err() || fs::set_permissions(DIR, fs::Permissions::from_mode(0o700)).is_err() {
+        return Err(format!("cannot create {DIR}"));
+    }
+    let mut text = String::new();
+    if view {
+        text += "view-only\n";
+    }
+    if ssh {
+        text += "ssh-only\n";
+    }
+    fs::write(OPTIONS_FILE, text)
+        .and_then(|()| fs::set_permissions(OPTIONS_FILE, fs::Permissions::from_mode(0o600)))
+        .map_err(|_| format!("cannot write {OPTIONS_FILE}"))
+}
+
+/// The server is up on `port`, or what is wrong.
+fn wait_up(port: u16) -> Result<i32, String> {
+    let mut pid = running().ok().flatten();
+    let end = Instant::now() + LISTEN_WAIT;
+    while Instant::now() < end {
+        if probe(port) {
+            return Ok(pid.unwrap_or(0));
+        }
+        match running().ok().flatten() {
+            Some(p) => pid = Some(p),
+            None if pid.is_some() => {
+                return Err(String::from("the screen-sharing server stopped before it took connections"))
+            }
+            None => {}
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!("the screen-sharing server did not take connections on port {port} within {} s", LISTEN_WAIT.as_secs()))
+}
+
+/// The two viewer options. `view-only` counts from the next login; `ssh-only`
+/// moves the listener, so a running server is restarted for it.
+fn set_option(name: &str, on: bool) -> i32 {
+    if !root("change a Screen Sharing option") {
+        return 1;
+    }
+    let (view, ssh) = options();
+    let (view, ssh) = match name {
+        "view-only" => (on, ssh),
+        "ssh-only" => (view, on),
+        _ => unreachable!(),
+    };
+    if let Err(e) = write_options(view, ssh) {
+        return failed(true, &e);
+    }
+    if name == "ssh-only" && loaded() {
+        if let Err(e) = ask(&["kickstart", "-k", TARGET]) {
+            return failed(true, &e);
+        }
+        if let Err(e) = wait_up(saved_port()) {
+            return failed(true, &format!("{e}; see log show --process {LABEL}"));
+        }
+        eprintln!("vncd: {name} {on}; the server now listens on 127.0.0.1 only");
+        succeeded();
+        return 0;
+    }
+    eprintln!("vncd: {name} {on}");
+    succeeded();
+    0
+}
+
+fn disconnect() -> i32 {
+    use std::os::unix::net::UnixStream;
+    let mut s = match UnixStream::connect(CTL_SOCKET) {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("vncd: Screen Sharing is not running");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(WAIT));
+    if s.write_all(b"disconnect\n").is_err() {
+        eprintln!("vncd: the screen-sharing server did not answer");
+        return 1;
+    }
+    let mut b = [0u8; 256];
+    let n = s.read(&mut b).unwrap_or(0);
+    let what = String::from_utf8_lossy(&b[..n]).trim().to_string();
+    if let Some(e) = what.strip_prefix("error") {
+        if !e.trim().is_empty() {
+            eprintln!("vncd: {}", e.trim());
+        }
+        return 1;
+    }
+    if let Some(n) = what.strip_prefix("ok").map(|n| n.trim_start_matches('\t').trim()).filter(|n| !n.is_empty()) {
+        eprintln!("vncd: {n} viewer{} disconnected", if n == "1" { "" } else { "s" });
+    }
+    0
 }
 
 /// A connect that the daemon's listener will accept. The version line that
@@ -212,32 +332,17 @@ fn start(port: Option<&str>, enable: bool) -> i32 {
             thread::sleep(Duration::from_millis(50));
         }
     }
-    let Some(mut pid) = pid else {
+    let Some(pid) = pid else {
         return failed(true, &format!("the screen-sharing server did not start; see log show --process {LABEL}"));
     };
-    let end = Instant::now() + LISTEN_WAIT;
-    while Instant::now() < end {
-        if probe(port) {
+    match wait_up(port) {
+        Ok(_) => {
             eprintln!("vncd: Screen Sharing on port {port} (pid {pid})");
             succeeded();
-            return 0;
+            0
         }
-        match running() {
-            Ok(Some(p)) => pid = p,
-            Ok(None) => {
-                return failed(true, &format!("the screen-sharing server stopped before it took connections on port {port}; see log show --process {LABEL}"))
-            }
-            Err(_) => {}
-        }
-        thread::sleep(Duration::from_millis(50));
+        Err(e) => failed(true, &format!("{e}; see log show --process {LABEL}")),
     }
-    failed(
-        true,
-        &format!(
-            "the screen-sharing server did not take connections on port {port} within {} s; see log show --process {LABEL}",
-            LISTEN_WAIT.as_secs()
-        ),
-    )
 }
 
 fn stop() -> i32 {
@@ -350,6 +455,7 @@ const I_CLIP_GET: u64 = 8;
 const I_CLIP_SET: u64 = 9;
 const I_VIEWERS: u64 = 10;
 const I_INFO: u64 = 11;
+const I_NUDGE: u64 = 12;
 
 fn vnc_op(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     unsafe { sys::syscall(WS_VNC, n, a1, a2, a3, a4, a5) }
@@ -394,6 +500,8 @@ struct Frame {
     /// From the bottom up.
     planes: Vec<Plane>,
     rects: Vec<Rect>,
+    /// The pointer's own block on the page: its place and its pixels.
+    cursor: Option<(i32, i32, i32, i32, *const u32)>,
 }
 
 impl Slot {
@@ -437,6 +545,10 @@ impl Slot {
                     })
                     .collect(),
                 rects: (0..u64::from(self.u32(24).min(24))).map(|i| self.rect(608 + i * 16)).collect(),
+                cursor: (self.u32(1024) != 0).then(|| {
+                    let (x, y, w, h) = (self.u32(1028) as i32, self.u32(1032) as i32, self.u32(1036) as i32, self.u32(1040) as i32);
+                    (x, y, w, h, (self.0 + 1056) as *const u32)
+                }),
             };
             fence(Ordering::Acquire);
             if self.u32(4) == seq && self.u32(0) == seq {
@@ -496,7 +608,7 @@ impl Buffers {
 
     /// One row of the screen from `x`, the planes blended as the display engine does it:
     /// 0xAARRGGBB, premultiplied, black where there is nothing.
-    fn row(&self, f: &Frame, x: i32, y: i32, out: &mut [u32]) {
+    fn row(&self, f: &Frame, x: i32, y: i32, out: &mut [u32], with_pointer: bool) {
         out.fill(0);
         for p in &f.planes {
             let (px, py, pw, ph) = p.area;
@@ -506,11 +618,28 @@ impl Buffers {
             }
             let Some(src) = self.0[&p.id].pixels(p.start, from - px, y - py, (to - from) as usize) else { continue };
             let out = &mut out[(from - x) as usize..];
-            if p.opaque && p.opacity == 255 {
-                out.iter_mut().zip(src).for_each(|(d, s)| *d = s);
+            if p.opaque {
+                if p.opacity == 255 {
+                    // A fixed alpha is the plane's, not the pixel's: the byte is ignored.
+                    out.iter_mut().zip(src).for_each(|(d, s)| *d = s | 0xFF00_0000);
+                } else {
+                    out.iter_mut().zip(src).for_each(|(d, s)| *d = fade(*d, s, p.opacity));
+                }
             } else {
-                let solid = if p.opaque { 0xff00_0000 } else { 0 };
-                out.iter_mut().zip(src).for_each(|(d, s)| *d = over(*d, s | solid, p.opacity));
+                out.iter_mut().zip(src).for_each(|(d, s)| *d = blend(*d, s));
+            }
+        }
+        // The pointer, top of all, out of the page's own block. A viewer with
+        // the cursor encoding keeps its own, so the picture leaves it out.
+        if with_pointer {
+            if let Some((cx, cy, cw, ch, px)) = f.cursor {
+                let (from, to) = (x.max(cx), (x + out.len() as i32).min(cx + cw));
+                if y >= cy && y < cy + ch && from < to {
+                    for (i, d) in out[(from - x) as usize..(to - x) as usize].iter_mut().enumerate() {
+                        let src = unsafe { px.add((y - cy) as usize * cw as usize + (from - cx) as usize + i).read_volatile() };
+                        *d = blend(*d, src);
+                    }
+                }
             }
         }
     }
@@ -525,16 +654,30 @@ impl Buf {
     }
 }
 
-/// `top`, premultiplied and dimmed by `opacity`, over `under`.
-fn over(under: u32, top: u32, opacity: u32) -> u32 {
-    let a = (top >> 24) * opacity / 255;
+/// The engine's fade: `top` at a fixed `opacity` over `under`, the result opaque.
+fn fade(under: u32, top: u32, opacity: u32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = ((top >> s) & 0xFF, (under >> s) & 0xFF);
+        ((x * opacity + y * (255 - opacity) + 127) / 255) << s
+    };
+    0xFF00_0000 | ch(16) | ch(8) | ch(0)
+}
+
+/// The engine's premultiplied blend: `src` over `dst`, by the pixel's own alpha.
+fn blend(dst: u32, src: u32) -> u32 {
+    let a = src >> 24;
     if a == 255 {
-        return top;
+        return src;
     }
-    [0, 8, 16, 24].into_iter().fold(0, |v, s| {
-        let c = (top >> s & 255) * opacity / 255 + (under >> s & 255) * (255 - a) / 255;
-        v | c.min(255) << s
-    })
+    if a == 0 {
+        return dst;
+    }
+    let ia = 255 - a;
+    let rb = (dst & 0x00FF_00FF) * ia + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ag = ((dst >> 8) & 0x00FF_00FF) * ia + 0x0080_0080;
+    let ag = (ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    src + (rb | ag)
 }
 
 // ---------------------------------------------------------------------------
@@ -562,7 +705,7 @@ impl Picture {
     /// Bring these areas up to date and say what really is different, in tiles. The desktop
     /// reports more than it changed, and a frame that went by too fast to be seen counts as the
     /// whole screen: looking at the pixels costs less than sending them.
-    fn refresh(&mut self, b: &Buffers, f: &Frame, areas: &[Rect], whole: bool) -> Vec<Rect> {
+    fn refresh(&mut self, b: &Buffers, f: &Frame, areas: &[Rect], whole: bool, with_pointer: bool) -> Vec<Rect> {
         let mut out: Vec<Rect> = Vec::new();
         let mut row = [0u32; TILE as usize];
         for &a in areas {
@@ -575,7 +718,7 @@ impl Picture {
                     let n = (right - left) as usize;
                     let mut changed = whole;
                     for line in top..bottom {
-                        b.row(f, left, line, &mut row[..n]);
+                        b.row(f, left, line, &mut row[..n], with_pointer);
                         let at = line as usize * self.w as usize + left as usize;
                         let have = &mut self.px[at..at + n];
                         if have != &row[..n] {
@@ -939,6 +1082,8 @@ struct Want {
 struct Viewer {
     want: Mutex<Want>,
     wake: Condvar,
+    /// A second handle to the line, so `disconnect` can close it.
+    stream: Mutex<Option<TcpStream>>,
 }
 
 impl Viewer {
@@ -958,7 +1103,10 @@ static NEW: AtomicUsize = AtomicUsize::new(0);
 fn viewers(change: impl FnOnce(&mut Vec<Arc<Viewer>>)) -> usize {
     let mut all = lock(&VIEWERS);
     change(&mut all);
-    let _ = vnc_op(I_VIEWERS, all.len() as u64, 0, 0, 0, 0);
+    let r = vnc_op(I_VIEWERS, all.len() as u64, 0, 0, 0, 0);
+    if r < 0 {
+        say(&format!("the kernel refused the viewer count {r}"));
+    }
     all.len()
 }
 
@@ -1095,9 +1243,9 @@ impl Writer {
         if !self.bufs.follow(&f) {
             return Ok(false);
         }
-        let mut rects = self.pic.refresh(&self.bufs, &f, &lost, true);
+        let mut rects = self.pic.refresh(&self.bufs, &f, &lost, true, !self.enc.cursor);
         let drawn = if all { vec![(0, 0, f.w, f.h)] } else { drawn };
-        rects.extend(self.pic.refresh(&self.bufs, &f, &drawn, false));
+        rects.extend(self.pic.refresh(&self.bufs, &f, &drawn, false, !self.enc.cursor));
         let pointer = self.shape();
         if !rects.is_empty() || pointer.is_some() {
             self.enc.update(&self.pic.px, self.pic.w as usize, &rects, pointer.as_ref(), &mut self.out);
@@ -1122,8 +1270,9 @@ impl Writer {
     }
 }
 
-/// Everything a viewer sends, until it goes.
-fn hear(v: &Viewer, s: &mut TcpStream, hands: &mut Hands) -> Result<(), String> {
+/// Everything a viewer sends, until it goes. With `view_only`, keys, pointer
+/// and the viewer's clipboard stay where they came from.
+fn hear(v: &Viewer, s: &mut TcpStream, hands: &mut Hands, view_only: bool) -> Result<(), String> {
     let mut reader = rfb::Reader::default();
     let mut buf = [0u8; 4096];
     loop {
@@ -1140,12 +1289,12 @@ fn hear(v: &Viewer, s: &mut TcpStream, hands: &mut Hands) -> Result<(), String> 
                         w.lost.push(area);
                     }
                 }),
-                Msg::Key { down, sym } => hands.key(down, sym),
-                Msg::Pointer { buttons, x, y } => {
+                Msg::Key { down, sym } if !view_only => hands.key(down, sym),
+                Msg::Pointer { buttons, x, y } if !view_only => {
                     hands.pointer(buttons, x, y);
                     v.tell(|w| w.moved = true);
                 }
-                Msg::Cut(t) => {
+                Msg::Cut(t) if !view_only => {
                     let text: String = t.iter().map(|b| char::from(*b)).collect();
                     let _ = vnc_op(I_CLIP_SET, text.as_ptr() as u64, text.len() as u64, 0, 0, 0);
                 }
@@ -1186,8 +1335,10 @@ fn serve(mut s: TcpStream, slot: Slot) -> Result<(), String> {
         _ => e.to_string(),
     })?;
     if !right {
+        say(&format!("{ip} gave a wrong password"));
         return Err("a wrong password".into());
     }
+    say(&format!("{ip} logged in"));
     let (w, h, name, layout) = info();
     if w == 0 || h == 0 {
         return Err("this computer has no screen".into());
@@ -1195,13 +1346,21 @@ fn serve(mut s: TcpStream, slot: Slot) -> Result<(), String> {
     rfb::init(&mut Timed(&s, Instant::now() + LOGIN_TIME, None), w, h, &name).map_err(text)?;
     s.set_read_timeout(None).map_err(text)?;
 
+    // Read at each login: a viewer coming in after `view-only` is switched on
+    // gets no input of its own.
+    let (view_only, _) = options();
     let v = Arc::new(Viewer::default());
     lock(&v.want).all = true;
     let count = viewers(|all| all.push(v.clone()));
     SOMEBODY.notify_one();
-    eprintln!("vncd: {ip} is connected ({count} in all)");
+    say(&format!("{ip} is connected ({count} in all){}", if view_only { " (view only)" } else { "" }));
+    // The pointer may have moved while nobody was looking; its block on the
+    // page only moves while a viewer is in.
+    vnc_op(I_NUDGE, 0, 0, 0, 0, 0);
 
     let (mut to, writer) = (s.try_clone().map_err(text)?, v.clone());
+    // The control thread holds a handle to kill this line on `disconnect`.
+    lock(&v.stream).replace(to.try_clone().map_err(text)?);
     let pen = thread::spawn(move || {
         let mut w = Writer {
             who: ip,
@@ -1216,7 +1375,7 @@ fn serve(mut s: TcpStream, slot: Slot) -> Result<(), String> {
             out: Vec::new(),
         };
         if let Err(e) = w.run(&writer, &mut to) {
-            eprintln!("vncd: {ip}: {e}");
+            say(&format!("{ip}: the writer gave up: {e}"));
         }
         let all: Vec<u32> = w.bufs.0.keys().copied().collect();
         all.into_iter().for_each(|id| w.bufs.drop(id));
@@ -1224,44 +1383,91 @@ fn serve(mut s: TcpStream, slot: Slot) -> Result<(), String> {
         let _ = to.shutdown(Shutdown::Both);
     });
     let mut hands = Hands { keys: keymap(layout), mods: 0, buttons: 0, at: (0, 0), mac: false };
-    let end = hear(&v, &mut s, &mut hands);
+    let end = hear(&v, &mut s, &mut hands, view_only);
+    if let Err(e) = &end {
+        say(&format!("{ip} gave up: {e}"));
+    }
     drop(hands);
     v.tell(|w| w.gone = true);
     let _ = s.shutdown(Shutdown::Both);
     let _ = pen.join();
     let count = viewers(|all| all.retain(|x| !Arc::ptr_eq(x, &v)));
-    eprintln!("vncd: {ip} is gone ({count} left)");
+    say(&format!("{ip} is gone ({count} left)"));
     end
+}
+
+fn say(msg: &str) {
+    eprintln!("vncd: {msg}");
 }
 
 /// The server itself, what launchd runs as -D.
 fn daemon(port: Option<&str>, flags: Option<&str>) -> i32 {
+    say(&format!("starting (pid {}) as -D", std::process::id()));
     let port = port.and_then(|a| a.strip_prefix("--port=")).and_then(|p| p.parse().ok()).unwrap_or_else(saved_port);
     // The listener stands on the wire, or on the box's own address only: the word of where
     // it stands is written down where the name-teller can read it, so a screen shared for
     // the box alone is never told on the wire.
-    let loopback = matches!(flags, Some(f) if f == "--loopback");
+    // The option "Only through SSH" asks for the same.
+    let loopback = matches!(flags, Some(f) if f == "--loopback") || options().1;
     let addr: &str = if loopback { "127.0.0.1" } else { "0.0.0.0" };
     if let Err(e) = read_password() {
-        eprintln!("vncd: {e}");
-        return 1;
+        // Trying again cannot help until somebody sets a password, so this is a clean end:
+        // launchd would start a failed job again every ten seconds for ever.
+        say(&format!("not started: {e}"));
+        return 0;
     }
     // The display may not be up yet at start-up; launchd tries again.
     let at = vnc_op(I_ATTACH, 0, 0, 0, 0, 0);
     if at <= 0 {
-        eprintln!("vncd: the desktop cannot be shared: {}", io::Error::last_os_error());
+        say(&format!("the desktop cannot be shared: {}", io::Error::last_os_error()));
         return 1;
     }
     let slot = Slot(at as u64);
+    // The page came up empty: ask the pointer for a refresh, so its block
+    // holds what the screen is showing before the first viewer wakes.
+    vnc_op(I_NUDGE, 0, 0, 0, 0, 0);
     let listener = match TcpListener::bind((addr, port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("vncd: cannot listen on port {port}: {e}");
+            say(&format!("cannot listen on {addr} port {port}: {e}"));
             return 1;
         }
     };
     let _ = fs::write(ADDR_FILE, format!("{addr}\n")).and_then(|()| fs::set_permissions(ADDR_FILE, fs::Permissions::from_mode(0o600)));
-    eprintln!("vncd: listening on {addr} port {port}");
+    say(&format!("listening on {addr} port {port}"));
+    // The door for the client's mid-run commands: a unix socket only root can
+    // reach, one line per command. No bytes are kept here, so nothing of a
+    // password ever lands in a log.
+    use std::os::unix::net::UnixListener;
+    let _ = fs::remove_file(CTL_SOCKET);
+    if let Ok(ctl) = UnixListener::bind(CTL_SOCKET) {
+        let _ = fs::set_permissions(CTL_SOCKET, fs::Permissions::from_mode(0o600));
+        thread::spawn(move || {
+            for s in ctl.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.set_read_timeout(Some(WAIT));
+                let mut b = [0u8; 64];
+                let Ok(n) = s.read(&mut b) else { continue };
+                let lossy = String::from_utf8_lossy(&b[..n]);
+                let what = lossy.trim();
+                if what != "disconnect" {
+                    let _ = s.write_all(b"error\tunknown command\n");
+                    continue;
+                }
+                let all = lock(&VIEWERS);
+                let n = all.len();
+                all.iter().for_each(|v| {
+                    if let Some(s) = lock(&v.stream).take() {
+                        // Both ends: the writer's next write fails and the
+                        // reader's read ends, so the viewer's threads give up.
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                });
+                drop(all);
+                let _ = s.write_all(format!("ok\t{n}\n").as_bytes());
+            }
+        });
+    }
     thread::spawn(move || watch(slot));
     for s in listener.incoming() {
         let Ok(s) = s else {
@@ -1293,8 +1499,16 @@ fn main() {
         Some("enable") => start(arg(1), true),
         Some("disable") => disable(),
         Some("set") => set(arg(1), arg(2)),
+        Some("option") => match (arg(1), arg(2)) {
+            (Some("view-only" | "ssh-only"), Some("on" | "off")) => set_option(arg(1).unwrap(), arg(2).unwrap() == "on"),
+            _ => {
+                eprintln!("vncd: use option view-only|ssh-only on|off");
+                2
+            }
+        },
+        Some("disconnect") => disconnect(),
         Some(other) => {
-            eprintln!("vncd: unknown action '{other}'; use -D, status, start [PORT], stop, enable [PORT], disable or set on|off [PORT]");
+            eprintln!("vncd: unknown action '{other}'; use -D, status, start [PORT], stop, enable [PORT], disable, set on|off [PORT], option view-only|ssh-only on|off or disconnect");
             2
         }
     };

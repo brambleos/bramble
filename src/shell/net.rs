@@ -27,11 +27,22 @@ const PING6_MAX: usize = 1452;
 
 type Fail = (i32, String);
 
+/// How long a command under a shell leaves the core at least when its socket is dry.
+const DRY_US: u64 = 500;
+
 fn wait(ctx: &mut Ctx, until: u64) -> bool {
     if ctx.poll() {
         return true;
     }
-    ctx.sleep_until(until);
+    if crate::fiber::running() {
+        // A command under a shell of its own. While data flows the stack asks to be looked at
+        // "now", and sleeping until now is no sleep: the command span through its turns inside
+        // one pass, and nothing else ran the network that it was waiting for. Leave the core;
+        // the next packet wakes the shell, and so does the time.
+        crate::fiber::wait(until.max(timer::deadline_us(DRY_US)));
+    } else {
+        ctx.sleep_until(until);
+    }
     ctx.poll()
 }
 

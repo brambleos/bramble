@@ -87,6 +87,7 @@ impl Calendar {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
                 "dark" => changed |= theme::set_dark(v == "1"),
+                "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
                 "accent" => {
                     let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                     changed |= theme::accent() != c;
@@ -186,9 +187,14 @@ impl Calendar {
         let next = Rect::new(b.w - pad - m.p(28.0), top + m.p(4.0), m.p(28.0), bh);
         let today_r = Rect::new(next.x - m.p(6.0) - m.p(64.0), next.y, m.p(64.0), bh);
         let prev = Rect::new(today_r.x - m.p(6.0) - m.p(28.0), next.y, m.p(28.0), bh);
-        ui::button(s, m, prev, "", false);
-        ui::button(s, m, today_r, "Today", false);
-        ui::button(s, m, next, "", false);
+        if theme::glass() {
+            ui::capsule(s, m, prev.union(&next));
+            ui::tool_label(s, m, today_r, "Today");
+        } else {
+            ui::button(s, m, prev, "", false);
+            ui::button(s, m, today_r, "Today", false);
+            ui::button(s, m, next, "", false);
+        }
         ui::chevron(s, m, (prev.x + prev.w / 2) as f32, (prev.y + prev.h / 2) as f32, m.f(10.0), 0, t.text);
         ui::chevron(s, m, (next.x + next.w / 2) as f32, (next.y + next.h / 2) as f32, m.f(10.0), 1, t.text);
         self.hits.push((prev, Hit::Prev));

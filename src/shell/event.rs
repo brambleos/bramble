@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::commands::Ctx;
 use super::files::{self, BLOCK, Desc, Table};
@@ -129,7 +129,9 @@ impl Counter {
 
 pub enum Kind {
     Counter(Arc<Counter>),
-    Timer { clock: u64, at: Option<u64>, every: u64, fired: u64 },
+    /// `key` is what its waiters are filed under: nothing but its own deadline and a new setting
+    /// can make a timer ready, so no other change in the system has to run them again.
+    Timer { clock: u64, at: Option<u64>, every: u64, fired: u64, key: usize },
     Epoll(Epoll),
     Inotify(crate::notify::Handle),
     Queue(super::mqueue::Mqd),
@@ -296,7 +298,7 @@ impl Event {
     pub fn stir_key(&self) -> Option<(usize, u64)> {
         match &self.kind {
             Kind::Counter(c) => Some((c.key(), u64::MAX)),
-            Kind::Timer { at, .. } => Some((0, at.unwrap_or(u64::MAX))),
+            Kind::Timer { at, key, .. } => Some((*key, at.unwrap_or(u64::MAX))),
             Kind::Inotify(_) | Kind::Signal(_) => Some((0, u64::MAX)),
             Kind::Epoll(_) | Kind::Queue(_) => None,
         }
@@ -312,8 +314,7 @@ impl Event {
 
     pub fn wakes(&self) -> files::Wakes {
         match &self.kind {
-            Kind::Counter(_) => files::Wakes::Keyed,
-            Kind::Timer { .. } => files::Wakes::Keyless,
+            Kind::Counter(_) | Kind::Timer { .. } => files::Wakes::Keyed,
             Kind::Inotify(_) => files::Wakes::Notify,
             _ => files::Wakes::Any,
         }
@@ -423,7 +424,10 @@ pub fn timerfd(table: &mut Table, clock: u64, flags: u64) -> i64 {
     if flags & !(files::O_CLOEXEC | files::O_NONBLOCK) != 0 || syscall::clock(clock).is_none() {
         return EINVAL;
     }
-    install(table, Kind::Timer { clock, at: None, every: 0, fired: 0 }, flags)
+    static TIMERS: AtomicUsize = AtomicUsize::new(0);
+    // No object's address, like the keys of the tunnels.
+    let key = 0x7e00_0000_0000_0000 | TIMERS.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff_ffff;
+    install(table, Kind::Timer { clock, at: None, every: 0, fired: 0, key }, flags)
 }
 
 pub fn set_pending(signals: u64) {
@@ -511,7 +515,7 @@ pub fn timer_set(task: &mut Task, table: &Table, fd: u64, flags: u64, new: u64, 
         }
     }
     with_event(table, fd, |e| {
-        let Kind::Timer { clock, at, every: period, fired } = &mut e.kind else { return EINVAL };
+        let Kind::Timer { clock, at, every: period, fired, key } = &mut e.kind else { return EINVAL };
         *fired = 0;
         *period = timer::us_to_ticks(every);
         *at = if value == 0 {
@@ -522,7 +526,7 @@ pub fn timer_set(task: &mut Task, table: &Table, fd: u64, flags: u64, new: u64, 
         } else {
             Some(timer::deadline_us(value))
         };
-        files::wake();
+        files::stir(*key);
         0
     })
     .unwrap_or_else(|e| e)

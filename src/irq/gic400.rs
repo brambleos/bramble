@@ -136,6 +136,7 @@ pub fn set_sd_line(id: u32) {
 }
 
 #[cfg(feature = "pi5")]
+#[allow(dead_code)]
 pub fn set_wifi_line(id: u32) {
     WIFI_ID.store(id, Ordering::Relaxed);
 }

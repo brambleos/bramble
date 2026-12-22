@@ -201,6 +201,22 @@ pub fn users() -> usize {
     uids.len()
 }
 
+/// `who`: one line for each shell somebody is logged in to, with the time it began.
+pub fn who(ctx: &mut Ctx, a: &[String], _: Option<&[u8]>, out: &mut Out) -> i32 {
+    if !a.is_empty() {
+        println!("usage: who");
+        return 2;
+    }
+    let (now, ticks) = (clock::now(), timer::now());
+    let mut text = String::new();
+    for p in process::list().iter().filter(|p| p.kind == Kind::Shell && !p.zombie) {
+        let name = crate::accounts::by_uid(p.uid).map_or_else(|| p.uid.to_string(), |u| u.name.to_string());
+        let since = now.saturating_sub(timer::ticks_to_us(ticks.saturating_sub(p.started)) / SECOND);
+        text.push_str(&format!("{name:<12} {:<8} {}\n", super::procps::tty_of(p), strftime("%Y-%m-%d %H:%M", since)));
+    }
+    i32::from(!ctx.emit(out, text.as_bytes()))
+}
+
 pub fn uptime_line(ctx: &Ctx) -> String {
     let secs = timer::ticks_to_us(timer::now().saturating_sub(ctx.info.boot)) / SECOND;
     let n = users();

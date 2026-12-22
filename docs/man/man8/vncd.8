@@ -1,0 +1,87 @@
+.Dd December 21, 2026
+.Dt VNCD 8
+.Os
+.Sh NAME
+.Nm vncd
+.Nd run the Screen Sharing server, now or at every boot
+.Sh SYNOPSIS
+.Nm
+.Cm status
+.Nm
+.Cm start
+.Op Ar port
+.Nm
+.Cm stop
+.Nm
+.Cm enable
+.Op Ar port
+.Nm
+.Cm disable
+.Nm
+.Cm set
+.Cm on | off
+.Op Ar port
+.Nm
+.Cm option
+.Cm view-only | ssh-only
+.Cm on | off
+.Nm
+.Cm disconnect
+.Sh DESCRIPTION
+.Nm
+lets a VNC viewer on another computer show and use the desktop.
+It is the launch daemon
+.Cm com.bramble.vncd ,
+off until switched on, and needs a password set with
+.Xr vncpasswd 8
+before it starts.
+.Bl -tag -width Ds
+.It Cm status
+Say whether the server is running, on which port and with which process id.
+.It Cm start Op Ar port
+Start the server on
+.Ar port ,
+5900 by default.
+.It Cm stop
+Stop the server.
+.It Cm enable Op Ar port
+Start the server at every boot, and now if it is not running.
+.It Cm disable
+Do not start the server at boot.
+.It Cm set on | off Op Ar port
+What the Screen Sharing switch in System Settings \(-> Network does.
+.It Cm option view-only on | off
+Take no keys, pointer or clipboard from viewers.
+.It Cm option ssh-only on | off
+Listen on 127.0.0.1 only, so that a viewer has to come through an
+.Xr ssh 1
+tunnel.
+.It Cm disconnect
+Drop every viewer.
+.El
+.Pp
+What
+.Nm
+sends is not encrypted.
+Outside your own network, use it through SSH.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /root/.vnc/passwd
+the password.
+.It Pa /root/.vnc/port
+the port.
+.It Pa /root/.vnc/options
+the options that are on, one per line.
+.It Pa /var/run/com.bramble.vncd.error
+why the last change failed.
+.El
+.Sh EXAMPLES
+.Dl # vncpasswd
+.Dl # vncd enable
+.Dl $ log show --process com.bramble.vncd
+.Sh SEE ALSO
+.Xr log 1 ,
+.Xr launchd 8 ,
+.Xr socketfilterfw 8 ,
+.Xr sshd 8 ,
+.Xr vncpasswd 8

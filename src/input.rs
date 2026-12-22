@@ -9,6 +9,26 @@ const QUEUE_LEN: usize = 256;
 static REPEAT_DELAY_US: AtomicU64 = AtomicU64::new(500_000);
 static REPEAT_RATE_US: AtomicU64 = AtomicU64::new(33_000);
 static MODS: AtomicU8 = AtomicU8::new(0);
+
+/// The Cmd (GUI) keys have all been let go: `set_modifiers` went from a state
+/// with at least one of them down to one with neither. A release of a key makes
+/// no byte of its own - the queue only ever grows when a key is pressed - so a
+/// reader that only saw bytes would never know the Cmd key went up. This is
+/// that knowledge, delivered as its own record with the same counting as the
+/// keys around it, and it is the one that lets a desktop tell a quick
+/// Cmd+Tab (the release comes in before anything has to open) from a held
+/// one (the release has not come, so something may still).
+#[derive(Clone, Copy, Debug)]
+pub struct ModsReleased {
+    /// The key queue's count at the transition: the pushed count, the same
+    /// number the shortcuts carry, so the two sort together in the relay.
+    pub seq: u64,
+    /// The modifier byte afterwards, with neither GUI bit set.
+    pub mods: u8,
+}
+
+static RELEASES: SpinLock<alloc::vec::Vec<ModsReleased>> = SpinLock::new(alloc::vec::Vec::new());
+const RELEASE_ROOM: usize = 8;
 pub const KEY_UP: u8 = 0x80;
 pub const KEY_DOWN: u8 = 0x81;
 pub const KEY_RIGHT: u8 = 0x82;
@@ -121,7 +141,7 @@ pub fn take_mouse_marked(out: &mut alloc::vec::Vec<(u64, Mouse)>) {
 
 pub fn events_waiting() -> bool {
     let e = EVENTS_QUEUE.lock();
-    e.mouse_len > 0 || e.shortcut_len > 0 || POWER_KEY.load(Ordering::Acquire)
+    e.mouse_len > 0 || e.shortcut_len > 0 || RELEASES.lock().len() > 0 || POWER_KEY.load(Ordering::Acquire)
 }
 
 pub fn take_shortcuts_marked(out: &mut alloc::vec::Vec<(u64, u8, u8)>) {
@@ -135,12 +155,36 @@ pub fn set_repeat(delay_us: u64, rate_us: u64) {
     REPEAT_RATE_US.store(rate_us.clamp(10_000, 500_000), Ordering::Relaxed);
 }
 
+fn note_mods(old: u8, mods: u8) {
+    // Only the let-go of the GUI pair is a transition worth delivering: a
+    // press of it says nothing the next key will not say with its own
+    // modifier byte, and the other pairs are never let go without being seen
+    // in a byte that follows.
+    if old & MOD_GUI != 0 && mods & MOD_GUI == 0 {
+        let seq = STATE.lock().pushed;
+        let mut rel = RELEASES.lock();
+        if rel.len() >= RELEASE_ROOM {
+            rel.remove(0);
+        }
+        rel.push(ModsReleased { seq, mods });
+    }
+}
+
 pub fn set_modifiers(mods: u8) {
-    MODS.store(mods, Ordering::Relaxed);
+    let old = MODS.swap(mods, Ordering::Relaxed);
+    note_mods(old, mods);
 }
 
 pub fn modifiers() -> u8 {
     MODS.load(Ordering::Relaxed)
+}
+
+/// Every ModsReleased that is still undelivered, in the order they happened.
+pub fn take_releases_marked(out: &mut alloc::vec::Vec<(u64, u8)>) {
+    let mut rel = RELEASES.lock();
+    for r in rel.drain(..) {
+        out.push((r.seq, r.mods));
+    }
 }
 
 fn shortcut(usage: u8, mods: u8) -> Option<u8> {

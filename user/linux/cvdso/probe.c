@@ -31,7 +31,7 @@ int main(void) {
     fflush(stdout);
     printf("probe: step3 data_magic %08x mode %u seq %u mult %llu shift %llu cntvct_delta %lld\n",
            rd32(ehdr + 0x1000, OFF_MODE - 8), rd32(ehdr + 0x1000, OFF_MODE), rd32(ehdr + 0x1000, OFF_SEQ) & 1u,
-           (unsigned long long)rd64(ehdr + 0x1000, OFF_MULT), (unsigned long long)rd32(ehdr + 0x1000, OFF_SHIFT),
+           (unsigned long long)rd64(ehdr + 0x1000, OFF_MULT), rd32(ehdr + 0x1000, OFF_SHIFT),
            (long long)rd64(ehdr + 0x1000, OFF_CNTVCT));
     fflush(stdout);
     struct timespec a, b;

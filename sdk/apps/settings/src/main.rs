@@ -575,6 +575,11 @@ fn parse_net(t: &str) -> Vec<Iface> {
     out
 }
 
+/// The interface report without the moving byte counters, for a change test.
+fn strip_stats(raw: &str) -> String {
+    raw.lines().filter(|l| !l.starts_with("stats\t")).collect::<Vec<_>>().join("\n")
+}
+
 fn iface_title(name: &str) -> String {
     if name.starts_with("wlan") {
         format!("Wi-Fi ({name})")
@@ -1089,6 +1094,10 @@ fn search_rect(m: &M) -> Rect {
 
 fn nav_rects(m: &M) -> (Rect, Rect) {
     let side = m.p(SIDEBAR);
+    if theme::glass() {
+        let a = Rect::new(side + m.p(12.0), (m.toolbar_h - m.p(36.0)) / 2, m.p(36.0), m.p(36.0));
+        return (a, a.offset(a.w, 0));
+    }
     let (w, h) = (m.p(26.0), m.p(28.0));
     let y = (m.toolbar_h - h) / 2;
     (Rect::new(side + m.p(10.0), y, w, h), Rect::new(side + m.p(10.0) + w + m.p(2.0), y, w, h))
@@ -1444,8 +1453,13 @@ impl Settings {
                 let raw = ctl("net");
                 if raw != self.net_raw {
                     self.net = parse_net(&raw);
+                    let stats_only = strip_stats(&raw) == strip_stats(&self.net_raw);
                     self.net_raw = raw;
-                    changed = true;
+                    // The byte counters moving is traffic, not a change: the
+                    // pane does not show them, so redrawing because they moved
+                    // would keep the screen redrawing and the Screen Sharing
+                    // picture chasing its own tail.
+                    changed |= !stats_only;
                 }
                 changed |= self.read_firewall();
                 changed |= self.rl.refresh();
@@ -1830,6 +1844,22 @@ impl Settings {
                 return true;
             }
             if (self.pane == PANE_TIME && self.zone_key(k)) || (self.pane == PANE_KEYBOARD && self.try_key(k)) || (self.pane == PANE_BLUETOOTH && self.bt_key(k)) {
+                return true;
+            }
+        }
+        // The arrow keys move between panes, so Page Up and Page Down scroll
+        // the pane's content instead; a page is most of the visible rows.
+        if !self.searching && (self.pane != PANE_WIFI || self.asking.is_none()) && self.content_h > self.view_h {
+            let max = (self.content_h - self.view_h).max(0);
+            let page = (self.view_h * 3) / 4;
+            if k == Key::PageUp && self.scroll > 0 {
+                self.scroll = (self.scroll - page).max(0);
+                println!("settings: pane scroll up to {}", self.scroll);
+                return true;
+            }
+            if k == Key::PageDown && self.scroll < max {
+                self.scroll = (self.scroll + page).min(max);
+                println!("settings: pane scroll down to {}", self.scroll);
                 return true;
             }
         }
@@ -2221,6 +2251,9 @@ impl Settings {
         let n = self.history.len();
         let can_back = n > 1 + self.back;
         let can_fwd = self.back > 0;
+        if theme::glass() {
+            ui::capsule(s, m, back.union(&fwd));
+        }
         for (r, ok, dir) in [(back, can_back, 0), (fwd, can_fwd, 1)] {
             chevron(s, m, (r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32, m.f(11.0), dir, if ok { t.glyph } else { t.faint });
         }
@@ -2271,11 +2304,11 @@ impl Settings {
                 let rr = Rect::new(r.x, r.y - list_top, r.w, r.h);
                 let selected = i == self.pane;
                 if selected {
-                    buf.rounded(rr, m.f(6.0), if active { theme::accent() } else { t.selection_off });
+                    ui::sidebar_pill(buf, m, rr, active);
                 }
                 let ic = Rect::new(rr.x + m.p(6.0), rr.y + (rr.h - m.p(20.0)) / 2, m.p(20.0), m.p(20.0));
                 pane_icon(buf, m, ic, i);
-                let color = if selected && active { rgb(255, 255, 255) } else { t.text };
+                let color = if selected { ui::picked_ink(active) } else { t.text };
                 font::draw(buf, (ic.right() + m.p(8.0)) as f32, rr.y + (rr.h + asc - desc) / 2, Face::Regular, m.font, PANES[i], color, bclip);
             }
             if rects.is_empty() {
@@ -2420,8 +2453,8 @@ impl Settings {
         };
         let rows = if connected.is_some() { 2 } else { 1 };
         let r = Rect::new(g.x, g.y, g.w, row_h * rows);
-        g.s.rounded(r, m.f(8.0), t.card);
-        g.s.rounded_border(r, m.f(8.0), 1.0, t.card_border);
+        g.s.rounded(r, ui::card_radius(m), t.card);
+        g.s.rounded_border(r, ui::card_radius(m), 1.0, t.card_border);
         font::draw(g.s, (g.x + m.p(12.0)) as f32, base(g.y), Face::Regular, m.font, "Wi-Fi", t.text, clip);
         let vw = font::measure(Face::Regular, m.font, &text);
         let vx = g.x + g.w - m.p(12.0) - vw;
@@ -2458,8 +2491,8 @@ impl Settings {
         let shown = list.len().min(room.saturating_sub(extra)).max(usize::from(!list.is_empty()));
         let total = if list.is_empty() { 1 } else { shown + extra };
         let r = Rect::new(g.x, g.y, g.w, row_h * total as i32);
-        g.s.rounded(r, m.f(8.0), t.card);
-        g.s.rounded_border(r, m.f(8.0), 1.0, t.card_border);
+        g.s.rounded(r, ui::card_radius(m), t.card);
+        g.s.rounded_border(r, ui::card_radius(m), 1.0, t.card_border);
         if list.is_empty() {
             let s = if self.scanning || self.wifi.is_none() { "Searching…" } else { "No networks found" };
             font::draw(g.s, (g.x + m.p(12.0)) as f32, base(g.y), Face::Regular, m.font, s, t.dim, clip);
@@ -2594,8 +2627,10 @@ impl Settings {
         if !admin {
             g.note("Only an administrator can change how this computer gets its address.");
         }
-        self.draw_remote(g);
+        // Screen Sharing beside Remote Login: it comes first, so its rows
+        // reach the top of the pane where the hand can find them.
         self.draw_screen(g);
+        self.draw_remote(g);
         self.draw_firewall(g);
         if let Some((x, y)) = apply_at
             && let Some(f) = self.net_form.as_mut()
@@ -3082,7 +3117,7 @@ impl Settings {
                     paint(g.s, Rect::new(tr.x + tr.w / 2, tr.y, tr.w - tr.w / 2, tr.h), &theme::DARK);
                 }
             }
-            g.s.rounded_border(tr, m.f(6.0), 1.0, theme::get().card_border);
+            g.s.rounded_border(tr, m.f(6.0), 1.0, if theme::get().dark { rgba(255, 255, 255, 30) } else { rgba(0, 0, 0, 26) });
             if p.appearance == i as u8 {
                 ring(g.s, m, tr, m.f(6.0));
             }
@@ -3122,7 +3157,7 @@ impl Settings {
             if let Some(t) = self.style_thumb.as_ref().and_then(|t| t.get(i)) {
                 g.s.blit(t, tr.x, tr.y, g.s.bounds());
             }
-            g.s.rounded_border(tr, m.f(8.0), 1.0, theme::get().card_border);
+            g.s.rounded_border(tr, m.f(8.0), 1.0, if theme::get().dark { rgba(255, 255, 255, 30) } else { rgba(0, 0, 0, 26) });
             if p.style == *kind {
                 ring(g.s, m, tr, m.f(8.0));
             }

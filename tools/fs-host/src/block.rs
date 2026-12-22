@@ -46,6 +46,13 @@ impl Buffer {
     }
 }
 
+/// The answer to a request for a flush, as the kernel's.
+pub enum Flush {
+    Queued(u64),
+    Busy,
+    Unsupported,
+}
+
 pub enum Finished {
     Wrote(Buffer),
     Failed,
@@ -77,6 +84,10 @@ fn one_more(all: &mut (u64, u64, Vec<Request>)) {
     }
     all.1 = all.1.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
     let r = &mut all.2[waiting[(all.1 >> 33) as usize % waiting.len()]];
+    if r.blocks == 0 {
+        r.done = Some(r.dev.lock().unwrap().flush().is_ok());
+        return;
+    }
     r.done = Some(r.dev.lock().unwrap().write(r.lba, &r.buf.0[..r.bytes]).is_ok());
 }
 
@@ -133,7 +144,7 @@ impl Handle {
     }
 
     fn idle(&self, what: &str) {
-        if queue_on() && REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).2.iter().any(|r| r.done.is_none() && Arc::ptr_eq(&r.dev, &self.dev)) {
+        if queue_on() && REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).2.iter().any(|r| r.blocks > 0 && r.done.is_none() && Arc::ptr_eq(&r.dev, &self.dev)) {
             panic!("a direct {what} while a write is queued");
         }
     }
@@ -186,6 +197,26 @@ impl Handle {
         self.dev.lock().unwrap().flush()
     }
 
+    /// With the queue on, a flush is a request like a write, done at some later `poll`.
+    pub fn flush_async(&self) -> Flush {
+        if !queue_on() || self.info.read_only {
+            return Flush::Unsupported;
+        }
+        self.idle("flush");
+        if self.room() == 0 {
+            return Flush::Busy;
+        }
+        let mut all = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = all.0;
+        all.0 += 1;
+        all.2.push(Request { id, dev: self.dev.clone(), lba: 0, blocks: 0, bytes: 0, buf: Buffer(Vec::new()), done: None });
+        Flush::Queued(id)
+    }
+
+    pub fn flush_done(&self, id: u64) -> Option<Result<(), Error>> {
+        finished(id).map(|f| if matches!(f, Finished::Failed) { Err(Error::Io) } else { Ok(()) })
+    }
+
     pub fn gone(&self) -> bool {
         false
     }
@@ -205,6 +236,21 @@ pub struct State {
     pub wbytes: u64,
     pub flushes: u64,
     pub max_io: usize,
+    /// A disk with a cache that forgets: what was written since the last flush, as place, bytes
+    /// before and bytes after. `forget` keeps a random part of it.
+    pub cache: Option<Vec<(usize, Vec<u8>, Vec<u8>)>>,
+}
+
+impl State {
+    pub fn forget(&mut self, mut pick: impl FnMut() -> bool) {
+        let Some(log) = self.cache.take() else { return };
+        for (o, old, _) in log.iter().rev() {
+            self.data[*o..*o + old.len()].copy_from_slice(old);
+        }
+        for (o, _, new) in log.iter().filter(|_| pick()) {
+            self.data[*o..*o + new.len()].copy_from_slice(new);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -264,6 +310,10 @@ impl Device for Mem {
             }
             s.budget = Some(b - 1);
         }
+        if s.cache.is_some() {
+            let old = s.data[o..o + buf.len()].to_vec();
+            s.cache.as_mut().unwrap().push((o, old, buf.to_vec()));
+        }
         s.data[o..o + buf.len()].copy_from_slice(buf);
         s.writes += 1;
         s.wbytes += buf.len() as u64;
@@ -277,6 +327,9 @@ impl Device for Mem {
             return Err(Error::Gone);
         }
         s.flushes += 1;
+        if let Some(c) = s.cache.as_mut() {
+            c.clear();
+        }
         Ok(())
     }
 }

@@ -41,10 +41,13 @@ use crate::theme::{self, Sheet};
 use crate::{Rect, Surface, blend, with_alpha};
 
 /// How wide the rim and the shade are, in design pixels.
-const BAND: f32 = 7.0;
+const BAND: f32 = 5.0;
+/// What is left of the rim's strength once its bright line is past; it fades to
+/// nothing over [`BAND`].
+const GLOW: f32 = 0.28;
 /// The rim down the sides, and the shade there, against the same figure along
 /// the top and bottom edges.
-const SIDE_RIM: u32 = 40;
+const SIDE_RIM: u32 = 45;
 const SIDE_SHADE: u32 = 22;
 
 /// The same numbers under another name, so a call site can say which of the two
@@ -101,7 +104,9 @@ struct Mask {
 static MASKS: Lock<Vec<Shape>> = Lock::new(Vec::new());
 
 fn shape(w: i32, h: i32, radius: f32, ink: &Ink, m: &M) -> (Arc<Mask>, i32) {
-    let id = ink.id();
+    // The corners are bent another way in Liquid Glass, so the look is part of it.
+    let id = ink.id() ^ u64::from(theme::glass());
+    let line = (m.stroke(1.0) as i32).max(1);
     // A square sheet (radius 0) is legal: it just has no corner band, so the
     // rim and shade fade over the narrowest band that is still a band.
     let r = radius.max(0.0).min((w.min(h) / 2) as f32);
@@ -110,7 +115,7 @@ fn shape(w: i32, h: i32, radius: f32, ink: &Ink, m: &M) -> (Arc<Mask>, i32) {
         return (s.mask.clone(), s.band);
     }
     let mut cover = Vec::new();
-    let rows = (0..h).map(|y| row(w, h, r, band, y, ink, &mut cover)).collect();
+    let rows = (0..h).map(|y| row(w, h, r, band, line, y, ink, &mut cover)).collect();
     let mask = Arc::new(Mask { rows, cover });
     let mut masks = MASKS.lock();
     if let Some(s) = masks.iter().find(|s| s.w == w && s.h == h && s.radius == radius.to_bits() && s.ink == id && s.band == band) {
@@ -127,7 +132,8 @@ fn shape(w: i32, h: i32, radius: f32, ink: &Ink, m: &M) -> (Arc<Mask>, i32) {
 /// the line is the full width; in the corner bands it pulls in by the circle, and
 /// the pixels the circle cuts are measured with the same function the hairline
 /// is drawn with, so the two agree on where the edge is.
-fn row(w: i32, h: i32, r: f32, band: i32, y: i32, ink: &Ink, cover: &mut Vec<u8>) -> Row {
+#[allow(clippy::too_many_arguments)]
+fn row(w: i32, h: i32, r: f32, band: i32, line: i32, y: i32, ink: &Ink, cover: &mut Vec<u8>) -> Row {
     let at = cover.len();
     let (mut x0, mut solid) = (0, 0);
     let half = (w + 1) / 2;
@@ -142,14 +148,30 @@ fn row(w: i32, h: i32, r: f32, band: i32, y: i32, ink: &Ink, cover: &mut Vec<u8>
     }
     // Light gathers along the top edge and fades going down; the shade sits
     // inside the bottom edge. Both are squared so the line has no hard knee.
-    let top = fade(y as f32 + 0.5, band as f32);
+    // The light sits on both the top and the bottom edge: one bright line just
+    // inside the hairline, and a short glow behind it.
     let bottom = fade(h as f32 - 0.5 - y as f32, band as f32);
+    let light = glow(y.min(h - 1 - y), line, band);
     Row {
         x0,
         solid,
         cover: at,
-        rim: (top * top * ink.rim as f32) as u32,
+        rim: (light * ink.rim as f32) as u32,
         shade: (bottom * bottom * ink.shade as f32) as u32,
+    }
+}
+
+/// The rim's light `d` whole pixels in from an edge, 0..=1: nothing under the
+/// hairline, all of it on the line beside that, then the glow.
+#[inline]
+fn glow(d: i32, line: i32, band: i32) -> f32 {
+    if d < line {
+        0.0
+    } else if d < 2 * line {
+        1.0
+    } else {
+        let f = fade((d - line) as f32 + 0.5, band as f32);
+        GLOW * f * f
     }
 }
 
@@ -248,6 +270,7 @@ fn fill(dst: &mut Surface, back: Back, at: Rect, radius: f32, m: &M, ink: &Ink, 
         }
     }
     let (mask, band) = shape(at.w, at.h, radius, ink, m);
+    let line = (m.stroke(1.0) as i32).max(1);
     let clip = dst.bounds();
     // A plate-backed sheet owns its rectangle: the pixels of that rectangle
     // outside the rounded shape get cleared here, so the corners are open on
@@ -283,7 +306,7 @@ fn fill(dst: &mut Surface, back: Back, at: Rect, radius: f32, m: &M, ink: &Ink, 
             // middle the line carries its own rim and its own shade.
             let (rim, shade) = if near < band {
                 let side = (fade(near as f32 + 0.5, band as f32) * 100.0) as u32;
-                (row.rim.max(side * SIDE_RIM * ink.rim / 10_000), row.shade.max(side * SIDE_SHADE * ink.shade / 10_000))
+                (row.rim.max((glow(near, line, band) * (SIDE_RIM * ink.rim) as f32) as u32 / 100), row.shade.max(side * SIDE_SHADE * ink.shade / 10_000))
             } else {
                 (row.rim, row.shade)
             };
@@ -332,11 +355,16 @@ pub fn panel(m: &M) -> f32 {
 }
 
 pub fn dock(m: &M) -> f32 {
-    radius(m, 26.0)
+    radius(m, 31.0)
 }
 
 pub fn tile(m: &M) -> f32 {
-    radius(m, 14.0)
+    radius(m, 22.0)
+}
+
+/// A menu, which is small and holds rows close to its edge.
+pub fn menu(m: &M) -> f32 {
+    radius(m, 18.0)
 }
 
 pub fn capsule(h: i32) -> f32 {

@@ -541,6 +541,9 @@ CASES = [
          note="eight calls that write an answer (epoll_wait, epoll_pwait, poll, read, readv, "
               "recvmsg, getdents64, stat) into the end of a page the program never touched, "
               "next to a PROT_NONE page"),
+    Case("ctimerfd", "ctimerfd.app", 60, "ctimerfd: all ok",
+         note="waits on a timerfd (epoll_wait, poll, read) end when it runs out or is set "
+              "anew by another thread, and are not run again while 4000 other timers are set"),
     Case("csigwait", "csigwait.app", 240, "csigwait: all ok",
          note="fifteen waits (epoll_wait, epoll_pwait, poll, ppoll, select, pselect, "
               "nanosleep, read, a blocking waitpid, two signalfd reads, a five-child reaping "

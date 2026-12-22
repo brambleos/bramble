@@ -276,6 +276,34 @@ fn corner_coverage(dx: f32, dy: f32, r: f32) -> f32 {
     (r - d + 0.5).clamp(0.0, 1.0)
 }
 
+/// The radius from which Liquid Glass bends a corner continuously. Below it the
+/// two curves differ by less than a pixel, so small controls keep the circle.
+const SMOOTH_FROM: f32 = 16.0;
+/// How much longer the continuous curve is than the circle it looks like.
+pub const SMOOTH_REACH: f32 = 1.42;
+
+/// Whether a corner of radius `r` on a shape this size is a continuous curve: in
+/// Liquid Glass, and never the round end of a capsule.
+#[inline]
+pub fn smooth_corner(w: i32, h: i32, r: f32) -> bool {
+    r >= SMOOTH_FROM && 2.0 * r + 1.0 < w.min(h) as f32 && theme::glass()
+}
+
+/// The continuous corner: a cubic superellipse, |x|^3 + |y|^3 = r^3. It leaves the
+/// straight edge without a kink and needs one square root a pixel, as the circle
+/// does. Its `r` is where the bend begins, so it looks like a circle of about
+/// 0.7 times that.
+#[inline]
+fn smooth_coverage(dx: f32, dy: f32, r: f32) -> f32 {
+    let (u, v) = (dx / r, dy / r);
+    let (uu, vv) = (u * u, v * v);
+    let slope = 3.0 * sqrt(uu * uu + vv * vv);
+    if slope <= 0.0 {
+        return 1.0;
+    }
+    ((1.0 - uu * u - vv * v) * r / slope + 0.5).clamp(0.0, 1.0)
+}
+
 pub fn rounded_coverage(w: i32, h: i32, r: f32, x: i32, y: i32) -> f32 {
     let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
     let dx = (r - fx).max(fx - (w as f32 - r));
@@ -283,7 +311,7 @@ pub fn rounded_coverage(w: i32, h: i32, r: f32, x: i32, y: i32) -> f32 {
     if dx <= 0.0 || dy <= 0.0 {
         return 1.0;
     }
-    corner_coverage(dx, dy, r)
+    if smooth_corner(w, h, r) { smooth_coverage(dx, dy, r) } else { corner_coverage(dx, dy, r) }
 }
 
 impl Surface {
@@ -377,6 +405,7 @@ impl Surface {
         let clip = r.intersect(&self.bounds()).intersect(&area);
         let rad = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
         let inner_rad = (rad - width).max(0.0);
+        let smooth = smooth_corner(r.w, r.h, rad);
         let wi = ceil(width) as i32;
         let ri = ceil(rad) as i32;
         let edge = ri.max(wi);
@@ -398,7 +427,14 @@ impl Surface {
                     } else {
                         let cx = fx.clamp(inner_rad, (w2 - inner_rad).max(inner_rad));
                         let cy = fy.clamp(inner_rad, (h2 - inner_rad).max(inner_rad));
-                        corner_coverage(fx - cx, fy - cy, inner_rad)
+                        let (dx, dy) = (fx - cx, fy - cy);
+                        if !smooth {
+                            corner_coverage(dx, dy, inner_rad)
+                        } else if dx == 0.0 || dy == 0.0 {
+                            1.0
+                        } else {
+                            smooth_coverage(if dx < 0.0 { -dx } else { dx }, if dy < 0.0 { -dy } else { dy }, inner_rad)
+                        }
                     }
                 } else {
                     0.0

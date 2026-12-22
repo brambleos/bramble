@@ -244,6 +244,7 @@ fn read_desktop() -> bool {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k {
             "dark" => changed |= theme::set_dark(v == "1"),
+            "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             "accent" => {
                 let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                 changed |= theme::accent() != c;

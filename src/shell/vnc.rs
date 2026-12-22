@@ -12,6 +12,7 @@ const NAME: &str = "vncd";
 const LABEL: &str = "com.bramble.vncd";
 const PORT_FILE: &str = "/root/.vnc/port";
 const PASSWORD_FILE: &str = "/root/.vnc/passwd";
+const OPTIONS_FILE: &str = "/root/.vnc/options";
 const FAILED: &str = "/var/run/com.bramble.vncd.error";
 const DEFAULT_PORT: u16 = 5900;
 
@@ -58,12 +59,41 @@ fn command(port: u16, ip: &str) -> String {
     format!("vnc://{ip}:{port}")
 }
 
+/// The two viewer options, read at each login by the server.
+fn options() -> (bool, bool) {
+    let text = read(OPTIONS_FILE).unwrap_or_default();
+    let mut view = false;
+    let mut ssh = false;
+    for l in text.lines() {
+        match l.trim() {
+            "view-only" => view = true,
+            "ssh-only" => ssh = true,
+            _ => {}
+        }
+    }
+    (view, ssh)
+}
+
+fn has_password() -> bool {
+    read(PASSWORD_FILE).is_some_and(|t| !t.trim().is_empty())
+}
+
 pub fn state(me: &Account) -> String {
     let _ = me;
     let port = saved_port();
     let busy = super::service::helper_running(NAME);
     let on = enabled();
     let up = running(port);
+    let (view_only, ssh_only) = options();
+    let viewers = crate::winserver::vnc::viewers();
+    let addr = address().map_or_else(String::new, |ip| {
+        // What a viewer types: a Mac's Screen Sharing takes the vnc:// form,
+        // a plain viewer the address and port.
+        #[cfg(feature = "wyse")]
+        { command(port, &ip) }
+        #[cfg(not(feature = "wyse"))]
+        { format!("{ip}:{port}") }
+    });
     let wanted = if busy { *TURNING.lock() } else { on || up };
     let (level, status) = match failure() {
         _ if busy => ("busy", String::from(if wanted { "Turning Screen Sharing on…" } else { "Turning Screen Sharing off…" })),
@@ -78,15 +108,21 @@ pub fn state(me: &Account) -> String {
         _ => ("off", String::from("Screen Sharing is off.")),
     };
     let blocked = wanted && net::pf::blocks_tcp_in(port);
-    format!("on\t{}\nbusy\t{}\nport\t{port}\nblocked\t{}\nlevel\t{level}\nstatus\t{}\n", u8::from(wanted), u8::from(busy), u8::from(blocked), status.replace(['\t', '\n'], " "))
+    format!("on\t{}\nbusy\t{}\nport\t{port}\nblocked\t{}\nlevel\t{level}\nstatus\t{}\npassword\t{}\nview-only\t{}\nssh-only\t{}\nviewers\t{viewers}\naddress\t{addr}\n", u8::from(wanted), u8::from(busy), u8::from(blocked), status.replace(['\t', '\n'], " "), u8::from(has_password()), u8::from(view_only), u8::from(ssh_only))
 }
 
 pub fn set(rest: &str, info: &Info) -> String {
     let words: Vec<&str> = rest.split_whitespace().collect();
+    if words.first() == Some(&"option") {
+        return option(info, &words);
+    }
+    if words.as_slice() == ["disconnect"] {
+        return disconnect(info);
+    }
     let (on, port) = match words.as_slice() {
         ["set", s @ ("on" | "off")] => (*s == "on", None),
         ["set", s @ ("on" | "off"), port] => (*s == "on", Some(*port)),
-        _ => return "error\tusage: vnc set on|off [PORT]".to_string(),
+        _ => return "error\tusage: vnc set on|off [PORT], option view-only|ssh-only on|off, disconnect".to_string(),
     };
     let port = match port {
         Some(p) => match p.parse::<u16>() {
@@ -97,6 +133,9 @@ pub fn set(rest: &str, info: &Info) -> String {
     };
     if super::service::helper_running(NAME) {
         return "error\tScreen Sharing is still changing. Try again in a moment.".to_string();
+    }
+    if on && !has_password() {
+        return "error\tSet a password first: choose Password… in Screen Sharing, or run vncpasswd.".to_string();
     }
     if on && net::tcp_listening(port) && !running(port) {
         return format!("error\tPort {port} is already in use by another program. Choose another port.");
@@ -109,6 +148,34 @@ pub fn set(rest: &str, info: &Info) -> String {
             crate::println!("screen sharing: switching {} (port {port})", if on { "on" } else { "off" });
             "pending".to_string()
         }
+        Err(e) => format!("error\tScreen Sharing could not be changed: {e}."),
+    }
+}
+
+/// The two viewer options, written by the daemon where only root can read
+// them; the server reads the file at each login. `ssh-only` moves the
+// listener to the loopback, so the daemon is restarted for it.
+fn option(info: &Info, words: &[&str]) -> String {
+    let (name, what) = match words {
+        [_, name @ ("view-only" | "ssh-only"), what @ ("on" | "off")] => (*name, *what),
+        _ => return "error\tusage: vnc option view-only|ssh-only on|off".to_string(),
+    };
+    if super::service::helper_running(NAME) {
+        return "error\tScreen Sharing is still changing. Try again in a moment.".to_string();
+    }
+    let args = [NAME, "option", name, what].map(String::from);
+    crate::println!("screen sharing: {name} {what}");
+    match super::service::helper(*info, HELPER, NAME, &args) {
+        Ok(()) => "pending".to_string(),
+        Err(e) => format!("error\tScreen Sharing could not be changed: {e}."),
+    }
+}
+
+/// Every connected viewer loses its picture at once.
+fn disconnect(info: &Info) -> String {
+    let args = [NAME, "disconnect"].map(String::from);
+    match super::service::helper(*info, HELPER, NAME, &args) {
+        Ok(()) => "pending".to_string(),
         Err(e) => format!("error\tScreen Sharing could not be changed: {e}."),
     }
 }

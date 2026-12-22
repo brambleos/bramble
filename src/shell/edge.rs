@@ -65,7 +65,11 @@ pub fn wait_key(tgid: u32) -> usize {
 }
 
 pub fn blocked(table: &Table, call: Option<Call>, fd: u64, tgid: u32) -> Option<Stirs> {
-    let mut stirs = Some(Stirs::start());
+    blocked_from(table, call, fd, tgid, Stirs::start())
+}
+
+pub fn blocked_from(table: &Table, call: Option<Call>, fd: u64, tgid: u32, from: Stirs) -> Option<Stirs> {
+    let mut stirs = Some(from);
     match call? {
         Call::Read | Call::Readv | Call::Recvmsg | Call::Recvfrom | Call::Write | Call::Writev | Call::Sendmsg | Call::Sendto => add(&mut stirs, &table.desc(fd)?.borrow()),
         Call::EpollPwait | Call::EpollPwait2 => return super::event::wait_stirs(table, fd, stirs),

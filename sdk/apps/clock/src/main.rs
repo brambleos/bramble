@@ -837,6 +837,7 @@ impl App {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
                 "dark" => changed |= theme::set_dark(v == "1"),
+                "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
                 "accent" => {
                     let c = u32::from_str_radix(v, 16).unwrap_or(0x0000_7AFF) | 0xFF00_0000;
                     changed |= theme::accent() != c;
@@ -1699,8 +1700,11 @@ impl App {
         let mut right = bar.right() - m.p(14.0);
         if self.tab <= 1 {
             let add = Rect::new(right - m.p(30.0), bar.y + (bar.h - m.p(26.0)) / 2, m.p(30.0), m.p(26.0));
+            if theme::glass() {
+                ui::capsule(s, m, add);
+            }
             if self.hov(add) {
-                s.rounded(add, m.f(6.0), t.hover);
+                s.rounded(add, if theme::glass() { add.h as f32 / 2.0 } else { m.f(6.0) }, t.hover);
             }
             plus_glyph(s, m, (add.x + add.w / 2) as f32, (add.y + add.h / 2) as f32, t.glyph);
             self.hits.push((add, Hit::Add));
@@ -1710,7 +1714,15 @@ impl App {
             let label = if self.editing { "Done" } else { "Edit" };
             let w = font::measure(Face::Regular, m.font, label) + m.p(22.0);
             let r = Rect::new(right - w, bar.y + (bar.h - m.p(24.0)) / 2, w, m.p(24.0));
-            push_button(s, m, r, label, if self.editing { Style::Primary } else { Style::Normal }, self.hov(r));
+            if theme::glass() && !self.editing {
+                ui::tool_button(s, m, r, label);
+                if self.hov(r) {
+                    s.rounded(r, r.h as f32 / 2.0, t.hover);
+                    ui::tool_label(s, m, r, label);
+                }
+            } else {
+                push_button(s, m, r, label, if self.editing { Style::Primary } else { Style::Normal }, self.hov(r));
+            }
             self.hits.push((r, Hit::Edit));
         }
     }

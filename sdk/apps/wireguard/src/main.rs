@@ -1001,6 +1001,7 @@ fn read_theme(fixed: bool) -> bool {
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
         match k {
             "dark" if !fixed => changed |= theme::set_dark(v == "1"),
+            "style" => changed |= theme::set_style(theme::Style::of((v.trim() == "1") as u8)),
             "accent" => {
                 if let Ok(c) = u32::from_str_radix(v.trim_start_matches('#'), 16) {
                     let c = with_alpha(c, 255);

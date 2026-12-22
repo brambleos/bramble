@@ -18,11 +18,12 @@ pub(super) enum Layer {
     Menubar,
     Menu,
     Spot,
+    AppSwitch,
     Alert,
     Ghost,
 }
 
-pub(super) const OVERLAYS: [Layer; 9] = [Layer::Dock, Layer::Anim, Layer::Banner, Layer::Tooltip, Layer::Menubar, Layer::Menu, Layer::Spot, Layer::Alert, Layer::Ghost];
+pub(super) const OVERLAYS: [Layer; 10] = [Layer::Dock, Layer::Anim, Layer::Banner, Layer::Tooltip, Layer::Menubar, Layer::Menu, Layer::Spot, Layer::AppSwitch, Layer::Alert, Layer::Ghost];
 pub(super) const RETRY_US: u64 = 2_000;
 const STEP: i32 = 128;
 const POOL_MOST: usize = 4;
@@ -113,7 +114,7 @@ impl Desktop {
     /// again. A glass surface that shows its own backdrop - an open menu, a tile
     /// panel - damages the scene itself, before it asks for the plate.
     fn add_surface_damage(&mut self, l: Layer, r: Rect) {
-        let ink_only = matches!(l, Layer::Menubar | Layer::Dock | Layer::Menu | Layer::Pad | Layer::PadBack | Layer::Spot | Layer::Banner);
+        let ink_only = matches!(l, Layer::Menubar | Layer::Dock | Layer::Menu | Layer::Pad | Layer::PadBack | Layer::Spot | Layer::AppSwitch | Layer::Banner);
         if ink_only {
             self.damage.add_ink(r, self.screen);
         } else {
@@ -168,6 +169,10 @@ impl Desktop {
             Layer::Spot => {
                 let sp = self.spot.as_ref()?;
                 self.popup_rect(sp.rect, &sp.surface, &sp.shadow, m.p(16.0), m.p(8.0))
+            }
+            Layer::AppSwitch => {
+                let p = self.appswitch.as_ref().filter(|p| p.open)?;
+                self.popup_rect(p.rect, &p.surface, &p.shadow, m.p(16.0), m.p(8.0))
             }
             Layer::Alert => {
                 let a = self.alert.as_ref()?;
@@ -249,6 +254,13 @@ impl Desktop {
                     let blur = m.p(16.0);
                     s.mask(&sp.shadow, sp.rect.x - 2 * blur - ox, sp.rect.y - 2 * blur + m.p(8.0) - oy, rgb(0, 0, 0), r);
                     s.blit(&sp.surface, sp.rect.x - ox, sp.rect.y - oy, r);
+                }
+            }
+            Layer::AppSwitch => {
+                if let Some(p) = self.appswitch.as_ref().filter(|p| p.open) {
+                    let blur = m.p(16.0);
+                    s.mask(&p.shadow, p.rect.x - 2 * blur - ox, p.rect.y - 2 * blur + m.p(8.0) - oy, rgb(0, 0, 0), r);
+                    s.blit(&p.surface, p.rect.x - ox, p.rect.y - oy, r);
                 }
             }
             Layer::Alert => {
