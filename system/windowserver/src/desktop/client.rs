@@ -4,10 +4,14 @@ use super::{M, theme};
 use crate::gfx::{Rect, Surface};
 
 pub const SEAMLESS: u32 = 2;
+/// A dialog: it stays in front of the other windows of its program, which wait for its answer.
+const DIALOG: u32 = 16;
+const STYLES: u32 = SEAMLESS | NO_TITLE | FULL | DIALOG;
 pub const NO_TITLE: u32 = 4;
 pub const FULL: u32 = 8;
 const MOVE: u32 = 0x100;
 const ZOOM: u32 = 0x200;
+const POINTER_SHIFT: u32 = 16;
 
 pub struct Client {
     pub proc: u32,
@@ -23,11 +27,13 @@ pub struct Client {
     pub damage: Option<Rect>,
     pub shared: super::surface::Surfaces,
     pub bare: bool,
+    /// The pointer the app wants over its content: 0 the arrow, then as `client_cursor` says.
+    pub pointer: u8,
 }
 
 impl Client {
     pub fn new(proc: u32, owner: u32, app: &str, title: &str) -> Self {
-        Client { proc, owner: (owner != proc).then_some(owner), app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default(), bare: false }
+        Client { proc, owner: (owner != proc).then_some(owner), app: String::from(app), title: String::from(title), closing: None, hover: None, damage: None, translucent: false, style: 0, shared: Default::default(), bare: false, pointer: 0 }
     }
 
     /// The program to show this window under: the claim if there was one.
@@ -522,8 +528,32 @@ impl Desktop {
         self.dock_sync = true;
     }
 
+    /// The dialog that belongs in front of window `id`, if its program shows one.
+    pub(super) fn dialog_over(&self, id: u32) -> Option<u32> {
+        let App::Client(c) = &self.windows[self.index(id)?].app else { return None };
+        let owner = c.owner();
+        let dialog = |w: &&Window| matches!(&w.app, App::Client(d) if d.style & DIALOG != 0 && d.owner() == owner);
+        self.windows.iter().rev().find(dialog).map(|w| w.id).filter(|&d| d != id && c.style & DIALOG == 0)
+    }
+
     fn client_style(&mut self, window: u32, flags: u32) {
         let Some(i) = self.index(window) else { return };
+        // The pointer an app wants over its content rides in four bits of its style. A change
+        // of the pointer alone draws nothing but the pointer.
+        if let App::Client(c) = &mut self.windows[i].app
+            && flags & (MOVE | ZOOM) == 0
+            && let pointer = (flags >> POINTER_SHIFT & 15) as u8
+            && c.pointer != pointer
+        {
+            c.pointer = pointer;
+            let same = c.translucent == (flags & 1 != 0) && c.style == flags & STYLES;
+            if self.drag.is_none() || matches!(self.drag, Some(super::Drag::Content(_))) {
+                self.client_pointer();
+            }
+            if same {
+                return;
+            }
+        }
         let Some(proc) = client_of(&self.windows[i]) else { return };
         if flags & (MOVE | ZOOM) != 0 {
             let (id, f) = (self.windows[i].id, self.windows[i].frame);
@@ -541,7 +571,7 @@ impl Desktop {
         if let App::Client(c) = &mut win.app {
             c.translucent = flags & 1 != 0;
             let was = c.full();
-            c.style = flags & (SEAMLESS | NO_TITLE | FULL);
+            c.style = flags & STYLES;
             if was != c.full() {
                 c.hover = None;
                 resize = Some((win.id, win.frame, c.top(&m)));
@@ -647,17 +677,48 @@ impl Desktop {
         true
     }
 
+    /// The pointer of the app under the mouse, over its content only.
+    pub(super) fn client_pointer(&mut self) {
+        let (x, y) = (self.mx as i32, self.my as i32);
+        let i = match self.drag {
+            Some(super::Drag::Content(id)) => self.index(id),
+            None if self.menu.is_none() && self.alert.is_none() && self.pad.is_none() && matches!(self.mode, Mode::Desktop) => self.hit_window(x, y),
+            _ => None,
+        };
+        let Some(i) = i else { return };
+        if self.drag.is_none() && self.edges(&self.windows[i], x, y) != 0 {
+            return;
+        }
+        let f = self.windows[i].frame;
+        if let App::Client(c) = &self.windows[i].app
+            && (self.drag.is_some() || (f.contains(x, y) && y >= f.y + c.top(&self.m)))
+        {
+            self.cursor = super::client_cursor(c.pointer);
+        }
+    }
+
     pub(super) fn client_hover(&mut self) {
         if self.drag.is_some() || self.menu.is_some() || !matches!(self.mode, Mode::Desktop) {
             return;
         }
         let (x, y) = (self.mx as i32, self.my as i32);
-        let Some(i) = self.hit_window(x, y) else { return };
-        let (f, id) = (self.windows[i].frame, self.windows[i].id);
-        if let App::Client(c) = &mut self.windows[i].app
-            && f.contains(x, y)
-            && y >= f.y + c.top(&self.m)
+        let over = self.hit_window(x, y).filter(|&i| {
+            let w = &self.windows[i];
+            matches!(&w.app, App::Client(c) if w.frame.contains(x, y) && y >= w.frame.y + c.top(&self.m))
+        });
+        // The app the mouse has left hears of one last place outside its content, or the button
+        // under the pointer there would stay lit.
+        let left = self.windows.iter().enumerate().position(|(i, w)| Some(i) != over && matches!(&w.app, App::Client(c) if c.hover.is_some()));
+        if let Some(i) = left
+            && let App::Client(c) = &mut self.windows[i].app
         {
+            c.hover = None;
+            let (pid, id) = (c.proc, self.windows[i].id);
+            self.send(pid, Event { kind: procs::EV_MOVE, window: id, x: -1, y: -1, ..Event::default() });
+        }
+        let Some(i) = over else { return };
+        let (f, id) = (self.windows[i].frame, self.windows[i].id);
+        if let App::Client(c) = &mut self.windows[i].app {
             let th = c.top(&self.m);
             let at = (x - f.x, y - f.y - th);
             if c.hover != Some(at) {
@@ -710,6 +771,7 @@ impl Desktop {
             input::KEY_RIGHT => (6, 0),
             input::KEY_LEFT => (5, 0),
             input::KEY_SHIFT_DELETE | input::KEY_ALT_DELETE | 0x7F => (2, 0),
+            b'\r' | b'\n' => (1, '\r' as u32),
             _ if c < 0x80 => (0, c as u32),
             _ => return false,
         };

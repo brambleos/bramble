@@ -205,6 +205,7 @@ fn key_of(k: WKey) -> Key {
         WKey::PageUp => Key::PageUp,
         WKey::PageDown => Key::PageDown,
         WKey::Delete => Key::Delete,
+        WKey::F(_) => unreachable!("dropped in key"),
     }
 }
 
@@ -801,6 +802,9 @@ impl App {
     }
 
     fn key(&mut self, i: usize, k: WKey, mods: u32) {
+        if let WKey::F(_) = k {
+            return;
+        }
         let m = metrics(&self.wins[i].win);
         let now = timer::now();
         let close = match &mut self.wins[i].pane {

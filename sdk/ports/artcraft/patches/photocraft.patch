@@ -1,0 +1,497 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 7909649..e530f79 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -332,22 +332,8 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ [[package]]
+ name = "arboard"
+ version = "3.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+ dependencies = [
+- "clipboard-win",
+- "image",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-core-graphics",
+- "objc2-foundation 0.3.2",
+- "parking_lot",
+- "percent-encoding",
+- "windows-sys 0.61.2",
+- "wl-clipboard-rs",
+- "x11rb",
++ "bramble-gui",
+ ]
+ 
+ [[package]]
+@@ -753,6 +739,20 @@ dependencies = [
+  "syn 3.0.10",
+ ]
+ 
++[[package]]
++name = "bramble-egui"
++version = "1.0.0"
++dependencies = [
++ "bramble-gui",
++ "egui",
++ "libc",
++ "log",
++]
++
++[[package]]
++name = "bramble-gui"
++version = "1.0.0"
++
+ [[package]]
+ name = "brotli"
+ version = "8.0.4"
+@@ -3323,7 +3323,6 @@ dependencies = [
+ [[package]]
+ name = "ecolor"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "bytemuck",
+  "emath",
+@@ -3358,9 +3357,9 @@ dependencies = [
+ [[package]]
+ name = "eframe"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "ahash",
++ "bramble-egui",
+  "bytemuck",
+  "document-features",
+  "egui",
+@@ -3377,7 +3376,7 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+  "parking_lot",
+  "percent-encoding",
+- "pollster 1.0.1",
++ "pollster",
+  "profiling",
+  "raw-window-handle",
+  "ron",
+@@ -3395,7 +3394,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "accesskit",
+  "ahash",
+@@ -3416,7 +3414,6 @@ dependencies = [
+ [[package]]
+ name = "egui-wgpu"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3435,7 +3432,6 @@ dependencies = [
+ [[package]]
+ name = "egui-winit"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "accesskit_winit",
+  "arboard",
+@@ -3461,7 +3457,6 @@ dependencies = [
+ [[package]]
+ name = "egui_extras"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "ahash",
+  "egui",
+@@ -3475,7 +3470,6 @@ dependencies = [
+ [[package]]
+ name = "egui_glow"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "bytemuck",
+  "egui",
+@@ -3488,7 +3482,6 @@ dependencies = [
+ [[package]]
+ name = "egui_kittest"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "dify",
+  "eframe",
+@@ -3498,7 +3491,7 @@ dependencies = [
+  "kittest",
+  "log",
+  "open",
+- "pollster 1.0.1",
++ "pollster",
+  "serde",
+  "tempfile",
+  "toml",
+@@ -3514,7 +3507,6 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+ [[package]]
+ name = "emath"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "bytemuck",
+  "serde",
+@@ -3607,7 +3599,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3634,7 +3625,6 @@ dependencies = [
+ [[package]]
+ name = "epaint_default_fonts"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ dependencies = [
+  "brotli 9.1.3",
+  "brotli-decompressor 6.3.2",
+@@ -6863,6 +6853,7 @@ dependencies = [
+  "async-signal",
+  "base64 0.22.1",
+  "blake3",
++ "bramble-gui",
+  "cap",
+  "chrono",
+  "clap",
+@@ -6961,7 +6952,7 @@ dependencies = [
+  "photocraft-io",
+  "photocraft-raster",
+  "photocraft-raw",
+- "pollster 1.0.1",
++ "pollster",
+  "rmcp",
+  "rustix 1.1.6",
+  "schemars",
+@@ -7231,7 +7222,7 @@ dependencies = [
+  "photocraft-raster",
+  "photocraft-testkit",
+  "photocraft-vector",
+- "pollster 1.0.1",
++ "pollster",
+  "rayon",
+  "thiserror 2.0.21",
+  "wgpu",
+@@ -7661,12 +7652,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "pollster"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+-
+ [[package]]
+ name = "pollster"
+ version = "1.0.1"
+@@ -8184,28 +8169,9 @@ dependencies = [
+ [[package]]
+ name = "rfd"
+ version = "0.17.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+ dependencies = [
+- "block2 0.6.2",
+- "dispatch2",
+- "js-sys",
+- "libc",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-foundation 0.3.2",
+- "percent-encoding",
+- "pollster 0.4.0",
++ "bramble-egui",
+  "raw-window-handle",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+- "wayland-backend",
+- "wayland-client",
+- "wayland-protocols",
+- "web-sys",
+- "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -11615,21 +11581,18 @@ dependencies = [
+ [[patch.unused]]
+ name = "egui_demo_lib"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ 
+ [[patch.unused]]
+ name = "egui_inspection"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ 
+ [[patch.unused]]
+ name = "egui_system_font_provider"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=600b52a40c0198f45567e3768eb359182aae7675#600b52a40c0198f45567e3768eb359182aae7675"
+ 
+ [[patch.unused]]
+-name = "hayro-cmap"
+-version = "0.1.0"
++name = "krilla"
++version = "0.8.2"
+ source = "git+https://github.com/storytold/craft-libs?rev=1ae890335f453554f3c46e4f72fcb28c0ac8bb8e#1ae890335f453554f3c46e4f72fcb28c0ac8bb8e"
+ 
+ [[patch.unused]]
+@@ -11638,6 +11601,6 @@ version = "0.1.0"
+ source = "git+https://github.com/storytold/craft-libs?rev=1ae890335f453554f3c46e4f72fcb28c0ac8bb8e#1ae890335f453554f3c46e4f72fcb28c0ac8bb8e"
+ 
+ [[patch.unused]]
+-name = "krilla"
+-version = "0.8.2"
++name = "hayro-cmap"
++version = "0.1.0"
+ source = "git+https://github.com/storytold/craft-libs?rev=1ae890335f453554f3c46e4f72fcb28c0ac8bb8e#1ae890335f453554f3c46e4f72fcb28c0ac8bb8e"
+diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
+index 2f0c4ac..a2f20e4 100644
+--- a/apps/photocraft/Cargo.toml
++++ b/apps/photocraft/Cargo.toml
+@@ -12,6 +12,16 @@ build = "build.rs"
+ # it; official builds (CI, packaging/, release) build with `--features heif`.
+ heif = ["photocraft-codecs/heif"]
+ 
++# The program itself is a library, and the program one line that calls it: rustc then compiles all
++# of it as code that can be in a shared library (see sdk/ports/artcraft/README.md in Bramble).
++[lib]
++name = "photocraft_main"
++path = "src/main.rs"
++
++[[bin]]
++name = "photocraft"
++path = "src/bramble.rs"
++
+ [lints]
+ workspace = true
+ 
+@@ -59,6 +69,10 @@ open = "5"
+ ron = "0.12"
+ # Background release checks; HTTPS with Rust TLS, no async runtime.
+ 
++[target.'cfg(target_env = "musl")'.dependencies]
++mimalloc = { version = "0.1", default-features = false }
++bramble-gui = { path = "@SDK@/crates/bramble-gui" }
++
+ [target.'cfg(windows)'.dependencies]
+ # Reads packed V5 clipboard images that arboard's BMP decoder rejects (#23493).
+ # This is the same clipboard library and version arboard already uses.
+diff --git a/apps/photocraft/src/bramble.rs b/apps/photocraft/src/bramble.rs
+new file mode 100644
+index 0000000..d1f4152
+--- /dev/null
++++ b/apps/photocraft/src/bramble.rs
+@@ -0,0 +1,3 @@
++fn main() -> eframe::Result {
++    photocraft_main::main()
++}
+diff --git a/apps/photocraft/src/bramble_clipboard.rs b/apps/photocraft/src/bramble_clipboard.rs
+new file mode 100644
+index 0000000..660331b
+--- /dev/null
++++ b/apps/photocraft/src/bramble_clipboard.rs
+@@ -0,0 +1,99 @@
++//! The clipboard of a craft program on Bramble.
++//!
++//! The desktop's clipboard holds text. A copy puts its text there and keeps every other kind
++//! (formatting, pictures, the program's own) in the program, where a paste finds them for as long
++//! as the desktop still holds the text of that copy.
++
++use std::path::PathBuf;
++use std::sync::{Mutex, PoisonError};
++
++use craft::platform::clipboard::{BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, RGBA8, TEXT};
++
++struct Held {
++    flavors: Vec<Flavor>,
++    text: String,
++}
++
++static HELD: Mutex<Option<Held>> = Mutex::new(None);
++
++type Decode = Box<dyn Fn(&[u8]) -> Option<ClipboardImage> + Send>;
++
++#[derive(Default)]
++pub struct SystemClipboard {
++    decode: Option<Decode>,
++}
++
++fn find<'a>(flavors: &'a [Flavor], mime: &str) -> Option<&'a Flavor> {
++    flavors.iter().find(|f| if mime == BITMAP { f.mime.starts_with("image/") } else { f.mime == mime })
++}
++
++impl SystemClipboard {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    #[allow(dead_code)]
++    pub fn decoder(mut self, decode: impl Fn(&[u8]) -> Option<ClipboardImage> + Send + 'static) -> Self {
++        self.decode = Some(Box::new(decode));
++        self
++    }
++
++    /// Runs `f` on this program's last copy, or on nothing once another program has copied.
++    fn held<T>(f: impl FnOnce(&[Flavor]) -> T) -> T {
++        let text = bramble_gui::window::clipboard();
++        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++        if held.as_ref().is_some_and(|h| h.text != text) {
++            *held = None;
++        }
++        match &*held {
++            Some(h) => f(&h.flavors),
++            None if text.is_empty() => f(&[]),
++            None => f(&[Flavor::text(&text)]),
++        }
++    }
++}
++
++impl ClipboardBackend for SystemClipboard {
++    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
++        let text = find(flavors, TEXT).map(|f| String::from_utf8_lossy(&f.data).into_owned()).unwrap_or_default();
++        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++        bramble_gui::window::set_clipboard(&text);
++        // Read back: the desktop may keep less than it was given.
++        *held = Some(Held { flavors: flavors.to_vec(), text: bramble_gui::window::clipboard() });
++        Ok(0)
++    }
++
++    fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
++        let found = Self::held(|flavors| mimes.iter().find_map(|mime| find(flavors, mime)).cloned());
++        match found {
++            Some(f) if f.data.len() as u64 > limit => Err(ClipboardError::TooLarge { limit }),
++            f => Ok(f),
++        }
++    }
++
++    fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
++        let (pixels, png) = Self::held(|f| (find(f, RGBA8).cloned(), find(f, "image/png").cloned()));
++        let image = pixels.and_then(|f| f.rgba8_image()).or_else(|| self.decode.as_ref()?(&png?.data));
++        match image {
++            Some(i) if i.rgba.len() as u64 > limit => Err(ClipboardError::TooLarge { limit }),
++            i => Ok(i),
++        }
++    }
++
++    fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
++        Ok(None)
++    }
++
++    fn has(&mut self, mimes: &[&str]) -> bool {
++        Self::held(|flavors| mimes.iter().any(|mime| find(flavors, mime).is_some()))
++    }
++
++    fn formats(&mut self) -> Vec<String> {
++        Self::held(|flavors| flavors.iter().map(|f| f.mime.to_string()).collect())
++    }
++
++    fn owns(&mut self) -> Option<bool> {
++        let text = bramble_gui::window::clipboard();
++        Some(HELD.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|h| h.text == text))
++    }
++}
+diff --git a/apps/photocraft/src/main.rs b/apps/photocraft/src/main.rs
+index d91c47f..fc90a17 100644
+--- a/apps/photocraft/src/main.rs
++++ b/apps/photocraft/src/main.rs
+@@ -31,6 +31,8 @@
+ 
+ mod app_dirs;
+ mod app_icon;
++#[cfg(target_env = "musl")]
++mod bramble_clipboard;
+ #[cfg(target_os = "macos")]
+ mod apple_events;
+ #[cfg(test)]
+@@ -85,7 +87,8 @@ const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 480.0];
+ /// preferences read before the window opens (`services::saved_prefs`). The frame decision
+ /// (`window_policy::decide_for`) turns it into the frame the platform allows.
+ fn title_bar_pref(prefs: &photocraft_engine::prefs::Preferences) -> TitleBarPref {
+-    if prefs.interface.system_title_bar { TitleBarPref::System } else { TitleBarPref::Integrated }
++    // Bramble's desktop always draws the title bar.
++    if cfg!(target_env = "musl") || prefs.interface.system_title_bar { TitleBarPref::System } else { TitleBarPref::Integrated }
+ }
+ 
+ /// The automation roots: `--automation-read-root` / `--automation-write-root` (or their
+@@ -497,11 +500,13 @@ fn write_start_marker(sentinel: &gpu_startup::SharedSentinel, plan: &gpu_startup
+ /// system heap: the UI builds and frees many small values every frame, and the system heap's alloc
+ /// and free took about 14 % of the UI thread (#15493). Linux keeps glibc, which `malloc_tuning`
+ /// tunes to give closed documents' memory back (#8743); macOS keeps its system allocator.
+-#[cfg(all(not(target_arch = "wasm32"), windows))]
++// On Bramble also mimalloc: musl gives large blocks back to the kernel at once, and every page of
++// the next picture would be faulted in again.
++#[cfg(all(not(target_arch = "wasm32"), any(windows, target_env = "musl")))]
+ #[global_allocator]
+ static ALLOCATOR: cap::Cap<mimalloc::MiMalloc> = cap::Cap::new(mimalloc::MiMalloc, usize::MAX);
+ 
+-#[cfg(all(not(target_arch = "wasm32"), not(windows)))]
++#[cfg(all(not(target_arch = "wasm32"), not(any(windows, target_env = "musl"))))]
+ #[global_allocator]
+ static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
+ 
+@@ -574,7 +579,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+     Some(launch_profile::app_args(early))
+ }
+ 
+-fn main() -> eframe::Result {
++pub fn main() -> eframe::Result {
+     #[cfg(not(target_arch = "wasm32"))]
+     photocraft_raster::memory::set_heap_counter(|| ALLOCATOR.allocated() as u64);
+     let Some(arguments) = prepare_launch() else { return Ok(()) };
+diff --git a/apps/photocraft/src/services/type_clipboard.rs b/apps/photocraft/src/services/type_clipboard.rs
+index 199c4c9..51d4187 100644
+--- a/apps/photocraft/src/services/type_clipboard.rs
++++ b/apps/photocraft/src/services/type_clipboard.rs
+@@ -1,5 +1,9 @@
+ //! Keep Type's ownership separate from every other clipboard writer (#23679).
+-use craft::platform::clipboard::{Clipboard, SystemClipboard, Written};
++#[cfg(not(target_env = "musl"))]
++use craft::platform::clipboard::SystemClipboard;
++use craft::platform::clipboard::{Clipboard, Written};
++#[cfg(target_env = "musl")]
++use crate::bramble_clipboard::SystemClipboard;
+ 
+ pub(super) struct Native(Clipboard);
+ 
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 247e2b0..4f9e3ef 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -345,6 +345,9 @@ impl eframe::App for PhotocraftApp {
+ 
+     /// Drain the platform's tablet reader (WinTab, Wayland) before the frame's input is processed.
+     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
++        // A text on the canvas takes all letters of a frame (Bramble's eframe asks); tools take one key.
++        #[cfg(target_env = "musl")]
++        ctx.data_mut(|d| d.insert_temp(egui::Id::new("bramble_takes_all_keys"), self.ui.text_edit.is_some()));
+         let frame_start = gpu_canvas::now_ms();
+         let brush_repeats = crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
+         self.framework_before_input_with_repeat(ctx, brush_repeats);
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index b4c5c1c..65a0845 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -40,7 +40,8 @@ impl Default for Runtime {
+     fn default() -> Self {
+         Self {
+             #[cfg(not(target_arch = "wasm32"))]
+-            updater: stable_updater(crate::os_window::selected_identity(), || {
++            // Bramble's package manager brings new versions; without an updater nothing asks the network.
++            updater: stable_updater(crate::os_window::selected_identity().filter(|_| !cfg!(target_env = "musl")), || {
+                 craft::update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION)
+             }),
+             #[cfg(not(target_arch = "wasm32"))]

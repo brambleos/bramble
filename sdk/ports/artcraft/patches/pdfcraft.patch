@@ -1,0 +1,368 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 478f4a2..6bfb09d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -262,22 +262,8 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ [[package]]
+ name = "arboard"
+ version = "3.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+ dependencies = [
+- "clipboard-win",
+- "image",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-core-graphics",
+- "objc2-foundation 0.3.2",
+- "parking_lot",
+- "percent-encoding",
+- "windows-sys 0.61.2",
+- "wl-clipboard-rs",
+- "x11rb",
++ "bramble-gui",
+ ]
+ 
+ [[package]]
+@@ -862,6 +848,20 @@ dependencies = [
+  "primeorder",
+ ]
+ 
++[[package]]
++name = "bramble-egui"
++version = "1.0.0"
++dependencies = [
++ "bramble-gui",
++ "egui",
++ "libc",
++ "log",
++]
++
++[[package]]
++name = "bramble-gui"
++version = "1.0.0"
++
+ [[package]]
+ name = "brotli"
+ version = "8.0.4"
+@@ -3169,7 +3169,6 @@ dependencies = [
+ [[package]]
+ name = "ecolor"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "bytemuck",
+  "emath",
+@@ -3208,9 +3207,9 @@ version = "0.1.0-alpha.2"
+ [[package]]
+ name = "eframe"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "ahash",
++ "bramble-egui",
+  "bytemuck",
+  "document-features",
+  "egui",
+@@ -3228,7 +3227,7 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+  "parking_lot",
+  "percent-encoding",
+- "pollster 1.0.1",
++ "pollster",
+  "profiling",
+  "raw-window-handle",
+  "ron",
+@@ -3246,7 +3245,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "accesskit",
+  "ahash",
+@@ -3267,7 +3265,6 @@ dependencies = [
+ [[package]]
+ name = "egui-wgpu"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3286,7 +3283,6 @@ dependencies = [
+ [[package]]
+ name = "egui-winit"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "accesskit_winit",
+  "arboard",
+@@ -3313,7 +3309,6 @@ dependencies = [
+ [[package]]
+ name = "egui_extras"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "ahash",
+  "egui",
+@@ -3327,7 +3322,6 @@ dependencies = [
+ [[package]]
+ name = "egui_glow"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "bytemuck",
+  "egui",
+@@ -3340,7 +3334,6 @@ dependencies = [
+ [[package]]
+ name = "egui_kittest"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "eframe",
+  "egui",
+@@ -3348,7 +3341,7 @@ dependencies = [
+  "image",
+  "kittest",
+  "log",
+- "pollster 1.0.1",
++ "pollster",
+  "serde",
+  "toml",
+  "wgpu",
+@@ -3383,7 +3376,6 @@ dependencies = [
+ [[package]]
+ name = "emath"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "bytemuck",
+  "serde",
+@@ -3476,7 +3468,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3503,7 +3494,6 @@ dependencies = [
+ [[package]]
+ name = "epaint_default_fonts"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ dependencies = [
+  "brotli 9.1.3",
+  "brotli-decompressor 6.3.2",
+@@ -5209,6 +5199,15 @@ version = "0.2.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "libredox"
+ version = "0.1.25"
+@@ -5418,6 +5417,15 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "mime"
+ version = "0.3.17"
+@@ -6416,11 +6424,12 @@ dependencies = [
+  "egui_kittest",
+  "fmv-macos-events",
+  "log",
++ "mimalloc",
+  "pdfcraft-automation",
+  "pdfcraft-engine",
+  "pdfcraft-platform",
+  "pdfcraft-ui-egui",
+- "pollster 1.0.1",
++ "pollster",
+  "raw-window-handle",
+  "rfd",
+  "serde_json",
+@@ -7335,12 +7344,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "pollster"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+-
+ [[package]]
+ name = "pollster"
+ version = "1.0.1"
+@@ -7933,28 +7936,9 @@ dependencies = [
+ [[package]]
+ name = "rfd"
+ version = "0.17.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+ dependencies = [
+- "block2 0.6.2",
+- "dispatch2",
+- "js-sys",
+- "libc",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-foundation 0.3.2",
+- "percent-encoding",
+- "pollster 0.4.0",
++ "bramble-egui",
+  "raw-window-handle",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+- "wayland-backend",
+- "wayland-client",
+- "wayland-protocols",
+- "web-sys",
+- "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -9224,7 +9208,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+ dependencies = [
+  "fastrand",
+- "getrandom 0.3.4",
++ "getrandom 0.4.3",
+  "once_cell",
+  "rustix 1.1.6",
+  "windows-sys 0.61.2",
+@@ -11382,17 +11366,14 @@ dependencies = [
+ [[patch.unused]]
+ name = "egui_demo_lib"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ 
+ [[patch.unused]]
+ name = "egui_inspection"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ 
+ [[patch.unused]]
+ name = "egui_system_font_provider"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff#c4550042e06a4bb43b2c453464b21e247e295dff"
+ 
+ [[patch.unused]]
+ name = "krilla"
+diff --git a/apps/pdfcraft/Cargo.toml b/apps/pdfcraft/Cargo.toml
+index 4e86670..9aebb7a 100644
+--- a/apps/pdfcraft/Cargo.toml
++++ b/apps/pdfcraft/Cargo.toml
+@@ -5,6 +5,16 @@ version.workspace = true
+ edition.workspace = true
+ license.workspace = true
+ 
++# The program itself is a library, and the program one line that calls it: rustc then compiles all
++# of it as code that can be in a shared library (see sdk/ports/artcraft/README.md in Bramble).
++[lib]
++name = "pdfcraft_main"
++path = "src/main.rs"
++
++[[bin]]
++name = "pdfcraft"
++path = "src/bramble.rs"
++
+ [lints]
+ workspace = true
+ 
+@@ -74,6 +84,9 @@ uds_windows = "=1.2.1"
+ # through eframe and covered by the workspace's winit patch.
+ winit = { version = "0.30", default-features = false }
+ 
++[target.'cfg(target_env = "musl")'.dependencies]
++mimalloc = { version = "0.1", default-features = false }
++
+ [build-dependencies]
+ # Icon + VERSIONINFO for pdfcraft.exe; build.rs only uses it when targeting Windows.
+ winresource = "0.1"
+diff --git a/apps/pdfcraft/src/bramble.rs b/apps/pdfcraft/src/bramble.rs
+new file mode 100644
+index 0000000..0050b80
+--- /dev/null
++++ b/apps/pdfcraft/src/bramble.rs
+@@ -0,0 +1,3 @@
++fn main() -> eframe::Result {
++    pdfcraft_main::main()
++}
+diff --git a/apps/pdfcraft/src/main.rs b/apps/pdfcraft/src/main.rs
+index 0151433..cb4b57b 100644
+--- a/apps/pdfcraft/src/main.rs
++++ b/apps/pdfcraft/src/main.rs
+@@ -313,7 +313,13 @@ fn rejoin_split_paths(args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<S
+     out
+ }
+ 
+-fn main() -> eframe::Result {
++// Musl gives large blocks back to the kernel at once, and every page of the next picture would be
++// faulted in again.
++#[cfg(target_env = "musl")]
++#[global_allocator]
++static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++pub fn main() -> eframe::Result {
+     // Before anything uses aws-lc: an `OPENSSL_ia32cap` naming a CPU feature this processor lacks
+     // would stop it, so PdfCraft runs again without it (#2916, `crypto_env`).
+     if let Some(code) = pdfcraft_platform::crypto_env::run_without_cpu_override() {
+@@ -439,7 +445,9 @@ fn main() -> eframe::Result {
+     let (title_bar, saved_lang) = {
+         let settings = pdfcraft_ui_egui::settings::open();
+         let saved = settings.get();
+-        let title_bar = saved.layout.system_title_bar.map_or(Default::default(), |on| {
++        // Bramble's desktop always draws the title bar.
++        let system = if cfg!(target_env = "musl") { Some(true) } else { saved.layout.system_title_bar };
++        let title_bar = system.map_or(Default::default(), |on| {
+             if on { craft::window::policy::TitleBarPref::System } else { craft::window::policy::TitleBarPref::Integrated }
+         });
+         (title_bar, saved.behavior.language.clone())
+@@ -801,7 +809,8 @@ fn app_creator<'a>(
+             }
+             set_taskbar_icon(window);
+         }
+-        app.set_startup_update_check(!is_nightly());
++        // Bramble's package manager brings new versions.
++        app.set_startup_update_check(!is_nightly() && !cfg!(target_env = "musl"));
+         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
+         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
+         app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
+diff --git a/crates/ui-egui/src/app/window.rs b/crates/ui-egui/src/app/window.rs
+index eb3d93b..4070bb7 100644
+--- a/crates/ui-egui/src/app/window.rs
++++ b/crates/ui-egui/src/app/window.rs
+@@ -9,7 +9,8 @@ use pdfcraft_engine::DocId;
+ /// The title-bar choice that is applied: a driver that needs the native frame overrides the saved
+ /// choice, which itself stays as the user set it.
+ fn effective_title_bar_pref(requires_native_frame: bool, pref: TitleBarPref) -> TitleBarPref {
+-    if requires_native_frame { TitleBarPref::System } else { pref }
++    // Bramble's desktop always draws the title bar.
++    if requires_native_frame || cfg!(target_env = "musl") { TitleBarPref::System } else { pref }
+ }
+ 
+ impl PdfCraftApp {

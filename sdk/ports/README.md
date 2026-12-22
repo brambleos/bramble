@@ -512,6 +512,14 @@ signed local mirror and checks traceroute (ICMP and UDP) through two simulated r
 gateway, nc over loopback, to and from the Mac and against a refused and an open UDP port, drill
 against a test DNS server and 10.0.2.3, iperf3 over loopback, curl over HTTP and HTTPS, and git.
 
+## Office and pictures
+
+`make artcraft BOARD=wyse` builds WordCraft 0.21.0, GridCraft 0.20.0, DeckCraft 0.20.0, PhotoCraft
+0.24.6, PdfCraft 0.23.1 and VectorCraft 0.25.3 of the ArtCraft suite (MIT or Apache-2.0) as packages in `build/x86_64/repo-ports`, two for
+each: the small program the Launchpad starts and the library with the program itself.
+[artcraft/README.md](artcraft/README.md) says why, how they draw without a graphics driver and how to
+move to a new version. `ARTCRAFT_APPS=wordcraft` builds one of them.
+
 ## OpenSSH
 
 `make opensshpkg` builds these packages of files in `build/repo-ports` from `sdk/ports/openssh`,

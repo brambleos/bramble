@@ -29,8 +29,11 @@ pub const BATCH_MAX: u32 = 64;
 pub const SEAMLESS: u32 = 2;
 pub const NO_TITLE: u32 = 4;
 pub const FULL: u32 = 8;
+/// The desktop keeps the window in front of the other windows of its program.
+pub const DIALOG: u32 = 16;
 const MOVE: u32 = 0x100;
 const ZOOM: u32 = 0x200;
+const SIZE: u32 = 0x400;
 
 pub const SHIFT: u32 = 1;
 pub const CTRL: u32 = 2;
@@ -53,6 +56,22 @@ pub enum Key {
     PageUp,
     PageDown,
     Delete,
+    /// F1 is `F(1)`.
+    F(u8),
+}
+
+/// What the mouse pointer looks like over a window's content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Pointer {
+    #[default]
+    Arrow,
+    Text,
+    Hand,
+    LeftRight,
+    UpDown,
+    /// Along the line from left top to right bottom.
+    Falling,
+    Rising,
 }
 
 /// The numbers the desktop gives the mouse buttons in `Event::Down` and `Event::Up`.
@@ -63,9 +82,11 @@ pub const RIGHT: u8 = 2;
 pub enum Event {
     Resize { w: i32, h: i32, scale: f32 },
     Close,
+    /// -1, -1 with nothing held: the mouse has left the content.
     Move { x: i32, y: i32, held: bool },
     Down { x: i32, y: i32, button: u8, clicks: u8, mods: u32 },
     Up { x: i32, y: i32, button: u8, mods: u32 },
+    /// `wheel_mods` has the modifier keys held for the wheel event read last.
     Wheel { x: i32, y: i32, dy: i32 },
     Key { key: Key, mods: u32 },
     Focus(bool),
@@ -169,6 +190,11 @@ fn menu_spec(menus: &[Menu]) -> String {
 
 type Area = (i32, i32, i32, i32);
 
+/// One of the areas has all of `old` in it.
+fn covered(mut areas: impl Iterator<Item = Area>, old: Area) -> bool {
+    areas.any(|r| r.0 <= old.0 && r.1 <= old.1 && r.2 >= old.2 && r.3 >= old.3)
+}
+
 fn join(a: Option<Area>, b: Area) -> Area {
     a.map_or(b, |a| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
 }
@@ -180,16 +206,34 @@ struct Shm {
     bytes: usize,
     back: usize,
     stale: [Option<Area>; BUFFERS],
+    shown: bool,
 }
 
 impl Shm {
+    fn buffer(&mut self, index: usize) -> &mut [u32] {
+        self.shown = true;
+        let at = unsafe { self.base.byte_add(index * self.bytes) };
+        unsafe { core::slice::from_raw_parts_mut(at, self.w as usize * self.h as usize) }
+    }
+
+    /// Copies what the other buffer got last into the one about to be drawn.
+    fn catch_up(&mut self, r: Area) {
+        let w = self.w as usize;
+        let (x0, x1) = (r.0 as usize, r.2 as usize);
+        let front = unsafe { self.base.byte_add((self.back + 1) % BUFFERS * self.bytes) };
+        let back = unsafe { self.base.byte_add(self.back * self.bytes) };
+        for y in r.1 as usize..r.3 as usize {
+            unsafe { core::ptr::copy_nonoverlapping(front.add(y * w + x0), back.add(y * w + x0), x1 - x0) };
+        }
+    }
+
     fn open(id: u32, w: i32, h: i32) -> Result<Shm, i64> {
         let at = syscall6(WIN_SURFACE, id as u64, w as u64, h as u64, w as u64, 0, 0);
         if at < 0 {
             return Err(at);
         }
         let bytes = (w as usize * h as usize * 4).next_multiple_of(PAGE);
-        Ok(Shm { base: at as *mut u32, w, h, bytes, back: 0, stale: [Some((0, 0, w, h)); BUFFERS] })
+        Ok(Shm { base: at as *mut u32, w, h, bytes, back: 0, stale: [Some((0, 0, w, h)); BUFFERS], shown: false })
     }
 
     fn fill(&mut self, from: &Screen, r: Area) {
@@ -222,6 +266,15 @@ pub struct Window {
     failed: core::cell::Cell<Option<(i32, i32)>>,
     held: Option<Event>,
     batched: u32,
+    direct: bool,
+    size: (i32, i32),
+}
+
+static WHEEL_MODS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The modifier keys that were held for the `Wheel` event read last.
+pub fn wheel_mods() -> u32 {
+    WHEEL_MODS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 fn decode(raw: &[u8; 32]) -> Option<Event> {
@@ -233,7 +286,10 @@ fn decode(raw: &[u8; 32]) -> Option<Event> {
         3 => Event::Move { x, y, held: a != 0 },
         4 => Event::Down { x, y, button: a as u8, clicks: c as u8, mods: b },
         5 => Event::Up { x, y, button: a as u8, mods: b },
-        6 => Event::Wheel { x, y, dy: d },
+        6 => {
+            WHEEL_MODS.store(b, core::sync::atomic::Ordering::Relaxed);
+            Event::Wheel { x, y, dy: d }
+        }
         7 => {
             let key = match a {
                 0 => Key::Char(char::from_u32(c)?),
@@ -250,6 +306,7 @@ fn decode(raw: &[u8; 32]) -> Option<Event> {
                 11 => Key::PageUp,
                 12 => Key::PageDown,
                 13 => Key::Delete,
+                14..=25 => Key::F(a as u8 - 13),
                 _ => return None,
             };
             Event::Key { key, mods: b }
@@ -282,6 +339,8 @@ impl Window {
             failed: core::cell::Cell::new(None),
             held: None,
             batched: 0,
+            direct: false,
+            size: (1, 1),
         })
     }
 
@@ -325,6 +384,10 @@ impl Window {
         match *e {
             Event::Resize { w, h, scale } => {
                 self.scale = scale;
+                self.size = (w.max(1), h.max(1));
+                if self.direct {
+                    return;
+                }
                 if self.screen.w != w || self.screen.h != h {
                     self.screen.resize(w, h, 0xFFFF_FFFF);
                 }
@@ -340,8 +403,16 @@ impl Window {
     }
 
     pub fn set_style(&self, flags: u32) {
-        self.style.set((self.style.get() & 1) | (flags & (SEAMLESS | NO_TITLE | FULL)));
+        self.style.set((self.style.get() & 0xF_0001) | (flags & (SEAMLESS | NO_TITLE | FULL | DIALOG)));
         syscall(WIN_STYLE, self.id as u64, self.style.get() as u64, 0, 0);
+    }
+
+    /// Changes the mouse pointer over the content. The desktop is told only when it changes.
+    pub fn set_pointer(&self, p: Pointer) {
+        let style = (self.style.get() & 0xFFFF) | (p as u32) << 16;
+        if style != self.style.replace(style) {
+            syscall(WIN_STYLE, self.id as u64, style as u64, 0, 0);
+        }
     }
 
     pub fn full(&self) -> bool {
@@ -416,6 +487,89 @@ impl Window {
         }
         m.back = next as usize % BUFFERS;
         Some(true)
+    }
+
+    /// Turns drawing with `draw` on. The window then keeps no copy of its pixels in
+    /// `screen`: a full-screen window at 1920 by 1080 needs 8 MB less, and nothing is
+    /// copied from one buffer to another except what the last frame changed.
+    pub fn set_direct(&mut self) {
+        self.direct = true;
+        self.screen = Screen::new(1, 1, 0);
+    }
+
+    /// The size of the content in pixels, kept whether or not `screen` is used.
+    pub fn size(&self) -> (i32, i32) {
+        self.size
+    }
+
+    /// Asks the desktop for another content size, in pixels. The answer is a `Resize` event.
+    pub fn request_size(&self, w: i32, h: i32) {
+        syscall6(WIN_STYLE, self.id as u64, SIZE as u64, w.max(1) as u64, h.max(1) as u64, 0, 0);
+    }
+
+    /// Draws one frame straight into the surface the window server reads, and shows it.
+    /// `f` gets the whole buffer, one `u32` 0xAARRGGBB a pixel and `size().0` pixels a row.
+    /// It holds the last frame's pixels, and `f` must write every pixel of the areas
+    /// (left, top, right, bottom) and none outside them. The call waits until the server took the frame, so
+    /// only the calling thread is held. Where the desktop has no shared surfaces the frame
+    /// goes through `screen` and the copying call instead.
+    pub fn draw(&mut self, areas: &[(i32, i32, i32, i32)], f: impl FnOnce(&mut [u32])) -> bool {
+        let (w, h) = self.size;
+        let cut = |a: &Area| (a.0.clamp(0, w), a.1.clamp(0, h), a.2.clamp(0, w), a.3.clamp(0, h));
+        let areas = || areas.iter().map(cut).filter(|r| r.0 < r.2 && r.1 < r.3);
+        let Some(r) = areas().fold(None, |all, r| Some(join(all, r))) else { return true };
+        let mut slot = self.shm.borrow_mut();
+        if self.shared.get() && self.failed.get() != Some((w, h)) && slot.as_ref().is_none_or(|m| (m.w, m.h) != (w, h)) {
+            *slot = None;
+            match Shm::open(self.id, w, h) {
+                Ok(m) => *slot = Some(m),
+                Err(e) => {
+                    self.shared.set(e != ENOSYS);
+                    self.failed.set(Some((w, h)));
+                }
+            }
+        }
+        if let Some(m) = slot.as_mut() {
+            let back = m.back;
+            if let Some(old) = m.stale[back].take()
+                && !covered(areas(), old)
+            {
+                m.catch_up(old);
+            }
+            f(m.buffer(back));
+            for (i, st) in m.stale.iter_mut().enumerate() {
+                if i != back {
+                    *st = Some(join(*st, r));
+                }
+            }
+            let wire = [r.0 as u32, r.1 as u32, (r.2 - r.0) as u32, (r.3 - r.1) as u32];
+            let next = syscall6(WIN_SWAP, self.id as u64, back as u64, w as u64, h as u64, wire.as_ptr() as u64, 0);
+            if next >= 0 {
+                m.back = next as usize % BUFFERS;
+                return true;
+            }
+            *slot = None;
+            self.failed.set(Some((w, h)));
+            return false;
+        }
+        drop(slot);
+        let fresh = self.screen.w != w || self.screen.h != h;
+        if fresh {
+            self.screen.resize(w, h, 0xFFFF_FFFF);
+        }
+        f(&mut self.screen.px);
+        let wire = [r.0 as u32, r.1 as u32, (r.2 - r.0) as u32, (r.3 - r.1) as u32];
+        syscall6(WIN_PRESENT, self.id as u64, self.screen.px.as_ptr() as u64, w as u64, h as u64, w as u64, wire.as_ptr() as u64) == 0
+    }
+
+    /// True when the next `draw` starts from a buffer that holds nothing yet, so the
+    /// whole window has to be drawn: at the start and after each change of size.
+    pub fn needs_all(&self) -> bool {
+        let (w, h) = self.size;
+        match self.shm.borrow().as_ref() {
+            Some(m) => (m.w, m.h) != (w, h) || !m.shown,
+            None => self.screen.w != w || self.screen.h != h,
+        }
     }
 
     pub fn present_rect(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -515,4 +669,17 @@ pub fn opened() -> Option<String> {
     }
     buf.truncate(n as usize);
     String::from_utf8(buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_areas_do_not_cover_what_lies_between_them() {
+        let two = [(0, 0, 100, 20), (0, 45, 100, 90)];
+        assert!(!covered(two.iter().copied(), (0, 0, 100, 90)));
+        assert!(covered(two.iter().copied(), (10, 50, 90, 90)));
+        assert_eq!(two.iter().fold(None, |a, r| Some(join(a, *r))), Some((0, 0, 100, 90)));
+    }
 }

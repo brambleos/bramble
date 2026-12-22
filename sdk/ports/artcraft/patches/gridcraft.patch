@@ -1,0 +1,606 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 772bf49..6e843eb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -279,22 +279,8 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ [[package]]
+ name = "arboard"
+ version = "3.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+ dependencies = [
+- "clipboard-win",
+- "image",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-core-graphics",
+- "objc2-foundation 0.3.2",
+- "parking_lot",
+- "percent-encoding",
+- "windows-sys 0.61.2",
+- "wl-clipboard-rs",
+- "x11rb",
++ "bramble-gui",
+ ]
+ 
+ [[package]]
+@@ -635,6 +621,20 @@ dependencies = [
+  "piper",
+ ]
+ 
++[[package]]
++name = "bramble-egui"
++version = "1.0.0"
++dependencies = [
++ "bramble-gui",
++ "egui",
++ "libc",
++ "log",
++]
++
++[[package]]
++name = "bramble-gui"
++version = "1.0.0"
++
+ [[package]]
+ name = "brotli"
+ version = "9.1.6"
+@@ -940,15 +940,6 @@ dependencies = [
+  "roff",
+ ]
+ 
+-[[package]]
+-name = "clipboard-win"
+-version = "5.4.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bde03770d3df201d4fb868f2c9c59e66a3e4e2bd06692a0fe701e7103c7e84d4"
+-dependencies = [
+- "error-code",
+-]
+-
+ [[package]]
+ name = "cmov"
+ version = "0.5.4"
+@@ -2316,7 +2307,6 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+ [[package]]
+ name = "ecolor"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "bytemuck",
+  "emath",
+@@ -2350,9 +2340,9 @@ dependencies = [
+ [[package]]
+ name = "eframe"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "ahash",
++ "bramble-egui",
+  "bytemuck",
+  "document-features",
+  "egui",
+@@ -2369,7 +2359,7 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+  "parking_lot",
+  "percent-encoding",
+- "pollster 1.0.1",
++ "pollster",
+  "profiling",
+  "raw-window-handle",
+  "send_wrapper",
+@@ -2385,7 +2375,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "accesskit",
+  "ahash",
+@@ -2404,7 +2393,6 @@ dependencies = [
+ [[package]]
+ name = "egui-wgpu"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -2423,7 +2411,6 @@ dependencies = [
+ [[package]]
+ name = "egui-winit"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "accesskit_winit",
+  "arboard",
+@@ -2448,7 +2435,6 @@ dependencies = [
+ [[package]]
+ name = "egui_extras"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "ahash",
+  "egui",
+@@ -2461,7 +2447,6 @@ dependencies = [
+ [[package]]
+ name = "egui_glow"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "bytemuck",
+  "egui",
+@@ -2474,7 +2459,6 @@ dependencies = [
+ [[package]]
+ name = "egui_kittest"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "dify",
+  "eframe",
+@@ -2484,7 +2468,7 @@ dependencies = [
+  "kittest",
+  "log",
+  "open",
+- "pollster 1.0.1",
++ "pollster",
+  "serde",
+  "tempfile",
+  "toml",
+@@ -2500,7 +2484,6 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+ [[package]]
+ name = "emath"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -2581,7 +2564,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -2607,7 +2589,6 @@ dependencies = [
+ [[package]]
+ name = "epaint_default_fonts"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ dependencies = [
+  "brotli",
+  "brotli-decompressor",
+@@ -2629,12 +2610,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "error-code"
+-version = "3.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+-
+ [[package]]
+ name = "euclid"
+ version = "0.22.14"
+@@ -2735,12 +2710,6 @@ dependencies = [
+  "writeable",
+ ]
+ 
+-[[package]]
+-name = "fixedbitset"
+-version = "0.5.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
+-
+ [[package]]
+ name = "flate2"
+ version = "1.1.10"
+@@ -2791,12 +2760,6 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+ ]
+ 
+-[[package]]
+-name = "foldhash"
+-version = "0.1.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+-
+ [[package]]
+ name = "foldhash"
+ version = "0.2.0"
+@@ -3033,7 +2996,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "282a26c1e23de04bdab3e34a21b6f877a479b96737792516b9b8b8f69b6661be"
+ dependencies = [
+  "bytemuck",
+- "foldhash 0.2.0",
++ "foldhash",
+  "hashbrown 0.17.1",
+  "log",
+  "peniko",
+@@ -3161,10 +3124,11 @@ dependencies = [
+  "gridcraft-ui-egui",
+  "image",
+  "log",
++ "mimalloc",
+  "muda",
+  "objc2 0.6.5",
+  "objc2-app-kit 0.3.2",
+- "pollster 1.0.1",
++ "pollster",
+  "rfd",
+  "serde_json",
+  "winit",
+@@ -3480,15 +3444,6 @@ dependencies = [
+  "smallvec",
+ ]
+ 
+-[[package]]
+-name = "hashbrown"
+-version = "0.15.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+-dependencies = [
+- "foldhash 0.1.5",
+-]
+-
+ [[package]]
+ name = "hashbrown"
+ version = "0.16.1"
+@@ -3497,7 +3452,7 @@ checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+ dependencies = [
+  "allocator-api2",
+  "equivalent",
+- "foldhash 0.2.0",
++ "foldhash",
+ ]
+ 
+ [[package]]
+@@ -3506,7 +3461,7 @@ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+ dependencies = [
+- "foldhash 0.2.0",
++ "foldhash",
+ ]
+ 
+ [[package]]
+@@ -3927,7 +3882,6 @@ dependencies = [
+  "moxcms",
+  "num-traits",
+  "png 0.18.1",
+- "tiff",
+  "zune-core",
+  "zune-jpeg",
+ ]
+@@ -4251,6 +4205,15 @@ version = "0.2.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "libredox"
+ version = "0.1.25"
+@@ -4428,6 +4391,15 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "minimal-lexical"
+ version = "0.2.1"
+@@ -5240,16 +5212,6 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
+-[[package]]
+-name = "os_pipe"
+-version = "1.2.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
+-dependencies = [
+- "libc",
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "parking"
+ version = "2.2.1"
+@@ -5307,17 +5269,6 @@ version = "2.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+ 
+-[[package]]
+-name = "petgraph"
+-version = "0.8.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
+-dependencies = [
+- "fixedbitset",
+- "hashbrown 0.15.5",
+- "indexmap",
+-]
+-
+ [[package]]
+ name = "phf"
+ version = "0.11.3"
+@@ -5546,12 +5497,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "pollster"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+-
+ [[package]]
+ name = "pollster"
+ version = "1.0.1"
+@@ -5671,12 +5616,6 @@ version = "0.1.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+ 
+-[[package]]
+-name = "quick-error"
+-version = "2.0.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+-
+ [[package]]
+ name = "quick-xml"
+ version = "0.41.0"
+@@ -5981,28 +5920,9 @@ dependencies = [
+ [[package]]
+ name = "rfd"
+ version = "0.17.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+ dependencies = [
+- "block2 0.6.2",
+- "dispatch2",
+- "js-sys",
+- "libc",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-foundation 0.3.2",
+- "percent-encoding",
+- "pollster 0.4.0",
++ "bramble-egui",
+  "raw-window-handle",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+- "wayland-backend",
+- "wayland-client",
+- "wayland-protocols",
+- "web-sys",
+- "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -6817,20 +6737,6 @@ dependencies = [
+  "syn 3.0.6",
+ ]
+ 
+-[[package]]
+-name = "tiff"
+-version = "0.11.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+-dependencies = [
+- "fax",
+- "flate2",
+- "half",
+- "quick-error",
+- "weezl",
+- "zune-jpeg",
+-]
+-
+ [[package]]
+ name = "time"
+ version = "0.3.55"
+@@ -7024,17 +6930,6 @@ dependencies = [
+  "once_cell",
+ ]
+ 
+-[[package]]
+-name = "tree_magic_mini"
+-version = "3.2.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b8765b90061cba6c22b5831f675da109ae5561588290f9fa2317adab2714d5a6"
+-dependencies = [
+- "memchr",
+- "nom 8.0.0",
+- "petgraph",
+-]
+-
+ [[package]]
+ name = "type-map"
+ version = "0.5.1"
+@@ -7515,12 +7410,6 @@ dependencies = [
+  "rustls-pki-types",
+ ]
+ 
+-[[package]]
+-name = "weezl"
+-version = "0.1.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+-
+ [[package]]
+ name = "wgpu"
+ version = "30.0.1"
+@@ -8070,24 +7959,6 @@ version = "0.57.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+ 
+-[[package]]
+-name = "wl-clipboard-rs"
+-version = "0.9.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4d7888ccd4896447b2d14d3a9350a85df2aeb6f181e2e7a31349d104ac46cac1"
+-dependencies = [
+- "libc",
+- "log",
+- "os_pipe",
+- "rustix 1.1.6",
+- "thiserror 2.0.21",
+- "tree_magic_mini",
+- "wayland-backend",
+- "wayland-client",
+- "wayland-protocols",
+- "wayland-protocols-wlr",
+-]
+-
+ [[package]]
+ name = "write16"
+ version = "1.0.0"
+@@ -8558,14 +8429,11 @@ dependencies = [
+ [[patch.unused]]
+ name = "egui_demo_lib"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ 
+ [[patch.unused]]
+ name = "egui_inspection"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+ 
+ [[patch.unused]]
+ name = "egui_system_font_provider"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=2bb73d8a200c75634e547460124e6ed1b280547f#2bb73d8a200c75634e547460124e6ed1b280547f"
+diff --git a/apps/gridcraft/Cargo.toml b/apps/gridcraft/Cargo.toml
+index b985a53..c130f99 100644
+--- a/apps/gridcraft/Cargo.toml
++++ b/apps/gridcraft/Cargo.toml
+@@ -7,10 +7,23 @@ publish = false
+ default-run = "gridcraft"
+ description = "GridCraft desktop app"
+ 
++# The program itself is a library, and the program one line that calls it: rustc then compiles all
++# of it as code that can be in a shared library (see sdk/ports/artcraft/README.md in Bramble).
++[lib]
++name = "gridcraft_main"
++path = "src/main.rs"
++
++[[bin]]
++name = "gridcraft"
++path = "src/bramble.rs"
++
+ [lints]
+ workspace = true
+ 
+ [dependencies]
++# musl gives large blocks back to the kernel at once; these programs take and free tens of megabytes
++# for each picture, and every page would be faulted in again.
++mimalloc = { version = "0.1.52", default-features = false }
+ gridcraft-engine = { workspace = true }
+ gridcraft-ui-egui = { workspace = true }
+ gridcraft-sandbox = { workspace = true }
+diff --git a/apps/gridcraft/src/bramble.rs b/apps/gridcraft/src/bramble.rs
+new file mode 100644
+index 0000000..2a9fb20
+--- /dev/null
++++ b/apps/gridcraft/src/bramble.rs
+@@ -0,0 +1,6 @@
++#[global_allocator]
++static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++fn main() -> eframe::Result<()> {
++    gridcraft_main::main()
++}
+diff --git a/apps/gridcraft/src/main.rs b/apps/gridcraft/src/main.rs
+index 8e85276..64d23e8 100644
+--- a/apps/gridcraft/src/main.rs
++++ b/apps/gridcraft/src/main.rs
+@@ -534,7 +534,7 @@ fn nightly_control_refused(nightly: bool, args: &[String]) -> bool {
+             .any(|a| matches!(a.as_str(), "--control" | "--control-token" | "--automation-read-root" | "--automation-write-root"))
+ }
+ 
+-fn main() -> eframe::Result<()> {
++pub fn main() -> eframe::Result<()> {
+     // A confined launcher run (`gridcraft_sandbox::launch_command`, which a Python cell starts from
+     // this same executable) comes before everything else: it opens no window, writes no log, and
+     // becomes the program it confines. It must stay ahead of the launch profile, or a nightly build
+@@ -653,9 +653,8 @@ fn main() -> eframe::Result<()> {
+     }
+     app.after_engine(); // Show warnings from the sample.
+     // Nightly installations are updated by the Launcher.
+-    if !nightly {
+-        app.start_update_check();
+-    }
++    // On Bramble the package manager brings new versions, so nothing is asked of the network here.
++    let _ = nightly;
+     // Nightly session health: the record is written before the window exists and finished by
+     // `on_exit`. A record left by an interrupted run is reported once, then cleared on the next
+     // clean quit.
+@@ -688,7 +687,8 @@ fn main() -> eframe::Result<()> {
+     }
+     // Linux/BSD: Excel's layout — no window-manager title bar above ours; our title bar carries the
+     // window controls. `GRIDCRAFT_SYSTEM_TITLEBAR=1` keeps the system frame.
+-    app.window_controls = cfg!(not(any(target_os = "macos", target_os = "windows"))) && std::env::var_os("GRIDCRAFT_SYSTEM_TITLEBAR").is_none();
++    // Bramble's desktop draws the title bar.
++    app.window_controls = false;
+     // The window carries its channel's name and OS app id: a nightly window is never mistaken for
+     // the stable one by a dock, a window manager rule or the taskbar (Windows AUMID above). A
+     // Flatpak package carries its own id instead, which is what its .desktop file and portal name.
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index 47dfe1b..aba9ca9 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -41,12 +41,10 @@ impl SheetApp {
+     pub fn check_for_updates(&mut self) {
+         // Never from the nightly channel: a check would download into, and record in, the stable
+         // app's folders, and an install would replace a Launcher-managed copy.
+-        if !crate::channel::stable_services_allowed() {
+-            self.message = Some((crate::channel::name().into(), "GridCraft Nightly is updated by ArtCraft Launcher.".into()));
+-            return;
+-        }
+         #[cfg(not(target_arch = "wasm32"))]
+-        updates_ui::start(self, true);
++        {
++            self.message = Some(("GridCraft".into(), "New versions come with pkg upgrade.".into()));
++        }
+         #[cfg(target_arch = "wasm32")]
+         {
+             self.message = Some(("GridCraft".into(), "The web version is always the latest release.".into()));
+diff --git a/crates/ui-egui/src/grid/show.rs b/crates/ui-egui/src/grid/show.rs
+index f0cef2a..4b4e48e 100644
+--- a/crates/ui-egui/src/grid/show.rs
++++ b/crates/ui-egui/src/grid/show.rs
+@@ -264,11 +264,12 @@ fn vertical_scroll_track(available: Rect, grid: Rect, rtl: bool) -> (f32, f32) {
+     if rtl { (available.left(), grid.left()) } else { (grid.right(), available.right()) }
+ }
+ 
+-fn update_clipboard_repaint(app: &mut SheetApp, ui: &egui::Ui, now: f64) {
++fn update_clipboard_repaint(app: &mut SheetApp, _ui: &egui::Ui, now: f64) {
+     if app.session.clipboard.is_some() {
+         // By the clock, not per frame: a gliding outline repaints more often than the ants step.
+         app.grid.marching_phase = crate::selection_glide::ants_phase(now);
+-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
++        // Bramble: the outline stands still between other frames; sixteen whole frames a second for
++        // as long as a copy is held would cost a quarter of a core without a graphics processor.
+     }
+ }
+ 

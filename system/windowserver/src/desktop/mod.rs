@@ -630,6 +630,8 @@ enum CursorKind {
     Nwse,
     Nesw,
     Cross,
+    Text,
+    Hand,
 }
 
 struct Login {
@@ -2888,6 +2890,10 @@ impl Desktop {
                     (b'~', 3) => Some(Key::Delete),
                     (b'~', 5) => Some(Key::PageUp),
                     (b'~', 6) => Some(Key::PageDown),
+                    (b'P'..=b'S', _) => self.function_key(b - b'P' + 1),
+                    (b'~', n @ 15) => self.function_key(n as u8 - 10),
+                    (b'~', n @ 17..=21) => self.function_key(n as u8 - 11),
+                    (b'~', n @ 23..=24) => self.function_key(n as u8 - 12),
                     _ => None,
                 }
             }
@@ -2897,6 +2903,19 @@ impl Desktop {
             (_, 0x20..=0x7E) => Some(Key::Char(b as char)),
             _ => None,
         }
+    }
+
+    /// F1 to F12 go to the app in front and nowhere else: the desktop's own panels have no use
+    /// for them. The event's key number is 13 more than the F-key's; an app that does not know
+    /// it drops the event.
+    fn function_key(&mut self, n: u8) -> Option<Key> {
+        if self.force_quit.is_some() || self.shot.is_some() || self.pad.is_some() || self.spot.is_some() || self.menu.is_some() || self.alert.is_some() || !matches!(self.mode, Mode::Desktop) {
+            return None;
+        }
+        let id = self.focused()?;
+        let pid = self.focused_proc()?;
+        self.send(pid, Event { kind: procs::EV_KEY, window: id, a: 13 + u32::from(n), b: client::mods(), ..Event::default() });
+        None
     }
 
     fn app_key(&mut self, k: Key) {
@@ -4439,6 +4458,7 @@ impl Desktop {
             tiled: false,
         });
         self.focus_changed();
+        self.pointer_again();
         id
     }
 
@@ -4489,6 +4509,13 @@ impl Desktop {
     }
 
     fn raise(&mut self, id: u32) {
+        self.bring_up(id);
+        if let Some(dialog) = self.dialog_over(id) {
+            self.bring_up(dialog);
+        }
+    }
+
+    fn bring_up(&mut self, id: u32) {
         let Some(i) = self.index(id) else { return };
         if self.windows[i].concealed {
             let owner = self.owner(&self.windows[i]);
@@ -4568,6 +4595,15 @@ impl Desktop {
         }
         self.window_damage(w.frame);
         self.focus_changed();
+        self.pointer_again();
+    }
+
+    /// The pointer an app chose goes with its window, not with the next move of the mouse.
+    fn pointer_again(&mut self) {
+        if self.cursor != CursorKind::Arrow && self.drag.is_none() {
+            self.on_move();
+            self.update_cursor();
+        }
     }
 
     fn veiled(&self, id: u32) -> bool {
@@ -4669,6 +4705,7 @@ impl Desktop {
         self.windows.insert(0, w);
         self.window_damage(f);
         self.focus_changed();
+        self.pointer_again();
     }
 
     fn zoom(&mut self, id: u32) {
@@ -5375,6 +5412,9 @@ impl Desktop {
             self.update_tooltip();
         }
         self.cursor = cursor;
+        if cursor == CursorKind::Arrow && !self.dock.contains(x, y) {
+            self.client_pointer();
+        }
     }
 
     fn bar_at(&self, i: usize, y: i32) -> Option<bool> {
@@ -5446,7 +5486,7 @@ impl Desktop {
             && let App::Client(c) = &self.windows[i].app
         {
             let (f, pid, id, top) = (self.windows[i].frame, c.proc, self.windows[i].id, c.top(&m));
-            self.send(pid, Event { kind: procs::EV_WHEEL, window: id, x: x - f.x, y: y - f.y - top, d: wheel, ..Event::default() });
+            self.send(pid, Event { kind: procs::EV_WHEEL, window: id, x: x - f.x, y: y - f.y - top, b: client::mods(), d: wheel, ..Event::default() });
         }
     }
 
@@ -7303,6 +7343,21 @@ fn cursor_of(c: &art::Cursors, kind: CursorKind) -> &art::Cursor {
         CursorKind::Nwse => &c.nwse,
         CursorKind::Nesw => &c.nesw,
         CursorKind::Cross => &c.arrow,
+        CursorKind::Text => &c.text,
+        CursorKind::Hand => &c.hand,
+    }
+}
+
+/// The pointers an app can ask for, by the number in its window's style.
+fn client_cursor(n: u8) -> CursorKind {
+    match n {
+        1 => CursorKind::Text,
+        2 => CursorKind::Hand,
+        3 => CursorKind::Ew,
+        4 => CursorKind::Ns,
+        5 => CursorKind::Nwse,
+        6 => CursorKind::Nesw,
+        _ => CursorKind::Arrow,
     }
 }
 

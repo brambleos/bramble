@@ -302,6 +302,16 @@ fn key_bytes(key: Key, mods: u32, app_cursor: bool) -> Vec<u8> {
         Key::PageUp => b"\x1b[5~".to_vec(),
         Key::PageDown => b"\x1b[6~".to_vec(),
         Key::Delete => b"\x1b[3~".to_vec(),
+        Key::F(n @ 1..=4) => vec![0x1B, b'O', b'P' + n - 1],
+        Key::F(n) => {
+            // xterm's numbers: 15, 17 to 21, 23 and 24.
+            let code = match n {
+                5 => 15,
+                6..=10 => n + 11,
+                _ => n + 12,
+            };
+            format!("\x1b[{code}~").into_bytes()
+        }
     }
 }
 

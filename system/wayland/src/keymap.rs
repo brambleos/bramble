@@ -31,7 +31,7 @@ pub const DOWN: u32 = 108;
 pub const PAGE_DOWN: u32 = 109;
 pub const DELETE: u32 = 111;
 
-const NAMED: [(u32, &str); 22] = [
+const NAMED: [(u32, &str); 34] = [
     (1, "Escape"),
     (14, "BackSpace"),
     (28, "Return"),
@@ -54,6 +54,18 @@ const NAMED: [(u32, &str); 22] = [
     (111, "Delete"),
     (125, "Super_L"),
     (126, "Super_R"),
+    (59, "F1"),
+    (60, "F2"),
+    (61, "F3"),
+    (62, "F4"),
+    (63, "F5"),
+    (64, "F6"),
+    (65, "F7"),
+    (66, "F8"),
+    (67, "F9"),
+    (68, "F10"),
+    (87, "F11"),
+    (88, "F12"),
 ];
 
 pub struct Keymap {
@@ -169,6 +181,8 @@ impl Keymap {
             11 => PAGE_UP,
             12 => PAGE_DOWN,
             13 => DELETE,
+            14..=23 => 59 + kind - 14,
+            24 | 25 => 87 + kind - 24,
             _ => return None,
         };
         Some((code, mods))
@@ -195,6 +209,10 @@ mod tests {
         assert_eq!(k.translate(0, 0, ' ' as u32), Some((SPACE, 0)));
         assert_eq!(k.translate(1, 0, 13), Some((ENTER, 0)));
         assert_eq!(k.translate(3, 1, 9), Some((TAB, SHIFT)));
+        assert_eq!(k.translate(14, 0, 0), Some((59, 0)));
+        assert_eq!(k.translate(18, 2, 0), Some((63, CONTROL)));
+        assert_eq!(k.translate(24, 0, 0), Some((87, 0)));
+        assert_eq!(k.translate(26, 0, 0), None);
         assert!(k.text.contains("<I038> = 38;"));
         assert!(k.text.contains("key <I038> { type = \"TWO_LEVEL\", [ U0061, U0041 ] };"));
     }

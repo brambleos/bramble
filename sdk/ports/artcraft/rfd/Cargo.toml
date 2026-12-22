@@ -1,0 +1,18 @@
+[package]
+name = "rfd"
+version = "0.17.2"
+edition = "2024"
+license = "MIT"
+description = "Bramble's file and message dialogs behind the interface of the rfd crate"
+
+[features]
+default = []
+xdg-portal = []
+wayland = []
+gtk3 = []
+common-controls-v6 = []
+file-handle-inner = []
+
+[dependencies]
+bramble-egui = { path = "../../../crates/bramble-egui" }
+raw-window-handle = "0.6"

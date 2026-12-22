@@ -662,6 +662,35 @@ pub struct Cursors {
     pub ns: Cursor,
     pub nwse: Cursor,
     pub nesw: Cursor,
+    pub text: Cursor,
+    pub hand: Cursor,
+}
+
+/// The bar shown over text that can be edited.
+fn text_cursor(scale: f32) -> Cursor {
+    let k = scale * 1.05;
+    let (w, h) = ((11.0 * k) as i32, (20.0 * k) as i32);
+    let (c, b) = (w as f32 / 2.0, h as f32 - 1.0 * k);
+    let t = 0.75 * k;
+    let arm = 3.6 * k;
+    let pts = [
+        (c - arm, k), (c + arm, k), (c + arm, k + 2.0 * t), (c + t, k + 2.0 * t), (c + t, b - 2.0 * t), (c + arm, b - 2.0 * t),
+        (c + arm, b), (c - arm, b), (c - arm, b - 2.0 * t), (c - t, b - 2.0 * t), (c - t, k + 2.0 * t), (c - arm, k + 2.0 * t),
+    ];
+    outlined(poly_mask(&pts, w, h), scale, (c as i32, h / 2))
+}
+
+/// The hand shown over links and buttons that ask for it.
+fn hand_cursor(scale: f32) -> Cursor {
+    let k = scale * 1.05;
+    let pts: Vec<(f32, f32)> = [
+        (6.0, 1.0), (7.6, 1.0), (8.4, 2.0), (8.4, 7.4), (10.6, 7.0), (11.4, 8.0), (13.4, 7.7), (14.2, 8.8), (16.0, 8.7), (17.0, 9.8), (17.0, 14.0), (15.4, 18.0), (15.4, 20.0),
+        (7.0, 20.0), (6.6, 18.2), (2.2, 12.8), (1.6, 11.4), (2.4, 10.4), (3.8, 10.6), (5.4, 12.0), (5.4, 2.0),
+    ]
+    .iter()
+    .map(|&(x, y)| (x * k, y * k))
+    .collect();
+    outlined(poly_mask(&pts, (19.0 * k) as i32, (22.0 * k) as i32), scale, ((7.0 * k) as i32, (1.0 * k) as i32))
 }
 
 pub fn cursors(scale: f32) -> Cursors {
@@ -671,6 +700,8 @@ pub fn cursors(scale: f32) -> Cursors {
         ns: double_arrow(PI / 2.0, scale),
         nwse: double_arrow(PI / 4.0, scale),
         nesw: double_arrow(-PI / 4.0, scale),
+        text: text_cursor(scale),
+        hand: hand_cursor(scale),
     }
 }
 

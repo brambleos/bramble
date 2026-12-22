@@ -1975,6 +1975,28 @@ repo-apps: pack
 	@echo "built $(REPO_APPS) into $(REPO_PORTS_DIR)"
 NET_PORTS = traceroute netcat iperf3
 
+# The ArtCraft office and picture programs for the desktop. They need the cargo and rustc of
+# rustup with the target of the board, and the C library that sdk/ports/muslx86 builds. A first
+# build of all six fetches several GB of sources and takes about an hour.
+.PHONY: artcraft test-artcraft
+ARTCRAFT_APPS ?= wordcraft gridcraft deckcraft photocraft pdfcraft vectorcraft
+ARTCRAFT_TEST := build/artcraft-test
+artcraft: pack
+	@mkdir -p $(REPO_PORTS_DIR)
+	sh sdk/ports/artcraft/build.sh $(abspath $(PORTS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(REPO_PORTS_DIR)) $(ARTCRAFT_APPS)
+
+# GridCraft on the emulated Dell, installed from a repository signed with a key of its own: a table
+# typed, the question about saving left open, the file dialog, and the .xlsx read back.
+test-artcraft: usbstick
+	@test "$(BOARD)" = wyse || { echo "the ArtCraft test runs on BOARD=wyse"; exit 1; }
+	$(MAKE) --no-print-directory artcraft ARTCRAFT_APPS=gridcraft
+	@rm -rf $(ARTCRAFT_TEST) && mkdir -p $(ARTCRAFT_TEST)
+	@cp $(REPO_PORTS_DIR)/gridcraft.pkg $(REPO_PORTS_DIR)/gridcraft-app.app $(ARTCRAFT_TEST)/
+	@v=$$(cat $(REPO_PORTS_DIR)/gridcraft.version); printf 'gridcraft-app %s gridcraft-app.app The GridCraft window\ngridcraft %s gridcraft.pkg Spreadsheet from the ArtCraft suite\n' $$v $$v > $(ARTCRAFT_TEST)/recipes
+	@python3 -I scripts/pkgrepo.py keygen $(ARTCRAFT_TEST)/key > $(ARTCRAFT_TEST)/key.txt
+	python3 -I scripts/pkgrepo.py build $(ARTCRAFT_TEST)/recipes $(ARTCRAFT_TEST)/repo $(ARTCRAFT_TEST)/key --arch x86_64
+	python3 -I scripts/wyse-artcraft-test.py $(ARTCRAFT_TEST)/repo $$(grep -oE '[0-9a-f]{64}' $(ARTCRAFT_TEST)/key.txt | head -1) $(ARTCRAFT_TEST)/out --stick $(USBSTICK)
+
 nettools: pack libs
 	@mkdir -p $(REPO_PORTS_DIR)
 	@for p in $(NET_PORTS); do sh sdk/ports/$$p/build.sh $(abspath $(PORTS_WORK)) $(abspath $(PACK_APP)) $(abspath $(PACK)) $(abspath $(REPO_PORTS_DIR)) || exit 1; done

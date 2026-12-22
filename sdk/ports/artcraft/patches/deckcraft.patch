@@ -1,0 +1,577 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 29926aa..1563f4d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -273,22 +273,8 @@ dependencies = [
+ [[package]]
+ name = "arboard"
+ version = "3.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+ dependencies = [
+- "clipboard-win",
+- "image",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-core-graphics",
+- "objc2-foundation 0.3.2",
+- "parking_lot",
+- "percent-encoding",
+- "windows-sys 0.61.2",
+- "wl-clipboard-rs",
+- "x11rb",
++ "bramble-gui",
+ ]
+ 
+ [[package]]
+@@ -692,6 +678,20 @@ dependencies = [
+  "piper",
+ ]
+ 
++[[package]]
++name = "bramble-egui"
++version = "1.0.0"
++dependencies = [
++ "bramble-gui",
++ "egui",
++ "libc",
++ "log",
++]
++
++[[package]]
++name = "bramble-gui"
++version = "1.0.0"
++
+ [[package]]
+ name = "brotli"
+ version = "9.1.3"
+@@ -1565,7 +1565,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=c7f3ca30aba60683533097
+ dependencies = [
+  "egui-wgpu",
+  "log",
+- "pollster 1.0.1",
++ "pollster",
+  "serde",
+  "thiserror 2.0.21",
+ ]
+@@ -2424,6 +2424,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
+ name = "deckcraft"
+ version = "0.20.0"
+ dependencies = [
++ "bramble-gui",
+  "chrono",
+  "cpal",
+  "craft",
+@@ -2436,6 +2437,7 @@ dependencies = [
+  "egui",
+  "image",
+  "log",
++ "mimalloc",
+  "rfd",
+  "serde_json",
+  "thiserror 2.0.21",
+@@ -2920,7 +2922,6 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+ [[package]]
+ name = "ecolor"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "bytemuck",
+  "emath",
+@@ -2953,9 +2954,9 @@ dependencies = [
+ [[package]]
+ name = "eframe"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "ahash",
++ "bramble-egui",
+  "bytemuck",
+  "document-features",
+  "egui",
+@@ -2972,7 +2973,7 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+  "parking_lot",
+  "percent-encoding",
+- "pollster 1.0.1",
++ "pollster",
+  "profiling",
+  "raw-window-handle",
+  "send_wrapper",
+@@ -2988,7 +2989,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "accesskit",
+  "ahash",
+@@ -3007,7 +3007,6 @@ dependencies = [
+ [[package]]
+ name = "egui-wgpu"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3026,7 +3025,6 @@ dependencies = [
+ [[package]]
+ name = "egui-winit"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "accesskit_winit",
+  "arboard",
+@@ -3052,7 +3050,6 @@ dependencies = [
+ [[package]]
+ name = "egui_glow"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "bytemuck",
+  "egui",
+@@ -3065,7 +3062,6 @@ dependencies = [
+ [[package]]
+ name = "egui_kittest"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "dify",
+  "eframe",
+@@ -3075,7 +3071,7 @@ dependencies = [
+  "kittest",
+  "log",
+  "open",
+- "pollster 1.0.1",
++ "pollster",
+  "serde",
+  "tempfile",
+  "toml",
+@@ -3091,7 +3087,6 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+ [[package]]
+ name = "emath"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -3163,7 +3158,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "ahash",
+  "bytemuck",
+@@ -3189,7 +3183,6 @@ dependencies = [
+ [[package]]
+ name = "epaint_default_fonts"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ dependencies = [
+  "brotli",
+  "brotli-decompressor",
+@@ -4794,6 +4787,15 @@ version = "0.2.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "libredox"
+ version = "0.1.25"
+@@ -4993,6 +4995,15 @@ dependencies = [
+  "windows-sys 0.52.0",
+ ]
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "mime"
+ version = "0.3.18"
+@@ -6164,12 +6175,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "pollster"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+-
+ [[package]]
+ name = "pollster"
+ version = "1.0.1"
+@@ -6747,28 +6752,9 @@ dependencies = [
+ [[package]]
+ name = "rfd"
+ version = "0.17.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+ dependencies = [
+- "block2 0.6.2",
+- "dispatch2",
+- "js-sys",
+- "libc",
+- "log",
+- "objc2 0.6.5",
+- "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-foundation 0.3.2",
+- "percent-encoding",
+- "pollster 0.4.0",
++ "bramble-egui",
+  "raw-window-handle",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+- "wayland-backend",
+- "wayland-client",
+- "wayland-protocols",
+- "web-sys",
+- "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -10039,19 +10025,15 @@ dependencies = [
+ [[patch.unused]]
+ name = "egui_demo_lib"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ 
+ [[patch.unused]]
+ name = "egui_extras"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ 
+ [[patch.unused]]
+ name = "egui_inspection"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+ 
+ [[patch.unused]]
+ name = "egui_system_font_provider"
+ version = "0.37.0"
+-source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
+diff --git a/apps/deckcraft/Cargo.toml b/apps/deckcraft/Cargo.toml
+index eb9c517..a5b800e 100644
+--- a/apps/deckcraft/Cargo.toml
++++ b/apps/deckcraft/Cargo.toml
+@@ -7,10 +7,24 @@ description = "DeckCraft desktop app"
+ publish = false
+ default-run = "deckcraft"
+ 
++# The program itself is a library, and the program one line that calls it: rustc then compiles all
++# of it as code that can be in a shared library (see sdk/ports/artcraft/README.md in Bramble).
++[lib]
++name = "deckcraft_main"
++path = "src/main.rs"
++
++[[bin]]
++name = "deckcraft"
++path = "src/bramble.rs"
++
+ [lints]
+ workspace = true
+ 
+ [dependencies]
++# musl gives large blocks back to the kernel at once; these programs take and free tens of megabytes
++# for each picture, and every page would be faulted in again.
++bramble-gui = { path = "@SDK@/crates/bramble-gui" }
++mimalloc = { version = "0.1.52", default-features = false }
+ craft-nightly = { workspace = true }
+ deckcraft-engine = { workspace = true }
+ deckcraft-ui-egui = { workspace = true }
+@@ -33,6 +47,8 @@ winresource = "0.1"
+ craft-update = { workspace = true }
+ rfd = { workspace = true }
+ image = { workspace = true }
++
++[target.'cfg(not(any(target_arch = "wasm32", target_env = "musl")))'.dependencies]
+ cpal = { git = "https://github.com/storytold/cpal", rev = "ec472292dccc9969d9dfe407adc605b5e61f1e04" }
+ 
+ [target.'cfg(windows)'.dependencies]
+diff --git a/apps/deckcraft/src/audio.rs b/apps/deckcraft/src/audio.rs
+index 26c0856..f222ff9 100644
+--- a/apps/deckcraft/src/audio.rs
++++ b/apps/deckcraft/src/audio.rs
+@@ -26,6 +26,8 @@ fn take_stream_error(slot: &ErrorSlot) -> Option<String> {
+     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+ }
+ 
++pub use CpalOut as Out;
++
+ #[derive(Default)]
+ pub struct CpalOut {
+     stream: Option<cpal::Stream>,
+diff --git a/apps/deckcraft/src/bramble.rs b/apps/deckcraft/src/bramble.rs
+new file mode 100644
+index 0000000..d3e3622
+--- /dev/null
++++ b/apps/deckcraft/src/bramble.rs
+@@ -0,0 +1,6 @@
++#[global_allocator]
++static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++fn main() -> eframe::Result {
++    deckcraft_main::main()
++}
+diff --git a/apps/deckcraft/src/bramble_audio.rs b/apps/deckcraft/src/bramble_audio.rs
+new file mode 100644
+index 0000000..b5a5653
+--- /dev/null
++++ b/apps/deckcraft/src/bramble_audio.rs
+@@ -0,0 +1,65 @@
++//! Sound for media in a slide show, through Bramble's sound calls. A thread of its own mixes ten
++//! milliseconds at a time and stays a little ahead of the device; it runs only while media plays.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
++
++use bramble_gui::sound::Stream;
++use deckcraft_media::AudioOut;
++
++const RATE: u32 = 48_000;
++const CHANNELS: usize = 2;
++const STEP: usize = RATE as usize / 100;
++const AHEAD: Duration = Duration::from_millis(80);
++
++pub use BrambleOut as Out;
++
++#[derive(Default)]
++pub struct BrambleOut {
++    stop: Arc<AtomicBool>,
++    failed: Arc<AtomicBool>,
++}
++
++impl AudioOut for BrambleOut {
++    fn start(&mut self, mut fill: Box<dyn FnMut(&mut [f32], usize, u32) + Send>) -> Result<(), String> {
++        self.stop();
++        let mut out = Stream::open(RATE, CHANNELS as u8).map_err(|e| format!("no sound output ({e})"))?;
++        let (stop, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
++        (self.stop, self.failed) = (stop.clone(), failed.clone());
++        let run = move || {
++            let mut mixed = [0f32; STEP * CHANNELS];
++            let mut pcm = [0i16; STEP * CHANNELS];
++            let start = Instant::now();
++            let mut sent = Duration::ZERO;
++            while !stop.load(Ordering::Relaxed) {
++                fill(&mut mixed, CHANNELS, RATE);
++                for (o, s) in pcm.iter_mut().zip(&mixed) {
++                    *o = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
++                }
++                if out.write_all(&pcm).is_err() {
++                    failed.store(true, Ordering::Relaxed);
++                    break;
++                }
++                sent += Duration::from_millis(10);
++                std::thread::sleep(sent.saturating_sub(start.elapsed()).saturating_sub(AHEAD));
++            }
++            out.stop();
++        };
++        std::thread::Builder::new().name("sound".into()).spawn(run).map(|_| ()).map_err(|e| e.to_string())
++    }
++
++    fn stop(&mut self) {
++        self.stop.store(true, Ordering::Relaxed);
++    }
++
++    fn failure(&mut self) -> Option<String> {
++        self.failed.swap(false, Ordering::Relaxed).then(|| "the sound device is no longer available".to_string())
++    }
++}
++
++impl Drop for BrambleOut {
++    fn drop(&mut self) {
++        self.stop();
++    }
++}
+diff --git a/apps/deckcraft/src/bramble_clipboard.rs b/apps/deckcraft/src/bramble_clipboard.rs
+new file mode 100644
+index 0000000..660331b
+--- /dev/null
++++ b/apps/deckcraft/src/bramble_clipboard.rs
+@@ -0,0 +1,99 @@
++//! The clipboard of a craft program on Bramble.
++//!
++//! The desktop's clipboard holds text. A copy puts its text there and keeps every other kind
++//! (formatting, pictures, the program's own) in the program, where a paste finds them for as long
++//! as the desktop still holds the text of that copy.
++
++use std::path::PathBuf;
++use std::sync::{Mutex, PoisonError};
++
++use craft::platform::clipboard::{BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, RGBA8, TEXT};
++
++struct Held {
++    flavors: Vec<Flavor>,
++    text: String,
++}
++
++static HELD: Mutex<Option<Held>> = Mutex::new(None);
++
++type Decode = Box<dyn Fn(&[u8]) -> Option<ClipboardImage> + Send>;
++
++#[derive(Default)]
++pub struct SystemClipboard {
++    decode: Option<Decode>,
++}
++
++fn find<'a>(flavors: &'a [Flavor], mime: &str) -> Option<&'a Flavor> {
++    flavors.iter().find(|f| if mime == BITMAP { f.mime.starts_with("image/") } else { f.mime == mime })
++}
++
++impl SystemClipboard {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    #[allow(dead_code)]
++    pub fn decoder(mut self, decode: impl Fn(&[u8]) -> Option<ClipboardImage> + Send + 'static) -> Self {
++        self.decode = Some(Box::new(decode));
++        self
++    }
++
++    /// Runs `f` on this program's last copy, or on nothing once another program has copied.
++    fn held<T>(f: impl FnOnce(&[Flavor]) -> T) -> T {
++        let text = bramble_gui::window::clipboard();
++        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++        if held.as_ref().is_some_and(|h| h.text != text) {
++            *held = None;
++        }
++        match &*held {
++            Some(h) => f(&h.flavors),
++            None if text.is_empty() => f(&[]),
++            None => f(&[Flavor::text(&text)]),
++        }
++    }
++}
++
++impl ClipboardBackend for SystemClipboard {
++    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
++        let text = find(flavors, TEXT).map(|f| String::from_utf8_lossy(&f.data).into_owned()).unwrap_or_default();
++        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++        bramble_gui::window::set_clipboard(&text);
++        // Read back: the desktop may keep less than it was given.
++        *held = Some(Held { flavors: flavors.to_vec(), text: bramble_gui::window::clipboard() });
++        Ok(0)
++    }
++
++    fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
++        let found = Self::held(|flavors| mimes.iter().find_map(|mime| find(flavors, mime)).cloned());
++        match found {
++            Some(f) if f.data.len() as u64 > limit => Err(ClipboardError::TooLarge { limit }),
++            f => Ok(f),
++        }
++    }
++
++    fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
++        let (pixels, png) = Self::held(|f| (find(f, RGBA8).cloned(), find(f, "image/png").cloned()));
++        let image = pixels.and_then(|f| f.rgba8_image()).or_else(|| self.decode.as_ref()?(&png?.data));
++        match image {
++            Some(i) if i.rgba.len() as u64 > limit => Err(ClipboardError::TooLarge { limit }),
++            i => Ok(i),
++        }
++    }
++
++    fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
++        Ok(None)
++    }
++
++    fn has(&mut self, mimes: &[&str]) -> bool {
++        Self::held(|flavors| mimes.iter().any(|mime| find(flavors, mime).is_some()))
++    }
++
++    fn formats(&mut self) -> Vec<String> {
++        Self::held(|flavors| flavors.iter().map(|f| f.mime.to_string()).collect())
++    }
++
++    fn owns(&mut self) -> Option<bool> {
++        let text = bramble_gui::window::clipboard();
++        Some(HELD.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|h| h.text == text))
++    }
++}
+diff --git a/apps/deckcraft/src/main.rs b/apps/deckcraft/src/main.rs
+index 5fe6d9f..d756ae0 100644
+--- a/apps/deckcraft/src/main.rs
++++ b/apps/deckcraft/src/main.rs
+@@ -18,7 +18,13 @@
+ 
+ mod agent_settings;
+ mod app_dirs;
++#[cfg(not(target_env = "musl"))]
+ mod audio;
++#[cfg(target_env = "musl")]
++mod bramble_audio;
++#[cfg(target_env = "musl")]
++use bramble_audio as audio;
++mod bramble_clipboard;
+ #[cfg(test)]
+ mod build_channel;
+ mod build_flavor;
+@@ -41,7 +47,8 @@ use craft::behavior::placement::Defaults;
+ use craft::dialogs::service::{FilePanels, FileService};
+ use craft::host::target::{Backend, ShellInfo};
+ use craft::host::{AppInfo, Host, Wake};
+-use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
++use bramble_clipboard::SystemClipboard;
++use craft::platform::clipboard::{Clipboard, ClipboardImage};
+ use craft::platform::logs::{self, LogNames};
+ use craft::platform::open::FileIntake;
+ use craft::settings::Location;
+@@ -307,7 +314,7 @@ fn report_launch_profile_error(error: &str) {
+ /// The log folder's name in the profile (and the config folder), which the profile check expects.
+ pub(crate) const LOG_DIR: &str = "logs";
+ 
+-fn main() -> eframe::Result {
++pub fn main() -> eframe::Result {
+     let Some(arguments) = prepare_launch() else { return Ok(()) };
+     let nightly = launch_profile::current().is_nightly();
+     // Nightly session health: the record names this window's owner and survives an abnormal end.
+@@ -433,6 +440,9 @@ fn main() -> eframe::Result {
+         Box::new(move |cc| {
+             let ctx = &cc.egui_ctx;
+             let _ = context.set(ctx.clone());
++            // The slide takes every letter of a frame in order (Bramble's eframe asks).
++            #[cfg(target_env = "musl")]
++            ctx.data_mut(|d| d.insert_temp(egui::Id::new("bramble_takes_all_keys"), true));
+             #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+             let window_system = embed::listed_monitors(cc);
+             #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+@@ -455,7 +465,7 @@ fn main() -> eframe::Result {
+             platform.intake = Some(intake);
+             // The output device clocks media; disabling audio leaves playback silent.
+             platform.audio_out =
+-                std::env::var_os("DECKCRAFT_NO_AUDIO").is_none().then(|| Box::new(audio::CpalOut::default()) as Box<dyn deckcraft_media::AudioOut>);
++                std::env::var_os("DECKCRAFT_NO_AUDIO").is_none().then(|| Box::new(audio::Out::default()) as Box<dyn deckcraft_media::AudioOut>);
+             let mut listening = None;
+             if let Some(port) = control.port {
+                 let token = control.server_token().unwrap_or_else(|error| {
+@@ -478,10 +488,7 @@ fn main() -> eframe::Result {
+             if !nightly && let Location::Dir(dir) = &settings_location {
+                 app.with_agents(agents_link(ctx, dir.clone(), control.port.is_some(), listening.as_ref()));
+             }
+-            if !nightly {
+-                // Nightly is managed by ArtCraft Launcher: no self-update prompt or stable feed.
+-                app.enable_update_checks();
+-            }
++            // Bramble's package manager brings new versions, so update checks stay off.
+             // Finder can't make an app the default for a file type while it runs from a disk image
+             // or a quarantine location (#1305). A standing notice, not a status message: opening
+             // the file Finder launched us with clears the status.

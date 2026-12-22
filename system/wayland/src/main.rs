@@ -30,6 +30,7 @@ fn key_code(k: Key) -> (u32, u32) {
         Key::PageUp => (11, 0),
         Key::PageDown => (12, 0),
         Key::Delete => (13, 0),
+        Key::F(n) => (13 + n as u32, 0),
     }
 }
 

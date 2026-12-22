@@ -60,6 +60,7 @@ fn key_name(k: &bramble_gui::window::Key) -> String {
         bramble_gui::window::Key::PageUp => "PageUp".into(),
         bramble_gui::window::Key::PageDown => "PageDown".into(),
         bramble_gui::window::Key::Delete => "Delete".into(),
+        bramble_gui::window::Key::F(n) => format!("F{n}"),
     }
 }
 

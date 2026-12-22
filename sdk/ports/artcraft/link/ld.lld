@@ -1,0 +1,36 @@
+#!/bin/sh
+# Links the program of an app as a shared library: lib/NAME.so with one symbol, main.
+#
+# The kernel reads a package's program whole, checks its sum and copies it into memory on core 0
+# before the first instruction, and these programs are over 100 MB. A library is mapped by the
+# dynamic linker instead: its pages come from the disk when they are touched, on the core that
+# touches them. link/start.sh makes the small program that carries the icon and names the library.
+#
+# rustc calls this as its linker (-C linker=.../link/ld.lld); RUST_LLD names the real one.
+set -e
+# A dependency that is also a shared library of its own (rten, boa_engine) comes with rustc's list
+# of its symbols. It is linked as asked, and nothing uses it.
+for a in "$@"; do
+    case "$a" in --version-script*) exec "$RUST_LLD" "$@" ;; esac
+done
+out=
+n=$#
+i=0
+want=
+while [ $i -lt $n ]; do
+    a=$1
+    shift
+    i=$((i + 1))
+    if [ "$want" = out ]; then out=$a; want=; set -- "$@" "$a"; continue; fi
+    if [ "$want" = drop ]; then want=; continue; fi
+    case "$a" in
+        -pie | --no-dynamic-linker | *crt1.o) ;;
+        -dynamic-linker | --dynamic-linker) want=drop ;;
+        -dynamic-linker=* | --dynamic-linker=*) ;;
+        -o) want=out; set -- "$@" "$a" ;;
+        *) set -- "$@" "$a" ;;
+    esac
+done
+here=$(cd "$(dirname "$0")" && pwd)
+exec "$RUST_LLD" "$@" -shared -soname "lib$(basename "$out").so" --version-script "$here/main.map" \
+    -Bsymbolic --icf=all --gc-sections --hash-style=gnu --pack-dyn-relocs=relr -z max-page-size=4096
