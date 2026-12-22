@@ -19,14 +19,14 @@ What the guest is asked, in order:
   2. `pkg install wireguard`, and what it left behind: the four programs in
      `/usr/bin` under the plain names the shell looks for, the window in
      `/Packages/wireguard-app.app` — the desktop is asked what it would offer, and
-     says WireGuard — the four manual pages found by `man -w`, the licence texts
+     says WireGuard — no file the system has itself, the licence texts
      under `/usr/share/licenses/wireguard/` with boringtun's among them, the
      example configuration with no key in it, and the boot job installed and off;
   3. `wireguardctl status`, the answer the window is drawn from;
   4. a configuration with real keys, imported through the helper, brought up
      against the test peer in the same machine, and traffic through the tunnel;
   5. `pkg remove`: the window is refused while the tools are installed and asking
-     for it; removing the tools takes the programs, pages, licences and job away,
+     for it; removing the tools takes the programs, licences and job away,
      and the window then removes on its own; the configuration the user put in
      `/etc/wireguard` stays, byte for byte;
   6. `pkg install wireguard` again, and the tunnel comes up on the configuration
@@ -69,9 +69,8 @@ pkgrepo = load("pkgrepo", "pkgrepo.py")
 
 NAME = "wireguard"
 APP = "wireguard-app"
-VERSION = "1.0"
+VERSION = "1.0.1"
 PROGRAMS = ["wireguardd", "wg", "wg-quick", "wireguardctl"]      # the names in /usr/bin
-PAGES = ["wg.8", "wg-quick.8", "wireguardd.8", "wireguardctl.8"]
 JOB = "com.wireguard.wg0"                                          # the shipped job, off
 AT = "/Packages/wireguard-app.app"                                # where the window lands
 TUN = "wg0"
@@ -174,6 +173,15 @@ class Report:
         return 0
 
 
+
+def shared_with_system():
+    """The files of the package that the system's own /usr has: the manual pages of docs/man."""
+    def files(top):
+        return {os.path.relpath(os.path.join(d, f), top) for d, _, names in os.walk(top) for f in names}
+    pages = {os.path.join("share/man", p) for p in files(os.path.join(ROOT, "docs/man"))}
+    return sorted(files(os.path.join(ROOT, "build/wg-pkg/usr")) & pages)
+
+
 def main():
     argv = sys.argv[1:]
     if not argv:
@@ -245,18 +253,10 @@ def main():
         text = g.run("ls -l " + AT, wt.PROMPT, "the installed window did not answer", 20)
         r.check("it arrived as one file in /Packages, the way apps do",
                 "-r-xr-xr-x" in text or "-rwxr-xr-x" in text, text[:200])
-        # The pages are only useful if the machine indexes and shows them, and the
-        # index belongs to the machine, not to the package.
-        g.run("makewhatis /usr/share/man; echo code=$?", "code=", "makewhatis did not index the folder", 60)
-        text = g.run("man -w wireguardd wg wg-quick wireguardctl; echo code=$?", "code=", "man -w did not answer", 30)
-        paths = re.findall(r"/usr/share/man/man\d/[^\s]+", text)
-        r.check("man finds each of the four pages the package carries", len(paths) == 4 and "code=0" in text,
-                f"{paths}")
-        text = g.run("man wireguardd | cat; echo code=$?", "code=", "the page did not render", 40)
-        plain = flat(text)
-        r.check("and shows one of them, in the form the pages beside it use",
-                "WIREGUARDD" in plain and "Jason A. Donenfeld" in plain and "boringtun" in plain,
-                plain[:400])
+        # The system has the manual pages itself. A package that carries a file the system owns is
+        # refused whole on a real machine, which this small test image would not show.
+        both = shared_with_system()
+        r.check("the package carries no file that the system has already", not both, f"{both}")
         text = g.run("ls -1 /usr/share/licenses/wireguard; echo code=$?", "code=", "the licence texts did not arrive", 20)
         r.check("boringtun's BSD-3-Clause notice travels with the binary", "boringtun-0.7.1.txt" in text, text[:300])
         text = g.run("grep -l Copyright /usr/share/licenses/wireguard/*.txt | wc -l; echo code=$?", "code=",
@@ -341,10 +341,6 @@ def main():
         text = g.run("ls /usr/bin; echo gone=$?", "gone=", "the folder after removal did not answer", 20)
         left = [p for p in PROGRAMS if p in text]
         r.check("the installed programs are gone", not left, f"still there: {left}")
-        text = g.run("makewhatis /usr/share/man; ls /usr/share/man/man8; echo code=$?", "code=",
-                     "the man folder did not answer", 60)
-        r.check("the manual pages went with the package, out of the folder and out of the index",
-                not [p for p in PAGES if p in text] and "wireguardd" not in text, text[:400])
         text = g.run("ls /usr/share/licenses; echo code=$?", "code=", "the licences folder did not answer", 20)
         r.check("and so did the licence folder", "wireguard" not in text, text[:300])
         # The command asked for is itself the name being looked for, so the answer is

@@ -71,15 +71,16 @@ name: they are read from files the helper itself made 0600, and passed over the 
 | `wg-quick` | `up`, `down` and `save` for one file. See `wg-quick(8)`. |
 | `wireguardctl` | what the app asks root to do, one command at a time, writing `/var/run/wireguard/ui` as it goes. See `wireguardctl(8)`. |
 
-`make wireguard-pkg BOARD=pi5` (or `wyse`) builds `build/wireguard-ARCH.pkg` from those, the app, the four manual
-pages, the off boot job, the example configuration, and the licence texts of every crate linked into the daemon
+`make wireguard-pkg BOARD=pi5` (or `wyse`) builds `build/wireguard-ARCH.pkg` from those, the app,
+the off boot job, the example configuration, and the licence texts of every crate linked into the daemon
 under `/usr/share/licenses/wireguard/` — the BSD-3-Clause notice of `boringtun` among them, since a BSD notice has
 to travel with the binary. `docs/third-party-crates.txt` carries the same texts grouped by licence, and
 `scripts/crate-notices.py` writes both.
 
 ## Taking it away
 
-`sudo pkg remove wireguard` takes the programs, the manual pages, the licence texts and the boot jobs it installed.
+`sudo pkg remove wireguard` takes the programs, the licence texts and the boot jobs it installed. The manual
+pages stay: they belong to the system.
 It leaves `/etc/wireguard` alone: the configurations are yours, and they outlive the package. Install the package
 again and the tunnels are where you left them — the example comes back into `/usr/etc/wireguard`, your
 `/etc/wireguard` keeps its own files, and `wireguardctl status` reads the ones in `/etc`. The logs under `/var/log`

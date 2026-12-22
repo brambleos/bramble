@@ -681,9 +681,9 @@ else
 	@env python3 -I scripts/wg-test.py $(QEMU) -semihosting-config enable=on,target=native -kernel $(call BOOT,test) $(USB_$(BOARD)) -device loader,file=build/wg.cpio,addr=$(INITRD_$(BOARD)),force-raw=on
 endif
 
-# The package: the app, the four programs, the manual pages, the licence texts of
+# The package: the app, the four programs, the licence texts of
 # the crates inside it, the boot job (off), and a configuration kept from anyone
-# but root. Install it, drop a real peer into /etc/wireguard/wg0.conf, and the
+# but root. The manual pages come with the system, which owns them. Install it, drop a real peer into /etc/wireguard/wg0.conf, and the
 # tunnel is up with the next boot. The window is a package of its own, `wireguard-app`,
 # because the repository can only put an application where the Launchpad looks by
 # installing a `.app`, and the tools package names it as a dependency, so one
@@ -691,17 +691,15 @@ endif
 # packed from, so `wireguard-pkg` lays both down where the repository build looks
 # for them, with the version beside each.
 .PHONY: wireguard-pkg
-WG_VERSION := 1.0
-WG_MAN := wg.8 wg-quick.8 wireguardd.8 wireguardctl.8
+WG_VERSION := 1.0.1
 wireguard-pkg: pack
-	@rm -rf build/wg-pkg build/wireguard-app-$(BOARD).app && mkdir -p build/linux build/wg-pkg/usr/bin build/wg-pkg/usr/etc/wireguard build/wg-pkg/usr/Library/LaunchDaemons build/wg-pkg/usr/share/man/man8
+	@rm -rf build/wg-pkg build/wireguard-app-$(BOARD).app && mkdir -p build/linux build/wg-pkg/usr/bin build/wg-pkg/usr/etc/wireguard build/wg-pkg/usr/Library/LaunchDaemons
 	@cd $(WG_CRATE) && SHIM_TARGET=$(ZIG_TRIPLE_$(BOARD)) PATH="$(CURDIR)/$(WG_CRATE)/build-tool/shim:$$PATH" CARGO_NET_OFFLINE=true $(CARGO) $(APP_BUILD) -q || exit 1
 	@for t in wireguardd wg wg-quick wireguardctl; do case $$t in wg-quick|wireguardctl) p="network,shell";; *) p="network";; esac; $(PACK) $(WG_BIN)/$$t build/wg-pkg/usr/bin/$$t --name $$t --version $(WG_VERSION) --stack 1M --permissions $$p > /dev/null || exit 1; chmod 755 build/wg-pkg/usr/bin/$$t; done
 	@cd sdk/apps/wireguard && $(CURDIR)/$(PACK_APP) $(APP_BUILD) > /dev/null || exit 1
 	@$(PACK) sdk/apps/wireguard/target/$(USER_TRIPLE_$(BOARD))/release/wireguard build/wireguard-app-$(BOARD).app --name wireguard-app --version $(WG_VERSION) --title WireGuard --group Utilities --icon sdk/apps/wireguard/icon.png --stack 1M --permissions window,shell,home,drives > /dev/null || exit 1
 	@install -m 644 system/wireguard/wg0.conf build/wg-pkg/usr/etc/wireguard/wg0.conf
 	@install -m 644 system/wireguard/com.wireguard.wg0.plist build/wg-pkg/usr/Library/LaunchDaemons/com.wireguard.wg0.plist
-	@for p in $(WG_MAN); do install -m 644 docs/man/man8/$$p build/wg-pkg/usr/share/man/man8/$$p || exit 1; done
 	@rm -rf build/wg-pkg/usr/share/licenses/wireguard
 	@python3 -I scripts/crate-notices.py --pkg-out build/wg-pkg/usr/share/licenses/wireguard --program wireguard > /dev/null || exit 1
 	@install -m 644 LICENSE build/wg-pkg/usr/share/licenses/wireguard/bramble-mit.txt
